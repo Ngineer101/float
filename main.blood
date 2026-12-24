@@ -1,6 +1,107 @@
-/// Command line entry point.
+/// The command line: draws a page to a PNG, or lists where its elements ended up.
 namespace float
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("float\n")?
+priv const USAGE: str = """
+    usage: float [options] <address or file>
+      --png <file>      where to write the picture (default: page.png)
+      --size <w>x<h>    the window's size (default: 1024x768)
+      --full            draw the whole page, not only the first screen
+      --rects           print where every element is
+    """
+
+priv struct Options {
+    target: str = ""
+    png: str = "page.png"
+    w: u64 = 1024
+    h: u64 = 768
+    full: bool = false
+    rects: bool = false
+}
+
+priv fn read_options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--png" => {
+                if i + 1 >= args.len() { return .None }
+                i += 1
+                o.png = args[i].clone()
+            },
+            "--size" => {
+                if i + 1 >= args.len() { return .None }
+                i += 1
+                let parts = [p.clone() for p in args[i].split("x")]
+                if parts.len() != 2 { return .None }
+                o.w = std.num.parse_u64(parts[0]) ?? 0
+                o.h = std.num.parse_u64(parts[1]) ?? 0
+            },
+            "--full" => { o.full = true },
+            "--rects" => { o.rects = true },
+            _ => {
+                if args[i].starts_with("--") { return .None }
+                o.target = args[i].clone()
+            },
+        }
+        i += 1
+    }
+    if o.target.is_empty() || o.w == 0 || o.h == 0 { .None } else { .Some(o) }
+}
+
+/// Turns what was typed into an address.
+priv fn address(target: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if target.contains("://") || target.starts_with("data:") { return target.clone() }
+    if target.starts_with("/") { return "file://$target" }
+    let known = std.sys.Fs.read(target) catch { _ => return "https://$target" }
+    let here = std.sys.Env.var("PWD") ?? ""
+    "file://$here/$target"
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let .Some(o) = read_options(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            std.sys.Process.exit(2)
+            return
+        }
+        let url = address(o.target)
+        let screen = float.css.Screen { width: o.w.to_f64(), height: o.h.to_f64() }
+        provide { float.page.Files } {
+            let p = float.page.open(float.page.Ask { url }, false) catch {
+                float.page.Unreachable { why } => {
+                    std.sys.Stdio.eprintln("float: $why")
+                    std.sys.Process.exit(1)
+                    return
+                },
+            }
+            p.load_sheets(screen)
+            p.restyle(screen)
+            p.load_pictures()
+            for why in p.missing { std.sys.Stdio.eprintln("float: $why") }
+            let (e, tall) = p.lay(float.paint.Faces.load(), screen.width, screen.height)
+            if o.rects {
+                let rects = e.rects(p.doc.nodes.len())
+                let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
+                while at != float.dom.NIL {
+                    if p.doc.nodes[at].kind is .Element {
+                        let r = rects[at]
+                        std.sys.Stdio.write_out("${p.doc.nodes[at].name} ${r.x} ${r.y} ${r.w} ${r.h}\n")?
+                    }
+                    at = p.doc.next_in(at, float.dom.ROOT)
+                }
+                return
+            }
+            let h = if o.full { std.num.clamp(std.f64.ceil(tall), 1.0, 20000.0).to_u64() } else { o.h }
+            let c = float.paint.Canvas.new(o.w, h)
+            float.paint.draw(mut c, e, p.styles.extras, p.pics, 0.0, 0.0)
+            let png = image.png_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: c.px.clone() }) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("float: the page can't be written as a PNG")
+                    std.sys.Process.exit(1)
+                    return
+                },
+            }
+            std.sys.Fs.write(o.png, png)?
+        }
+    }
 }

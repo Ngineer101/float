@@ -1,0 +1,343 @@
+/// A pixel canvas with antialiased fills.
+namespace float.paint
+
+
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+pub fn Rect.meet(a: Rect, b: Rect) -> Rect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    Rect { x, y, w: std.num.max(std.num.min(a.x + a.w, b.x + b.w) - x, 0.0), h: std.num.max(std.num.min(a.y + a.h, b.y + b.h) - y, 0.0) }
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0.0 || r.h <= 0.0 }
+
+pub fn Rect.contains(r: Rect, x: f64, y: f64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// How much of each pixel a shape covers. `x` and `y` place its corner.
+pub struct Mask {
+    pub x: i64
+    pub y: i64
+    pub w: u64
+    pub h: u64
+    pub cover: Vec<u8>
+}
+
+/// Takes another shape's coverage out of this one.
+fn Mask.cut(mut m: Mask, other: Mask) {
+    for y in 0..other.h {
+        let row = other.y + y.to_i64() - m.y
+        if row < 0 || row >= m.h.to_i64() { continue }
+        for x in 0..other.w {
+            let col = other.x + x.to_i64() - m.x
+            if col < 0 || col >= m.w.to_i64() { continue }
+            let i = row.to_u64() * m.w + col.to_u64()
+            m.cover[i] = (m.cover[i].to_u32() * (255 - other.cover[y * other.w + x].to_u32()) / 255).to_u8()
+        }
+    }
+}
+
+/// Rasterizes closed outlines by summing the signed area each edge sweeps.
+pub fn rasterize(shape: Vec<Vec<Point>>) -> Mask {
+    let x0: f64 = 1.0e9
+    let y0: f64 = 1.0e9
+    let x1: f64 = -1.0e9
+    let y1: f64 = -1.0e9
+    for c in shape {
+        for p in c {
+            x0 = std.num.min(x0, p.x)
+            y0 = std.num.min(y0, p.y)
+            x1 = std.num.max(x1, p.x)
+            y1 = std.num.max(y1, p.y)
+        }
+    }
+    if x1 <= x0 || y1 <= y0 || x1 - x0 > 8192.0 || y1 - y0 > 8192.0 { return Mask { x: 0, y: 0, w: 0, h: 0, cover: [] } }
+    let ox = std.f64.floor(x0)
+    let oy = std.f64.floor(y0)
+    let w = (std.f64.ceil(x1) - ox).to_u64() + 1
+    let h = (std.f64.ceil(y1) - oy).to_u64()
+    let sum = Vec.filled<f64>(w * h + 2, 0.0)
+    for c in shape {
+        let last = c[c.len() - 1]
+        for p in c {
+            sweep(mut sum, w, h, Point { x: last.x - ox, y: last.y - oy }, Point { x: p.x - ox, y: p.y - oy })
+            last = p
+        }
+    }
+    let cover = Vec.with_capacity<u8>(w * h)
+    for row in 0..h {
+        let acc: f64 = 0.0
+        for i in row * w..(row + 1) * w {
+            acc += sum[i]
+            cover.push(std.num.min(std.f64.abs(acc) * 255.0 + 0.5, 255.0).to_u8())
+        }
+    }
+    Mask { x: ox.to_i64(), y: oy.to_i64(), w, h, cover: move cover }
+}
+
+priv fn sweep(mut sum: Vec<f64>, w: u64, h: u64, p: Point, q: Point) {
+    if p.y == q.y { return }
+    let dir: f64 = if p.y < q.y { 1.0 } else { -1.0 }
+    let (a, b) = if p.y < q.y { (p, q) } else { (q, p) }
+    let slope = (b.x - a.x) / (b.y - a.y)
+    let x = a.x
+    let row = std.f64.floor(a.y).to_u64()
+    while row < h && row.to_f64() < b.y {
+        let top = std.num.max(row.to_f64(), a.y)
+        let dy = std.num.min((row + 1).to_f64(), b.y) - top
+        let next = x + slope * dy
+        let d = dy * dir
+        let (l, r) = if x < next { (x, next) } else { (next, x) }
+        let left = std.f64.floor(l)
+        let li = left.to_u64()
+        let right = std.f64.ceil(r)
+        let base = row * w + li
+        if right <= left + 1.0 {
+            let mid = (l + r) / 2.0 - left
+            sum[base] += d * (1.0 - mid)
+            sum[base + 1] += d * mid
+        } else {
+            let s = 1.0 / (r - l)
+            let f0 = 1.0 - (l - left)
+            let a0 = 0.5 * s * f0 * f0
+            let f1 = r - right + 1.0
+            let am = 0.5 * s * f1 * f1
+            let span = (right - left).to_u64()
+            sum[base] += d * a0
+            if span == 2 {
+                sum[base + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - (l - left))
+                sum[base + 1] += d * (a1 - a0)
+                for i in 2..span - 1 { sum[base + i] += d * s }
+                let a2 = a1 + (span - 3).to_f64() * s
+                sum[base + span - 1] += d * (1.0 - a2 - am)
+            }
+            sum[base + span] += d * am
+        }
+        x = next
+        row += 1
+    }
+}
+
+/// A rounded rectangle's outline. `r` holds the radii clockwise from the top left.
+pub fn rounded(b: Rect, r: [f64; 4]) -> Vec<Vec<Point>> {
+    let k = std.num.min(1.0, std.num.min(
+        std.num.min(b.w / std.num.max(r[0] + r[1], 0.001), b.w / std.num.max(r[2] + r[3], 0.001)),
+        std.num.min(b.h / std.num.max(r[0] + r[3], 0.001), b.h / std.num.max(r[1] + r[2], 0.001)),
+    ))
+    let c: [Point; 4] = [
+        Point { x: b.x + r[0] * k, y: b.y + r[0] * k },
+        Point { x: b.x + b.w - r[1] * k, y: b.y + r[1] * k },
+        Point { x: b.x + b.w - r[2] * k, y: b.y + b.h - r[2] * k },
+        Point { x: b.x + r[3] * k, y: b.y + b.h - r[3] * k },
+    ]
+    let out: Vec<Point> = []
+    for i in 0..4u64 {
+        let steps: u64 = if r[i] <= 0.0 { 0 } else { std.num.clamp(r[i], 4.0, 24.0).to_u64() }
+        for s in 0..steps + 1 {
+            let t = 3.141592653589793 * (1.0 + i.to_f64() * 0.5 + (if steps == 0 { 0.0 } else { 0.5 * s.to_f64() / steps.to_f64() }))
+            out.push(Point { x: c[i].x + r[i] * k * std.f64.cos(t), y: c[i].y + r[i] * k * std.f64.sin(t) })
+        }
+    }
+    [out]
+}
+
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    /// RGBA, always opaque.
+    pub px: Vec<u8>
+    priv glyphs: Map<u64, Mask> = Map.new()
+}
+
+pub fn Canvas.new(w: u64, h: u64) -> Canvas {
+    Canvas { w, h, px: Vec.filled<u8>(w * h * 4, 255) }
+}
+
+priv fn mix(under: u8, over: u8, a: u32) -> u8 {
+    ((under.to_u32() * (255 - a) + over.to_u32() * a + 127) / 255).to_u8()
+}
+
+priv fn Canvas.blend(mut c: Canvas, i: u64, col: float.css.Rgba, cover: u32) {
+    let a = (col.a.to_u32() * cover + 127) / 255
+    if a == 0 { return }
+    if a == 255 {
+        c.px[i] = col.r
+        c.px[i + 1] = col.g
+        c.px[i + 2] = col.b
+        return
+    }
+    c.px[i] = mix(c.px[i], col.r, a)
+    c.px[i + 1] = mix(c.px[i + 1], col.g, a)
+    c.px[i + 2] = mix(c.px[i + 2], col.b, a)
+}
+
+/// The whole pixels inside both the canvas and `r`, as x0, y0, x1, y1.
+priv fn Canvas.bounds(c: Canvas, r: Rect) -> (u64, u64, u64, u64) {
+    let x0 = std.num.clamp(std.f64.round(r.x), 0.0, c.w.to_f64()).to_u64()
+    let y0 = std.num.clamp(std.f64.round(r.y), 0.0, c.h.to_f64()).to_u64()
+    let x1 = std.num.clamp(std.f64.round(r.x + r.w), 0.0, c.w.to_f64()).to_u64()
+    let y1 = std.num.clamp(std.f64.round(r.y + r.h), 0.0, c.h.to_f64()).to_u64()
+    (x0, y0, std.num.max(x0, x1), std.num.max(y0, y1))
+}
+
+/// Fills a rectangle, snapped to whole pixels the way browsers snap boxes.
+pub fn Canvas.fill(mut c: Canvas, r: Rect, clip: Rect, col: float.css.Rgba) {
+    let (x0, y0, x1, y1) = c.bounds(r)
+    let (cx0, cy0, cx1, cy1) = c.bounds(clip)
+    for y in std.num.max(y0, cy0)..std.num.min(y1, cy1) {
+        for x in std.num.max(x0, cx0)..std.num.min(x1, cx1) { c.blend((y * c.w + x) * 4, col, 255) }
+    }
+}
+
+/// What a mask is filled with.
+pub enum Ink {
+    Flat(float.css.Rgba)
+    /// Along a line at `angle` through `box`.
+    Linear { box: Rect, angle: f64, stops: Vec<float.css.Stop> }
+    Radial { box: Rect, stops: Vec<float.css.Stop> }
+}
+
+priv fn color_at(stops: Vec<float.css.Stop>, t: f64) -> float.css.Rgba {
+    if t <= stops[0].at { return stops[0].color }
+    for i in 1..stops.len() {
+        let b = stops[i]
+        if t <= b.at {
+            let a = stops[i - 1]
+            let k = if b.at <= a.at { 1.0 } else { (t - a.at) / (b.at - a.at) }
+            return float.css.Rgba { r: lerp(a.color.r, b.color.r, k), g: lerp(a.color.g, b.color.g, k), b: lerp(a.color.b, b.color.b, k), a: lerp(a.color.a, b.color.a, k) }
+        }
+    }
+    stops[stops.len() - 1].color
+}
+
+priv fn lerp(a: u8, b: u8, t: f64) -> u8 { std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_u8() }
+
+priv fn Ink.at(ink: Ink, x: f64, y: f64) -> float.css.Rgba {
+    match ink {
+        .Flat(c) => c,
+        .Linear { box, angle, stops } => {
+            let a = angle * 0.017453292519943295
+            let dx = std.f64.sin(a)
+            let dy = -std.f64.cos(a)
+            let len = std.f64.abs(box.w * dx) + std.f64.abs(box.h * dy)
+            let d = (x - box.x - box.w / 2.0) * dx + (y - box.y - box.h / 2.0) * dy
+            color_at(stops, d / std.num.max(len, 0.001) + 0.5)
+        },
+        .Radial { box, stops } => {
+            let dx = (x - box.x - box.w / 2.0) / std.num.max(box.w * 0.7071, 0.001)
+            let dy = (y - box.y - box.h / 2.0) / std.num.max(box.h * 0.7071, 0.001)
+            color_at(stops, std.f64.sqrt(dx * dx + dy * dy))
+        },
+    }
+}
+
+pub fn Canvas.fill_mask(mut c: Canvas, m: Mask, dx: i64, dy: i64, clip: Rect, ink: Ink) {
+    let (x0, y0, x1, y1) = c.bounds(clip)
+    let flat: Option<float.css.Rgba> = if ink is .Flat(v) { .Some(v) } else { .None }
+    for row in 0..m.h {
+        let y = m.y + dy + row.to_i64()
+        if y < y0.to_i64() || y >= y1.to_i64() { continue }
+        for i in 0..m.w {
+            let v = m.cover[row * m.w + i]
+            if v == 0 { continue }
+            let x = m.x + dx + i.to_i64()
+            if x < x0.to_i64() || x >= x1.to_i64() { continue }
+            let col = flat ?? ink.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            c.blend((y.to_u64() * c.w + x.to_u64()) * 4, col, v.to_u32())
+        }
+    }
+}
+
+/// Draws one glyph with its origin at `x`, `y`, placed to a quarter pixel across.
+pub fn Canvas.glyph(mut c: Canvas, faces: Faces, face: u32, glyph: u32, size: f64, x: f64, y: f64, clip: Rect, col: float.css.Rgba) {
+    if glyph == 0 && faces.fonts.len() == 0 { return }
+    let snapped = std.f64.floor(x * 4.0 + 0.5) / 4.0
+    let whole = std.f64.floor(snapped)
+    let part = ((snapped - whole) * 4.0).to_u64()
+    let key = (((face.to_u64() * 0x10000 + glyph.to_u64()) << 14) | std.num.clamp(std.f64.round(size * 8.0), 1.0, 4095.0).to_u64() << 2) | part
+    if !c.glyphs.contains(key) {
+        let shape = faces.fonts[face.to_u64()].outline(glyph, size)
+        for contour in 0..shape.len() {
+            for i in 0..shape[contour].len() { shape[contour][i].x += part.to_f64() / 4.0 }
+        }
+        c.glyphs.insert(key, rasterize(shape))
+    }
+    let .Some(m) = c.glyphs.remove(key) else { return }
+    c.fill_mask(m, whole.to_i64(), std.f64.round(y).to_i64(), clip, .Flat(col))
+    c.glyphs.insert(key, move m)
+}
+
+/// Draws an image stretched over `to`, averaging when it shrinks and smoothing when it grows.
+pub fn Canvas.picture(mut c: Canvas, img: image.Image, to: Rect, clip: Rect, opacity: f64) {
+    if img.w == 0 || img.h == 0 || to.is_empty() { return }
+    let (x0, y0, x1, y1) = c.bounds(to.meet(clip))
+    let sx = img.w.to_f64() / to.w
+    let sy = img.h.to_f64() / to.h
+    let taps_x = std.num.clamp(std.f64.ceil(sx), 1.0, 8.0)
+    let taps_y = std.num.clamp(std.f64.ceil(sy), 1.0, 8.0)
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let ty: f64 = 0.0
+            while ty < taps_y {
+                let tx: f64 = 0.0
+                while tx < taps_x {
+                    let u = (x.to_f64() + (tx + 0.5) / taps_x - to.x) * sx - 0.5
+                    let v = (y.to_f64() + (ty + 0.5) / taps_y - to.y) * sy - 0.5
+                    add_sample(img, w, h, u, v, mut sum)
+                    tx += 1.0
+                }
+                ty += 1.0
+            }
+            if sum[3] <= 0.0 { continue }
+            let col = float.css.Rgba { r: (sum[0] / sum[3]).to_u8(), g: (sum[1] / sum[3]).to_u8(), b: (sum[2] / sum[3]).to_u8(), a: std.f64.round(sum[3] / (taps_x * taps_y) * opacity * 255.0).to_u8() }
+            c.blend((y * c.w + x) * 4, col, 255)
+        }
+    }
+}
+
+/// Adds the bilinear sample at `u`, `v` to `sum`, weighted by its opacity.
+priv fn add_sample(img: image.Image, w: u64, h: u64, u: f64, v: f64, mut sum: [f64; 4]) {
+    let cu = std.num.clamp(u, 0.0, (w - 1).to_f64())
+    let cv = std.num.clamp(v, 0.0, (h - 1).to_f64())
+    let ix = cu.to_u64()
+    let iy = cv.to_u64()
+    let fx = cu - ix.to_f64()
+    let fy = cv - iy.to_f64()
+    for k in 0..4u64 {
+        let px = std.num.min(ix + (k & 1), w - 1)
+        let py = std.num.min(iy + (k >> 1), h - 1)
+        let part = (if k & 1 == 1 { fx } else { 1.0 - fx }) * (if k >> 1 == 1 { fy } else { 1.0 - fy })
+        if part <= 0.0 { continue }
+        let i = (py * w + px) * 4
+        let a = img.pixels[i + 3].to_f64() / 255.0 * part
+        sum[0] += img.pixels[i].to_f64() * a
+        sum[1] += img.pixels[i + 1].to_f64() * a
+        sum[2] += img.pixels[i + 2].to_f64() * a
+        sum[3] += a
+    }
+}
+
+test "fills cover the pixels they should" {
+    let m = rasterize([[Point { x: 0.5, y: 0.0 }, Point { x: 3.0, y: 0.0 }, Point { x: 3.0, y: 2.0 }, Point { x: 0.5, y: 2.0 }]])
+    assert m.cover[0] == 128 && m.cover[1] == 255 && m.cover[2] == 255 && m.cover[3] == 0
+    let round = rasterize(rounded(Rect { w: 20.0, h: 20.0 }, [10.0, 10.0, 10.0, 10.0]))
+    let area: f64 = 0.0
+    for v in round.cover { area += v.to_f64() / 255.0 }
+    assert area > 311.0 && area < 316.0
+    let c = Canvas.new(4, 4)
+    c.fill(Rect { x: 1.0, y: 1.0, w: 2.0, h: 2.0 }, Rect { w: 2.0, h: 4.0 }, float.css.Rgba { r: 200 })
+    assert c.px[(1 * 4 + 1) * 4] == 200 && c.px[(1 * 4 + 1) * 4 + 1] == 0
+    assert c.px[(1 * 4 + 2) * 4 + 1] == 255 && c.px[1] == 255
+}

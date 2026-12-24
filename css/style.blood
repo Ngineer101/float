@@ -14,7 +14,7 @@ pub enum Space { Normal, Nowrap, Pre, PreWrap, PreLine }
 @derive(Copy, Eq, Show)
 pub enum Family { Serif, Sans, Mono }
 @derive(Copy, Eq, Show)
-pub enum Line { None, Solid, Dashed, Dotted, Double }
+pub enum Line { None, Solid, Dashed, Dotted, Double, Native }
 @derive(Copy, Eq, Show)
 pub enum Vertical { Baseline, Sub, Super, Top, Middle, Bottom, Shift(f64) }
 @derive(Copy, Eq, Show)
@@ -250,6 +250,7 @@ priv fn line_style(k: str) -> Option<Line> {
         "dashed" => .Some(.Dashed),
         "dotted" => .Some(.Dotted),
         "double" => .Some(.Double),
+        "-float-native" => .Some(.Native),
         _ => .None,
     }
 }

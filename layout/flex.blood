@@ -1,0 +1,321 @@
+/// Flexible boxes.
+namespace float.layout
+
+@derive(Copy)
+priv struct Item {
+    box: u32
+    base: f64
+    min: f64
+    max: f64
+    /// Border-box size along the main axis, and the margins beside it.
+    main: f64
+    margin: f64
+    grow: f64
+    shrink: f64
+}
+
+/// Shares out what is left of a line of `room` pixels, as the flexbox standard sets out.
+priv fn flex_line(mut items: Vec<Item>, from: u64, to: u64, room: f64) {
+    let total: f64 = 0.0
+    for i in from..to {
+        items[i].main = std.num.max(std.num.min(items[i].base, items[i].max), items[i].min)
+        total += items[i].main + items[i].margin
+    }
+    let growing = total < room
+    let frozen = Vec.filled<bool>(to - from, false)
+    for i in from..to {
+        let factor = if growing { items[i].grow } else { items[i].shrink * items[i].base }
+        if factor == 0.0 || (growing && items[i].base > items[i].main) || (!growing && items[i].base < items[i].main) { frozen[i - from] = true }
+    }
+    for _ in from..to + 1 {
+        let free = room
+        let sum: f64 = 0.0
+        let grows: f64 = 0.0
+        for i in from..to {
+            free -= items[i].margin + (if frozen[i - from] { items[i].main } else { items[i].base })
+            if !frozen[i - from] {
+                sum += if growing { items[i].grow } else { items[i].shrink * items[i].base }
+                grows += if growing { items[i].grow } else { items[i].shrink }
+            }
+        }
+        if sum <= 0.0 { return }
+        if grows < 1.0 { free = free * grows }
+        let over: f64 = 0.0
+        let want = Vec.filled<f64>(to - from, 0.0)
+        for i in from..to {
+            if frozen[i - from] { continue }
+            let factor = if growing { items[i].grow } else { items[i].shrink * items[i].base }
+            let v = items[i].base + free * factor / sum
+            let fit = std.num.max(std.num.min(v, items[i].max), items[i].min)
+            want[i - from] = fit - v
+            items[i].main = fit
+            over += fit - v
+        }
+        for i in from..to {
+            if frozen[i - from] { continue }
+            if std.f64.abs(over) < 0.001 || (over > 0.0 && want[i - from] > 0.0) || (over < 0.0 && want[i - from] < 0.0) { frozen[i - from] = true }
+        }
+    }
+}
+
+/// Where `n` things start and how far apart they are, given `free` spare pixels.
+fn spread(a: float.css.Align, free: f64, n: u64) -> (f64, f64) {
+    let count = n.to_f64()
+    match a {
+        .Center => (free / 2.0, 0.0),
+        .End => (free, 0.0),
+        .Between => (0.0, if n > 1 && free > 0.0 { free / (count - 1.0) } else { 0.0 }),
+        .Around => if free > 0.0 { (free / count / 2.0, free / count) } else { (free / 2.0, 0.0) },
+        .Evenly => if free > 0.0 { (free / (count + 1.0), free / (count + 1.0)) } else { (free / 2.0, 0.0) },
+        _ => (0.0, 0.0),
+    }
+}
+
+/// The children that take part in flex or grid layout, in `order`.
+fn Engine.items(mut e: Engine, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let keyed: Vec<(i64, u32)> = []
+    for kid in e.t.kids(id) {
+        if e.t.is_abs(kid) {
+            e.t.boxes[kid].x = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
+            e.t.boxes[kid].y = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+            e.abs.push(kid)
+            continue
+        }
+        // Children come in document order, so numbering them keeps the sort stable.
+        keyed.push((e.t.style(kid).order * 0x10_0000 + keyed.len().to_i64(), kid))
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    for k in keyed { out.push(k.1) }
+    out
+}
+
+fn own_align(own: float.css.Align, items: float.css.Align) -> float.css.Align {
+    let a = if own is .Auto { items } else { own }
+    if a is .Normal { .Stretch } else { a }
+}
+
+/// The smallest an item may shrink to when its minimum width is automatic.
+priv fn Engine.auto_min(mut e: Engine, id: u32, cw: f64) -> f64 {
+    let s = e.t.style(id)
+    if s.min_width is .Auto {
+        if s.overflow_hidden { return e.side_w(id) }
+        let lo = if e.t.boxes[id].kind is .Replaced { e.widths(id).0 } else { e.content_widths(id).0 + e.side_w(id) }
+        e.edges(id, cw)
+        let v = e.width_of(id, s.width, cw) ?? lo
+        let top = e.width_of(id, s.max_width, cw) ?? lo
+        return std.num.min(std.num.min(lo, v), top)
+    }
+    e.width_of(id, s.min_width, cw) ?? 0.0
+}
+
+/// Gives a laid-out box a new height, laying it out again only when its insides could tell.
+fn Engine.reheight(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, h: f64) {
+    if std.f64.abs(e.t.boxes[id].h - h) < 0.01 { return }
+    let s = e.t.style(id)
+    let depends = !(s.display is .Block | .ListItem)
+    for kid in e.t.kids(id) {
+        if e.t.style(kid).height.has_pct() || e.t.style(kid).min_height.has_pct() { depends = true }
+    }
+    if depends { e.fixed(id, cw, ch, e.t.boxes[id].w, .Some(h)) } else { e.t.boxes[id].h = h }
+}
+
+fn Engine.flex(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> f64 {
+    let kids = e.items(id)
+    if kids.len() == 0 { return 0.0 }
+    if e.t.style(id).column { e.flex_column(id, kids, cw, ch) } else { e.flex_row(id, kids, cw, ch) }
+}
+
+priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Option<f64>) -> f64 {
+    let s = e.t.style(id)
+    let gap = s.column_gap.or_zero(cw)
+    let row_gap = s.row_gap.or_zero(ch ?? 0.0)
+    let items: Vec<Item> = []
+    for k in kids {
+        let st = e.t.style(k)
+        let min = e.auto_min(k, cw)
+        e.edges(k, cw)
+        let own = if st.basis is .Auto { st.width } else { st.basis }
+        let base = if e.width_of(k, own, cw) is .Some(v) { v } else if e.t.boxes[k].kind is .Replaced { e.replaced(k, cw, ch).0 } else { e.widths(k).1 }
+        let max = e.width_of(k, st.max_width, cw) ?? 1.0e9
+        e.edges(k, cw)
+        let margin = e.t.boxes[k].margin[1] + e.t.boxes[k].margin[3]
+        items.push(Item { box: k, base, min, max, main: 0.0, margin, grow: st.grow, shrink: st.shrink })
+    }
+    let ends: Vec<u64> = []
+    let used: f64 = 0.0
+    for i in 0..items.len() {
+        let w = std.num.max(std.num.min(items[i].base, items[i].max), items[i].min) + items[i].margin
+        let first = i == (if ends.len() == 0 { 0 } else { ends[ends.len() - 1] })
+        if s.wrap && !first && used + gap + w > cw + 0.01 {
+            ends.push(i)
+            used = w
+        } else {
+            used += if first { w } else { gap + w }
+        }
+    }
+    ends.push(items.len())
+    let crosses: Vec<f64> = []
+    let ascents: Vec<f64> = []
+    let from: u64 = 0
+    for to in ends {
+        let gaps = gap * (to - from - 1).to_f64()
+        flex_line(mut items, from, to, cw - gaps)
+        let tall: f64 = 0.0
+        let up: f64 = 0.0
+        let down: f64 = 0.0
+        for i in from..to {
+            let k = items[i].box
+            e.fixed(k, cw, ch, items[i].main, .None)
+            let b: view Box = e.t.boxes[k]
+            let full = b.h + b.margin[0] + b.margin[2]
+            if own_align(e.t.style(k).self_align, s.items) is .Baseline {
+                let a = b.margin[0] + (b.baseline ?? b.h)
+                up = std.num.max(up, a)
+                down = std.num.max(down, full - a)
+            }
+            tall = std.num.max(tall, full)
+        }
+        crosses.push(std.num.max(tall, up + down))
+        ascents.push(up)
+        from = to
+    }
+    let gaps = row_gap * (ends.len() - 1).to_f64()
+    let sum = gaps
+    for c in crosses { sum += c }
+    let start: f64 = 0.0
+    let between: f64 = 0.0
+    if ch is .Some(v) {
+        if ends.len() == 1 && !s.wrap {
+            crosses[0] = v
+        } else if s.content is .Normal | .Stretch {
+            if v > sum { for i in 0..crosses.len() { crosses[i] += (v - sum) / ends.len().to_f64() } }
+        } else {
+            let (a, b) = spread(s.content, v - sum, ends.len())
+            start = a
+            between = b
+        }
+        sum = std.num.max(v, sum)
+    }
+    let x0 = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
+    let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+    let y = top + start
+    from = 0
+    for n in 0..ends.len() {
+        let to = ends[n]
+        let free = cw - gap * (to - from - 1).to_f64()
+        let autos: u64 = 0
+        for i in from..to {
+            free -= items[i].main + items[i].margin
+            let st = e.t.style(items[i].box)
+            if st.margin[3] is .Auto { autos += 1 }
+            if st.margin[1] is .Auto { autos += 1 }
+        }
+        let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
+        let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(s.justify, free, to - from) }
+        let x = a
+        for i in from..to {
+            let k = items[i].box
+            let st = e.t.style(k)
+            let m = e.t.boxes[k].margin
+            if st.margin[3] is .Auto { x += share }
+            let align = own_align(st.self_align, s.items)
+            let auto_top = st.margin[0] is .Auto
+            let auto_bottom = st.margin[2] is .Auto
+            if align is .Stretch && st.height is .Auto && !auto_top && !auto_bottom && !(e.t.boxes[k].kind is .Replaced && st.ratio > 0.0) {
+                e.reheight(k, cw, ch, e.clamp_h(k, std.num.max(crosses[n] - m[0] - m[2], 0.0), ch))
+            }
+            let spare = crosses[n] - e.t.boxes[k].h - m[0] - m[2]
+            let dy = m[0] + (if auto_top || auto_bottom {
+                if auto_top && auto_bottom { spare / 2.0 } else if auto_top { spare } else { 0.0 }
+            } else {
+                match align { .Center => spare / 2.0, .End => spare, .Baseline => ascents[n] - m[0] - (e.t.boxes[k].baseline ?? e.t.boxes[k].h), _ => 0.0 }
+            })
+            let left = x + m[3]
+            e.t.boxes[k].x = x0 + (if s.reverse { cw - left - items[i].main } else { left })
+            e.t.boxes[k].y = y + dy
+            x += items[i].main + items[i].margin + gap + b
+            if st.margin[1] is .Auto { x += share }
+        }
+        y += crosses[n] + row_gap + between
+        from = to
+    }
+    e.take_baseline(id, kids)
+    sum
+}
+
+/// A container's baseline is its first item's.
+fn Engine.take_baseline(mut e: Engine, id: u32, kids: Vec<u32>) {
+    for k in kids {
+        if e.t.boxes[k].baseline is .Some(v) {
+            e.t.boxes[id].baseline = .Some(e.t.boxes[k].y + v)
+            e.t.boxes[id].end_baseline = e.t.boxes[id].baseline
+            return
+        }
+    }
+}
+
+priv fn Engine.flex_column(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Option<f64>) -> f64 {
+    let s = e.t.style(id)
+    let gap = s.row_gap.or_zero(ch ?? 0.0)
+    let items: Vec<Item> = []
+    for k in kids {
+        let st = e.t.style(k)
+        let align = own_align(st.self_align, s.items)
+        e.edges(k, cw)
+        let m = e.t.boxes[k].margin
+        let stretched = align is .Stretch && st.width is .Auto && !(st.margin[1] is .Auto) && !(st.margin[3] is .Auto) && !(e.t.boxes[k].kind is .Replaced)
+        if stretched {
+            let w = e.clamp_w(k, std.num.max(cw - m[1] - m[3], 0.0), cw)
+            e.edges(k, cw)
+            e.fixed(k, cw, ch, w, .None)
+        } else {
+            e.shrink(k, cw, ch, cw)
+        }
+        let own = if st.basis is .Auto { st.height } else { st.basis }
+        let base = e.height_of(k, own, ch) ?? e.t.boxes[k].h
+        let min = if e.height_of(k, st.min_height, ch) is .Some(v) { v } else if st.overflow_hidden { e.side_h(k) } else { std.num.min(e.t.boxes[k].h, base) }
+        // Growing from a zero basis must still leave room for the content.
+        if st.min_height is .Auto && !st.overflow_hidden && st.height is .Auto { min = e.t.boxes[k].h }
+        items.push(Item { box: k, base, min, max: e.height_of(k, st.max_height, ch) ?? 1.0e9, main: 0.0, margin: m[0] + m[2], grow: st.grow, shrink: st.shrink })
+    }
+    let n = items.len()
+    let gaps = gap * (n - 1).to_f64()
+    let used: f64 = 0.0
+    if ch is .Some(v) {
+        flex_line(mut items, 0, n, v - gaps)
+    } else {
+        for i in 0..n { items[i].main = std.num.max(std.num.min(items[i].base, items[i].max), items[i].min) }
+    }
+    let autos: u64 = 0
+    for it in items {
+        used += it.main + it.margin
+        let st = e.t.style(it.box)
+        if st.margin[0] is .Auto { autos += 1 }
+        if st.margin[2] is .Auto { autos += 1 }
+    }
+    let full = ch ?? (used + gaps)
+    let free = full - used - gaps
+    let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
+    let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(s.justify, free, n) }
+    let x0 = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
+    let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+    let y = a
+    for it in items {
+        let k = it.box
+        let st = e.t.style(k)
+        let m = e.t.boxes[k].margin
+        e.reheight(k, cw, ch, it.main)
+        if st.margin[0] is .Auto { y += share }
+        let spare = cw - e.t.boxes[k].w - m[1] - m[3]
+        let dx = if st.margin[3] is .Auto && st.margin[1] is .Auto { spare / 2.0 } else if st.margin[3] is .Auto { spare } else {
+            match own_align(st.self_align, s.items) { .Center => spare / 2.0, .End => spare, _ => 0.0 }
+        }
+        e.t.boxes[k].x = x0 + m[3] + dx
+        e.t.boxes[k].y = top + (if s.reverse { full - y - m[0] - it.main } else { y + m[0] })
+        y += it.main + it.margin + gap + b
+        if st.margin[2] is .Auto { y += share }
+    }
+    e.take_baseline(id, kids)
+    std.num.max(full, used + gaps)
+}

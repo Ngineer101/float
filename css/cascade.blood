@@ -52,12 +52,13 @@ priv const DEFAULTS: str = """
     img, svg, video, canvas, iframe, object, embed, audio { display: inline-block }
     audio:not([controls]) { display: none }
     input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-indent: 0; text-transform: none; letter-spacing: 0 }
-    input, textarea, select { background: white; border: 1px solid #767676; padding: 1px 2px }
-    select { border-radius: 3px; padding: 1px 4px }
-    textarea { font-family: monospace; white-space: pre-wrap }
-    button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 1px solid #767676; border-radius: 3px; padding: 1px 6px; text-align: center }
-    input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border-width: 1px; box-sizing: border-box }
-    input[type=radio] { border-radius: 50% }
+    input, textarea, select { background: white; border: 2px -float-native #767676; padding: 1px 2px }
+    select { background: #efefef; border-width: 1px; padding: 0 17px 1px 4px }
+    textarea { font-family: monospace; white-space: pre-wrap; border-width: 1px; padding: 2px }
+    button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; text-align: center }
+    input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 1px solid #767676; box-sizing: border-box }
+    input[type=radio] { border-radius: 50%; margin: 3px 3px 0 5px }
+    input[type=file], input[type=range] { border: 0; padding: 0 }
     :is(input, button, select, textarea):disabled { color: #6d6d6d }
     fieldset { border: 2px solid #c0c0c0; margin: 0 2px; padding: .35em .75em .625em }
     legend { padding: 0 2px }
@@ -85,6 +86,8 @@ pub struct Styles {
     pub extras: Extras = Extras {}
     priv vars: Vec<Vars> = []
 }
+
+pub fn Styles.empty() -> Styles { Styles {} }
 
 /// Rules bucketed by the id, class or tag their last compound needs.
 priv struct Index {

@@ -1,0 +1,334 @@
+/// Grid layout: placement and track sizing.
+namespace float.layout
+
+@derive(Copy)
+priv struct Cell {
+    box: u32
+    row: u64
+    col: u64
+    rows: u64
+    cols: u64
+}
+
+/// What one item asks of the tracks it covers.
+@derive(Copy)
+priv struct Need {
+    at: u64
+    span: u64
+    min: f64
+    max: f64
+}
+
+@derive(Copy)
+priv struct Sized {
+    base: f64
+    limit: f64
+    fr: f64
+    /// Whether spare room may stretch it.
+    auto: bool
+}
+
+priv const AUTO: float.css.Track = float.css.Track.Fixed(float.css.Size.Auto)
+
+/// Lists the explicit tracks, repeating an `auto-fill` pattern as often as it fits.
+priv fn Engine.explicit(e: Engine, at: u32, room: Option<f64>, gap: f64) -> Vec<float.css.Track> {
+    let out: Vec<float.css.Track> = []
+    if at == float.css.NONE { return out }
+    for x in e.t.tracks[at].list { out.push(x) }
+    if e.t.tracks[at].repeat is .Some(r) {
+        let size = match r {
+            .Fixed(v) => v.or_zero(room ?? 0.0),
+            .Range { min, max, .. } => std.num.max(min.or_zero(room ?? 0.0), if min.of(0.0) is .None { max.or_zero(room ?? 0.0) } else { 0.0 }),
+            .Fr => 0.0,
+        }
+        let n: u64 = if size > 0.0 && room is .Some(v) { std.num.clamp(std.f64.floor((v + gap + 0.01) / (size + gap)), 1.0, 500.0).to_u64() } else { 1 }
+        for _ in 0..n { out.push(r) }
+    }
+    out
+}
+
+/// Resolves a line number to a track index, counting back from the end when negative.
+priv fn line_at(v: i64, tracks: u64) -> i64 { if v > 0 { v - 1 } else { tracks.to_i64() + 1 + v } }
+
+/// Where an item sits along one axis: its track, when it is fixed, and its span.
+priv fn placed(l: float.css.Lines, tracks: u64) -> (Option<u64>, u64) {
+    if l.start != 0 {
+        let a = std.num.max(line_at(l.start, tracks), 0)
+        if l.end != 0 {
+            let b = std.num.max(line_at(l.end, tracks), 0)
+            return (.Some(std.num.min(a, b).to_u64()), std.num.max(std.num.max(a, b) - std.num.min(a, b), 1).to_u64())
+        }
+        return (.Some(a.to_u64()), l.span)
+    }
+    if l.end != 0 {
+        let b = line_at(l.end, tracks)
+        return (.Some(std.num.max(b - l.span.to_i64(), 0).to_u64()), l.span)
+    }
+    (.None, l.span)
+}
+
+priv fn is_free(taken: Set<u64>, row: u64, col: u64, rows: u64, cols: u64) -> bool {
+    for r in row..row + rows {
+        for c in col..col + cols { if taken.contains(r * 0x10000 + c) { return false } }
+    }
+    true
+}
+
+priv fn Engine.place_items(e: Engine, kids: Vec<u32>, cols: u64, rows: u64) -> (Vec<Cell>, u64) {
+    let out: Vec<Cell> = []
+    let taken: Set<u64> = Set.new()
+    let wide = std.num.max(cols, 1)
+    for k in kids {
+        let s = e.t.style(k)
+        let (c, cs) = placed(s.grid_column, cols)
+        wide = std.num.max(wide, (c ?? 0) + cs)
+    }
+    // Items with both lines given go first, so the others flow around them.
+    for pass in 0..2u64 {
+        let row: u64 = 0
+        let col: u64 = 0
+        for k in kids {
+            let s = e.t.style(k)
+            let (c, cs) = placed(s.grid_column, cols)
+            let (r, rs) = placed(s.grid_row, rows)
+            let fixed = !(c is .None) && !(r is .None)
+            if fixed != (pass == 0) { continue }
+            let at_row = r ?? row
+            let at_col = c ?? (if r is .None { col } else { 0 })
+            if !fixed {
+                if c is .Some(v) && r is .None && v < col { at_row += 1 }
+                loop {
+                    if at_col + cs <= wide && is_free(taken, at_row, at_col, rs, cs) { break }
+                    if at_row > 10000 { break }
+                    if c is .Some {
+                        at_row += 1
+                    } else if at_col + cs < wide {
+                        at_col += 1
+                    } else if r is .Some {
+                        wide += 1
+                    } else {
+                        at_col = 0
+                        at_row += 1
+                    }
+                }
+                if r is .None {
+                    row = at_row
+                    col = at_col + cs
+                }
+            }
+            for y in at_row..at_row + rs {
+                for x in at_col..at_col + cs { let _ = taken.insert(y * 0x10000 + x) }
+            }
+            out.push(Cell { box: k, row: at_row, col: at_col, rows: rs, cols: cs })
+        }
+    }
+    (out, wide)
+}
+
+priv fn size_tracks(tracks: Vec<float.css.Track>, needs: Vec<Need>, room: Option<f64>, gap: f64, stretch: bool) -> Vec<f64> {
+    let t: Vec<Sized> = []
+    let n = tracks.len()
+    for i in 0..n {
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        for x in needs {
+            if x.span == 1 && x.at == i {
+                lo = std.num.max(lo, x.min)
+                hi = std.num.max(hi, x.max)
+            }
+        }
+        t.push(match tracks[i] {
+            .Fr(v) => Sized { base: lo, limit: lo, fr: v, auto: false },
+            .Fixed(s) => match s {
+                .Len { .. } => if s.has_pct() && room is .None { Sized { base: lo, limit: hi, fr: 0.0, auto: true } } else { Sized { base: s.or_zero(room ?? 0.0), limit: s.or_zero(room ?? 0.0), fr: 0.0, auto: false } },
+                .Min => Sized { base: lo, limit: lo, fr: 0.0, auto: false },
+                .Max => Sized { base: hi, limit: hi, fr: 0.0, auto: false },
+                .Fit => Sized { base: lo, limit: hi, fr: 0.0, auto: false },
+                .Auto => Sized { base: lo, limit: hi, fr: 0.0, auto: true },
+            },
+            .Range { min, max, fr } => {
+                let base = match min { .Len { .. } => min.or_zero(room ?? 0.0), .Max => hi, _ => lo }
+                let top = match max { .Len { .. } => max.or_zero(room ?? 0.0), .Min => lo, _ => hi }
+                Sized { base, limit: std.num.max(top, base), fr, auto: fr == 0.0 && max is .Auto }
+            },
+        })
+    }
+    for x in needs {
+        if x.span < 2 || x.at + x.span > n { continue }
+        let have = gap * (x.span - 1).to_f64()
+        let top = have
+        let soft: u64 = 0
+        let flexible = false
+        for i in x.at..x.at + x.span {
+            have += t[i].base
+            top += t[i].limit
+            if t[i].auto { soft += 1 }
+            if t[i].fr > 0.0 { flexible = true }
+        }
+        if soft == 0 || flexible { continue }
+        for i in x.at..x.at + x.span {
+            if !t[i].auto { continue }
+            if x.min > have { t[i].base += (x.min - have) / soft.to_f64() }
+            if x.max > top { t[i].limit += (x.max - top) / soft.to_f64() }
+            t[i].limit = std.num.max(t[i].limit, t[i].base)
+        }
+    }
+    let gaps = gap * (std.num.max(n, 1) - 1).to_f64()
+    if room is .Some(v) {
+        // Grow towards the limits, evenly.
+        for _ in 0..n + 1 {
+            let used = gaps
+            let open: u64 = 0
+            for x in t {
+                used += x.base
+                if x.limit > x.base + 0.001 && x.fr == 0.0 { open += 1 }
+            }
+            if open == 0 || used >= v - 0.001 { break }
+            let share = (v - used) / open.to_f64()
+            for i in 0..n {
+                if t[i].fr == 0.0 && t[i].limit > t[i].base { t[i].base = std.num.min(t[i].limit, t[i].base + share) }
+            }
+        }
+    } else {
+        for i in 0..n { t[i].base = std.num.max(t[i].base, t[i].limit) }
+    }
+    let frs: f64 = 0.0
+    for x in t { frs += x.fr }
+    if frs > 0.0 {
+        let unit: f64 = 0.0
+        if room is .Some(v) {
+            let stiff = Vec.filled<bool>(n, false)
+            loop {
+                let left = v - gaps
+                let sum: f64 = 0.0
+                for i in 0..n { if t[i].fr == 0.0 || stiff[i] { left -= t[i].base } else { sum += t[i].fr } }
+                unit = if sum > 0.0 { std.num.max(left / std.num.max(sum, 1.0), 0.0) } else { 0.0 }
+                let changed = false
+                for i in 0..n {
+                    if t[i].fr > 0.0 && !stiff[i] && t[i].fr * unit < t[i].base {
+                        stiff[i] = true
+                        changed = true
+                    }
+                }
+                if !changed { break }
+            }
+        } else {
+            for x in t { if x.fr > 0.0 { unit = std.num.max(unit, x.base / x.fr) } }
+        }
+        for i in 0..n { t[i].base = std.num.max(t[i].base, t[i].fr * unit) }
+    } else if stretch && room is .Some(v) {
+        let used = gaps
+        let soft: u64 = 0
+        for x in t {
+            used += x.base
+            if x.auto { soft += 1 }
+        }
+        if soft > 0 && v > used {
+            for i in 0..n { if t[i].auto { t[i].base += (v - used) / soft.to_f64() } }
+        }
+    }
+    [x.base for x in t]
+}
+
+priv fn sum_span(sizes: Vec<f64>, at: u64, span: u64, gap: f64) -> f64 {
+    let out = gap * (span - 1).to_f64()
+    for i in at..std.num.min(at + span, sizes.len()) { out += sizes[i] }
+    out
+}
+
+fn Engine.grid_widths(mut e: Engine, id: u32) -> (f64, f64) {
+    let s = e.t.style(id)
+    let kids = [k for k in e.t.kids(id) if !e.t.is_abs(k)]
+    let gap = s.column_gap.or_zero(0.0)
+    let tracks = e.explicit(s.columns, .None, gap)
+    let (cells, wide) = e.place_items(kids, tracks.len(), 0)
+    while tracks.len() < wide { tracks.push(AUTO) }
+    let lows: Vec<Need> = []
+    let highs: Vec<Need> = []
+    for c in cells {
+        let (lo, hi) = e.outer_widths(c.box)
+        lows.push(Need { at: c.col, span: c.cols, min: lo, max: lo })
+        highs.push(Need { at: c.col, span: c.cols, min: hi, max: hi })
+    }
+    let a = size_tracks(tracks, lows, .None, gap, false)
+    let b = size_tracks(tracks, highs, .None, gap, false)
+    (sum_span(a, 0, a.len(), gap), sum_span(b, 0, b.len(), gap))
+}
+
+fn Engine.grid(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> f64 {
+    let s = e.t.style(id)
+    let kids = e.items(id)
+    if kids.len() == 0 && s.rows == float.css.NONE { return 0.0 }
+    let gap = s.column_gap.or_zero(cw)
+    let row_gap = s.row_gap.or_zero(ch ?? 0.0)
+    let cols = e.explicit(s.columns, .Some(cw), gap)
+    let rows = e.explicit(s.rows, ch, row_gap)
+    let (cells, wide) = e.place_items(kids, cols.len(), rows.len())
+    while cols.len() < wide { cols.push(AUTO) }
+    let needs: Vec<Need> = []
+    for c in cells {
+        while rows.len() < c.row + c.rows { rows.push(AUTO) }
+        let (lo, hi) = e.outer_widths(c.box)
+        if e.t.style(c.box).overflow_hidden { lo = 0.0 }
+        needs.push(Need { at: c.col, span: c.cols, min: lo, max: hi })
+    }
+    let widths = size_tracks(cols, needs, .Some(cw), gap, s.justify is .Normal | .Stretch)
+    needs.clear()
+    for c in cells {
+        let k = c.box
+        let st = e.t.style(k)
+        let area = sum_span(widths, c.col, c.cols, gap)
+        e.edges(k, area)
+        let m = e.t.boxes[k].margin
+        let own = own_align(st.justify_self, s.justify_items)
+        if own is .Stretch && st.width is .Auto && !(st.margin[1] is .Auto) && !(st.margin[3] is .Auto) && !(e.t.boxes[k].kind is .Replaced) {
+            let w = e.clamp_w(k, std.num.max(area - m[1] - m[3], 0.0), area)
+            e.edges(k, area)
+            e.fixed(k, area, .None, w, .None)
+        } else {
+            e.shrink(k, area, .None, area)
+        }
+        let h = e.t.boxes[k].h + m[0] + m[2]
+        needs.push(Need { at: c.row, span: c.rows, min: h, max: h })
+    }
+    let heights = size_tracks(rows, needs, ch, row_gap, s.content is .Normal | .Stretch)
+    let (ax, bx) = spread(s.justify, cw - sum_span(widths, 0, widths.len(), gap), widths.len())
+    let total = sum_span(heights, 0, heights.len(), row_gap)
+    let (ay, by) = if ch is .Some(v) { spread(s.content, v - total, heights.len()) } else { spread(.Start, 0.0, 1) }
+    let xs: Vec<f64> = []
+    let x = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3] + ax
+    for w in widths {
+        xs.push(x)
+        x += w + gap + bx
+    }
+    let ys: Vec<f64> = []
+    let y = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0] + ay
+    for h in heights {
+        ys.push(y)
+        y += h + row_gap + by
+    }
+    for c in cells {
+        let k = c.box
+        let st = e.t.style(k)
+        let m = e.t.boxes[k].margin
+        let aw = sum_span(widths, c.col, c.cols, gap)
+        let ah = sum_span(heights, c.row, c.rows, row_gap)
+        let align = own_align(st.self_align, s.items)
+        let auto_y = st.margin[0] is .Auto && st.margin[2] is .Auto
+        if align is .Stretch && st.height is .Auto && !auto_y && !(e.t.boxes[k].kind is .Replaced) {
+            e.reheight(k, aw, .Some(ah), e.clamp_h(k, std.num.max(ah - m[0] - m[2], 0.0), .Some(ah)))
+        } else if st.height.has_pct() {
+            e.fixed(k, aw, .Some(ah), e.t.boxes[k].w, e.height_of(k, st.height, .Some(ah)))
+        }
+        let sx = aw - e.t.boxes[k].w - m[1] - m[3]
+        let sy = ah - e.t.boxes[k].h - m[0] - m[2]
+        let dx = if st.margin[3] is .Auto && st.margin[1] is .Auto { sx / 2.0 } else if st.margin[3] is .Auto { sx } else {
+            match own_align(st.justify_self, s.justify_items) { .Center => sx / 2.0, .End => sx, _ => 0.0 }
+        }
+        let dy = if auto_y { sy / 2.0 } else { match align { .Center => sy / 2.0, .End => sy, _ => 0.0 } }
+        e.t.boxes[k].x = xs[c.col] + m[3] + dx
+        e.t.boxes[k].y = ys[c.row] + m[0] + dy
+    }
+    e.take_baseline(id, kids)
+    std.num.max(total, ch ?? 0.0)
+}

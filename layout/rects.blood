@@ -1,0 +1,59 @@
+/// Where elements ended up on the page.
+namespace float.layout
+
+/// Every node's border box in page coordinates, empty for nodes without one.
+pub fn Engine.rects(e: Engine, nodes: u64) -> Vec<float.paint.Rect> {
+    let out = Vec.filled<float.paint.Rect>(nodes, float.paint.Rect {})
+    let seen = Vec.filled<bool>(nodes, false)
+    e.rects_in(0, 0.0, 0.0, mut out, mut seen)
+    out
+}
+
+/// The box a rectangle needs to hold both.
+priv fn join(a: float.paint.Rect, b: float.paint.Rect) -> float.paint.Rect {
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    float.paint.Rect { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// How far `position: relative` moves a fragment's box inside the block `id`.
+pub fn Tree.nudge(t: Tree, box: u32, id: u32) -> (f64, f64) {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let at = box
+    while at != id && at != NIL {
+        x += t.boxes[at].dx
+        y += t.boxes[at].dy
+        at = t.boxes[at].parent
+    }
+    (x, y)
+}
+
+priv fn note(node: u32, r: float.paint.Rect, mut out: Vec<float.paint.Rect>, mut seen: Vec<bool>) {
+    if node == NIL || node.to_u64() >= out.len() { return }
+    out[node] = if seen[node] { join(out[node], r) } else { r }
+    seen[node] = true
+}
+
+priv fn Engine.rects_in(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.paint.Rect>, mut seen: Vec<bool>) {
+    let b: view Box = e.t.boxes[id]
+    note(b.node, float.paint.Rect { x, y, w: b.w, h: b.h }, mut out, mut seen)
+    for f in b.frags {
+        if f.part is .Atom | .Ellipsis { continue }
+        let (nx, ny) = e.t.nudge(f.box, id)
+        let r = float.paint.Rect { x: x + f.x + nx, y: y + f.y + ny, w: f.w, h: f.h }
+        note(e.t.boxes[f.box].node, r, mut out, mut seen)
+    }
+    e.kid_rects(id, x, y, mut out, mut seen)
+}
+
+priv fn Engine.kid_rects(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.paint.Rect>, mut seen: Vec<bool>) {
+    for k in e.t.kids(id) {
+        let b: view Box = e.t.boxes[k]
+        match b.kind {
+            .Text | .Break => {},
+            .Inline => e.kid_rects(k, x + b.dx, y + b.dy, mut out, mut seen),
+            _ => e.rects_in(k, x + b.x + b.dx, y + b.y + b.dy, mut out, mut seen),
+        }
+    }
+}

@@ -1,0 +1,626 @@
+/// Lines: breaking text, placing it around floats and aligning it.
+namespace float.layout
+
+@derive(Copy, Eq, Show)
+enum Piece {
+    Text
+    Space
+    Open
+    Close
+    Atom
+    Break
+    Float
+    Abs
+}
+
+@derive(Copy)
+struct Bit {
+    kind: Piece
+    box: u32
+    from: u64 = 0
+    to: u64 = 0
+    w: f64 = 0.0
+    /// Whether a line may end just before this.
+    brk: bool = false
+}
+
+@derive(Copy)
+struct Shape {
+    left: bool
+    x0: f64
+    x1: f64
+    y0: f64
+    y1: f64
+}
+
+/// The floats of one block formatting context, in its root's coordinates.
+pub struct Floats {
+    list: Vec<Shape> = []
+}
+
+/// The room left between floats from `x0` to `x1` in the band starting at `y`.
+fn Floats.span(f: Floats, y: f64, h: f64, x0: f64, x1: f64) -> (f64, f64) {
+    let l = x0
+    let r = x1
+    for s in f.list {
+        if s.y1 <= y || s.y0 >= y + std.num.max(h, 0.01) { continue }
+        if s.left { l = std.num.max(l, s.x1) } else { r = std.num.min(r, s.x0) }
+    }
+    (l, r)
+}
+
+/// Where the next float below `y` ends, or `y` when none does.
+fn Floats.next_edge(f: Floats, y: f64) -> f64 {
+    let best: f64 = 1.0e18
+    for s in f.list { if s.y1 > y + 0.001 { best = std.num.min(best, s.y1) } }
+    if best > 1.0e17 { y } else { best }
+}
+
+fn Floats.place(mut f: Floats, left: bool, w: f64, h: f64, from: f64, x0: f64, x1: f64) -> (f64, f64) {
+    let y = from
+    // A float never sits higher than one before it.
+    for s in f.list { y = std.num.max(y, s.y0) }
+    loop {
+        let (l, r) = f.span(y, h, x0, x1)
+        let next = f.next_edge(y)
+        if r - l >= w - 0.01 || next == y {
+            let x = if left { l } else { r - w }
+            f.list.push(Shape { left, x0: x, x1: x + w, y0: y, y1: y + h })
+            return (x, y)
+        }
+        y = next
+    }
+}
+
+fn Floats.below(f: Floats, side: float.css.Side, y: f64) -> f64 {
+    let out = y
+    for s in f.list {
+        let hit = match side { .None => false, .Left => s.left, .Right => !s.left, .Both => true }
+        if hit { out = std.num.max(out, s.y1) }
+    }
+    out
+}
+
+fn Floats.bottom(f: Floats) -> f64 {
+    let out: f64 = 0.0
+    for s in f.list { out = std.num.max(out, s.y1) }
+    out
+}
+
+/// Characters a line may break on either side of.
+fn is_ideograph(c: u32) -> bool {
+    (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+/// Breaks the lines box `id` holds into pieces. Atoms get their widths from `measure`.
+fn Engine.bits(mut e: Engine, id: u32) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let brk = false
+    e.bits_in(id, mut out, mut brk)
+    out
+}
+
+fn Engine.bits_in(mut e: Engine, id: u32, mut out: Vec<Bit>, mut brk: bool) {
+    for kid in e.t.kids(id) {
+        let s = e.t.style(kid)
+        if e.t.is_abs(kid) {
+            out.push(Bit { kind: .Abs, box: kid })
+            continue
+        }
+        if e.t.is_float(kid) {
+            out.push(Bit { kind: .Float, box: kid })
+            continue
+        }
+        match e.t.boxes[kid].kind {
+            .Text => e.text_bits(kid, s, mut out, mut brk),
+            .Break => {
+                out.push(Bit { kind: .Break, box: kid })
+                brk = true
+            },
+            .Inline => {
+                e.edges(kid, 0.0)
+                let b: view Box = e.t.boxes[kid]
+                out.push(Bit { kind: .Open, box: kid, w: b.margin[3] + b.border[3] + b.pad[3] })
+                let after = b.margin[1] + b.border[1] + b.pad[1]
+                e.bits_in(kid, mut out, mut brk)
+                out.push(Bit { kind: .Close, box: kid, w: after })
+            },
+            _ => {
+                out.push(Bit { kind: .Atom, box: kid, brk: true })
+                brk = true
+            },
+        }
+    }
+}
+
+fn Engine.text_bits(mut e: Engine, id: u32, s: float.css.Style, mut out: Vec<Bit>, mut brk: bool) {
+    let text = e.t.boxes[id].text.clone()
+    let b: [u8] = text
+    let wraps = !(s.space is .Nowrap | .Pre)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' {
+            out.push(Bit { kind: .Break, box: id, from: i, to: i + 1 })
+            brk = true
+            i += 1
+            continue
+        }
+        if c == ' ' {
+            out.push(Bit { kind: .Space, box: id, from: i, to: i + 1, w: e.faces.width(s, text, i, i + 1), brk: brk && wraps })
+            brk = wraps
+            i += 1
+            continue
+        }
+        let from = i
+        while i < b.len() && b[i] != ' ' && b[i] != '\n' {
+            let (code, n) = float.paint.decode(b, i)
+            if wraps && code >= 0x200b && is_ideograph(code) && i > from { break }
+            i += n
+            if !wraps { continue }
+            if code == 0x200b || code == 0xad { break }
+            if is_ideograph(code) {
+                // Closing punctuation stays with what it follows.
+                if i < b.len() {
+                    let (after, _) = float.paint.decode(b, i)
+                    if after == 0x3001 || after == 0x3002 || after == 0xff0c || after == 0x300d || after == 0xff09 { continue }
+                }
+                break
+            }
+            if (code == '-' || code == 0x2010 || code == 0x2013 || code == 0x2014) && i - from > 1 && i < b.len() && !float.html.is_digit(b[i]) { break }
+        }
+        let whole = i < b.len() && b[i] != ' ' && b[i] != '\n'
+        out.push(Bit { kind: .Text, box: id, from, to: i, w: e.faces.width(s, text, from, i), brk: brk && wraps })
+        brk = whole || (wraps && ends_ideograph(b, from, i))
+    }
+}
+
+priv fn ends_ideograph(b: [u8], from: u64, to: u64) -> bool {
+    if to < from + 3 { return false }
+    let (c, _) = float.paint.decode(b, to - 3)
+    is_ideograph(c)
+}
+
+/// The end of the unbreakable run that starts at `i`.
+priv fn cluster_end(bits: Vec<Bit>, i: u64) -> u64 {
+    if !(bits[i].kind is .Text | .Atom | .Open | .Close) { return i + 1 }
+    let end = i
+    let seen = false
+    let j = i
+    while j < bits.len() {
+        match bits[j].kind {
+            .Text | .Atom | .Space => {
+                if seen && (bits[j].brk || (bits[j].kind is .Space && wraps_after(bits, j))) { return end }
+                if bits[j].kind is .Space && !seen { return std.num.max(end, i + 1) }
+                seen = true
+                end = j + 1
+            },
+            .Close => { end = j + 1 },
+            .Open => {},
+            _ => return std.num.max(if seen { end } else { j }, i + 1),
+        }
+        j += 1
+    }
+    bits.len()
+}
+
+priv fn wraps_after(bits: Vec<Bit>, space: u64) -> bool {
+    let j = space + 1
+    while j < bits.len() {
+        if bits[j].kind is .Text | .Atom | .Space { return bits[j].brk }
+        if bits[j].kind is .Break { return true }
+        j += 1
+    }
+    true
+}
+
+/// The narrowest and widest the lines of `id` can be.
+fn Engine.line_widths(mut e: Engine, id: u32) -> (f64, f64) {
+    let bits = e.bits(id)
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    let line: f64 = 0.0
+    let floats: f64 = 0.0
+    let trail: f64 = 0.0
+    let i: u64 = 0
+    while i < bits.len() {
+        let end = cluster_end(bits, i)
+        let w: f64 = 0.0
+        for k in i..end {
+            match bits[k].kind {
+                .Atom | .Float => {
+                    let (lo, hi) = e.outer_widths(bits[k].box)
+                    min = std.num.max(min, lo)
+                    if bits[k].kind is .Float { floats += hi } else { w += hi }
+                },
+                .Abs => {},
+                _ => { w += bits[k].w },
+            }
+        }
+        if bits[i].kind is .Break {
+            max = std.num.max(max, line - trail)
+            line = 0.0
+            trail = 0.0
+        } else if bits[i].kind is .Space {
+            line += w
+            trail = if collapses(e.t.style(bits[i].box)) { trail + w } else { 0.0 }
+        } else if w > 0.0 {
+            if end == i + 1 && bits[i].kind is .Atom {} else { min = std.num.max(min, w) }
+            line += w
+            trail = 0.0
+        }
+        i = end
+    }
+    max = std.num.max(max, line - trail)
+    (min, std.num.max(max + floats, min))
+}
+
+/// Ascent and descent of a line of text, with the leading split between them.
+fn Engine.strut(e: Engine, s: float.css.Style) -> (f64, f64) {
+    let m = e.faces.metrics(float.paint.face_of(s), s.font_size)
+    let a = m.ascent
+    let d = m.descent
+    let half = (e.line_height(s) - a - d) / 2.0
+    (a + half, d + half)
+}
+
+pub fn Engine.line_height(e: Engine, s: float.css.Style) -> f64 {
+    if !s.line_px && s.line_height == 0.0 { e.faces.metrics(float.paint.face_of(s), s.font_size).line } else { s.line() }
+}
+
+@derive(Copy)
+priv struct Raise {
+    box: u32
+    /// How far below the line's baseline this box's own baseline is.
+    shift: f64
+}
+
+fn Engine.raise(e: Engine, s: float.css.Style, parent: float.css.Style, base: f64) -> f64 {
+    match s.vertical {
+        .Sub => base + parent.font_size * 0.2,
+        .Super => base - parent.font_size * 0.34,
+        .Shift(v) => base - v,
+        .Middle => base - parent.font_size * 0.25 + (e.strut(s).0 - e.strut(s).1) / 2.0,
+        _ => base,
+    }
+}
+
+/// Where the lines of a block have got to.
+struct Lines {
+    id: u32
+    /// The content box, relative to the border box.
+    x0: f64
+    w: f64
+    y: f64
+    /// The border box in the formatting context's coordinates.
+    ox: f64
+    oy: f64
+    /// Inline boxes still open at the end of the last line.
+    open: Vec<u32>
+    any: bool = false
+}
+
+/// Lays out the lines of `id`, answering their total height.
+fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats, ox: f64, oy: f64) -> f64 {
+    let bits = e.bits(id)
+    let s = e.t.style(id)
+    let edge = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
+    let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+    for i in 0..bits.len() {
+        if bits[i].kind is .Atom {
+            let b = bits[i].box
+            e.shrink(b, cw, ch, cw)
+            bits[i].w = e.t.boxes[b].w + e.t.boxes[b].margin[1] + e.t.boxes[b].margin[3]
+        }
+    }
+    let at = Lines { id, x0: edge, w: cw, y: top, ox, oy, open: [] }
+    let line: Vec<Bit> = []
+    let used: f64 = 0.0
+    let solid = false
+    let strut = e.line_height(s)
+    let i: u64 = 0
+    let indent = s.indent.or_zero(cw)
+    while i < bits.len() {
+        let bit = bits[i]
+        let (l, r) = f.span(oy + at.y, strut, ox + edge, ox + edge + cw)
+        let room = r - l - (if at.any { 0.0 } else { indent })
+        match bit.kind {
+            .Float => {
+                e.shrink(bit.box, cw, ch, cw)
+                let b: view Box = e.t.boxes[bit.box]
+                let w = b.w + b.margin[1] + b.margin[3]
+                let from = if w <= room - used || !solid { at.y } else { at.y + strut }
+                let side = e.t.style(bit.box)
+                e.put_float(bit.box, side.float is .Left, f.below(side.clear, oy + from) - oy, edge, cw, mut f, ox, oy)
+                i += 1
+            },
+            .Abs => {
+                e.t.boxes[bit.box].x = if e.t.style(bit.box).display is .Block { edge } else { edge + used }
+                e.t.boxes[bit.box].y = at.y
+                e.abs.push(bit.box)
+                i += 1
+            },
+            .Break => {
+                e.finish(mut at, mut line, f, true, true)
+                used = 0.0
+                solid = false
+                i += 1
+                let clear = e.t.style(bit.box).clear
+                at.y = f.below(clear, oy + at.y) - oy
+            },
+            .Space => {
+                let keep = !collapses(e.t.style(bit.box))
+                if solid || keep || line.len() == 0 && keep {
+                    line.push(bit)
+                    used += bit.w
+                    if keep { solid = true }
+                }
+                i += 1
+            },
+            _ => {
+                let end = cluster_end(bits, i)
+                let w: f64 = 0.0
+                let content = false
+                for k in i..end {
+                    w += bits[k].w
+                    if bits[k].kind is .Text | .Atom { content = true }
+                }
+                if solid && content && used + w > room + 0.01 && can_break(bits, i) {
+                    e.finish(mut at, mut line, f, false, false)
+                    used = 0.0
+                    solid = false
+                    continue
+                }
+                if !solid && content && w > room + 0.01 && f.next_edge(oy + at.y) > oy + at.y && (l > ox + edge || r < ox + edge + cw) {
+                    // Nothing fits beside these floats, so go below the first to end.
+                    at.y = f.next_edge(oy + at.y) - oy
+                    continue
+                }
+                if w > room - used + 0.01 && end == i + 1 && bit.kind is .Text && e.t.style(bit.box).break_words {
+                    let cut = e.fit(bit, room - used)
+                    if cut > bit.from && cut < bit.to {
+                        let st = e.t.style(bit.box)
+                        let text = e.t.boxes[bit.box].text.clone()
+                        let head = Bit { to: cut, w: e.faces.width(st, text, bit.from, cut), ..bit }
+                        bits[i] = Bit { from: cut, w: e.faces.width(st, text, cut, bit.to), brk: true, ..bit }
+                        line.push(head)
+                        e.finish(mut at, mut line, f, false, false)
+                        used = 0.0
+                        solid = false
+                        continue
+                    }
+                }
+                for k in i..end { line.push(bits[k]) }
+                used += w
+                if content { solid = true }
+                i = end
+            },
+        }
+    }
+    if line.len() > 0 { e.finish(mut at, mut line, f, true, false) }
+    at.y - top
+}
+
+/// Whether the content that starts at `i` allows a break before it.
+priv fn can_break(bits: Vec<Bit>, i: u64) -> bool {
+    for k in i..bits.len() {
+        if bits[k].kind is .Text | .Atom | .Space { return bits[k].brk }
+    }
+    true
+}
+
+/// How much of a word fits in `room`: at least one character.
+fn Engine.fit(mut e: Engine, bit: Bit, room: f64) -> u64 {
+    let s = e.t.style(bit.box)
+    let text = e.t.boxes[bit.box].text.clone()
+    let b: [u8] = text
+    let i = bit.from
+    let w: f64 = 0.0
+    while i < bit.to {
+        let (_, n) = float.paint.decode(b, i)
+        w += e.faces.width(s, text, i, i + n)
+        if w > room && i > bit.from { break }
+        i += n
+    }
+    i
+}
+
+/// Places the pieces of one line and moves on to the next.
+fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, last: bool, forced: bool) {
+    let s = e.t.style(at.id)
+    // Spaces hang off the end.
+    let end = line.len()
+    let k = line.len()
+    while k > 0 {
+        let b = line[k - 1]
+        if b.kind is .Text | .Atom || (b.kind is .Space && !collapses(e.t.style(b.box))) { break }
+        if b.kind is .Space { line[k - 1].w = 0.0 }
+        k -= 1
+    }
+    let used: f64 = 0.0
+    let gaps: u64 = 0
+    let solid = forced
+    for i in 0..end {
+        used += line[i].w
+        if line[i].kind is .Text | .Atom { solid = true }
+        if line[i].kind is .Open | .Close && line[i].w != 0.0 { solid = true }
+        if line[i].kind is .Space {
+            if i < k { gaps += 1 }
+            if !collapses(e.t.style(line[i].box)) { solid = true }
+        }
+    }
+    // Heights above and below the baseline.
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    let tall: f64 = 0.0
+    let stack: Vec<Raise> = [Raise { box: at.id, shift: 0.0 }]
+    for b in at.open { e.push_raise(mut stack, b) }
+    if solid {
+        for r in stack {
+            let (a, d) = e.strut(e.t.style(r.box))
+            up = std.num.max(up, a - r.shift)
+            down = std.num.max(down, d + r.shift)
+        }
+    }
+    let shifts: Vec<f64> = []
+    for bit in line {
+        let base = stack[stack.len() - 1].shift
+        match bit.kind {
+            .Open => {
+                e.push_raise(mut stack, bit.box)
+                base = stack[stack.len() - 1].shift
+                if solid {
+                    let (a, d) = e.strut(e.t.style(bit.box))
+                    up = std.num.max(up, a - base)
+                    down = std.num.max(down, d + base)
+                }
+            },
+            .Close => { if stack.len() > 1 { stack.truncate(stack.len() - 1) } },
+            .Atom => {
+                let b: view Box = e.t.boxes[bit.box]
+                let st = e.t.style(bit.box)
+                let h = b.h + b.margin[0] + b.margin[2]
+                let above = (if st.overflow_hidden && !(b.kind is .Replaced) && !b.control { h } else { b.margin[0] + (b.end_baseline ?? (b.h + b.margin[2])) })
+                match st.vertical {
+                    .Top | .Bottom => { tall = std.num.max(tall, h) },
+                    .Middle => {
+                        base = -(e.t.style(stack[stack.len() - 1].box).font_size * 0.25) - h / 2.0 + above + base
+                    },
+                    _ => { base = e.raise(st, e.t.style(stack[stack.len() - 1].box), base) },
+                }
+                if !(st.vertical is .Top | .Bottom) {
+                    up = std.num.max(up, above - base)
+                    down = std.num.max(down, h - above + base)
+                }
+            },
+            _ => {},
+        }
+        shifts.push(base)
+    }
+    if up + down < tall { down = tall - up }
+    let height = up + down
+    let (l, r) = f.span(at.oy + at.y, std.num.max(height, 1.0), at.ox + at.x0, at.ox + at.x0 + at.w)
+    let x = l - at.ox
+    let room = r - l
+    if !at.any && solid {
+        x += s.indent.or_zero(at.w)
+        room -= s.indent.or_zero(at.w)
+    }
+    let extra = room - used
+    let stretch: f64 = 0.0
+    if extra > 0.0 {
+        match s.align {
+            .Center => { x += extra / 2.0 },
+            .End => { x += extra },
+            .Justify => { if !last && gaps > 0 { stretch = extra / gaps.to_f64() } },
+            _ => {},
+        }
+    }
+    let base_y = at.y + up
+    let limit = x + room
+    let cut = s.ellipsis && s.overflow_hidden && used > room + 0.5
+    // Spans open on earlier lines carry on from the start of this one.
+    let spans: Vec<u64> = []
+    let raise: f64 = 0.0
+    for b in at.open {
+        spans.push(e.t.boxes[at.id].frags.len())
+        let parent = e.t.style(e.t.boxes[b].parent)
+        raise = e.raise(e.t.style(b), parent, raise)
+        e.open_span(at.id, b, x, base_y + raise, false)
+    }
+    for i in 0..end {
+        let bit = line[i]
+        let base = base_y + shifts[i]
+        match bit.kind {
+            .Open => {
+                spans.push(e.t.boxes[at.id].frags.len())
+                e.open_span(at.id, bit.box, x + e.t.boxes[bit.box].margin[3], base, true)
+                at.open.push(bit.box)
+                x += bit.w
+            },
+            .Close => {
+                x += bit.w
+                if spans.len() > 0 {
+                    let k = spans[spans.len() - 1]
+                    spans.truncate(spans.len() - 1)
+                    at.open.truncate(at.open.len() - 1)
+                    e.t.boxes[at.id].frags[k].w = x - e.t.boxes[bit.box].margin[1] - e.t.boxes[at.id].frags[k].x
+                }
+            },
+            .Text | .Space => {
+                let st = e.t.style(bit.box)
+                if cut && bit.kind is .Text && x + bit.w > limit {
+                    let dots = e.faces.width(st, "\u{2026}", 0, 3)
+                    let to = e.fit(bit, limit - x - dots)
+                    let text = e.t.boxes[bit.box].text.clone()
+                    let w = e.faces.width(st, text, bit.from, to)
+                    if x + w + dots > limit && x > l - at.ox {
+                        to = bit.from
+                        w = 0.0
+                    }
+                    if to > bit.from { e.put_text(at.id, Bit { to, w, ..bit }, st, x, w, base) }
+                    let m = e.faces.metrics(float.paint.face_of(st), st.font_size)
+                    e.t.boxes[at.id].frags.push(Frag { part: .Ellipsis, box: bit.box, x: x + w, y: base - m.ascent, w: dots, h: m.ascent + m.descent, baseline: base })
+                    break
+                }
+                let w = if bit.kind is .Space && i < k { bit.w + stretch } else { bit.w }
+                if w > 0.0 { e.put_text(at.id, bit, st, x, w, base) }
+                x += w
+            },
+            .Atom => {
+                let st = e.t.style(bit.box)
+                let h = e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[0] + e.t.boxes[bit.box].margin[2]
+                let mt = e.t.boxes[bit.box].margin[0]
+                let above = if st.overflow_hidden && !(e.t.boxes[bit.box].kind is .Replaced) && !e.t.boxes[bit.box].control { h } else { mt + (e.t.boxes[bit.box].end_baseline ?? (e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[2])) }
+                let y = match st.vertical { .Top => at.y, .Bottom => at.y + height - h, _ => base - above }
+                e.t.boxes[bit.box].x = x + e.t.boxes[bit.box].margin[3]
+                e.t.boxes[bit.box].y = y + mt
+                let b = Frag { part: .Atom, box: bit.box, x: e.t.boxes[bit.box].x, y: y + mt, w: e.t.boxes[bit.box].w, h: e.t.boxes[bit.box].h, baseline: base }
+                e.t.boxes[at.id].frags.push(b)
+                x += bit.w
+            },
+            _ => {},
+        }
+    }
+    for k in spans {
+        let from = e.t.boxes[at.id].frags[k].x
+        e.t.boxes[at.id].frags[k].w = std.num.max(x - from, 0.0)
+        e.t.boxes[at.id].frags[k].ends = false
+    }
+    if solid {
+        if e.t.boxes[at.id].baseline is .None { e.t.boxes[at.id].baseline = .Some(base_y) }
+        e.t.boxes[at.id].end_baseline = .Some(base_y)
+        at.any = true
+    }
+    at.y += height
+    line.clear()
+}
+
+fn Engine.push_raise(mut e: Engine, mut stack: Vec<Raise>, b: u32) {
+    let up = stack[stack.len() - 1]
+    stack.push(Raise { box: b, shift: e.raise(e.t.style(b), e.t.style(up.box), up.shift) })
+}
+
+fn Engine.open_span(mut e: Engine, id: u32, b: u32, x: f64, base: f64, starts: bool) {
+    let st = e.t.style(b)
+    let m = e.faces.metrics(float.paint.face_of(st), st.font_size)
+    let top = e.t.boxes[b].border[0] + e.t.boxes[b].pad[0]
+    let bottom = e.t.boxes[b].border[2] + e.t.boxes[b].pad[2]
+    e.t.boxes[id].frags.push(Frag { part: .Span, box: b, x, y: base - m.ascent - top, w: 0.0, h: m.ascent + m.descent + top + bottom, baseline: base, starts })
+}
+
+/// Adds text to the line, extending the fragment before it when they touch.
+fn Engine.put_text(mut e: Engine, id: u32, bit: Bit, st: float.css.Style, x: f64, w: f64, base: f64) {
+    let n = e.t.boxes[id].frags.len()
+    if n > 0 {
+        let p = e.t.boxes[id].frags[n - 1]
+        if p.part is .Text && p.box == bit.box && p.to == bit.from && p.baseline == base && std.f64.abs(p.x + p.w - x) < 0.001 && (w == bit.w) {
+            e.t.boxes[id].frags[n - 1].to = bit.to
+            e.t.boxes[id].frags[n - 1].w = p.w + w
+            return
+        }
+    }
+    let m = e.faces.metrics(float.paint.face_of(st), st.font_size)
+    // A stretched space ends its fragment, so later words keep their places.
+    e.t.boxes[id].frags.push(Frag { part: .Text, box: bit.box, from: bit.from, to: bit.to, x, y: base - m.ascent, w, h: m.ascent + m.descent, baseline: base })
+}

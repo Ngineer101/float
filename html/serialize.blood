@@ -1,0 +1,53 @@
+/// Writing a tree back out as markup.
+namespace float.html
+
+priv fn escaped(s: str, attr: bool) -> str {
+    let out = s.replace("&", "&amp;").replace("\u{a0}", "&nbsp;")
+    if attr { out.replace("\"", "&quot;") } else { out.replace("<", "&lt;").replace(">", "&gt;") }
+}
+
+/// The markup of a node's children, as `innerHTML` gives it.
+pub fn inner_html(d: float.dom.Doc, id: u32) -> str {
+    let out = ""
+    let kid = if d.is_html(id, "template") && d.nodes[id].content != float.dom.NIL { d.nodes[d.nodes[id].content].first } else { d.nodes[id].first }
+    while kid != float.dom.NIL {
+        write(d, kid, mut out)
+        kid = d.nodes[kid].next
+    }
+    out
+}
+
+pub fn outer_html(d: float.dom.Doc, id: u32) -> str {
+    let out = ""
+    write(d, id, mut out)
+    out
+}
+
+priv fn write(d: float.dom.Doc, id: u32, mut out: str) {
+    let n: view float.dom.Node = d.nodes[id]
+    match n.kind {
+        .Element => {
+            out.push("<${n.name}")
+            for a in n.attrs {
+                let prefix = match a.ns { .Xlink => "xlink:", .Xml => "xml:", _ => "" }
+                out.push(" $prefix${a.name}=\"${escaped(a.value, true)}\"")
+            }
+            out.push(">")
+            if n.ns is .Html && is_void(n.name) { return }
+            out.push(inner_html(d, id))
+            out.push("</${n.name}>")
+        },
+        .Text => {
+            let raw = n.parent != float.dom.NIL && (match d.nodes[n.parent].name { "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true, _ => false })
+            out.push(if raw { n.data.clone() } else { escaped(n.data, false) })
+        },
+        .Comment => out.push("<!--${n.data}-->"),
+        .Doctype => out.push("<!DOCTYPE ${n.name}>"),
+        _ => out.push(inner_html(d, id)),
+    }
+}
+
+test "markup survives a round trip" {
+    let d = parse("<p title='a\"b'>x &amp; y<br><script>a<b</script><!--c--></p>", true)
+    assert inner_html(d, d.find("body")) == "<p title=\"a&quot;b\">x &amp; y<br><script>a<b</script><!--c--></p>"
+}

@@ -1,0 +1,309 @@
+/// Tables: the cell grid, automatic column widths and row heights.
+namespace float.layout
+
+@derive(Copy)
+priv struct Slot {
+    box: u32
+    row: u64
+    col: u64
+    rows: u64
+    cols: u64
+}
+
+priv struct Rows {
+    rows: Vec<u32>
+    cells: Vec<Slot>
+    cols: u64
+    captions: Vec<u32>
+}
+
+/// Finds the rows and cells of a table. A cell straight inside a table or group counts as a row.
+priv fn Engine.table_shape(e: Engine, id: u32) -> Rows {
+    let rows: Vec<u32> = []
+    let captions: Vec<u32> = []
+    for k in e.t.kids(id) {
+        if e.t.is_abs(k) { continue }
+        match e.t.style(k).display {
+            .TableCaption => captions.push(k),
+            .TableGroup => { for r in e.t.kids(k) { if !e.t.is_abs(r) { rows.push(r) } } },
+            _ => rows.push(k),
+        }
+    }
+    let cells: Vec<Slot> = []
+    let taken: Set<u64> = Set.new()
+    let cols: u64 = 0
+    for r in 0..rows.len() {
+        let kids = e.t.kids(rows[r])
+        if !(e.t.style(rows[r]).display is .TableRow) {
+            kids.clear()
+            kids.push(rows[r])
+        }
+        let col: u64 = 0
+        for k in kids {
+            if e.t.is_abs(k) { continue }
+            while taken.contains(r * 0x10000 + col) { col += 1 }
+            let cs = e.t.boxes[k].colspan
+            let rs = std.num.min(e.t.boxes[k].rowspan, rows.len() - r)
+            for y in r..r + rs { for x in col..col + cs { let _ = taken.insert(y * 0x10000 + x) } }
+            cells.push(Slot { box: k, row: r, col, rows: rs, cols: cs })
+            col += cs
+            cols = std.num.max(cols, col)
+        }
+    }
+    Rows { rows: move rows, cells: move cells, cols, captions: move captions }
+}
+
+/// The space between cells. Collapsed borders overlap by the width of one border instead.
+priv fn Engine.cell_gap(e: Engine, id: u32, t: Rows) -> f64 {
+    let s = e.t.style(id)
+    if !s.collapse { return s.spacing }
+    let edge: f64 = 0.0
+    for c in t.cells {
+        let st = e.t.style(c.box)
+        edge = std.num.max(edge, std.num.min(st.edge(3), st.edge(1)))
+    }
+    -edge
+}
+
+priv fn outer_gap(gap: f64) -> f64 { std.num.max(gap, 0.0) }
+
+/// Each column's narrowest and widest width and its percentage.
+priv fn Engine.columns(mut e: Engine, t: Rows, gap: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let min = Vec.filled<f64>(t.cols, 0.0)
+    let max = Vec.filled<f64>(t.cols, 0.0)
+    let pct = Vec.filled<f64>(t.cols, 0.0)
+    let longest: u64 = 1
+    for c in t.cells { longest = std.num.max(longest, c.cols) }
+    for span in 1..std.num.min(longest, 1000) + 1 {
+        for c in t.cells {
+            if c.cols != span { continue }
+            let (lo, hi) = e.widths(c.box)
+            let s = e.t.style(c.box)
+            if s.width is .Len { px, .. } && px > 0.0 && !(e.t.boxes[c.box].kind is .Replaced) {
+                // A cell can't be narrower than its content, whatever width it asks for.
+                let need = e.content_widths(c.box).0 + e.side_w(c.box)
+                lo = std.num.max(lo, need)
+                hi = std.num.max(hi, need)
+            }
+            if s.space is .Nowrap && s.width is .Auto { lo = hi }
+            if s.width is .Len { pct: p, .. } && p > 0.0 && span == 1 { pct[c.col] = std.num.max(pct[c.col], p) }
+            let have = gap * (span - 1).to_f64()
+            let top = have
+            for i in c.col..c.col + span {
+                have += min[i]
+                top += max[i]
+            }
+            let weight = top - gap * (span - 1).to_f64()
+            for i in c.col..c.col + span {
+                let part = if weight > 0.0 { max[i] / weight } else { 1.0 / span.to_f64() }
+                if lo > have { min[i] += (lo - have) * part }
+                if hi > top { max[i] += (hi - top) * part }
+                max[i] = std.num.max(max[i], min[i])
+            }
+        }
+    }
+    (min, max, pct)
+}
+
+fn Engine.table_widths(mut e: Engine, id: u32) -> (f64, f64) {
+    let t = e.table_shape(id)
+    let gap = e.cell_gap(id, t)
+    let (min, max, _) = e.columns(t, gap)
+    let n = t.cols
+    let gaps = if n == 0 { 0.0 } else { gap * (n - 1).to_f64() + 2.0 * outer_gap(gap) }
+    let lo = gaps
+    let hi = gaps
+    for i in 0..n {
+        lo += min[i]
+        hi += max[i]
+    }
+    for c in t.captions {
+        let (a, _) = e.outer_widths(c)
+        lo = std.num.max(lo, a)
+        hi = std.num.max(hi, a)
+    }
+    (lo, hi)
+}
+
+/// Splits `room` between columns.
+priv fn share_columns(min: Vec<f64>, max: Vec<f64>, pct: Vec<f64>, fixed: Vec<bool>, room: f64) -> Vec<f64> {
+    let n = min.len()
+    let out: Vec<f64> = []
+    let lows: f64 = 0.0
+    for v in min { lows += v }
+    if lows >= room { return min.clone() }
+    let want: Vec<f64> = []
+    let sum: f64 = 0.0
+    let any_pct = false
+    for i in 0..n {
+        let w = max[i]
+        if pct[i] > 0.0 {
+            w = std.num.max(min[i], room * pct[i] / 100.0)
+            any_pct = true
+        }
+        want.push(w)
+        sum += w
+    }
+    if sum > room {
+        // Percentages come first, then the rest shrink from their widest towards their narrowest.
+        let soft: f64 = 0.0
+        for i in 0..n { soft += want[i] - min[i] }
+        let left = room - lows
+        for i in 0..n { out.push(min[i] + (if soft > 0.0 { left * (want[i] - min[i]) / soft } else { 0.0 })) }
+        return out
+    }
+    let spare = room - sum
+    let weight: f64 = 0.0
+    let flexible = false
+    for i in 0..n { if !fixed[i] && pct[i] == 0.0 { flexible = true } }
+    for i in 0..n { if !flexible || (!fixed[i] && pct[i] == 0.0) { weight += want[i] } }
+    for i in 0..n {
+        let takes = !flexible || (!fixed[i] && pct[i] == 0.0)
+        out.push(want[i] + (if !takes { 0.0 } else if weight > 0.0 { spare * want[i] / weight } else { spare / n.to_f64() }))
+    }
+    out
+}
+
+fn Engine.table(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> f64 {
+    let s = e.t.style(id)
+    let t = e.table_shape(id)
+    let gap = e.cell_gap(id, t)
+    let edge = outer_gap(gap)
+    let n = t.cols
+    let x0 = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
+    let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+    let y = top
+    for c in t.captions {
+        e.edges(c, cw)
+        let m = e.t.boxes[c].margin
+        e.fixed(c, cw, .None, std.num.max(cw - m[1] - m[3], 0.0), .None)
+        e.t.boxes[c].x = x0 + m[3]
+        e.t.boxes[c].y = y + m[0]
+        y += e.t.boxes[c].h + m[0] + m[2]
+    }
+    if n == 0 { return y - top }
+    let room = cw - gap * (n - 1).to_f64() - 2.0 * edge
+    let widths: Vec<f64> = []
+    if s.fixed_table && !(s.width is .Auto) {
+        let known: f64 = 0.0
+        let open = n
+        widths = Vec.filled<f64>(n, -1.0)
+        for c in t.cells {
+            if c.row > 0 { break }
+            let st = e.t.style(c.box)
+            e.edges(c.box, cw)
+            if e.width_of(c.box, st.width, cw) is .Some(v) {
+                for i in c.col..c.col + c.cols {
+                    widths[i] = v / c.cols.to_f64()
+                    known += widths[i]
+                    open -= 1
+                }
+            }
+        }
+        for i in 0..n { if widths[i] < 0.0 { widths[i] = std.num.max((room - known) / open.to_f64(), 0.0) } }
+    } else {
+        let (min, max, pct) = e.columns(t, gap)
+        let fixed = Vec.filled<bool>(n, false)
+        for c in t.cells { if c.cols == 1 && e.t.style(c.box).width is .Len { px, .. } && px > 0.0 { fixed[c.col] = true } }
+        widths = share_columns(min, max, pct, fixed, room)
+    }
+    let xs: Vec<f64> = []
+    let x = x0 + edge
+    for w in widths {
+        xs.push(x)
+        x += w + gap
+    }
+    let heights: Vec<f64> = []
+    for r in t.rows { heights.push(if e.t.style(r).display is .TableRow { e.t.style(r).height.of(0.0) ?? 0.0 } else { 0.0 }) }
+    let ups = Vec.filled<f64>(t.rows.len(), 0.0)
+    for c in t.cells {
+        let w = gap * (c.cols - 1).to_f64()
+        for i in c.col..c.col + c.cols { w += widths[i] }
+        e.edges(c.box, w)
+        e.fixed(c.box, w, .None, w, .None)
+        if c.rows == 1 { heights[c.row] = std.num.max(heights[c.row], e.t.boxes[c.box].h) }
+        if e.t.style(c.box).vertical is .Baseline { ups[c.row] = std.num.max(ups[c.row], e.t.boxes[c.box].baseline ?? 0.0) }
+    }
+    for c in t.cells {
+        if c.rows < 2 { continue }
+        let have = gap * (c.rows - 1).to_f64()
+        for r in c.row..c.row + c.rows { have += heights[r] }
+        if e.t.boxes[c.box].h > have {
+            for r in c.row..c.row + c.rows { heights[r] += (e.t.boxes[c.box].h - have) / c.rows.to_f64() }
+        }
+    }
+    let total = y - top + 2.0 * edge + gap * (std.num.max(t.rows.len(), 1) - 1).to_f64()
+    for h in heights { total += h }
+    if ch is .Some(v) && v > total && heights.len() > 0 {
+        let share = (v - total) / heights.len().to_f64()
+        for i in 0..heights.len() { heights[i] += share }
+        total = v
+    }
+    let ys: Vec<f64> = []
+    y += edge
+    for h in heights {
+        ys.push(y)
+        y += h + gap
+    }
+    // Rows and groups take the room of their cells, so their backgrounds land in the right place.
+    let inside = cw - 2.0 * edge
+    for r in 0..t.rows.len() {
+        let row = t.rows[r]
+        let up = e.t.boxes[row].parent
+        if e.t.style(row).display is .TableRow {
+            e.t.boxes[row].x = x0 + edge
+            e.t.boxes[row].y = ys[r]
+            e.t.boxes[row].w = inside
+            e.t.boxes[row].h = heights[r]
+        }
+        if up != id {
+            if e.t.boxes[up].first == row || e.t.boxes[up].h == 0.0 {
+                e.t.boxes[up].x = x0 + edge
+                e.t.boxes[up].y = ys[r]
+                e.t.boxes[up].w = inside
+            }
+            e.t.boxes[up].h = ys[r] + heights[r] - e.t.boxes[up].y
+            if e.t.style(row).display is .TableRow {
+                e.t.boxes[row].x = 0.0
+                e.t.boxes[row].y = ys[r] - e.t.boxes[up].y
+            }
+        }
+    }
+    for c in t.cells {
+        let h = gap * (c.rows - 1).to_f64()
+        for r in c.row..c.row + c.rows { h += heights[r] }
+        let own = e.t.boxes[c.box].h
+        let dy = match e.t.style(c.box).vertical {
+            .Top => 0.0,
+            .Bottom => h - own,
+            .Middle => (h - own) / 2.0,
+            _ => std.num.min(std.num.max(ups[c.row] - (e.t.boxes[c.box].baseline ?? ups[c.row]), 0.0), h - own),
+        }
+        if dy > 0.0 { e.lower(c.box, dy) }
+        e.t.boxes[c.box].h = h
+        let (px, py) = e.offset(e.t.boxes[c.box].parent, id)
+        e.t.boxes[c.box].x = xs[c.col] - px
+        e.t.boxes[c.box].y = ys[c.row] - py
+    }
+    if t.cells.len() > 0 && e.t.boxes[t.cells[0].box].baseline is .Some(v) {
+        e.t.boxes[id].baseline = .Some(ys[0] + v)
+        e.t.boxes[id].end_baseline = e.t.boxes[id].baseline
+    }
+    total
+}
+
+/// Moves everything inside a box down.
+fn Engine.lower(mut e: Engine, id: u32, dy: f64) {
+    for i in 0..e.t.boxes[id].frags.len() {
+        e.t.boxes[id].frags[i].y += dy
+        e.t.boxes[id].frags[i].baseline += dy
+    }
+    if e.t.boxes[id].baseline is .Some(v) { e.t.boxes[id].baseline = .Some(v + dy) }
+    e.lower_kids(id, dy)
+}
+
+priv fn Engine.lower_kids(mut e: Engine, id: u32, dy: f64) {
+    for k in e.t.kids(id) {
+        if e.t.boxes[k].kind is .Inline { e.lower_kids(k, dy) } else { e.t.boxes[k].y += dy }
+    }
+}

@@ -1,0 +1,589 @@
+/// Block layout, sizing and positioned boxes.
+namespace float.layout
+
+pub struct Engine {
+    pub t: Tree
+    pub faces: float.paint.Faces
+    pub vw: f64
+    pub vh: f64
+    /// Out-of-flow boxes whose containing block isn't finished yet.
+    abs: Vec<u32> = []
+}
+
+pub fn Engine.new(move t: Tree, move faces: float.paint.Faces, vw: f64, vh: f64) -> Engine {
+    Engine { t: move t, faces: move faces, vw, vh }
+}
+
+/// Lays out the whole tree and answers how tall the page is.
+pub fn Engine.run(mut e: Engine) -> f64 {
+    let f = Floats {}
+    e.t.boxes[0].w = e.vw
+    let h = e.inner(0, e.vw, .Some(e.vh), mut f, 0.0, 0.0)
+    e.t.boxes[0].h = std.num.max(std.num.max(h, f.bottom()), e.vh)
+    let i: u64 = 0
+    while i < e.abs.len() {
+        e.absolute(e.abs[i])
+        i += 1
+    }
+    e.extent(0, 0.0)
+}
+
+/// The lowest edge of anything visible.
+fn Engine.extent(e: Engine, id: u32, top: f64) -> f64 {
+    let out = top + e.t.boxes[id].h
+    if e.t.style(id).overflow_hidden { return out }
+    for kid in e.t.kids(id) {
+        if e.t.boxes[kid].kind is .Text | .Break || e.t.style(kid).position is .Fixed { continue }
+        out = std.num.max(out, e.extent(kid, top + e.t.boxes[kid].y + e.t.boxes[kid].dy))
+    }
+    out
+}
+
+/// Resolves margins, borders and padding against the containing width.
+fn Engine.edges(mut e: Engine, id: u32, cw: f64) {
+    let s = e.t.style(id)
+    let joined = s.collapse && s.display is .Table | .InlineTable
+    for i in 0..4u64 {
+        e.t.boxes[id].margin[i] = s.margin[i].or_zero(cw)
+        e.t.boxes[id].border[i] = s.edge(i)
+        e.t.boxes[id].pad[i] = if joined { 0.0 } else { std.num.max(s.padding[i].or_zero(cw), 0.0) }
+    }
+    e.t.boxes[id].dx = s.shift_x.of(0.0) ?? 0.0
+    e.t.boxes[id].dy = s.shift_y.of(0.0) ?? 0.0
+    if s.position is .Relative {
+        let x = if s.inset[3].of(cw) is .Some(v) { v } else { -(s.inset[1].of(cw) ?? 0.0) }
+        let y = if s.inset[0].of(0.0) is .Some(v) { v } else { -(s.inset[2].of(0.0) ?? 0.0) }
+        e.t.boxes[id].dx += x
+        e.t.boxes[id].dy += y
+    }
+}
+
+/// Finishes a percentage translation, which is relative to the box itself.
+fn Engine.settle_shift(mut e: Engine, id: u32) {
+    let s = e.t.style(id)
+    if s.shift_x.has_pct() { e.t.boxes[id].dx += s.shift_x.or_zero(e.t.boxes[id].w) - s.shift_x.or_zero(0.0) }
+    if s.shift_y.has_pct() { e.t.boxes[id].dy += s.shift_y.or_zero(e.t.boxes[id].h) - s.shift_y.or_zero(0.0) }
+}
+
+fn Engine.side_w(e: Engine, id: u32) -> f64 {
+    let b: view Box = e.t.boxes[id]
+    b.border[1] + b.border[3] + b.pad[1] + b.pad[3]
+}
+
+fn Engine.side_h(e: Engine, id: u32) -> f64 {
+    let b: view Box = e.t.boxes[id]
+    b.border[0] + b.border[2] + b.pad[0] + b.pad[2]
+}
+
+/// A width property as a border-box width, or `.None` when it is automatic.
+fn Engine.width_of(mut e: Engine, id: u32, v: float.css.Size, cw: f64) -> Option<f64> {
+    let extra = e.side_w(id)
+    match v {
+        .Auto => .None,
+        .Len { .. } => {
+            let w = std.num.max(v.or_zero(cw), 0.0)
+            .Some(if e.t.style(id).border_box { std.num.max(w, extra) } else { w + extra })
+        },
+        .Min => .Some(e.widths(id).0),
+        .Max => .Some(e.widths(id).1),
+        .Fit => {
+            let (min, max) = e.widths(id)
+            .Some(std.num.min(max, std.num.max(min, cw - e.t.boxes[id].margin[1] - e.t.boxes[id].margin[3])))
+        },
+    }
+}
+
+fn Engine.height_of(e: Engine, id: u32, v: float.css.Size, ch: Option<f64>) -> Option<f64> {
+    if v.has_pct() && ch is .None { return .None }
+    let h = v.of(ch ?? 0.0)?
+    let extra = e.side_h(id)
+    .Some(if e.t.style(id).border_box { std.num.max(h, extra) } else { std.num.max(h, 0.0) + extra })
+}
+
+fn Engine.clamp_w(mut e: Engine, id: u32, w: f64, cw: f64) -> f64 {
+    let s = e.t.style(id)
+    let out = w
+    if e.width_of(id, s.max_width, cw) is .Some(v) { out = std.num.min(out, v) }
+    if e.width_of(id, s.min_width, cw) is .Some(v) { out = std.num.max(out, v) }
+    out
+}
+
+fn Engine.clamp_h(e: Engine, id: u32, h: f64, ch: Option<f64>) -> f64 {
+    let s = e.t.style(id)
+    let out = h
+    if e.height_of(id, s.max_height, ch) is .Some(v) { out = std.num.min(out, v) }
+    if e.height_of(id, s.min_height, ch) is .Some(v) { out = std.num.max(out, v) }
+    out
+}
+
+/// The narrowest and widest useful border-box widths of a box.
+fn Engine.widths(mut e: Engine, id: u32) -> (f64, f64) {
+    if e.t.boxes[id].narrow >= 0.0 { return (e.t.boxes[id].narrow, e.t.boxes[id].wide) }
+    e.edges(id, 0.0)
+    let extra = e.side_w(id)
+    let s = e.t.style(id)
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    if s.width is .Len { .. } && !s.width.has_pct() {
+        min = e.width_of(id, s.width, 0.0) ?? 0.0
+        max = min
+    } else {
+        if e.t.boxes[id].kind is .Replaced {
+            let (w, _) = e.replaced(id, 1.0e9, .None)
+            max = w
+            min = if s.width.has_pct() || s.max_width.has_pct() { extra } else { w }
+        } else {
+            let (lo, hi) = e.content_widths(id)
+            min = lo + extra
+            max = hi + extra
+        }
+    }
+    if s.max_width is .Len { .. } && !s.max_width.has_pct() {
+        let v = e.width_of(id, s.max_width, 0.0) ?? max
+        min = std.num.min(min, v)
+        max = std.num.min(max, v)
+    }
+    if s.min_width is .Len { .. } && !s.min_width.has_pct() {
+        let v = e.width_of(id, s.min_width, 0.0) ?? 0.0
+        min = std.num.max(min, v)
+        max = std.num.max(max, v)
+    }
+    e.t.boxes[id].narrow = min
+    e.t.boxes[id].wide = max
+    (min, max)
+}
+
+/// Like `widths`, with the margins added.
+fn Engine.outer_widths(mut e: Engine, id: u32) -> (f64, f64) {
+    let (lo, hi) = e.widths(id)
+    e.edges(id, 0.0)
+    let m = e.t.boxes[id].margin[1] + e.t.boxes[id].margin[3]
+    (std.num.max(lo + m, 0.0), std.num.max(hi + m, 0.0))
+}
+
+fn Engine.content_widths(mut e: Engine, id: u32) -> (f64, f64) {
+    if e.t.boxes[id].lines { return e.line_widths(id) }
+    let s = e.t.style(id)
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    match s.display {
+        .Table | .InlineTable => return e.table_widths(id),
+        .Grid | .InlineGrid => return e.grid_widths(id),
+        .Flex | .InlineFlex => {
+            let n: f64 = 0.0
+            for kid in e.t.kids(id) {
+                if e.t.is_abs(kid) { continue }
+                let (lo, hi) = e.outer_widths(kid)
+                if s.column {
+                    min = std.num.max(min, lo)
+                    max = std.num.max(max, hi)
+                } else {
+                    max += hi
+                    min = if s.wrap { std.num.max(min, lo) } else { min + lo }
+                    n += 1.0
+                }
+            }
+            if n > 1.0 {
+                max += (n - 1.0) * s.column_gap.or_zero(0.0)
+                if !s.wrap { min += (n - 1.0) * s.column_gap.or_zero(0.0) }
+            }
+        },
+        _ => {
+            let floats: f64 = 0.0
+            for kid in e.t.kids(id) {
+                if e.t.is_abs(kid) { continue }
+                let (lo, hi) = e.outer_widths(kid)
+                min = std.num.max(min, lo)
+                if e.t.is_float(kid) { floats += hi } else { max = std.num.max(max, hi) }
+            }
+            max = std.num.max(max, floats)
+        },
+    }
+    (min, max)
+}
+
+/// The border-box size of an image, keeping its proportions where only one side is given.
+fn Engine.replaced(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> (f64, f64) {
+    let s = e.t.style(id)
+    let ew = e.side_w(id)
+    let eh = e.side_h(id)
+    let nw = e.t.boxes[id].natural_w
+    let nh = e.t.boxes[id].natural_h
+    let ratio = if s.ratio > 0.0 { s.ratio } else if nw > 0.0 && nh > 0.0 { nw / nh } else { 0.0 }
+    let w: Option<f64> = if s.width is .Len { .. } { e.width_of(id, s.width, cw) } else { .None }
+    let h = e.height_of(id, s.height, ch)
+    let fw = w ?? (if h is .Some(v) && ratio > 0.0 { (v - eh) * ratio + ew } else { nw + ew })
+    let tw = if s.max_width.has_pct() && cw > 1.0e8 { fw } else { e.clamp_w(id, fw, cw) }
+    let fh = h ?? (if ratio > 0.0 { (tw - ew) / ratio + eh } else { nh + eh })
+    let th = e.clamp_h(id, fh, ch)
+    if th != fh && w is .None && h is .None && ratio > 0.0 { tw = (th - eh) * ratio + ew }
+    (tw, th)
+}
+
+/// Whether a box keeps its floats and margins to itself.
+fn Engine.is_root(e: Engine, id: u32) -> bool {
+    let s = e.t.style(id)
+    if e.t.boxes[id].parent == NIL || e.t.boxes[id].parent == 0 || s.overflow_hidden || !e.t.in_flow(id) || e.t.boxes[id].kind is .Replaced { return true }
+    if e.t.style(e.t.boxes[id].parent).display is .Flex | .InlineFlex | .Grid | .InlineGrid { return true }
+    !(s.display is .Block | .ListItem)
+}
+
+/// Lays out a box on its own, at a given border-box size where one is given.
+fn Engine.fixed(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, w: f64, h: Option<f64>) {
+    if e.t.boxes[id].kind is .Replaced {
+        let (_, own) = e.replaced(id, cw, ch)
+        e.t.boxes[id].w = w
+        e.t.boxes[id].h = h ?? own
+        e.settle_shift(id)
+        return
+    }
+    e.t.boxes[id].w = w
+    let s = e.t.style(id)
+    let extra = e.side_h(id)
+    let want = if h is .Some { h } else { e.height_of(id, s.height, ch) }
+    if want is .None && s.ratio > 0.0 { want = .Some((w - e.side_w(id)) / s.ratio + extra) }
+    let inside: Option<f64> = if want is .Some(v) { .Some(std.num.max(e.clamp_h(id, v, ch) - extra, 0.0)) } else { .None }
+    let f = Floats {}
+    let content = e.inner(id, std.num.max(w - e.side_w(id), 0.0), inside, mut f, 0.0, 0.0)
+    let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+    content = std.num.max(content, f.bottom() - top)
+    let full = if h is .Some(v) { v } else { e.clamp_h(id, want ?? (content + extra), ch) }
+    if s.display is .Table | .InlineTable { full = std.num.max(full, content + extra) }
+    if inside is .None && full > content + extra + 0.01 && s.display is .Flex | .InlineFlex | .Grid | .InlineGrid {
+        // A minimum height gives the children room to grow into.
+        let again = Floats {}
+        let _ = e.inner(id, std.num.max(w - e.side_w(id), 0.0), .Some(full - extra), mut again, 0.0, 0.0)
+    }
+    if e.t.boxes[id].control && full > content + extra { e.lower(id, (full - content - extra) / 2.0) }
+    e.t.boxes[id].h = full
+    if e.t.boxes[id].control && !e.t.boxes[id].lines { e.t.boxes[id].end_baseline = .Some(full - 2.0) }
+    e.settle_shift(id)
+}
+
+/// Lays out a float, inline-block or other box that is as wide as its content asks for.
+fn Engine.shrink(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, avail: f64) {
+    e.edges(id, cw)
+    if e.t.boxes[id].kind is .Replaced {
+        let (w, h) = e.replaced(id, cw, ch)
+        e.t.boxes[id].w = w
+        e.t.boxes[id].h = h
+        e.settle_shift(id)
+        return
+    }
+    let s = e.t.style(id)
+    let w = e.width_of(id, s.width, cw)
+    if w is .None && s.ratio > 0.0 && e.height_of(id, s.height, ch) is .Some(h) { w = .Some((h - e.side_h(id)) * s.ratio + e.side_w(id)) }
+    let room = avail - e.t.boxes[id].margin[1] - e.t.boxes[id].margin[3]
+    let full = if w is .Some(v) { v } else {
+        let (min, max) = e.widths(id)
+        e.edges(id, cw)
+        std.num.min(std.num.max(min, room), max)
+    }
+    if s.display is .Table | .InlineTable { full = std.num.max(full, e.widths(id).0) }
+    e.edges(id, cw)
+    e.fixed(id, cw, ch, e.clamp_w(id, full, cw), .None)
+}
+
+/// Lays out the inside of a box, answering its content height.
+fn Engine.inner(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats, ox: f64, oy: f64) -> f64 {
+    e.t.boxes[id].frags.clear()
+    e.t.boxes[id].baseline = .None
+    e.t.boxes[id].end_baseline = .None
+    e.t.boxes[id].tail = Margin {}
+    if e.t.boxes[id].lines { return e.inline(id, cw, ch, mut f, ox, oy) }
+    match e.t.style(id).display {
+        .Flex | .InlineFlex => e.flex(id, cw, ch),
+        .Grid | .InlineGrid => e.grid(id, cw, ch),
+        .Table | .InlineTable => e.table(id, cw, ch),
+        _ => e.stack(id, cw, ch, mut f, ox, oy),
+    }
+}
+
+/// Whether margins collapse straight through a box because it holds nothing.
+fn Engine.hollow(e: Engine, id: u32) -> bool {
+    if e.is_root(id) || e.side_h(id) != 0.0 || !(e.t.boxes[id].kind is .Block) { return false }
+    let s = e.t.style(id)
+    if !(s.height is .Auto) && s.height.of(0.0) != .Some(0.0) { return false }
+    if (s.min_height.of(0.0) ?? 0.0) > 0.0 || s.ratio > 0.0 { return false }
+    if e.t.boxes[id].lines { return !e.has_content(id) }
+    for kid in e.t.kids(id) {
+        if e.t.in_flow(kid) && !e.hollow_child(kid) { return false }
+    }
+    true
+}
+
+/// `hollow` for a child whose edges may not be resolved yet.
+fn Engine.hollow_child(e: Engine, id: u32) -> bool {
+    let s = e.t.style(id)
+    for i in [0u64, 2] {
+        if s.edge(i) != 0.0 || s.padding[i] != float.css.ZERO { return false }
+    }
+    if e.is_root(id) || !(e.t.boxes[id].kind is .Block) || (!(s.height is .Auto) && s.height != float.css.ZERO) { return false }
+    if (s.min_height.of(0.0) ?? 0.0) > 0.0 || s.ratio > 0.0 { return false }
+    if e.t.boxes[id].lines { return !e.has_content(id) }
+    for kid in e.t.kids(id) {
+        if e.t.in_flow(kid) && !e.hollow_child(kid) { return false }
+    }
+    true
+}
+
+fn Engine.has_content(e: Engine, id: u32) -> bool {
+    for kid in e.t.kids(id) {
+        if !e.t.in_flow(kid) { continue }
+        match e.t.boxes[kid].kind {
+            .Text => { if !e.t.is_blank(kid) && !e.t.boxes[kid].text.is_empty() { return true } },
+            .Inline => {
+                let s = e.t.style(kid)
+                if e.has_content(kid) || s.edge(1) + s.edge(3) > 0.0 || s.padding[1] != float.css.ZERO || s.padding[3] != float.css.ZERO { return true }
+            },
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// A box's top margin joined with those of the children it touches.
+fn Engine.top_margin(e: Engine, id: u32, cw: f64) -> Margin {
+    let s = e.t.style(id)
+    let m = Margin.of(s.margin[0].or_zero(cw))
+    if e.is_root(id) || !(e.t.boxes[id].kind is .Block) || s.edge(0) != 0.0 || s.padding[0] != float.css.ZERO || e.t.boxes[id].lines { return m }
+    for kid in e.t.kids(id) {
+        if !e.t.in_flow(kid) { continue }
+        if !(e.t.style(kid).clear is .None) { break }
+        m = m.join(e.top_margin(kid, cw))
+        if !e.hollow_child(kid) { break }
+        m = m.join(e.all_margins(kid, cw))
+    }
+    m
+}
+
+/// Every margin of an empty box and its descendants.
+fn Engine.all_margins(e: Engine, id: u32, cw: f64) -> Margin {
+    let s = e.t.style(id)
+    let m = Margin.of(s.margin[0].or_zero(cw)).join(Margin.of(s.margin[2].or_zero(cw)))
+    if e.t.boxes[id].lines { return m }
+    for kid in e.t.kids(id) {
+        if e.t.in_flow(kid) { m = m.join(e.all_margins(kid, cw)) }
+    }
+    m
+}
+
+/// Places a laid-out float at `y` or below, relative to its containing block.
+fn Engine.put_float(mut e: Engine, id: u32, left: bool, y: f64, x0: f64, cw: f64, mut f: Floats, ox: f64, oy: f64) {
+    let m = e.t.boxes[id].margin
+    let w = e.t.boxes[id].w + m[1] + m[3]
+    let h = e.t.boxes[id].h + m[0] + m[2]
+    let (x, top) = f.place(left, w, h, oy + y, ox + x0, ox + x0 + cw)
+    e.t.boxes[id].x = x - ox + m[3]
+    e.t.boxes[id].y = top - oy + m[0]
+}
+
+/// Stacks block-level children.
+fn Engine.stack(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats, ox: f64, oy: f64) -> f64 {
+    let s = e.t.style(id)
+    let x0 = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
+    let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
+    let alone = e.is_root(id)
+    let y = top
+    let m = Margin {}
+    // Until something solid turns up, margins belong to the parent.
+    let leading = !alone && top == 0.0
+    for kid in e.t.kids(id) {
+        let st = e.t.style(kid)
+        if e.t.is_abs(kid) {
+            e.t.boxes[kid].x = x0
+            e.t.boxes[kid].y = y + m.sum()
+            e.abs.push(kid)
+            continue
+        }
+        let here = if leading { y } else { y + m.sum() }
+        if e.t.is_float(kid) {
+            e.shrink(kid, cw, ch, cw)
+            e.put_float(kid, st.float is .Left, f.below(st.clear, oy + here) - oy, x0, cw, mut f, ox, oy)
+            continue
+        }
+        e.edges(kid, cw)
+        let joined = m.join(e.top_margin(kid, cw))
+        let at = if leading { y } else { y + joined.sum() }
+        if !(st.clear is .None) {
+            let cleared = f.below(st.clear, oy + at) - oy
+            if cleared > at {
+                at = cleared
+                leading = false
+            }
+        }
+        if e.hollow(kid) {
+            e.t.boxes[kid].x = x0 + e.t.boxes[kid].margin[3]
+            e.t.boxes[kid].y = at
+            e.t.boxes[kid].w = std.num.max(cw - e.t.boxes[kid].margin[1] - e.t.boxes[kid].margin[3], 0.0)
+            e.t.boxes[kid].h = 0.0
+            let _ = e.inner(kid, e.t.boxes[kid].w, .None, mut f, ox + x0, oy + at)
+            m = joined.join(e.all_margins(kid, cw))
+            continue
+        }
+        e.block(kid, cw, ch, mut f, ox, oy, x0, at)
+        leading = false
+        y = e.t.boxes[kid].y + e.t.boxes[kid].h
+        m = Margin.of(e.t.boxes[kid].margin[2]).join(e.t.boxes[kid].tail)
+        if e.t.boxes[kid].baseline is .Some(v) {
+            let b = e.t.boxes[kid].y + v
+            if e.t.boxes[id].baseline is .None { e.t.boxes[id].baseline = .Some(b) }
+        }
+        if e.t.boxes[kid].end_baseline is .Some(v) { e.t.boxes[id].end_baseline = .Some(e.t.boxes[kid].y + v) }
+    }
+    if !alone && !leading && e.t.boxes[id].border[2] + e.t.boxes[id].pad[2] == 0.0 && s.height is .Auto && e.t.boxes[id].parent != 0 {
+        e.t.boxes[id].tail = m
+        return y - top
+    }
+    if leading { y - top } else { y + m.sum() - top }
+}
+
+/// Sizes and places one in-flow block-level box whose border box starts at `at`.
+fn Engine.block(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats, ox: f64, oy: f64, x0: f64, at: f64) {
+    let s = e.t.style(id)
+    let root = e.is_root(id)
+    let ml = e.t.boxes[id].margin[3]
+    let mr = e.t.boxes[id].margin[1]
+    let x = x0
+    let room = cw
+    let y = at
+    if e.t.boxes[id].kind is .Replaced {
+        let (w, h) = e.replaced(id, cw, ch)
+        e.t.boxes[id].w = w
+        e.t.boxes[id].h = h
+    } else {
+        let is_table = s.display is .Table
+        let w = e.width_of(id, s.width, cw)
+        let auto = w is .None
+        if root && f.list.len() > 0 {
+            // A box with its own formatting context keeps clear of floats.
+            let need = if w is .Some(v) { v } else { std.num.min(e.widths(id).0, cw) }
+            e.edges(id, cw)
+            loop {
+                let (l, r) = f.span(oy + y, 1.0, ox + x0, ox + x0 + cw)
+                let next = f.next_edge(oy + y)
+                if r - l >= need + ml + mr - 0.01 || next <= oy + y {
+                    x = l - ox
+                    room = r - l
+                    break
+                }
+                y = next - oy
+            }
+        }
+        let full = w ?? (room - ml - mr)
+        if is_table && auto {
+            let (min, max) = e.widths(id)
+            e.edges(id, cw)
+            full = std.num.min(std.num.max(min, full), max)
+        }
+        if is_table { full = std.num.max(full, e.widths(id).0) }
+        e.edges(id, cw)
+        full = std.num.max(e.clamp_w(id, full, cw), e.side_w(id))
+        e.t.boxes[id].w = full
+        if root {
+            e.fixed(id, cw, ch, full, .None)
+        } else {
+            let extra = e.side_h(id)
+            let want = e.height_of(id, s.height, ch)
+            if want is .None && s.ratio > 0.0 { want = .Some((full - e.side_w(id)) / s.ratio + extra) }
+            let inside: Option<f64> = if want is .Some(v) { .Some(std.num.max(e.clamp_h(id, v, ch) - extra, 0.0)) } else { .None }
+            // Auto margins have to be known before floats inside can be placed.
+            let left = e.slack(id, room, full)
+            let content = e.inner(id, std.num.max(full - e.side_w(id), 0.0), inside, mut f, ox + x + left, oy + y)
+            let h = e.clamp_h(id, want ?? (content + extra), ch)
+            if h != content + extra && !(want is .None) || h > content + extra { e.t.boxes[id].tail = Margin {} }
+            e.t.boxes[id].h = h
+            e.settle_shift(id)
+        }
+    }
+    e.t.boxes[id].x = x + e.slack(id, room, e.t.boxes[id].w)
+    e.t.boxes[id].y = y
+}
+
+/// The left margin once automatic margins have shared out the spare width.
+fn Engine.slack(e: Engine, id: u32, room: f64, w: f64) -> f64 {
+    let s = e.t.style(id)
+    let ml = e.t.boxes[id].margin[3]
+    let spare = std.num.max(room - w - ml - e.t.boxes[id].margin[1], 0.0)
+    let left = s.margin[3] is .Auto
+    let right = s.margin[1] is .Auto
+    if left && right { return ml + spare / 2.0 }
+    if left { return ml + spare }
+    ml
+}
+
+/// Where a box's border box is within an ancestor's.
+fn Engine.offset(e: Engine, id: u32, up: u32) -> (f64, f64) {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let at = id
+    while at != up && at != NIL {
+        x += e.t.boxes[at].x + e.t.boxes[at].dx
+        y += e.t.boxes[at].y + e.t.boxes[at].dy
+        at = e.t.boxes[at].parent
+    }
+    (x, y)
+}
+
+/// Lays out an absolutely positioned box against its containing block.
+fn Engine.absolute(mut e: Engine, id: u32) {
+    let s = e.t.style(id)
+    let up = e.t.boxes[id].parent
+    if !(s.position is .Fixed) {
+        while up != 0 && (e.t.style(up).position is .Static || e.t.boxes[up].kind is .Inline) { up = e.t.boxes[up].parent }
+    } else {
+        up = 0
+    }
+    let b: view Box = e.t.boxes[up]
+    let bx = b.border[3]
+    let by = b.border[0]
+    let cw = b.w - b.border[1] - b.border[3]
+    let ch = if up == 0 { e.vh } else { b.h - b.border[0] - b.border[2] }
+    let (px, py) = e.offset(e.t.boxes[id].parent, up)
+    let sx = px + e.t.boxes[id].x - bx
+    let sy = py + e.t.boxes[id].y - by
+    e.edges(id, cw)
+    let l = s.inset[3].of(cw)
+    let r = s.inset[1].of(cw)
+    let t = s.inset[0].of(ch)
+    let d = s.inset[2].of(ch)
+    let ml = e.t.boxes[id].margin[3]
+    let mr = e.t.boxes[id].margin[1]
+    let mt = e.t.boxes[id].margin[0]
+    let mb = e.t.boxes[id].margin[2]
+    let avail = cw - (l ?? (if r is .None { sx } else { 0.0 })) - (r ?? 0.0)
+    if s.width is .Auto && !(l is .None) && !(r is .None) && !(e.t.boxes[id].kind is .Replaced) && !(s.display is .Table) {
+        let w = e.clamp_w(id, std.num.max(avail - ml - mr, 0.0), cw)
+        e.fixed(id, cw, .Some(ch), w, .None)
+    } else {
+        e.shrink(id, cw, .Some(ch), avail)
+    }
+    if s.height is .Auto && !(t is .None) && !(d is .None) && !(e.t.boxes[id].kind is .Replaced) {
+        let h = e.clamp_h(id, std.num.max(ch - (t ?? 0.0) - (d ?? 0.0) - mt - mb, 0.0), .Some(ch))
+        e.fixed(id, cw, .Some(ch), e.t.boxes[id].w, .Some(h))
+    }
+    let w = e.t.boxes[id].w
+    let h = e.t.boxes[id].h
+    let x = sx + ml
+    if l is .Some(v) {
+        x = v + ml
+        if r is .Some(q) {
+            let spare = cw - v - q - w - ml - mr
+            if s.margin[3] is .Auto && spare > 0.0 { x += if s.margin[1] is .Auto { spare / 2.0 } else { spare } }
+        }
+    } else if r is .Some(v) {
+        x = cw - v - mr - w
+    }
+    let y = sy + mt
+    if t is .Some(v) {
+        y = v + mt
+        if d is .Some(q) {
+            let spare = ch - v - q - h - mt - mb
+            if s.margin[0] is .Auto && spare > 0.0 { y += if s.margin[2] is .Auto { spare / 2.0 } else { spare } }
+        }
+    } else if d is .Some(v) {
+        y = ch - v - mb - h
+    }
+    e.t.boxes[id].x = x + bx - px
+    e.t.boxes[id].y = y + by - py
+}

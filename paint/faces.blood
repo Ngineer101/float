@@ -1,0 +1,177 @@
+/// The fonts text is set in, and how wide it comes out.
+namespace float.paint
+
+/// Which face draws a character, and with which glyph.
+@derive(Copy, Eq, Show)
+pub struct Pick {
+    pub face: u32
+    pub glyph: u32
+    /// In ems.
+    pub advance: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub ascent: f64
+    pub descent: f64
+    /// The height of a line that asks for none.
+    pub line: f64
+}
+
+/// Faces 0 to 11 are serif, sans and mono in regular, bold, italic and bold italic.
+/// The ones after that are only for characters the others lack.
+pub struct Faces {
+    priv fonts: Vec<Font> = []
+    /// Where each of the twelve went in `fonts`.
+    priv slot: Vec<u32> = []
+    priv ascii: Vec<Pick> = []
+    priv other: Map<u64, Pick> = Map.new()
+}
+
+priv const DIRS: [str; 3] = ["/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/liberation/", "/usr/share/fonts/truetype/liberation2/"]
+priv const NAMES: [str; 12] = [
+    "LiberationSerif-Regular", "LiberationSerif-Bold", "LiberationSerif-Italic", "LiberationSerif-BoldItalic",
+    "LiberationSans-Regular", "LiberationSans-Bold", "LiberationSans-Italic", "LiberationSans-BoldItalic",
+    "LiberationMono-Regular", "LiberationMono-Bold", "LiberationMono-Italic", "LiberationMono-BoldItalic",
+]
+priv const FALLBACKS: [str; 3] = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/freefont/FreeSerif.ttf", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]
+
+priv fn try_font(path: str) -> Option<Font> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return .None }
+    let f = Font.read(move data) catch { NotAFont {} => return .None }
+    .Some(move f)
+}
+
+/// Loads the fonts this machine has.
+pub fn Faces.load() -> Faces needs { std.sys.Fs } {
+    let f = Faces {}
+    for name in NAMES {
+        let got = false
+        for dir in DIRS {
+            if try_font("$dir$name.ttf") is .Some(font) {
+                f.slot.push(f.fonts.len().to_u32())
+                f.fonts.push(font)
+                got = true
+                break
+            }
+        }
+        if !got { f.slot.push(0) }
+    }
+    for path in FALLBACKS {
+        if try_font(path) is .Some(font) { f.fonts.push(font) }
+    }
+    if f.fonts.len() > 0 { f.fill_ascii() }
+    f
+}
+
+/// Faces without any fonts: every character is half an em wide, which keeps layout tests exact.
+pub fn Faces.fixed() -> Faces { Faces {} }
+
+priv fn Faces.fill_ascii(mut f: Faces) {
+    for face in 0..12u32 {
+        for c in 0..128u32 {
+            let p = f.search(face, c)
+            f.ascii.push(p)
+        }
+    }
+}
+
+priv fn Faces.search(f: Faces, face: u32, c: u32) -> Pick {
+    let own = f.slot[face.to_u64()]
+    let g = f.fonts[own.to_u64()].glyph(c)
+    if g != 0 { return Pick { face: own, glyph: g, advance: f.fonts[own.to_u64()].advance(g) } }
+    for i in 0..f.fonts.len() {
+        let other = f.fonts[i].glyph(c)
+        if other != 0 { return Pick { face: i.to_u32(), glyph: other, advance: f.fonts[i].advance(other) } }
+    }
+    Pick { face: own, glyph: 0, advance: f.fonts[own.to_u64()].advance(0) }
+}
+
+pub fn face_of(s: float.css.Style) -> u32 {
+    let family: u32 = match s.family { .Serif => 0, .Sans => 4, .Mono => 8 }
+    family + (if s.weight >= 600.0 { 1 } else { 0 }) + (if s.italic { 2 } else { 0 })
+}
+
+/// Characters that take no room and draw nothing.
+priv fn is_invisible(c: u32) -> bool {
+    c < 32 || c == 0xad || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || c == 0x2060 || c == 0xfeff || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x300 && c < 0x370)
+}
+
+priv const NO_FACE: u32 = 0xffff_ffff
+
+pub fn Faces.pick(mut f: Faces, face: u32, c: u32) -> Pick {
+    if f.fonts.len() == 0 { return Pick { face: 0, glyph: 0, advance: if is_invisible(c) { 0.0 } else { 0.5 } } }
+    if c < 128 && c >= 32 { return f.ascii[(face * 128 + c).to_u64()] }
+    let key = face.to_u64() * 0x200000 + c.to_u64()
+    let known = f.other.get(key) catch { NotFound {} => Pick { face: NO_FACE, glyph: 0, advance: 0.0 } }
+    if known.face != NO_FACE { return known }
+    let p = f.search(face, c)
+    if is_invisible(c) { p.advance = 0.0 }
+    f.other.insert(key, p)
+    p
+}
+
+/// A face's metrics in whole pixels at a size, the way browsers round them.
+pub fn Faces.metrics(f: Faces, face: u32, size: f64) -> Metrics {
+    if f.fonts.len() == 0 { return Metrics { ascent: 0.8 * size, descent: 0.2 * size, line: size } }
+    let font: view Font = f.fonts[f.slot[face.to_u64()].to_u64()]
+    let ascent = std.f64.round(font.ascent * size)
+    let descent = std.f64.round(font.descent * size)
+    Metrics { ascent, descent, line: ascent + descent + std.f64.round(font.gap * size) }
+}
+
+/// Kerning between two picks, which only applies within a face.
+fn Faces.kerning(f: Faces, a: Pick, b: Pick) -> f64 {
+    if a.face != b.face || f.fonts.len() == 0 { return 0.0 }
+    f.fonts[a.face.to_u64()].kerning(a.glyph, b.glyph)
+}
+
+/// The width of `text[from..to]` in pixels.
+pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -> f64 {
+    let face = face_of(s)
+    let b: [u8] = text
+    let w: f64 = 0.0
+    let last = Pick { face: 0, glyph: 0, advance: 0.0 }
+    let i = from
+    while i < to {
+        let (c, n) = decode(b, i)
+        let g = f.pick(face, c)
+        w += g.advance * s.font_size
+        if i > from && s.letter_spacing == 0.0 { w += f.kerning(last, g) * s.font_size }
+        last = g
+        if !is_invisible(c) { w += s.letter_spacing }
+        if c == 32 || c == 0xa0 { w += s.word_spacing }
+        i += n
+    }
+    w
+}
+
+/// The code point at `i` and its length in bytes.
+pub fn decode(b: [u8], i: u64) -> (u32, u64) {
+    let c = b[i].to_u32()
+    if c < 0x80 { return (c, 1) }
+    if c < 0xe0 && i + 1 < b.len() { return (((c & 0x1f) << 6) | (b[i + 1].to_u32() & 0x3f), 2) }
+    if c < 0xf0 && i + 2 < b.len() { return (((c & 0xf) << 12) | ((b[i + 1].to_u32() & 0x3f) << 6) | (b[i + 2].to_u32() & 0x3f), 3) }
+    if i + 3 < b.len() { return (((c & 7) << 18) | ((b[i + 1].to_u32() & 0x3f) << 12) | ((b[i + 2].to_u32() & 0x3f) << 6) | (b[i + 3].to_u32() & 0x3f), 4) }
+    (0xfffd, 1)
+}
+
+/// `pick` without remembering the answer.
+pub fn Faces.look(f: Faces, face: u32, c: u32) -> Pick {
+    if f.fonts.len() == 0 { return Pick { face: 0, glyph: 0, advance: 0.5 } }
+    if c < 128 && c >= 32 { return f.ascii[(face * 128 + c).to_u64()] }
+    f.other.get(face.to_u64() * 0x200000 + c.to_u64()) catch { NotFound {} => f.search(face, c) }
+}
+
+/// The width of a whole string without remembering the characters in it.
+pub fn Faces.measure(f: Faces, s: float.css.Style, text: str) -> f64 {
+    let b: [u8] = text
+    let w: f64 = 0.0
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, n) = decode(b, i)
+        w += f.look(face_of(s), c).advance * s.font_size
+        i += n
+    }
+    w
+}

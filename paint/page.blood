@@ -1,0 +1,474 @@
+/// Painting a laid-out page in the order CSS stacks things.
+namespace float.paint
+
+/// The pictures a page has loaded, by element and by address.
+pub struct Pictures {
+    pub of: Map<u32, image.Image> = Map.new()
+    pub by_url: Map<str, image.Image> = Map.new()
+}
+
+/// A box waiting to be painted above or below the normal flow.
+@derive(Copy)
+priv struct Layer {
+    z: i64
+    seq: u64
+    box: u32
+    x: f64
+    y: f64
+    clip: Rect
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Blocks
+    Floats
+    Content
+}
+
+@derive(Copy)
+priv struct Place {
+    x: f64
+    y: f64
+    clip: Rect
+    alpha: f64
+}
+
+priv fn fade(c: float.css.Rgba, alpha: f64) -> float.css.Rgba {
+    if alpha >= 1.0 { return c }
+    float.css.Rgba { a: std.f64.round(c.a.to_f64() * alpha).to_u8(), ..c }
+}
+
+/// Paints the page with its point `sx`, `sy` at the canvas's top left corner.
+pub fn draw(mut c: Canvas, e: float.layout.Engine, extras: float.css.Extras, pics: Pictures, sx: f64, sy: f64) {
+    let whole = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    c.fill(whole, whole, float.css.Rgba { r: 255, g: 255, b: 255 })
+    let p = Painter { skip: float.layout.NIL }
+    // The root element's background covers the canvas, or the body's when it has none.
+    let t: view float.layout.Tree = e.t
+    let from = t.boxes[0].first
+    if from != float.layout.NIL {
+        for k in t.kids(from) {
+            if t.style(from).background.a > 0 || t.style(from).image != float.css.NONE { break }
+            if t.style(k).background.a > 0 || t.style(k).image != float.css.NONE {
+                from = k
+                break
+            }
+        }
+        let s = t.style(from)
+        c.fill(whole, whole, s.background)
+        if s.image != float.css.NONE {
+            let page = Rect { x: -sx, y: -sy, w: t.boxes[0].w, h: std.num.max(t.boxes[0].h, whole.h) }
+            p.background(mut c, s, extras, pics, page, [0.0, 0.0, 0.0, 0.0], whole, 1.0, true)
+        }
+        p.skip = from
+    }
+    p.context(mut c, e, extras, pics, 0, Place { x: -sx, y: -sy, clip: whole, alpha: 1.0 })
+}
+
+priv struct Painter {
+    /// The box whose background the canvas has taken.
+    skip: u32
+}
+
+priv fn lifted(s: float.css.Style) -> bool {
+    !(s.position is .Static) || s.opacity < 1.0 || s.shift_x != float.css.ZERO || s.shift_y != float.css.ZERO
+}
+
+priv fn Painter.context(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, pics: Pictures, id: u32, at: Place) {
+    let s = e.t.style(id)
+    let here = Place { alpha: at.alpha * s.opacity, ..at }
+    if here.alpha <= 0.0 || s.clipped { return }
+    p.decorate(mut c, e, x, pics, id, here)
+    let inner = Place { clip: p.inside(e, id, here), ..here }
+    let layers: Vec<Layer> = []
+    p.gather(e, id, inner, mut layers)
+    layers.sort_by { a, b => if a.z == b.z { a.seq.cmp(b.seq) } else { a.z.cmp(b.z) } }
+    for l in layers {
+        if l.z < 0 { p.context(mut c, e, x, pics, l.box, Place { x: l.x, y: l.y, clip: l.clip, alpha: here.alpha }) }
+    }
+    p.flow(mut c, e, x, pics, id, inner, .Blocks)
+    p.flow(mut c, e, x, pics, id, inner, .Floats)
+    p.flow(mut c, e, x, pics, id, inner, .Content)
+    for l in layers {
+        if l.z >= 0 { p.context(mut c, e, x, pics, l.box, Place { x: l.x, y: l.y, clip: l.clip, alpha: here.alpha }) }
+    }
+}
+
+/// The clip for a box's contents.
+priv fn Painter.inside(p: Painter, e: float.layout.Engine, id: u32, at: Place) -> Rect {
+    if !e.t.style(id).overflow_hidden { return at.clip }
+    let b: view float.layout.Box = e.t.boxes[id]
+    at.clip.meet(Rect { x: at.x + b.border[3], y: at.y + b.border[0], w: b.w - b.border[1] - b.border[3], h: b.h - b.border[0] - b.border[2] })
+}
+
+/// Finds the positioned boxes under `id`, without entering them.
+priv fn Painter.gather(p: Painter, e: float.layout.Engine, id: u32, at: Place, mut out: Vec<Layer>) {
+    for k in e.t.kids(id) {
+        let b: view float.layout.Box = e.t.boxes[k]
+        if b.kind is .Text | .Break { continue }
+        let s = e.t.style(k)
+        if b.kind is .Inline {
+            p.gather(e, k, Place { x: at.x + b.dx, y: at.y + b.dy, ..at }, mut out)
+            continue
+        }
+        let place = Place { x: at.x + b.x + b.dx, y: at.y + b.y + b.dy, ..at }
+        if lifted(s) {
+            let clip = if s.position is .Fixed { Rect { w: 1.0e9, h: 1.0e9 } } else { at.clip }
+            out.push(Layer { z: s.z ?? 0, seq: out.len(), box: k, x: place.x, y: place.y, clip })
+        } else {
+            p.gather(e, k, Place { clip: p.inside(e, k, place), ..place }, mut out)
+        }
+    }
+}
+
+priv fn Painter.flow(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, pics: Pictures, id: u32, at: Place, phase: Phase) {
+    let b: view float.layout.Box = e.t.boxes[id]
+    if phase is .Content { p.content(mut c, e, x, pics, id, at) }
+    if b.lines {
+        if phase is .Floats { p.inline_floats(mut c, e, x, pics, id, at) }
+        return
+    }
+    for k in e.t.kids(id) {
+        let kid: view float.layout.Box = e.t.boxes[k]
+        let s = e.t.style(k)
+        if lifted(s) { continue }
+        let place = Place { x: at.x + kid.x + kid.dx, y: at.y + kid.y + kid.dy, ..at }
+        if !(s.float is .None) {
+            if phase is .Floats { p.context(mut c, e, x, pics, k, place) }
+            continue
+        }
+        if phase is .Blocks { p.decorate(mut c, e, x, pics, k, place) }
+        p.flow(mut c, e, x, pics, k, Place { clip: p.inside(e, k, place), ..place }, phase)
+    }
+}
+
+priv fn Painter.inline_floats(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, pics: Pictures, id: u32, at: Place) {
+    for k in e.t.kids(id) {
+        let kid: view float.layout.Box = e.t.boxes[k]
+        if kid.kind is .Text { continue }
+        if kid.kind is .Inline {
+            p.inline_floats(mut c, e, x, pics, k, at)
+        } else if e.t.is_float(k) && !lifted(e.t.style(k)) {
+            p.context(mut c, e, x, pics, k, Place { x: at.x + kid.x, y: at.y + kid.y, ..at })
+        }
+    }
+}
+
+/// Paints a box's picture, lines and marker.
+priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, pics: Pictures, id: u32, at: Place) {
+    let b: view float.layout.Box = e.t.boxes[id]
+    let s = e.t.style(id)
+    if b.kind is .Replaced && s.visible {
+        if pics.of.get_view(b.node) is .Some(img) {
+            let box = Rect { x: at.x + b.border[3] + b.pad[3], y: at.y + b.border[0] + b.pad[0], w: b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3], h: b.h - b.border[0] - b.border[2] - b.pad[0] - b.pad[2] }
+            c.picture(img, box, at.clip, at.alpha)
+        }
+        return
+    }
+    if !b.marker.is_empty() && s.visible { p.marker(mut c, e, id, at) }
+    for f in b.frags {
+        let (nx, ny) = e.t.nudge(f.box, id)
+        let fx = at.x + f.x + nx
+        let fy = at.y + f.y + ny
+        let st = e.t.style(f.box)
+        match f.part {
+            .Atom => {
+                if !lifted(st) {
+                    let inside: view float.layout.Box = e.t.boxes[f.box]
+                    p.context(mut c, e, x, pics, f.box, Place { x: at.x + inside.x + nx, y: at.y + inside.y + ny, ..at })
+                }
+            },
+            .Span => {
+                if st.visible && (st.background.a > 0 || st.image != float.css.NONE || st.edge(0) + st.edge(1) + st.edge(2) + st.edge(3) > 0.0) {
+                    let edges: [f64; 4] = [st.edge(0), if f.ends { st.edge(1) } else { 0.0 }, st.edge(2), if f.starts { st.edge(3) } else { 0.0 }]
+                    p.box(mut c, st, x, pics, Rect { x: fx, y: fy, w: f.w, h: f.h }, edges, at.clip, at.alpha)
+                }
+            },
+            .Text => {
+                if st.visible && fy < at.clip.y + at.clip.h && fy + f.h > at.clip.y {
+                    p.text(mut c, e.faces, st, e.t.boxes[f.box].text, f.from, f.to, fx, fy + f.baseline - f.y, f.w, at)
+                }
+            },
+            .Ellipsis => { if st.visible { p.text(mut c, e.faces, st, "\u{2026}", 0, 3, fx, fy + f.baseline - f.y, f.w, at) } },
+        }
+    }
+}
+
+priv fn Painter.marker(p: Painter, mut c: Canvas, e: float.layout.Engine, id: u32, at: Place) {
+    let b: view float.layout.Box = e.t.boxes[id]
+    let s = e.t.style(id)
+    let m = e.faces.metrics(face_of(s), s.font_size)
+    if !(s.display is .ListItem) {
+        // A ticked checkbox or radio button.
+        let w = e.faces.measure(s, b.marker)
+        p.text(mut c, e.faces, s, b.marker, 0, b.marker.len(), at.x + (if b.lines { b.w - w - 5.0 } else { (b.w - w) / 2.0 }), at.y + b.h / 2.0 + (m.ascent - m.descent) / 2.0, w, at)
+        return
+    }
+    let base = at.y + (b.baseline ?? ((e.line_height(s) + (m.ascent - m.descent)) / 2.0))
+    if s.marker is .Disc | .Circle | .Square {
+        let size = std.f64.round(s.font_size * 0.35)
+        let r = Rect { x: at.x - size - s.font_size * 0.5, y: std.f64.round(base - s.font_size * 0.3 - size / 2.0), w: size, h: size }
+        let col = fade(s.color, at.alpha)
+        if s.marker is .Square { c.fill(r, at.clip, col) } else {
+            let shape = rounded(r, [size / 2.0, size / 2.0, size / 2.0, size / 2.0])
+            if s.marker is .Circle { shape.push(reversed(rounded(shrink(r, [1.0, 1.0, 1.0, 1.0]), [size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0]))) }
+            c.fill_mask(rasterize(shape), 0, 0, at.clip, .Flat(col))
+        }
+        return
+    }
+    let w = e.faces.measure(s, b.marker)
+    p.text(mut c, e.faces, s, b.marker, 0, b.marker.len(), at.x - w - s.font_size * 0.35, base, w, at)
+}
+
+priv fn Painter.text(p: Painter, mut c: Canvas, faces: Faces, s: float.css.Style, text: str, from: u64, to: u64, x: f64, y: f64, w: f64, at: Place) {
+    let col = fade(s.color, at.alpha)
+    let face = face_of(s)
+    let b: [u8] = text
+    let pen = x
+    let last = Pick { face: 0, glyph: 0, advance: 0.0 }
+    let i = from
+    while i < to {
+        let (code, n) = decode(b, i)
+        let g = faces.look(face, code)
+        if i > from && s.letter_spacing == 0.0 { pen += faces.kerning(last, g) * s.font_size }
+        last = g
+        if code > 32 && code != 0xa0 && pen < at.clip.x + at.clip.w { c.glyph(faces, g.face, g.glyph, s.font_size, pen, y, at.clip, col) }
+        pen += g.advance * s.font_size + s.letter_spacing
+        if code == 32 || code == 0xa0 { pen += s.word_spacing }
+        i += n
+    }
+    let thick = std.num.max(std.f64.round(s.font_size / 16.0), 1.0)
+    if s.underline { c.fill(Rect { x, y: std.f64.round(y + s.font_size * 0.1), w, h: thick }, at.clip, col) }
+    if s.strike { c.fill(Rect { x, y: std.f64.round(y - s.font_size * 0.28), w, h: thick }, at.clip, col) }
+    if s.overline { c.fill(Rect { x, y: std.f64.round(y - s.font_size * 0.9), w, h: thick }, at.clip, col) }
+}
+
+priv fn Painter.decorate(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, pics: Pictures, id: u32, at: Place) {
+    let s = e.t.style(id)
+    if !s.visible { return }
+    let b: view float.layout.Box = e.t.boxes[id]
+    let r = Rect { x: at.x, y: at.y, w: b.w, h: b.h }
+    if r.meet(Rect { x: at.clip.x - 100.0, y: at.clip.y - 100.0, w: at.clip.w + 200.0, h: at.clip.h + 200.0 }).is_empty() { return }
+    let st = s
+    if id == p.skip {
+        st.background = float.css.CLEAR
+        st.image = float.css.NONE
+    }
+    p.box(mut c, st, x, pics, r, b.border, at.clip, at.alpha)
+}
+
+priv fn radii(s: float.css.Style, r: Rect) -> [f64; 4] {
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 { out[i] = std.num.min(s.radius[i].or_zero(r.w), std.num.max(r.w, r.h)) }
+    out
+}
+
+priv fn shrink(r: Rect, by: [f64; 4]) -> Rect {
+    Rect { x: r.x + by[3], y: r.y + by[0], w: std.num.max(r.w - by[1] - by[3], 0.0), h: std.num.max(r.h - by[0] - by[2], 0.0) }
+}
+
+priv fn reversed(shape: Vec<Vec<Point>>) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let i = shape[0].len()
+    while i > 0 {
+        i -= 1
+        out.push(shape[0][i])
+    }
+    out
+}
+
+priv fn snap(r: Rect) -> Rect {
+    let x = std.f64.round(r.x)
+    let y = std.f64.round(r.y)
+    Rect { x, y, w: std.f64.round(r.x + r.w) - x, h: std.f64.round(r.y + r.h) - y }
+}
+
+/// Paints a box's shadow, background, border and outline.
+priv fn Painter.box(p: Painter, mut c: Canvas, s: float.css.Style, x: float.css.Extras, pics: Pictures, at: Rect, edges: [f64; 4], clip: Rect, alpha: f64) {
+    let r = snap(at)
+    let round = radii(s, r)
+    if s.shadow is .Some(sh) && sh.color.a > 0 {
+        let grown = Rect { x: r.x + sh.x - sh.spread, y: r.y + sh.y - sh.spread, w: r.w + 2.0 * sh.spread, h: r.h + 2.0 * sh.spread }
+        if !grown.is_empty() && grown.w < 4096.0 && grown.h < 4096.0 {
+            let m = blurred(rasterize(rounded(grown, round)), sh.blur)
+            // Nothing of a shadow shows through the box that casts it.
+            m.cut(rasterize(rounded(r, round)))
+            c.fill_mask(m, 0, 0, clip, .Flat(fade(sh.color, alpha)))
+        }
+    }
+    if s.background.a > 0 {
+        let col = fade(s.background, alpha)
+        if round[0] + round[1] + round[2] + round[3] > 0.0 && !r.is_empty() {
+            c.fill_mask(rasterize(rounded(r, round)), 0, 0, clip, .Flat(col))
+        } else {
+            c.fill(r, clip, col)
+        }
+    }
+    if s.image != float.css.NONE { p.background(mut c, s, x, pics, r, round, clip, alpha, false) }
+    p.borders(mut c, s, r, round, edges, clip, alpha)
+    if s.outline > 0.0 {
+        let o = Rect { x: r.x - s.outline, y: r.y - s.outline, w: r.w + 2.0 * s.outline, h: r.h + 2.0 * s.outline }
+        ring(mut c, o, [0.0, 0.0, 0.0, 0.0], [s.outline, s.outline, s.outline, s.outline], clip, fade(s.outline_color ?? s.color, alpha))
+    }
+}
+
+priv fn Painter.background(p: Painter, mut c: Canvas, s: float.css.Style, x: float.css.Extras, pics: Pictures, r: Rect, round: [f64; 4], clip: Rect, alpha: f64, canvas: bool) {
+    match x.images[s.image] {
+        .Url(u) => {
+            let .Some(img) = pics.by_url.get_view(u) else { return }
+            if img.w == 0 || img.h == 0 { return }
+            let w = img.w.to_f64()
+            let h = img.h.to_f64()
+            if s.image_cover != 0 {
+                let k = if s.image_cover == 1 { std.num.max(r.w / w, r.h / h) } else { std.num.min(r.w / w, r.h / h) }
+                w = w * k
+                h = h * k
+            }
+            let area = clip.meet(r)
+            let x0 = if s.image_center { r.x + (r.w - w) / 2.0 } else { r.x }
+            let y0 = if s.image_center { r.y + (r.h - h) / 2.0 } else { r.y }
+            if !s.image_repeat || s.image_cover != 0 {
+                c.picture(img, Rect { x: x0, y: y0, w, h }, area, alpha)
+                return
+            }
+            let y = y0 - std.f64.ceil((y0 - r.y) / h) * h
+            while y < area.y + area.h {
+                let at = x0 - std.f64.ceil((x0 - r.x) / w) * w
+                while at < area.x + area.w {
+                    if y + h > area.y && at + w > area.x { c.picture(img, Rect { x: at, y, w, h }, area, alpha) }
+                    at += w
+                }
+                y += h
+            }
+        },
+        .Linear { angle, stops } => {
+            if !r.is_empty() { c.fill_mask(rasterize(rounded(r.meet(Rect { x: clip.x - 64.0, y: clip.y - 64.0, w: clip.w + 128.0, h: clip.h + 128.0 }), if r.h > 4000.0 { [0.0, 0.0, 0.0, 0.0] } else { round })), 0, 0, clip, .Linear { box: r, angle, stops: faded(stops, alpha) }) }
+        },
+        .Radial { stops } => { if !r.is_empty() && r.h < 8000.0 { c.fill_mask(rasterize(rounded(r, round)), 0, 0, clip, .Radial { box: r, stops: faded(stops, alpha) }) } },
+    }
+}
+
+priv fn faded(stops: Vec<float.css.Stop>, alpha: f64) -> Vec<float.css.Stop> {
+    [float.css.Stop { at: s.at, color: fade(s.color, alpha) } for s in stops]
+}
+
+/// Fills the space between a box and the box `edges` inside it.
+priv fn ring(mut c: Canvas, r: Rect, round: [f64; 4], edges: [f64; 4], clip: Rect, col: float.css.Rgba) {
+    let shape = rounded(r, round)
+    let inner = shrink(r, edges)
+    if !inner.is_empty() {
+        let less: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..4u64 { less[i] = std.num.max(round[i] - std.num.max(edges[0], edges[3]), 0.0) }
+        shape.push(reversed(rounded(inner, less)))
+    }
+    c.fill_mask(rasterize(shape), 0, 0, clip, .Flat(col))
+}
+
+priv fn Painter.borders(p: Painter, mut c: Canvas, s: float.css.Style, r: Rect, round: [f64; 4], e: [f64; 4], clip: Rect, alpha: f64) {
+    if e[0] + e[1] + e[2] + e[3] <= 0.0 || r.is_empty() { return }
+    let cols: [float.css.Rgba; 4] = [s.color, s.color, s.color, s.color]
+    let same = true
+    let plain = true
+    for i in 0..4u64 {
+        cols[i] = fade(s.border_color[i] ?? s.color, alpha)
+        if s.border_line[i] is .Native {
+            // Form controls draw a hairline, though their borders take up more room.
+            ring(mut c, r, [3.0, 3.0, 3.0, 3.0], [1.0, 1.0, 1.0, 1.0], clip, cols[0])
+            return
+        }
+        if e[i] > 0.0 && !(s.border_line[i] is .Solid) { plain = false }
+    }
+    for i in 1..4u64 { if cols[i] != cols[0] && e[i] > 0.0 || e[i] != e[0] { same = false } }
+    if round[0] + round[1] + round[2] + round[3] > 0.0 && plain {
+        let col = if e[0] > 0.0 { cols[0] } else if e[2] > 0.0 { cols[2] } else if e[3] > 0.0 { cols[3] } else { cols[1] }
+        if col.a > 0 { ring(mut c, r, round, e, clip, col) }
+        return
+    }
+    let x1 = r.x + r.w
+    let y1 = r.y + r.h
+    for i in 0..4u64 {
+        if e[i] <= 0.0 || cols[i].a == 0 { continue }
+        let side = match i {
+            0 => Rect { x: r.x, y: r.y, w: r.w, h: e[0] },
+            1 => Rect { x: x1 - e[1], y: r.y, w: e[1], h: r.h },
+            2 => Rect { x: r.x, y: y1 - e[2], w: r.w, h: e[2] },
+            _ => Rect { x: r.x, y: r.y, w: e[3], h: r.h },
+        }
+        match s.border_line[i] {
+            .Dashed | .Dotted => {
+                let across = i == 0 || i == 2
+                let step = if s.border_line[i] is .Dashed { e[i] * 3.0 } else { e[i] }
+                let len = if across { r.w } else { r.h }
+                let at: f64 = 0.0
+                while at < len {
+                    let on = std.num.min(step, len - at)
+                    c.fill(if across { Rect { x: side.x + at, w: on, ..side } } else { Rect { y: side.y + at, h: on, ..side } }, clip, cols[i])
+                    at += step * 2.0
+                }
+            },
+            .Double => {
+                let t = std.num.max(std.f64.round(e[i] / 3.0), 1.0)
+                if i == 0 || i == 2 {
+                    c.fill(Rect { h: t, ..side }, clip, cols[i])
+                    c.fill(Rect { y: side.y + e[i] - t, h: t, ..side }, clip, cols[i])
+                } else {
+                    c.fill(Rect { w: t, ..side }, clip, cols[i])
+                    c.fill(Rect { x: side.x + e[i] - t, w: t, ..side }, clip, cols[i])
+                }
+            },
+            _ => {
+                if same || e[i] <= 1.0 {
+                    // Leave the corners to the top and bottom, so translucent sides don't overlap.
+                    c.fill(if i == 1 || i == 3 { Rect { y: r.y + e[0], h: r.h - e[0] - e[2], ..side } } else { side }, clip, cols[i])
+                } else {
+                    // Sides meet along the diagonal of each corner.
+                    let a = Point { x: r.x, y: r.y }
+                    let b = Point { x: x1, y: r.y }
+                    let d = Point { x: x1, y: y1 }
+                    let f = Point { x: r.x, y: y1 }
+                    let ia = Point { x: r.x + e[3], y: r.y + e[0] }
+                    let ib = Point { x: x1 - e[1], y: r.y + e[0] }
+                    let id = Point { x: x1 - e[1], y: y1 - e[2] }
+                    let jf = Point { x: r.x + e[3], y: y1 - e[2] }
+                    let shape: Vec<Point> = match i { 0 => [a, b, ib, ia], 1 => [b, d, id, ib], 2 => [d, f, jf, id], _ => [f, a, ia, jf] }
+                    let all: Vec<Vec<Point>> = [shape]
+                    c.fill_mask(rasterize(all), 0, 0, clip, .Flat(cols[i]))
+                }
+            },
+        }
+    }
+}
+
+/// Softens a mask with three box blurs, which come close to a Gaussian.
+priv fn blurred(move m: Mask, blur: f64) -> Mask {
+    let r = std.f64.round(blur / 2.0).to_u64()
+    if r == 0 || m.w == 0 { return m }
+    let pad = r * 2
+    let w = m.w + 2 * pad
+    let h = m.h + 2 * pad
+    let cover = Vec.filled<u8>(w * h, 0)
+    for y in 0..m.h { for x in 0..m.w { cover[(y + pad) * w + x + pad] = m.cover[y * m.w + x] } }
+    let half = std.num.max(r * 2 / 3, 1)
+    for _ in 0..3u64 {
+        cover = box_blur(cover, w, h, 1, w, half)
+        cover = box_blur(cover, h, w, w, 1, half)
+    }
+    Mask { x: m.x - pad.to_i64(), y: m.y - pad.to_i64(), w, h, cover: move cover }
+}
+
+/// Averages runs of `2 * half + 1` pixels along lines of `n` pixels, `step` apart.
+priv fn box_blur(a: Vec<u8>, n: u64, lines: u64, step: u64, next: u64, half: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(a.len(), 0)
+    let size = (2 * half + 1).to_u32()
+    for l in 0..lines {
+        let base = l * next
+        let sum: u32 = 0
+        for i in 0..std.num.min(half, n) { sum += a[base + i * step].to_u32() }
+        for i in 0..n {
+            if i + half < n { sum += a[base + (i + half) * step].to_u32() }
+            if i > half { sum -= a[base + (i - half - 1) * step].to_u32() }
+            out[base + i * step] = (sum / size).to_u8()
+        }
+    }
+    out
+}

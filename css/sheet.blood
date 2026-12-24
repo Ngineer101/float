@@ -326,3 +326,17 @@ test "sheets" {
     assert s.rules[4].layer == 0
     assert parse_decls("a:b;;c d;e:f(;)").len() == 2
 }
+
+/// Makes every `url()` in the sheet absolute.
+pub fn Sheet.rebase(mut s: Sheet, base: str) {
+    for r in 0..s.rules.len() {
+        for d in 0..s.rules[r].decls.len() {
+            for i in 0..s.rules[r].decls[d].value.len() {
+                if s.rules[r].decls[d].value[i] is .Url(u) && !u.starts_with("data:") {
+                    let full = std.url.resolve(base, u) catch { _ => continue }
+                    s.rules[r].decls[d].value[i] = .Url(full.href())
+                }
+            }
+        }
+    }
+}

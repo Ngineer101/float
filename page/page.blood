@@ -1,0 +1,333 @@
+/// Loading a page: the document, its stylesheets and its pictures.
+namespace float.page
+
+pub struct Ask {
+    pub url: str
+    pub method: str = "GET"
+    pub body: str = ""
+    pub kind: str = ""
+    /// The page asking, for `Referer` and cookies.
+    pub from: str = ""
+}
+
+pub struct Answer {
+    /// Where redirects ended up.
+    pub url: str
+    pub status: u64 = 200
+    pub kind: str = ""
+    pub body: Vec<u8> = []
+}
+
+@derive(Show, Eq)
+pub struct Unreachable {
+    pub why: str
+}
+
+/// Fetches whatever a page refers to.
+pub service Web {
+    fn fetch(ask: Ask) -> Answer fails { Unreachable }
+}
+
+/// Reads local files and nothing else.
+pub layer Files: Web needs { std.sys.Fs } {
+    fn fetch(ask: Ask) -> Answer fails { Unreachable } { read_file(ask.url)? }
+}
+
+fn read_file(url: str) -> Answer needs { std.sys.Fs } fails { Unreachable } {
+    if !url.starts_with("file://") { fail Unreachable { why: "$url isn't a local file" } }
+    let path = ""
+    let end = url.len()
+    for mark in ["?", "#"] {
+        let at = url.find(mark) catch { NotFound {} => end }
+        end = std.num.min(end, at)
+    }
+    let raw = url[7..end].clone()
+    std.url.decode_segment(raw, mut path) catch { _ => { path = raw.clone() } }
+    let body = std.sys.Fs.read(path) catch { _ => fail Unreachable { why: "$path can't be read" } }
+    Answer { url: url.clone(), kind: kind_of(path), body: move body }
+}
+
+priv fn kind_of(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    for (end, kind) in [(".html", "text/html"), (".htm", "text/html"), (".css", "text/css"), (".js", "text/javascript"), (".mjs", "text/javascript"), (".svg", "image/svg+xml"), (".png", "image/png"), (".jpg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".json", "application/json"), (".txt", "text/plain")] {
+        if low.ends_with(end) { return kind.clone() }
+    }
+    ""
+}
+
+pub struct Page {
+    pub url: str
+    pub doc: float.dom.Doc
+    pub sheets: Vec<float.css.Sheet> = []
+    pub styles: float.css.Styles = float.css.Styles.empty()
+    pub pics: float.paint.Pictures = float.paint.Pictures {}
+    pub sizes: Map<u32, float.layout.Extent> = Map.new()
+    pub scene: float.css.Scene = float.css.Scene {}
+    /// Everything that couldn't be loaded.
+    pub missing: Vec<str> = []
+}
+
+/// What a page's own addresses are relative to.
+pub fn Page.base(p: Page) -> str {
+    let at = p.doc.find("base")
+    if at != float.dom.NIL && p.doc.attr(at, "href") is .Some(v) {
+        let href: str = v.to_owned()
+        return absolute(p.url, href)
+    }
+    p.url.clone()
+}
+
+/// Resolves an address against another, answering `""` for one that makes no sense.
+pub fn absolute(base: str, href: str) -> str {
+    let u = std.url.resolve(base, href.trim()) catch { _ => return "" }
+    u.href()
+}
+
+/// The text of a response, decoded as UTF-8 or, failing that, Windows-1252.
+pub fn text_of(body: Vec<u8>, kind: str) -> str {
+    let raw: [u8] = body
+    let from: u64 = if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { 3 } else { 0 }
+    let low = std.text.ascii_lower_str(kind)
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 1024)]))
+    let latin = low.contains("8859-1") || low.contains("windows-1252") || (!low.contains("charset") && (head.contains("charset=iso-8859-1") || head.contains("charset=\"iso-8859-1") || head.contains("charset=windows-1252") || head.contains("charset=\"windows-1252")))
+    if !latin { return std.text.from_utf8_lossy(raw[from..]) }
+    let out = ""
+    for b in raw { std.text.push_char(mut out, std.text.Char(windows_1252(b))) }
+    out
+}
+
+priv const HIGH: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+
+priv fn windows_1252(b: u8) -> u32 { if b >= 0x80 && b < 0xa0 { HIGH[(b - 0x80).to_u64()] } else { b.to_u32() } }
+
+/// Wraps something that isn't HTML in a page that shows it.
+priv fn as_html(a: Answer) -> str {
+    let kind = std.text.ascii_lower_str(a.kind)
+    if kind.starts_with("image/") { return "<body style='margin:0;background:#222'><img src=\"${a.url}\" style='display:block;margin:auto'>" }
+    let text = text_of(a.body, a.kind)
+    if kind.starts_with("text/plain") || kind.starts_with("application/json") || kind.starts_with("text/css") || kind.starts_with("text/javascript") {
+        return "<pre style='white-space:pre-wrap'>${text.replace("&", "&amp;").replace("<", "&lt;")}</pre>"
+    }
+    text
+}
+
+pub fn open(ask: Ask, scripting: bool) -> Page needs { Web } fails { Unreachable } {
+    let a = Web.fetch(ask)?
+    let doc = float.html.parse(as_html(a), scripting)
+    Page { url: a.url.clone(), doc: move doc }
+}
+
+/// Fetches an address, decoding `data:` ones here.
+fn Page.get(p: Page, url: str) -> Answer needs { Web } fails { Unreachable } {
+    if url.starts_with("data:") { return read_data(url)? }
+    Web.fetch(Ask { url: url.clone(), from: p.url.clone() })?
+}
+
+fn read_data(url: str) -> Answer fails { Unreachable } {
+    let comma = url.find(",") catch { NotFound {} => fail Unreachable { why: "a data address without data" } }
+    let head = url[5..comma].clone()
+    let rest = url[comma + 1..].clone()
+    let text = ""
+    std.url.decode_segment(rest, mut text) catch { _ => { text = rest.clone() } }
+    let raw: [u8] = text
+    if head.ends_with(";base64") { return Answer { url: url.clone(), kind: head[..head.len() - 7].clone(), body: unbase64(raw) } }
+    Answer { url: url.clone(), kind: move head, body: raw.to_vec() }
+}
+
+pub fn unbase64(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for c in raw {
+        let v: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 } else if c == '+' || c == '-' { 62 } else if c == '/' || c == '_' { 63 } else { continue }
+        acc = ((acc << 6) | v) & 0xffffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255).to_u8())
+        }
+    }
+    out
+}
+
+priv fn is_sheet(d: float.dom.Doc, id: u32) -> bool {
+    if !d.is_html(id, "link") { return false }
+    let .Some(rel) = d.attr(id, "rel") else { return false }
+    let words: str = rel.to_owned()
+    let low = std.text.ascii_lower_str(words)
+    float.css.has_word(low, "stylesheet") && !float.css.has_word(low, "alternate") && !d.has_attr(id, "disabled")
+}
+
+/// Loads every stylesheet in document order.
+pub fn Page.load_sheets(mut p: Page, screen: float.css.Screen) needs { Web } {
+    p.sheets.clear()
+    let base = p.base()
+    let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL {
+        let wanted = true
+        if p.doc.attr(at, "media") is .Some(m) {
+            let text: str = m.to_owned()
+            wanted = float.css.media_matches(float.css.trimmed(float.css.tokenize(text)), screen)
+        }
+        if wanted && p.doc.is_html(at, "style") {
+            let src = p.doc.text_content(at)
+            p.add_sheet(src, base, screen, 0)
+        } else if wanted && is_sheet(p.doc, at) && p.doc.attr(at, "href") is .Some(h) {
+            let href: str = h.to_owned()
+            p.link_sheet(absolute(base, href), screen, 0)
+        }
+        at = p.doc.next_in(at, float.dom.ROOT)
+    }
+}
+
+priv fn Page.link_sheet(mut p: Page, url: str, screen: float.css.Screen, depth: u64) needs { Web } {
+    let a = p.get(url) catch {
+        Unreachable { why } => {
+            p.missing.push(why)
+            return
+        },
+    }
+    if a.status >= 400 {
+        p.missing.push("$url answered ${a.status}")
+        return
+    }
+    p.add_sheet(text_of(a.body, a.kind), a.url, screen, depth)
+}
+
+priv fn Page.add_sheet(mut p: Page, src: str, url: str, screen: float.css.Screen, depth: u64) needs { Web } {
+    let s = float.css.Sheet {}
+    s.add(src, screen)
+    if depth < 5 {
+        for i in s.imports.clone() { p.link_sheet(absolute(url, i), screen, depth + 1) }
+    }
+    // Addresses in a stylesheet are relative to it, not to the page.
+    s.rebase(url)
+    p.sheets.push(move s)
+}
+
+pub fn Page.restyle(mut p: Page, screen: float.css.Screen) {
+    p.styles = float.css.compute(p.doc, p.sheets, p.scene, screen)
+}
+
+/// Decodes a picture, drawing an SVG at its own size.
+pub fn picture(a: Answer) -> Option<image.Image> {
+    let head = std.text.from_utf8_lossy(a.body[0..std.num.min(a.body.len(), 512)])
+    if a.kind.contains("svg") || head.contains("<svg") { return draw_svg(a.body, 0, 0) }
+    try image.decode(a.body, image.Caps.default())
+}
+
+priv fn draw_svg(data: [u8], w: u64, h: u64) -> Option<image.Image> {
+    let v = svg.probe_svg_viewport(data, w, h) catch { _ => return .None }
+    if v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 { return .None }
+    let s = svg.render(data, v.width, v.height) catch { _ => return .None }
+    .Some(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: s.pixels.clone() })
+}
+
+/// Loads `<img>` pictures, inline SVGs and the backgrounds the styles use.
+pub fn Page.load_pictures(mut p: Page) needs { Web } {
+    let base = p.base()
+    let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL {
+        if !p.pics.of.contains(at) && !(p.styles.list[p.styles.of[at]].display is .None) {
+            if p.doc.is_html(at, "img") || p.doc.is_html(at, "input") {
+                let src = p.source_of(at)
+                if !src.is_empty() { p.load_picture(at, absolute(base, src)) }
+            } else if p.doc.nodes[at].name == "svg" {
+                p.inline_svg(at)
+            }
+        }
+        at = p.doc.next_in(at, float.dom.ROOT)
+    }
+    for i in 0..p.styles.extras.images.len() {
+        if p.styles.extras.images[i] is .Url(u) {
+            let url = absolute(base, u)
+            let key = u.clone()
+            if url.is_empty() || p.pics.by_url.contains(key) { continue }
+            let made = p.fetch_picture(url)
+            if made is .Some(img) { p.pics.by_url.insert(key, img) }
+        }
+    }
+}
+
+/// The address an `<img>` shows, taking the first of `srcset` when there is no `src`.
+priv fn Page.source_of(p: Page, id: u32) -> str {
+    if p.doc.is_html(id, "input") && !(p.doc.attr(id, "type") is .Some(t) && t == "image") { return "" }
+    if p.doc.attr(id, "src") is .Some(v) { return v.to_owned() }
+    if p.doc.attr(id, "srcset") is .Some(v) {
+        let set: str = v.to_owned()
+        for w in set.trim().split(" ") { return w.replace(",", "") }
+    }
+    ""
+}
+
+priv fn Page.fetch_picture(mut p: Page, url: str) -> Option<image.Image> needs { Web } {
+    let a = p.get(url) catch {
+        Unreachable { why } => {
+            p.missing.push(why)
+            return .None
+        },
+    }
+    let made = picture(a)
+    if made is .None { p.missing.push("${if url.len() > 80 { url[..80].clone() } else { url }} isn't a picture Float can read") }
+    made
+}
+
+priv fn Page.load_picture(mut p: Page, id: u32, url: str) needs { Web } {
+    if !p.pics.by_url.contains(url) {
+        if p.fetch_picture(url) is .Some(img) { p.pics.by_url.insert(url.clone(), img) } else { return }
+    }
+    if p.pics.by_url.get_view(url) is .Some(img) {
+        let copy = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+        p.sizes.insert(id, float.layout.Extent { w: copy.w.to_f64(), h: copy.h.to_f64() })
+        p.pics.of.insert(id, move copy)
+    }
+}
+
+priv fn Page.inline_svg(mut p: Page, id: u32) {
+    let s = p.styles.list[p.styles.of[id]]
+    let markup = float.html.outer_html(p.doc, id)
+    let c = s.color
+    markup = markup.replace("currentColor", "rgb(${c.r},${c.g},${c.b})").replace("currentcolor", "rgb(${c.r},${c.g},${c.b})")
+    if !markup.contains("xmlns=") { markup = markup.replace("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"") }
+    let w = p.svg_side(id, "width", s.width)
+    let h = p.svg_side(id, "height", s.height)
+    let box: Vec<f64> = []
+    if p.doc.attr(id, "viewBox") is .Some(v) {
+        let text: str = v.to_owned()
+        for part in text.replace(",", " ").split(" ") {
+            if !part.is_empty() { box.push(std.num.parse_f64(part) ?? 0.0) }
+        }
+    }
+    if w == 0.0 && h == 0.0 { w = 300.0 }
+    if box.len() == 4 && box[2] > 0.0 && box[3] > 0.0 {
+        if h == 0.0 { h = w * box[3] / box[2] }
+        if w == 0.0 { w = h * box[2] / box[3] }
+    }
+    if h == 0.0 { h = 150.0 }
+    if w == 0.0 { w = 300.0 }
+    p.sizes.insert(id, float.layout.Extent { w, h })
+    if draw_svg(markup, std.num.clamp(w, 1.0, 4096.0).to_u64(), std.num.clamp(h, 1.0, 4096.0).to_u64()) is .Some(img) { p.pics.of.insert(id, img) }
+}
+
+priv fn Page.svg_side(p: Page, id: u32, name: str, set: float.css.Size) -> f64 {
+    if set is .Len { px, pct } && pct == 0.0 { return px }
+    if p.doc.attr(id, name) is .Some(v) {
+        let text: str = v.to_owned()
+        if text.contains("%") { return 0.0 }
+        let raw: [u8] = text.trim()
+        return float.css.read_number(raw, 0).0
+    }
+    0.0
+}
+
+/// Lays the page out, answering the finished layout and how tall it is.
+pub fn Page.lay(p: Page, move faces: float.paint.Faces, w: f64, h: f64) -> (float.layout.Engine, f64) {
+    let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, w, h)
+    let tall = e.run()
+    (e, tall)
+}
+
+test "data addresses" {
+    assert read_data("data:text/plain;base64,aGkh")?.body == [104, 105, 33]
+    assert read_data("data:,a%20b")?.body.len() == 3
+}
