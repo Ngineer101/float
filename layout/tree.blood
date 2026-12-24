@@ -394,8 +394,7 @@ fn Tree.settle(mut t: Tree, id: u32) {
     if !(t.boxes[id].kind is .Block) { return }
     match s.display {
         .Table | .InlineTable | .TableGroup | .TableRow => {
-            let keep = [k for k in kids if !t.is_blank(k)]
-            t.relink(id, keep)
+            t.wrap_cells(id, kids, s.display is .TableRow)
             return
         },
         .Flex | .InlineFlex | .Grid | .InlineGrid => {
@@ -428,6 +427,35 @@ fn Tree.settle(mut t: Tree, id: u32) {
         t.boxes[id].lines = !(t.boxes[id].control && kids.len() == 0)
         t.collapse(id)
     }
+}
+
+/// Puts whatever isn't part of a table into cells of its own.
+fn Tree.wrap_cells(mut t: Tree, id: u32, kids: Vec<u32>, row: bool) {
+    let out: Vec<u32> = []
+    let run: Vec<u32> = []
+    let solid = false
+    for k in kids {
+        let d = t.style(k).display
+        let fits = !(t.boxes[k].kind is .Text) && (if row { d is .TableCell } else { d is .TableRow | .TableGroup | .TableCaption | .TableCell })
+        if fits {
+            if solid { out.push(t.wrap_cell(id, run)) }
+            run.clear()
+            solid = false
+            out.push(k)
+        } else {
+            run.push(k)
+            if !t.is_blank(k) { solid = true }
+        }
+    }
+    if solid { out.push(t.wrap_cell(id, run)) }
+    t.relink(id, out)
+}
+
+fn Tree.wrap_cell(mut t: Tree, id: u32, run: Vec<u32>) -> u32 {
+    let w = t.wrapper(id, .TableCell)
+    t.relink(w, run)
+    t.settle(w)
+    w
 }
 
 /// Wraps each run of inline-level children in an anonymous block and drops the blank runs.

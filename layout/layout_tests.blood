@@ -1,0 +1,65 @@
+/// Layout checked against positions worked out by hand. Every character is half an em wide here,
+/// and lines are one em tall.
+namespace float.layout
+
+/// Rounds to whole pixels.
+priv fn near(v: f64) -> i64 { std.f64.round(v).to_i64() }
+
+/// Lays out `body` in a 200 pixel window and answers the boxes of the elements with ids.
+priv fn places(sheet: str, body: str) -> str {
+    let d = float.html.parse("<!DOCTYPE html><body>$body", false)
+    let s = float.css.Sheet {}
+    s.add("body{margin:0;font-size:10px} $sheet", float.css.Screen { width: 200.0, height: 100.0 })
+    let css = float.css.compute(d, [move s], float.css.Scene {}, float.css.Screen { width: 200.0, height: 100.0 })
+    let e = Engine.new(build(d, css, Map.new()), float.paint.Faces.fixed(), 200.0, 100.0)
+    let _ = e.run()
+    let rects = e.rects(d.nodes.len())
+    let out = ""
+    let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL {
+        if d.attr(at, "id") is .Some(id) {
+            let r = rects[at]
+            out.push("$id ${near(r.x)} ${near(r.y)} ${near(r.w)} ${near(r.h)}; ")
+        }
+        at = d.next_in(at, float.dom.ROOT)
+    }
+    out.trim()
+}
+
+test "blocks stack and their margins collapse" {
+    assert places("div{margin:10px 0;height:5px} #c{margin:0}", "<div id=a></div><div id=b></div>") == "a 0 10 200 5; b 0 25 200 5;"
+    assert places("#p{margin-top:5px} #q{margin:20px 0;height:1px}", "<div id=p><div id=q></div></div><div id=r>x</div>") == "p 0 20 200 1; q 0 20 200 1; r 0 41 200 10;"
+    assert places("#a{width:50px;margin:0 auto;padding:5px;border:1px solid}", "<div id=a>x</div>") == "a 69 0 62 22;"
+}
+
+test "text wraps and aligns" {
+    assert places("#a{width:36px}", "<div id=a>aaa bbb <b id=b>ccc</b></div>") == "a 0 0 36 20; b 0 10 15 10;"
+    assert places("#a{text-align:right}", "<div id=a><i id=b>ab</i></div>") == "a 0 0 200 10; b 190 0 10 10;"
+    assert places("#a{white-space:pre}", "<div id=a>a\nb<i id=b>c</i></div>") == "a 0 0 200 20; b 5 10 5 10;"
+}
+
+test "floats sit aside and clear" {
+    let sheet = "#f{float:left;width:50px;height:15px} #g{float:right;width:20px;height:5px} #c{clear:both}"
+    assert places(sheet, "<div id=f></div><div id=g></div><span id=t>hi</span><div id=c>x</div>") == "f 0 0 50 15; g 180 0 20 5; t 50 0 10 10; c 0 15 200 10;"
+}
+
+test "flex items grow, shrink, wrap and center" {
+    assert places("#a{display:flex;gap:10px} #b{flex:1} #c{flex:2;height:7px}", "<div id=a><div id=b>x</div><div id=c></div></div>") == "a 0 0 200 10; b 0 0 63 10; c 73 0 127 7;"
+    assert places("#a{display:flex;height:50px;align-items:center;justify-content:center}", "<div id=a><div id=b>xx</div></div>") == "a 0 0 200 50; b 95 20 10 10;"
+    assert places("#a{display:flex;flex-wrap:wrap} #a>*{width:120px}", "<div id=a><div id=b>x</div><div id=c>y</div></div>") == "a 0 0 200 20; b 0 0 120 10; c 0 10 120 10;"
+    assert places("#a{display:flex;flex-direction:column;height:60px} #b{flex:1}", "<div id=a><div id=b>x</div><div id=c>y</div></div>") == "a 0 0 200 60; b 0 0 200 50; c 0 50 200 10;"
+}
+
+test "grids place and size tracks" {
+    assert places("#a{display:grid;grid-template-columns:50px 1fr 2fr;gap:0 10px}", "<div id=a><p id=b style=margin:0>x</p><i id=c>y</i><i id=d>z</i><i id=e>w</i></div>") == "a 0 0 200 20; b 0 0 50 10; c 60 0 43 10; d 113 0 87 10; e 0 10 50 10;"
+    assert places("#a{display:grid;grid-template-columns:repeat(auto-fill,minmax(60px,1fr))} #b{grid-column:2/4}", "<div id=a><i id=b>x</i></div>") == "a 0 0 200 10; b 67 0 133 10;"
+}
+
+test "tables share out their width" {
+    assert places("table{border-spacing:2px} td{padding:0}", "<table><tr><td id=a>aaaa<td id=b>b<tr><td id=c colspan=2>c</table>") == "a 2 2 20 10; b 24 2 5 10; c 2 14 27 10;"
+}
+
+test "positioned boxes find their container" {
+    let sheet = "#a{position:relative;margin:10px;height:40px;border:1px solid} #b{position:absolute;right:0;bottom:0;width:20px;height:10px} #c{position:fixed;inset:0} #d{position:relative;left:3px;top:2px}"
+    assert places(sheet, "<div id=a><div id=b></div><div id=d>x</div></div><div id=c></div>") == "a 10 10 180 42; b 169 41 20 10; d 14 13 178 10; c 0 0 200 100;"
+}

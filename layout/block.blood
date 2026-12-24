@@ -413,15 +413,14 @@ fn Engine.stack(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats,
             }
         }
         if e.hollow(kid) {
-            e.t.boxes[kid].x = x0 + e.t.boxes[kid].margin[3]
-            e.t.boxes[kid].y = at
-            e.t.boxes[kid].w = std.num.max(cw - e.t.boxes[kid].margin[1] - e.t.boxes[kid].margin[3], 0.0)
-            e.t.boxes[kid].h = 0.0
-            let _ = e.inner(kid, e.t.boxes[kid].w, .None, mut f, ox + x0, oy + at)
-            m = joined.join(e.all_margins(kid, cw))
-            continue
+            e.block(kid, cw, ch, mut f, ox, oy, x0, at)
+            if e.t.boxes[kid].h == 0.0 {
+                m = joined.join(e.all_margins(kid, cw))
+                continue
+            }
+        } else {
+            e.block(kid, cw, ch, mut f, ox, oy, x0, at)
         }
-        e.block(kid, cw, ch, mut f, ox, oy, x0, at)
         leading = false
         y = e.t.boxes[kid].y + e.t.boxes[kid].h
         m = Margin.of(e.t.boxes[kid].margin[2]).join(e.t.boxes[kid].tail)

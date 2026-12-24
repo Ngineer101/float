@@ -260,12 +260,12 @@ fn Engine.strut(e: Engine, s: float.css.Style) -> (f64, f64) {
     let m = e.faces.metrics(float.paint.face_of(s), s.font_size)
     let a = m.ascent
     let d = m.descent
-    let half = (e.line_height(s) - a - d) / 2.0
-    (a + half, d + half)
+    let up = a + std.f64.floor((e.line_height(s) - a - d) / 2.0)
+    (up, e.line_height(s) - up)
 }
 
 pub fn Engine.line_height(e: Engine, s: float.css.Style) -> f64 {
-    if !s.line_px && s.line_height == 0.0 { e.faces.metrics(float.paint.face_of(s), s.font_size).line } else { s.line() }
+    if !s.line_px && s.line_height < 0.0 { e.faces.metrics(float.paint.face_of(s), s.font_size).line } else { s.line() }
 }
 
 @derive(Copy)
@@ -549,12 +549,12 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
             },
             .Text | .Space => {
                 let st = e.t.style(bit.box)
-                if cut && bit.kind is .Text && x + bit.w > limit {
-                    let dots = e.faces.width(st, "\u{2026}", 0, 3)
+                let dots = if cut { e.faces.width(st, "\u{2026}", 0, 3) } else { 0.0 }
+                if cut && x + bit.w > limit - dots {
                     let to = e.fit(bit, limit - x - dots)
                     let text = e.t.boxes[bit.box].text.clone()
                     let w = e.faces.width(st, text, bit.from, to)
-                    if x + w + dots > limit && x > l - at.ox {
+                    if x + w + dots > limit && x > l - at.ox || bit.kind is .Space {
                         to = bit.from
                         w = 0.0
                     }

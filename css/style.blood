@@ -8,7 +8,7 @@ pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
 @derive(Copy, Eq, Show)
 pub enum Side { None, Left, Right, Both }
 @derive(Copy, Eq, Show)
-pub enum Align { Start, Center, End, Justify, Stretch, Baseline, Between, Around, Evenly, Auto, Normal }
+pub enum Align { Start, Center, End, Justify, Stretch, Baseline, Between, Around, Evenly, Auto, Normal, Left, Right }
 @derive(Copy, Eq, Show)
 pub enum Space { Normal, Nowrap, Pre, PreWrap, PreLine }
 @derive(Copy, Eq, Show)
@@ -74,8 +74,8 @@ pub struct Style {
     pub weight: f64 = 400.0
     pub italic: bool = false
     pub family: Family = .Serif
-    /// A multiple of the font size when `line_px` is false, and zero for `normal`.
-    pub line_height: f64 = 0.0
+    /// A multiple of the font size when `line_px` is false, and negative for `normal`.
+    pub line_height: f64 = -1.0
     pub line_px: bool = false
     pub align: Align = .Start
     pub space: Space = .Normal
@@ -96,6 +96,7 @@ pub struct Style {
     pub column: bool = false
     pub reverse: bool = false
     pub wrap: bool = false
+    pub wrap_back: bool = false
     pub grow: f64 = 0.0
     pub shrink: f64 = 1.0
     pub basis: Size = .Auto
@@ -116,7 +117,7 @@ pub struct Style {
     pub grid_row: Lines = Lines {}
     // Tables
     pub collapse: bool = false
-    pub spacing: f64 = 2.0
+    pub spacing: f64 = 0.0
     pub fixed_table: bool = false
     /// Index into `Styles.texts`, for `::before` and `::after`.
     pub generated: u32 = NONE
@@ -202,7 +203,7 @@ pub fn Style.inherit(p: Style) -> Style {
 }
 
 pub fn Style.line(s: Style) -> f64 {
-    if s.line_px { s.line_height } else if s.line_height == 0.0 { s.font_size * 1.2 } else { s.line_height * s.font_size }
+    if s.line_px { s.line_height } else if s.line_height < 0.0 { s.font_size * 1.2 } else { s.line_height * s.font_size }
 }
 
 /// Border width once the line style is taken into account.
@@ -243,6 +244,13 @@ priv fn sizes(t: Vec<Tok>, u: Units) -> Option<[Size; 4]> {
     four(v)
 }
 
+/// A size that may not be negative.
+priv fn positive(t: Vec<Tok>, u: Units) -> Option<Size> {
+    let v = parse_size(t, u)?
+    if v is .Len { px, pct } && t.len() == 1 && (px < 0.0 || pct < 0.0) { return .None }
+    .Some(v)
+}
+
 priv fn line_style(k: str) -> Option<Line> {
     match k {
         "none" | "hidden" => .Some(.None),
@@ -268,10 +276,27 @@ priv fn line_width(t: Vec<Tok>, u: Units) -> Option<f64> {
     }
 }
 
+/// Reads an alignment, setting aside the words that only qualify it.
+priv fn align_from(t: Vec<Tok>) -> Option<Align> {
+    let found: Option<Align> = .None
+    for w in words(t) {
+        match keyword(w) {
+            "safe" | "unsafe" | "first" | "last" | "legacy" => {},
+            _ => {
+                if found is .Some { return .None }
+                found = .Some(align_of(keyword(w))?)
+            },
+        }
+    }
+    found
+}
+
 priv fn align_of(k: str) -> Option<Align> {
     match k {
-        "start" | "flex-start" | "self-start" | "left" | "-webkit-left" => .Some(.Start),
-        "end" | "flex-end" | "self-end" | "right" | "-webkit-right" => .Some(.End),
+        "flex-start" | "self-start" => .Some(.Start),
+        "flex-end" | "self-end" => .Some(.End),
+        "start" | "left" | "-webkit-left" => .Some(.Left),
+        "end" | "right" | "-webkit-right" => .Some(.Right),
         "center" | "-webkit-center" => .Some(.Center),
         "justify" => .Some(.Justify),
         "stretch" => .Some(.Stretch),
@@ -343,7 +368,7 @@ priv fn family_of(t: Vec<Tok>) -> Family {
 
 priv fn Style.set_line_height(mut s: Style, t: Vec<Tok>, u: Units) {
     if keyword(t) == "normal" {
-        s.line_height = 0.0
+        s.line_height = -1.0
         s.line_px = false
     } else if parse_number(t, u) is .Some(n) && !(t[0] is .Pct) {
         s.line_height = n
@@ -376,7 +401,7 @@ priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: f64, u: Units) {
     s.italic = italic
     s.weight = weight
     s.font_size = size
-    s.line_height = 0.0
+    s.line_height = -1.0
     s.line_px = false
     i += 1
     if i + 1 < w.len() && w[i][0] is .Delim(c) && c == '/' {
@@ -711,12 +736,12 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "float" => match k { "left" | "inline-start" => { s.float = .Left }, "right" | "inline-end" => { s.float = .Right }, "none" => { s.float = .None }, _ => {} },
         "clear" => match k { "left" | "inline-start" => { s.clear = .Left }, "right" | "inline-end" => { s.clear = .Right }, "both" => { s.clear = .Both }, "none" => { s.clear = .None }, _ => {} },
         "box-sizing" | "-webkit-box-sizing" => { s.border_box = k == "border-box" },
-        "width" | "inline-size" => { if parse_size(t, u) is .Some(v) { s.width = v } },
-        "height" | "block-size" => { if parse_size(t, u) is .Some(v) { s.height = v } },
-        "min-width" | "min-inline-size" => { if parse_size(t, u) is .Some(v) { s.min_width = v } },
-        "min-height" | "min-block-size" => { if parse_size(t, u) is .Some(v) { s.min_height = v } },
-        "max-width" | "max-inline-size" => { if parse_size(t, u) is .Some(v) { s.max_width = v } },
-        "max-height" | "max-block-size" => { if parse_size(t, u) is .Some(v) { s.max_height = v } },
+        "width" | "inline-size" => { if positive(t, u) is .Some(v) { s.width = v } },
+        "height" | "block-size" => { if positive(t, u) is .Some(v) { s.height = v } },
+        "min-width" | "min-inline-size" => { if positive(t, u) is .Some(v) { s.min_width = v } },
+        "min-height" | "min-block-size" => { if positive(t, u) is .Some(v) { s.min_height = v } },
+        "max-width" | "max-inline-size" => { if positive(t, u) is .Some(v) { s.max_width = v } },
+        "max-height" | "max-block-size" => { if positive(t, u) is .Some(v) { s.max_height = v } },
         "aspect-ratio" => {
             let n: Vec<f64> = []
             for w in t { if w is .Num(v) { n.push(v) } }
@@ -825,7 +850,9 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "font-style" => { s.italic = k == "italic" || k == "oblique" },
         "font-family" => { s.family = family_of(t) },
         "line-height" => s.set_line_height(t, u),
-        "text-align" => { if align_of(k) is .Some(a) { s.align = a } },
+        "text-align" => {
+            if align_of(k) is .Some(a) { s.align = match a { .Left => .Start, .Right => .End, _ => a } }
+        },
         "text-decoration" | "text-decoration-line" => s.set_decoration(t),
         "text-transform" => match k { "uppercase" => { s.transform = .Upper }, "lowercase" => { s.transform = .Lower }, "capitalize" => { s.transform = .Capital }, "none" => { s.transform = .None }, _ => {} },
         "text-indent" => { if parse_length(t, u) is .Some(v) { s.indent = v } },
@@ -871,42 +898,57 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             s.column = k.starts_with("column")
             s.reverse = k.ends_with("reverse")
         },
-        "flex-wrap" => { s.wrap = k == "wrap" || k == "wrap-reverse" },
+        "flex-wrap" => {
+            s.wrap = k == "wrap" || k == "wrap-reverse"
+            s.wrap_back = k == "wrap-reverse"
+        },
         "flex-flow" => {
+            s.column = false
+            s.reverse = false
+            s.wrap = false
+            s.wrap_back = false
             for w in words(t) {
-                match keyword(w) { "column" => { s.column = true }, "row" => { s.column = false }, "column-reverse" => { s.column = true; s.reverse = true }, "row-reverse" => { s.reverse = true }, "wrap" => { s.wrap = true }, "nowrap" => { s.wrap = false }, _ => {} }
+                match keyword(w) { "column" => { s.column = true }, "row" => { s.column = false }, "column-reverse" => { s.column = true; s.reverse = true }, "row-reverse" => { s.reverse = true }, "wrap" => { s.wrap = true }, "wrap-reverse" => { s.wrap = true; s.wrap_back = true }, "nowrap" => { s.wrap = false }, _ => {} }
             }
         },
-        "flex-grow" => { if parse_number(t, u) is .Some(n) { s.grow = n } },
-        "flex-shrink" => { if parse_number(t, u) is .Some(n) { s.shrink = n } },
-        "flex-basis" => { if parse_size(t, u) is .Some(v) { s.basis = v } },
+        "flex-grow" => { if parse_number(t, u) is .Some(n) && n >= 0.0 { s.grow = n } },
+        "flex-shrink" => { if parse_number(t, u) is .Some(n) && n >= 0.0 { s.shrink = n } },
+        "flex-basis" => { if positive(t, u) is .Some(v) { s.basis = v } },
         "flex" => {
-            s.grow = 1.0
-            s.shrink = 1.0
-            s.basis = ZERO
-            match k {
-                "none" => { s.grow = 0.0; s.shrink = 0.0; s.basis = .Auto },
-                "auto" => { s.basis = .Auto },
-                _ => {
-                    let n: u64 = 0
-                    for w in words(t) {
-                        if w[0] is .Num(v) && n < 2 {
-                            if n == 0 { s.grow = v } else { s.shrink = v }
-                            n += 1
-                        } else if parse_size(w, u) is .Some(v) {
-                            s.basis = v
-                        }
+            let grow: f64 = 1.0
+            let shrink: f64 = 1.0
+            let basis = ZERO
+            let n: u64 = 0
+            let sized = false
+            for w in words(t) {
+                if k == "none" || k == "auto" {
+                    basis = .Auto
+                    if k == "none" {
+                        grow = 0.0
+                        shrink = 0.0
                     }
-                },
+                } else if n < 2 && parse_number(w, u) is .Some(v) && !(w[0] is .Pct) {
+                    if v < 0.0 { return }
+                    if n == 0 { grow = v } else { shrink = v }
+                    n += 1
+                } else if !sized && parse_size(w, u) is .Some(v) {
+                    basis = v
+                    sized = true
+                } else {
+                    return
+                }
             }
+            s.grow = grow
+            s.shrink = shrink
+            s.basis = basis
         },
         "order" => { if parse_number(t, u) is .Some(n) { s.order = n.to_i64() } },
-        "justify-content" => { if align_of(k) is .Some(a) { s.justify = a } },
-        "align-items" => { if align_of(k) is .Some(a) { s.items = a } },
-        "align-content" => { if align_of(k) is .Some(a) { s.content = a } },
-        "align-self" => { if align_of(k) is .Some(a) { s.self_align = a } },
-        "justify-items" => { if align_of(k) is .Some(a) { s.justify_items = a } },
-        "justify-self" => { if align_of(k) is .Some(a) { s.justify_self = a } },
+        "justify-content" => { if align_from(t) is .Some(a) { s.justify = a } },
+        "align-items" => { if align_from(t) is .Some(a) { s.items = a } },
+        "align-content" => { if align_from(t) is .Some(a) { s.content = a } },
+        "align-self" => { if align_from(t) is .Some(a) { s.self_align = a } },
+        "justify-items" => { if align_from(t) is .Some(a) { s.justify_items = a } },
+        "justify-self" => { if align_from(t) is .Some(a) { s.justify_self = a } },
         "place-items" | "place-content" | "place-self" => {
             let v = words(t)
             if v.len() == 0 { return }

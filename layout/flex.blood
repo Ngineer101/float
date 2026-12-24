@@ -63,7 +63,7 @@ fn spread(a: float.css.Align, free: f64, n: u64) -> (f64, f64) {
     let count = n.to_f64()
     match a {
         .Center => (free / 2.0, 0.0),
-        .End => (free, 0.0),
+        .End | .Right => (free, 0.0),
         .Between => (0.0, if n > 1 && free > 0.0 { free / (count - 1.0) } else { 0.0 }),
         .Around => if free > 0.0 { (free / count / 2.0, free / count) } else { (free / 2.0, 0.0) },
         .Evenly => if free > 0.0 { (free / (count + 1.0), free / (count + 1.0)) } else { (free / 2.0, 0.0) },
@@ -90,9 +90,18 @@ fn Engine.items(mut e: Engine, id: u32) -> Vec<u32> {
     out
 }
 
+/// Turns physical ends into flow ends, which trade places in a reversed container.
+priv fn directed(a: float.css.Align, reverse: bool) -> float.css.Align {
+    match a {
+        .Left => if reverse { .End } else { .Start },
+        .Right => if reverse { .Start } else { .End },
+        _ => a,
+    }
+}
+
 fn own_align(own: float.css.Align, items: float.css.Align) -> float.css.Align {
     let a = if own is .Auto { items } else { own }
-    if a is .Normal { .Stretch } else { a }
+    match a { .Normal => .Stretch, .Left => .Start, .Right => .End, _ => a }
 }
 
 /// The smallest an item may shrink to when its minimum width is automatic.
@@ -200,6 +209,7 @@ priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Opt
     let x0 = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
     let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
     let y = top + start
+    let full = if ch is .Some(v) { v } else { sum }
     from = 0
     for n in 0..ends.len() {
         let to = ends[n]
@@ -212,7 +222,7 @@ priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Opt
             if st.margin[1] is .Auto { autos += 1 }
         }
         let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
-        let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(s.justify, free, to - from) }
+        let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(directed(s.justify, s.reverse), free, to - from) }
         let x = a
         for i in from..to {
             let k = items[i].box
@@ -233,7 +243,7 @@ priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Opt
             })
             let left = x + m[3]
             e.t.boxes[k].x = x0 + (if s.reverse { cw - left - items[i].main } else { left })
-            e.t.boxes[k].y = y + dy
+            e.t.boxes[k].y = if s.wrap_back { 2.0 * top + full - y - dy - e.t.boxes[k].h } else { y + dy }
             x += items[i].main + items[i].margin + gap + b
             if st.margin[1] is .Auto { x += share }
         }
@@ -258,14 +268,14 @@ fn Engine.take_baseline(mut e: Engine, id: u32, kids: Vec<u32>) {
 priv fn Engine.flex_column(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Option<f64>) -> f64 {
     let s = e.t.style(id)
     let gap = s.row_gap.or_zero(ch ?? 0.0)
+    let column_gap = s.column_gap.or_zero(cw)
+    let single = !s.wrap
     let items: Vec<Item> = []
     for k in kids {
         let st = e.t.style(k)
-        let align = own_align(st.self_align, s.items)
         e.edges(k, cw)
         let m = e.t.boxes[k].margin
-        let stretched = align is .Stretch && st.width is .Auto && !(st.margin[1] is .Auto) && !(st.margin[3] is .Auto) && !(e.t.boxes[k].kind is .Replaced)
-        if stretched {
+        if single && e.stretches(k, s) {
             let w = e.clamp_w(k, std.num.max(cw - m[1] - m[3], 0.0), cw)
             e.edges(k, cw)
             e.fixed(k, cw, ch, w, .None)
@@ -273,49 +283,129 @@ priv fn Engine.flex_column(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: 
             e.shrink(k, cw, ch, cw)
         }
         let own = if st.basis is .Auto { st.height } else { st.basis }
-        let base = e.height_of(k, own, ch) ?? e.t.boxes[k].h
-        let min = if e.height_of(k, st.min_height, ch) is .Some(v) { v } else if st.overflow_hidden { e.side_h(k) } else { std.num.min(e.t.boxes[k].h, base) }
-        // Growing from a zero basis must still leave room for the content.
-        if st.min_height is .Auto && !st.overflow_hidden && st.height is .Auto { min = e.t.boxes[k].h }
-        items.push(Item { box: k, base, min, max: e.height_of(k, st.max_height, ch) ?? 1.0e9, main: 0.0, margin: m[0] + m[2], grow: st.grow, shrink: st.shrink })
+        let natural = e.t.boxes[k].h
+        let base = e.height_of(k, own, ch) ?? natural
+        items.push(Item { box: k, base, min: e.auto_min_h(k, ch, natural), max: e.height_of(k, st.max_height, ch) ?? 1.0e9, main: 0.0, margin: m[0] + m[2], grow: st.grow, shrink: st.shrink })
     }
     let n = items.len()
-    let gaps = gap * (n - 1).to_f64()
+    let ends: Vec<u64> = []
+    let limit = ch ?? (e.height_of(id, s.max_height, .None) ?? 1.0e9)
     let used: f64 = 0.0
-    if ch is .Some(v) {
-        flex_line(mut items, 0, n, v - gaps)
-    } else {
-        for i in 0..n { items[i].main = std.num.max(std.num.min(items[i].base, items[i].max), items[i].min) }
+    let begin: u64 = 0
+    for i in 0..n {
+        let h = std.num.max(std.num.min(items[i].base, items[i].max), items[i].min) + items[i].margin
+        if s.wrap && i > begin && used + gap + h > limit + 0.01 {
+            ends.push(i)
+            begin = i
+            used = h
+        } else {
+            used += if i == begin { h } else { gap + h }
+        }
     }
-    let autos: u64 = 0
-    for it in items {
-        used += it.main + it.margin
-        let st = e.t.style(it.box)
-        if st.margin[0] is .Auto { autos += 1 }
-        if st.margin[2] is .Auto { autos += 1 }
+    ends.push(n)
+    let full = ch ?? 0.0
+    let from: u64 = 0
+    let widths: Vec<f64> = []
+    let total = column_gap * (ends.len() - 1).to_f64()
+    for to in ends {
+        let gaps = gap * (to - from - 1).to_f64()
+        if ch is .Some(v) {
+            flex_line(mut items, from, to, v - gaps)
+        } else {
+            let sum = gaps
+            for i in from..to {
+                items[i].main = std.num.max(std.num.min(items[i].base, items[i].max), items[i].min)
+                sum += items[i].main + items[i].margin
+            }
+            full = std.num.max(full, sum)
+        }
+        let wide: f64 = 0.0
+        for i in from..to {
+            let m = e.t.boxes[items[i].box].margin
+            wide = std.num.max(wide, e.t.boxes[items[i].box].w + m[1] + m[3])
+        }
+        widths.push(if single { cw } else { wide })
+        total += widths[widths.len() - 1]
+        from = to
     }
-    let full = ch ?? (used + gaps)
-    let free = full - used - gaps
-    let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
-    let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(s.justify, free, n) }
+    let start: f64 = 0.0
+    let between: f64 = 0.0
+    if !single {
+        if s.content is .Normal | .Stretch {
+            if cw > total { for i in 0..widths.len() { widths[i] += (cw - total) / ends.len().to_f64() } }
+        } else {
+            let (a, b) = spread(directed(s.content, false), cw - total, ends.len())
+            start = a
+            between = b
+        }
+    }
     let x0 = e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]
     let top = e.t.boxes[id].border[0] + e.t.boxes[id].pad[0]
-    let y = a
-    for it in items {
-        let k = it.box
-        let st = e.t.style(k)
-        let m = e.t.boxes[k].margin
-        e.reheight(k, cw, ch, it.main)
-        if st.margin[0] is .Auto { y += share }
-        let spare = cw - e.t.boxes[k].w - m[1] - m[3]
-        let dx = if st.margin[3] is .Auto && st.margin[1] is .Auto { spare / 2.0 } else if st.margin[3] is .Auto { spare } else {
-            match own_align(st.self_align, s.items) { .Center => spare / 2.0, .End => spare, _ => 0.0 }
+    let x = start
+    from = 0
+    for l in 0..ends.len() {
+        let to = ends[l]
+        let free = full - gap * (to - from - 1).to_f64()
+        let autos: u64 = 0
+        for i in from..to {
+            free -= items[i].main + items[i].margin
+            let st = e.t.style(items[i].box)
+            if st.margin[0] is .Auto { autos += 1 }
+            if st.margin[2] is .Auto { autos += 1 }
         }
-        e.t.boxes[k].x = x0 + m[3] + dx
-        e.t.boxes[k].y = top + (if s.reverse { full - y - m[0] - it.main } else { y + m[0] })
-        y += it.main + it.margin + gap + b
-        if st.margin[2] is .Auto { y += share }
+        let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
+        let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(directed(s.justify, false), free, to - from) }
+        let y = a
+        for i in from..to {
+            let k = items[i].box
+            let st = e.t.style(k)
+            let m = e.t.boxes[k].margin
+            if !single && e.stretches(k, s) {
+                let w = e.clamp_w(k, std.num.max(widths[l] - m[1] - m[3], 0.0), cw)
+                e.edges(k, cw)
+                if std.f64.abs(w - e.t.boxes[k].w) > 0.01 { e.fixed(k, cw, ch, w, .Some(items[i].main)) }
+            }
+            e.reheight(k, cw, ch, items[i].main)
+            if st.margin[0] is .Auto { y += share }
+            let spare = widths[l] - e.t.boxes[k].w - m[1] - m[3]
+            let dx = if st.margin[3] is .Auto && st.margin[1] is .Auto { spare / 2.0 } else if st.margin[3] is .Auto { spare } else {
+                match own_align(st.self_align, s.items) { .Center => spare / 2.0, .End => spare, _ => 0.0 }
+            }
+            let left = x + m[3] + dx
+            e.t.boxes[k].x = x0 + (if s.wrap_back { cw - left - e.t.boxes[k].w } else { left })
+            e.t.boxes[k].y = top + (if s.reverse { full - y - m[0] - items[i].main } else { y + m[0] })
+            y += items[i].main + items[i].margin + gap + b
+            if st.margin[2] is .Auto { y += share }
+        }
+        x += widths[l] + column_gap + between
+        from = to
     }
     e.take_baseline(id, kids)
-    std.num.max(full, used + gaps)
+    full
+}
+
+/// Whether an item of a column fills the column's width.
+priv fn Engine.stretches(e: Engine, k: u32, s: float.css.Style) -> bool {
+    let st = e.t.style(k)
+    own_align(st.self_align, s.items) is .Stretch && st.width is .Auto && !(st.margin[1] is .Auto) && !(st.margin[3] is .Auto) && !(e.t.boxes[k].kind is .Replaced)
+}
+
+/// The smallest a column's item may shrink to: its content, or its own height when that is less.
+priv fn Engine.auto_min_h(mut e: Engine, k: u32, ch: Option<f64>, natural: f64) -> f64 {
+    let s = e.t.style(k)
+    if !(s.min_height is .Auto) { return e.height_of(k, s.min_height, ch) ?? 0.0 }
+    if s.overflow_hidden { return e.side_h(k) }
+    let top = e.height_of(k, s.max_height, ch) ?? 1.0e9
+    if s.height is .Auto { return std.num.min(natural, top) }
+    if e.t.boxes[k].kind is .Replaced {
+        let b: view Box = e.t.boxes[k]
+        let own = if b.natural_w > 0.0 { (b.w - e.side_w(k)) * b.natural_h / b.natural_w + e.side_h(k) } else { natural }
+        return std.num.min(std.num.min(own, natural), top)
+    }
+    // Lay the content out at its own height to see how little it needs.
+    let w = e.t.boxes[k].w
+    let f = Floats {}
+    let content = e.inner(k, std.num.max(w - e.side_w(k), 0.0), .None, mut f, 0.0, 0.0) + e.side_h(k)
+    e.fixed(k, 0.0, ch, w, .Some(natural))
+    std.num.min(std.num.min(content, natural), top)
 }

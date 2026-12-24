@@ -319,6 +319,8 @@ priv fn Computer.element(c: Computer, d: float.dom.Doc, scene: Scene, id: u32, p
         if !(is_root && st.display is .None) { st.display = blockify(st.display) }
     }
     if st.position is .Absolute | .Fixed { st.float = .None }
+    // The body's overflow belongs to the window when the root element sets none.
+    if d.nodes[id].name == "body" && d.nodes[d.nodes[id].parent].name == "html" && !parent.overflow_hidden { st.overflow_hidden = false }
     s.of[id] = s.list.len().to_u32()
     s.list.push(st)
     if st.display is .None { return }
