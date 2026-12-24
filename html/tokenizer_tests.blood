@@ -1,0 +1,158 @@
+/// Runs the html5lib tokenizer suite in `testdata/tokenizer`.
+namespace float.html
+
+/// Undoes the `\uXXXX` escapes of a double-escaped test, or `.None` when it holds a lone surrogate.
+priv fn unescape(s: str, double: bool) -> Option<str> {
+    if s.contains("\u{fffd}") && double { return .None }
+    if !double { return .Some(s.clone()) }
+    let b: [u8] = s
+    let out = ""
+    let i = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 5 < b.len() && b[i + 1] == 'u' {
+            let v: u32 = 0
+            for j in 2..6u64 {
+                let c = lower(b[i + j])
+                v = v * 16 + (if is_digit(c) { c - '0' } else { c - 'a' + 10 }).to_u32()
+            }
+            if v >= 0xd800 && v < 0xe000 { return .None }
+            std.text.push_char(mut out, std.text.Char(v))
+            i += 6
+        } else {
+            let start = i
+            i += 1
+            while i < b.len() && b[i] != '\\' { i += 1 }
+            out.push(s[start..i])
+        }
+    }
+    .Some(out)
+}
+
+/// Prints tokens in one canonical form so runs of characters compare as one.
+priv fn put(mut out: str, kind: str, parts: Vec<str>) {
+    out.push(kind)
+    for p in parts { out.push("|${p.len()}:$p") }
+    out.push("\n")
+}
+
+priv fn opt(o: Option<str>) -> str {
+    if o is .Some(v) { "+$v" } else { "null" }
+}
+
+priv fn run_tokens(input: str, mode: Mode, last: str) -> str {
+    let t = Tokenizer.new(input)
+    t.mode = mode
+    t.last_tag = last.clone()
+    t.allow_cdata = mode is .Cdata
+    let out = ""
+    let chars = ""
+    loop {
+        let tok = t.next()
+        if tok is .Chars(data) {
+            chars.push(data)
+            continue
+        }
+        if !chars.is_empty() {
+            put(mut out, "Character", [chars.clone()])
+            chars = ""
+        }
+        match tok {
+            .Doctype { name, public_id, system_id, quirks } => put(mut out, "DOCTYPE", [opt(name), opt(public_id), opt(system_id), if quirks { "false" } else { "true" }]),
+            .Start { name, attrs, self_closing } => {
+                let parts: Vec<str> = [name.clone()]
+                let pairs = ["${a.name}=${a.value}" for a in attrs]
+                pairs.sort()
+                parts.append_move(move pairs)
+                if self_closing { parts.push("/") }
+                put(mut out, "StartTag", parts)
+            },
+            .End { name } => put(mut out, "EndTag", [name.clone()]),
+            .Comment { data } => put(mut out, "Comment", [data.clone()]),
+            .Pi { target, data } => put(mut out, "ProcessingInstruction", [target.clone(), data.clone()]),
+            .Chars => {},
+            .Eof => break,
+        }
+    }
+    out
+}
+
+/// The expected tokens in the same form as `run_tokens`, or `.None` when they can't be UTF-8.
+priv fn expected(v: std.json.Value, double: bool) -> Option<str> {
+    let out = ""
+    for i in 0..v.len() {
+        let row = v.at_view(i)?
+        let kind = row.at_view(0)?.as_str()?
+        let parts: Vec<str> = []
+        if kind == "StartTag" {
+            parts.push(unescape(row.at_view(1)?.as_str()?, double)?)
+            let pairs: Vec<str> = []
+            if row.at_view(2)? is .Object { keys, values } {
+                for k in 0..keys.len() {
+                    pairs.push("${unescape(keys[k], double)?}=${unescape(values[k].as_str()?, double)?}")
+                }
+            }
+            pairs.sort()
+            parts.append_move(move pairs)
+            if row.len() > 3 { parts.push("/") }
+        } else {
+            for j in 1..row.len() {
+                let cell = row.at_view(j)?
+                if cell.is_null() {
+                    parts.push("null")
+                } else if cell.as_bool() is .Some(b) {
+                    parts.push(if b { "true" } else { "false" })
+                } else {
+                    let s = unescape(cell.as_str()?, double)?
+                    parts.push(if kind == "DOCTYPE" { "+$s" } else { s })
+                }
+            }
+        }
+        put(mut out, kind, parts)
+    }
+    .Some(out)
+}
+
+priv fn mode_of(name: str) -> Mode {
+    if name == "PLAINTEXT state" { return .Plaintext }
+    if name == "RCDATA state" { return .Rcdata }
+    if name == "RAWTEXT state" { return .Rawtext }
+    if name == "Script data state" { return .Script }
+    if name == "CDATA section state" { return .Cdata }
+    .Data
+}
+
+test "html5lib tokenizer suite" {
+    provide { std.sys.Host } {
+        let failed: Vec<str> = []
+        let passed: u64 = 0
+        for entry in std.sys.Fs.list("testdata/tokenizer")? {
+            if !entry.name.ends_with(".test") { continue }
+            let doc = std.json.Value.parse(std.sys.Fs.read_text("testdata/tokenizer/${entry.name}")?)?
+            let .Some(tests) = doc.get_view("tests") else { continue }
+            for i in 0..tests.len() {
+                let .Some(row) = tests.at_view(i) else { continue }
+                let double = row.get_view("doubleEscaped") is .Some
+                let .Some(raw) = row.get_view("input") else { continue }
+                let .Some(input) = unescape(raw.as_str() ?? "", double) else { continue }
+                let .Some(out) = row.get_view("output") else { continue }
+                let .Some(want) = expected(out, double) else { continue }
+                let last = if row.get_view("lastStartTag") is .Some(l) { l.as_str() ?? "" } else { "" }
+                let modes: Vec<Mode> = []
+                if row.get_view("initialStates") is .Some(states) {
+                    for j in 0..states.len() {
+                        if states.at_view(j) is .Some(s) { modes.push(mode_of(s.as_str() ?? "")) }
+                    }
+                } else {
+                    modes.push(.Data)
+                }
+                for mode in modes {
+                    let got = run_tokens(input, mode, last)
+                    if got == want { passed += 1 } else { failed.push("${entry.name} $mode <<$input>>\nwant $want got  $got") }
+                }
+            }
+        }
+        for f in failed { std.sys.Stdio.eprintln(f) }
+        assert failed.len() == 0
+        assert passed > 6000
+    }
+}

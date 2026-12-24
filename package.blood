@@ -1,0 +1,10 @@
+/// `float`: a minimal web browser written in Blood.
+Package {
+    name: "float"
+    version: "0.1.0"
+    entry: "float.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "html", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0b5a499189e438eced1814438e5e86db7d12b752", path: "pkg/html" } }
+    ]
+}

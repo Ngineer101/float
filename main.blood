@@ -1,0 +1,6 @@
+/// Command line entry point.
+namespace float
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("float\n")?
+}

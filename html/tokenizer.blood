@@ -1,0 +1,459 @@
+/// The WHATWG HTML tokenizer. It scans whole runs of input rather than stepping one state per byte.
+namespace float.html
+
+pub enum Token {
+    Doctype { name: Option<str>, public_id: Option<str>, system_id: Option<str>, quirks: bool }
+    Start { name: str, attrs: Vec<float.dom.Attr>, self_closing: bool }
+    End { name: str }
+    Comment { data: str }
+    Pi { target: str, data: str }
+    Chars { data: str }
+    Eof
+}
+
+/// What the tokenizer reads next, as chosen by the tree builder.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Data
+    Rcdata
+    Rawtext
+    Script
+    Plaintext
+    Cdata
+}
+
+pub struct Tokenizer {
+    pub input: Vec<u8>
+    pub at: u64 = 0
+    pub mode: Mode = .Data
+    /// The last start tag, which decides what ends raw text.
+    pub last_tag: str = ""
+    /// Set when the current node is foreign, where `<![CDATA[` is a section and not a comment.
+    pub allow_cdata: bool = false
+}
+
+/// Normalizes newlines and starts in the data state.
+pub fn Tokenizer.new(input: [u8]) -> Tokenizer {
+    Tokenizer { input: normalize_newlines(input) }
+}
+
+pub fn normalize_newlines(input: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(input.len())
+    let i = 0
+    let n = input.len()
+    while i < n {
+        let c = input[i]
+        if c == '\r' {
+            out.push('\n')
+            if i + 1 < n && input[i + 1] == '\n' { i += 1 }
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+pub fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// Copies `b`, turning NUL into U+FFFD.
+priv fn clean(b: [u8], lowercase: bool) -> str {
+    let out = Vec.with_capacity<u8>(b.len())
+    for c in b {
+        if c == 0 {
+            out.push(0xef)
+            out.push(0xbf)
+            out.push(0xbd)
+        } else {
+            out.push(if lowercase { lower(c) } else { c })
+        }
+    }
+    text_of(out)
+}
+
+/// Whether `b` at `at` spells the lowercase `word`, ignoring ASCII case.
+pub fn matches_at(b: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() {
+        if lower(b[at + i]) != w[i] { return false }
+    }
+    true
+}
+
+pub fn Tokenizer.next(mut t: Tokenizer) -> Token {
+    loop {
+        if t.at >= t.input.len() { return .Eof }
+        match t.mode {
+            .Plaintext => {
+                let from = t.at
+                t.at = t.input.len()
+                return .Chars(clean(t.input.view_of()[from..], false))
+            },
+            .Cdata => {
+                if t.cdata() is .Some(tok) { return tok }
+            },
+            .Rcdata | .Rawtext | .Script => {
+                if t.raw_text() is .Some(tok) { return tok }
+            },
+            .Data => {
+                if t.data() is .Some(tok) { return tok }
+            },
+        }
+    }
+}
+
+priv fn Tokenizer.cdata(mut t: Tokenizer) -> Option<Token> {
+    let from = t.at
+    let n = t.input.len()
+    let i = from
+    while i < n && !matches_at(t.input, i, "]]>") { i += 1 }
+    t.mode = .Data
+    t.at = if i < n { i + 3 } else { n }
+    if i == from { return .None }
+    .Some(.Chars(text_of(t.input.view_of()[from..i])))
+}
+
+/// Whether an end tag matching the last start tag begins at `at`.
+priv fn Tokenizer.ends_raw(t: Tokenizer, at: u64) -> bool {
+    let n = t.input.len()
+    if at + 1 >= n || t.input[at] != '<' || t.input[at + 1] != '/' || t.last_tag.is_empty() { return false }
+    if !matches_at(t.input, at + 2, t.last_tag) { return false }
+    let after = at + 2 + t.last_tag.len()
+    after < n && ends_name(t.input[after])
+}
+
+priv fn ends_name(c: u8) -> bool { is_space(c) || c == '/' || c == '>' }
+
+@derive(Copy)
+priv enum Escape {
+    No
+    Once
+    Twice
+}
+
+/// Finds where script text stops, following the comment-like escapes scripts may contain.
+priv fn Tokenizer.script_end(t: Tokenizer) -> u64 {
+    let n = t.input.len()
+    let i = t.at
+    let state: Escape = .No
+    let dashes: u64 = 0
+    while i < n {
+        let c = t.input[i]
+        if c == '<' {
+            dashes = 0
+            match state {
+                .No => {
+                    if t.ends_raw(i) { return i }
+                    if matches_at(t.input, i, "<!--") {
+                        state = .Once
+                        dashes = 2
+                        i += 4
+                        continue
+                    }
+                },
+                .Once => {
+                    if t.ends_raw(i) { return i }
+                    if matches_at(t.input, i + 1, "script") && i + 7 < n && ends_name(t.input[i + 7]) {
+                        state = .Twice
+                        i += 8
+                        continue
+                    }
+                },
+                .Twice => {
+                    if matches_at(t.input, i + 1, "/script") && i + 8 < n && ends_name(t.input[i + 8]) {
+                        state = .Once
+                        i += 9
+                        continue
+                    }
+                },
+            }
+        } else if c == '-' {
+            dashes += 1
+        } else {
+            if c == '>' && dashes >= 2 { state = .No }
+            dashes = 0
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn Tokenizer.raw_text(mut t: Tokenizer) -> Option<Token> {
+    let from = t.at
+    let end = from
+    if t.mode is .Script {
+        end = t.script_end()
+    } else {
+        while end < t.input.len() && !t.ends_raw(end) { end += 1 }
+    }
+    let rcdata = t.mode is .Rcdata
+    if end < t.input.len() { t.mode = .Data }
+    if end == from { return .None }
+    t.at = end
+    let raw = clean(t.input.view_of()[from..end], false)
+    .Some(.Chars(if rcdata { html.decode_entities(raw) } else { raw }))
+}
+
+priv fn Tokenizer.data(mut t: Tokenizer) -> Option<Token> {
+    let from = t.at
+    let n = t.input.len()
+    let i = from
+    let refs = false
+    while i < n {
+        let c = t.input[i]
+        if c == '&' { refs = true }
+        if c == '<' && i + 1 < n {
+            let d = t.input[i + 1]
+            if is_alpha(d) || d == '!' || d == '?' || (d == '/' && i + 2 < n) { break }
+        }
+        i += 1
+    }
+    if i > from {
+        t.at = i
+        let raw = text_of(t.input.view_of()[from..i])
+        return .Some(.Chars(if refs { html.decode_entities(raw) } else { raw }))
+    }
+    let d = t.input[from + 1]
+    if d == '!' { return t.declaration() }
+    if d == '?' { return t.instruction() }
+    if d == '/' {
+        let e = t.input[from + 2]
+        if is_alpha(e) { return t.tag(from + 2, true) }
+        if e == '>' {
+            t.at = from + 3
+            return .None
+        }
+        return .Some(t.bogus(from + 2))
+    }
+    t.tag(from + 1, false)
+}
+
+/// A comment made of everything up to the next `>`.
+priv fn Tokenizer.bogus(mut t: Tokenizer, from: u64) -> Token {
+    let n = t.input.len()
+    let i = from
+    while i < n && t.input[i] != '>' { i += 1 }
+    t.at = if i < n { i + 1 } else { n }
+    .Comment(clean(t.input.view_of()[from..i], false))
+}
+
+priv fn is_target(c: u8) -> bool { is_alpha(c) || is_digit(c) || c == '-' || c == '_' }
+
+priv fn Tokenizer.instruction(mut t: Tokenizer) -> Option<Token> {
+    let n = t.input.len()
+    let from = t.at + 2
+    if from >= n {
+        t.at = n
+        return .None
+    }
+    if !(is_alpha(t.input[from]) || t.input[from] == '_') { return .Some(t.bogus(t.at + 1)) }
+    let i = from
+    while i < n && is_target(t.input[i]) { i += 1 }
+    if i < n && !(is_space(t.input[i]) || t.input[i] == '?' || t.input[i] == '>') {
+        return .Some(t.bogus(t.at + 1))
+    }
+    let target = text_of(t.input.view_of()[from..i])
+    // XML declarations have always been comments in HTML.
+    let folded = std.text.ascii_lower_str(target)
+    if folded == "xml" || folded == "xml-stylesheet" { return .Some(t.bogus(t.at + 1)) }
+    while i < n && is_space(t.input[i]) { i += 1 }
+    let start = i
+    while i < n && t.input[i] != '>' { i += 1 }
+    if i >= n {
+        t.at = n
+        return .None
+    }
+    let end = if i > start && t.input[i - 1] == '?' { i - 1 } else { i }
+    t.at = i + 1
+    .Some(.Pi { target: move target, data: clean(t.input.view_of()[start..end], false) })
+}
+
+priv fn Tokenizer.declaration(mut t: Tokenizer) -> Option<Token> {
+    let from = t.at + 2
+    if matches_at(t.input, from, "--") { return .Some(t.comment(from + 2)) }
+    if matches_at(t.input, from, "doctype") { return .Some(t.doctype(from + 7)) }
+    if t.allow_cdata && from + 7 <= t.input.len() && std.bytes.eq(t.input.view_of()[from..from + 7], "[CDATA[") {
+        t.at = from + 7
+        t.mode = .Cdata
+        return .None
+    }
+    .Some(t.bogus(from))
+}
+
+priv fn Tokenizer.comment(mut t: Tokenizer, from: u64) -> Token {
+    let n = t.input.len()
+    if matches_at(t.input, from, ">") {
+        t.at = from + 1
+        return .Comment("")
+    }
+    if matches_at(t.input, from, "->") {
+        t.at = from + 2
+        return .Comment("")
+    }
+    let i = from
+    while i < n {
+        if t.input[i] == '-' && i + 1 < n && t.input[i + 1] == '-' {
+            if matches_at(t.input, i + 2, ">") {
+                t.at = i + 3
+                return .Comment(clean(t.input.view_of()[from..i], false))
+            }
+            if matches_at(t.input, i + 2, "!>") {
+                t.at = i + 4
+                return .Comment(clean(t.input.view_of()[from..i], false))
+            }
+        }
+        i += 1
+    }
+    t.at = n
+    let rest = t.input.view_of()[from..n]
+    let len = rest.len()
+    let drop: u64 = if len >= 3 && std.bytes.eq(rest[len - 3..], "--!") { 3 } else if len >= 2 && std.bytes.eq(rest[len - 2..], "--") { 2 } else if len >= 1 && rest[len - 1] == '-' { 1 } else { 0 }
+    .Comment(clean(rest[..len - drop], false))
+}
+
+priv fn Tokenizer.skip_space(t: Tokenizer, from: u64) -> u64 {
+    let i = from
+    while i < t.input.len() && is_space(t.input[i]) { i += 1 }
+    i
+}
+
+/// Reads a quoted identifier at `at`, answering it with its end and whether it closed properly.
+priv fn Tokenizer.quoted(t: Tokenizer, at: u64) -> (str, u64, bool) {
+    let quote = t.input[at]
+    let i = at + 1
+    while i < t.input.len() && t.input[i] != quote && t.input[i] != '>' { i += 1 }
+    let closed = i < t.input.len() && t.input[i] == quote
+    (clean(t.input.view_of()[at + 1..i], false), if closed { i + 1 } else { i }, closed)
+}
+
+priv fn Tokenizer.is_quote(t: Tokenizer, at: u64) -> bool {
+    at < t.input.len() && (t.input[at] == '"' || t.input[at] == '\'')
+}
+
+/// Leaves the tokenizer after the `>` that ends a doctype.
+priv fn Tokenizer.close_doctype(mut t: Tokenizer, from: u64) {
+    let i = from
+    while i < t.input.len() && t.input[i] != '>' { i += 1 }
+    t.at = if i < t.input.len() { i + 1 } else { i }
+}
+
+priv fn Tokenizer.doctype(mut t: Tokenizer, from: u64) -> Token {
+    let n = t.input.len()
+    let i = t.skip_space(from)
+    if i >= n || t.input[i] == '>' {
+        t.close_doctype(i)
+        return .Doctype { name: .None, public_id: .None, system_id: .None, quirks: true }
+    }
+    let start = i
+    while i < n && !is_space(t.input[i]) && t.input[i] != '>' { i += 1 }
+    let name = clean(t.input.view_of()[start..i], true)
+    let public_id: Option<str> = .None
+    let system_id: Option<str> = .None
+    i = t.skip_space(i)
+    let quirks = i >= n
+    if i < n && t.input[i] != '>' {
+        let is_public = matches_at(t.input, i, "public")
+        if is_public || matches_at(t.input, i, "system") {
+            i = t.skip_space(i + 6)
+            if !t.is_quote(i) {
+                quirks = true
+            } else {
+                let (first, end, closed) = t.quoted(i)
+                i = end
+                quirks = !closed
+                if is_public { public_id = .Some(first) } else { system_id = .Some(first) }
+                if closed {
+                    i = t.skip_space(i)
+                    if i >= n {
+                        quirks = true
+                    } else if is_public && t.is_quote(i) {
+                        let (second, end2, closed2) = t.quoted(i)
+                        i = end2
+                        system_id = .Some(second)
+                        quirks = !closed2 || t.skip_space(i) >= n
+                    } else if is_public && t.input[i] != '>' {
+                        quirks = true
+                    }
+                }
+            }
+        } else {
+            quirks = true
+        }
+    }
+    t.close_doctype(i)
+    .Doctype { name: .Some(move name), public_id: move public_id, system_id: move system_id, quirks }
+}
+
+/// Reads a tag whose name starts at `from`. A tag cut off by the end of input is dropped.
+priv fn Tokenizer.tag(mut t: Tokenizer, from: u64, end_tag: bool) -> Option<Token> {
+    let n = t.input.len()
+    let i = from
+    while i < n && !ends_name(t.input[i]) { i += 1 }
+    let name = clean(t.input.view_of()[from..i], true)
+    let attrs: Vec<float.dom.Attr> = []
+    let self_closing = false
+    loop {
+        i = t.skip_space(i)
+        if i >= n {
+            t.at = n
+            return .None
+        }
+        let c = t.input[i]
+        if c == '>' {
+            i += 1
+            break
+        }
+        if c == '/' {
+            i += 1
+            if i < n && t.input[i] == '>' {
+                self_closing = true
+                i += 1
+                break
+            }
+            continue
+        }
+        let start = i
+        i += 1
+        while i < n && !ends_name(t.input[i]) && t.input[i] != '=' { i += 1 }
+        let key = clean(t.input.view_of()[start..i], true)
+        let value = ""
+        let eq = t.skip_space(i)
+        if eq < n && t.input[eq] == '=' {
+            i = t.skip_space(eq + 1)
+            if t.is_quote(i) {
+                let quote = t.input[i]
+                let begin = i + 1
+                i = begin
+                while i < n && t.input[i] != quote { i += 1 }
+                if i >= n {
+                    t.at = n
+                    return .None
+                }
+                value = attr_value(t.input.view_of()[begin..i])
+                i += 1
+            } else {
+                let begin = i
+                while i < n && !is_space(t.input[i]) && t.input[i] != '>' { i += 1 }
+                value = attr_value(t.input.view_of()[begin..i])
+            }
+        }
+        if !(for a in attrs { if a.name == key { break true } } else { false }) {
+            attrs.push(float.dom.Attr { name: move key, value: move value })
+        }
+    }
+    t.at = i
+    if end_tag { return .Some(.End(move name)) }
+    t.last_tag = name.clone()
+    .Some(.Start { name: move name, attrs: move attrs, self_closing })
+}
+
+priv fn attr_value(raw: [u8]) -> str {
+    let s = clean(raw, false)
+    if s.contains("&") { html.decode_entities_in(s, .Attribute) } else { s }
+}

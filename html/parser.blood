@@ -1,0 +1,1839 @@
+/// The WHATWG tree construction stage: tokens in, a `float.dom.Doc` out.
+namespace float.html
+
+/// The spec's insertion modes.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColgroup
+    InTbody
+    InRow
+    InCell
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
+}
+
+@derive(Copy, Eq)
+priv enum Scope {
+    Default
+    List
+    Button
+    Table
+}
+
+/// Where a node goes: under `parent`, before `before` (or last, when that is `NIL`).
+@derive(Copy)
+priv struct Place {
+    parent: u32
+    before: u32
+}
+
+pub struct Parser {
+    pub doc: float.dom.Doc
+    pub tok: Tokenizer
+    pub phase: Phase = .Initial
+    pub scripting: bool = false
+    priv back: Phase = .Initial
+    priv templates: Vec<Phase> = []
+    priv stack: Vec<u32> = []
+    /// Active formatting elements; `NIL` is a marker.
+    priv active: Vec<u32> = []
+    priv root: u32 = float.dom.ROOT
+    priv head: u32 = float.dom.NIL
+    priv form: u32 = float.dom.NIL
+    priv context: u32 = float.dom.NIL
+    priv frameset_ok: bool = true
+    priv foster: bool = false
+    priv skip_lf: bool = false
+    priv table_text: str = ""
+    /// A `<script>` that just closed and should run before parsing goes on.
+    priv ready: u32 = float.dom.NIL
+    priv done: bool = false
+}
+
+pub fn Parser.new(input: [u8], scripting: bool) -> Parser {
+    Parser { doc: float.dom.Doc.new(), tok: Tokenizer.new(input), scripting }
+}
+
+/// Parses a whole document without running scripts.
+pub fn parse(input: [u8], scripting: bool) -> float.dom.Doc {
+    let p = Parser.new(input, scripting)
+    while p.advance() != float.dom.NIL {}
+    p.into_doc()
+}
+
+pub fn Parser.into_doc(move p: Parser) -> float.dom.Doc {
+    let Parser { doc, .. } = move p
+    doc
+}
+
+/// Parses `input` as the children of `context` and answers a fragment node that holds them.
+pub fn parse_fragment(mut doc: float.dom.Doc, context: u32, input: [u8], scripting: bool) -> u32 {
+    let p = Parser.new(input, scripting)
+    p.doc = std.mem.replace(mut doc, float.dom.Doc.new())
+    let holder = p.doc.add(float.dom.Node { kind: .Fragment })
+    let html_root = p.doc.element("html", .Html, [])
+    p.doc.append(holder, html_root)
+    p.root = holder
+    p.context = context
+    p.stack.push(html_root)
+    if p.doc.nodes[context].ns is .Html {
+        match p.doc.nodes[context].name {
+            "title" | "textarea" => { p.tok.mode = .Rcdata },
+            "style" | "xmp" | "iframe" | "noembed" | "noframes" => { p.tok.mode = .Rawtext },
+            "script" => { p.tok.mode = .Script },
+            "noscript" => { if scripting { p.tok.mode = .Rawtext } },
+            "plaintext" => { p.tok.mode = .Plaintext },
+            "template" => p.templates.push(.InTemplate),
+            _ => {},
+        }
+    }
+    p.reset_phase()
+    let at = context
+    while at != float.dom.NIL && !p.doc.is_html(at, "form") { at = p.doc.nodes[at].parent }
+    p.form = at
+    while p.advance() != float.dom.NIL {}
+    let kid = p.doc.nodes[html_root].first
+    let out = p.doc.add(float.dom.Node { kind: .Fragment })
+    while kid != float.dom.NIL {
+        let next = p.doc.nodes[kid].next
+        p.doc.append(out, kid)
+        kid = next
+    }
+    p.doc.detach(html_root)
+    doc = p.into_doc()
+    out
+}
+
+/// Parses until a script should run, answering its node, or `NIL` once the input is finished.
+pub fn Parser.advance(mut p: Parser) -> u32 {
+    while !p.done {
+        let current = p.adjusted()
+        p.tok.allow_cdata = current != float.dom.NIL && !(p.doc.nodes[current].ns is .Html)
+        let tok = p.tok.next()
+        if p.skip_lf {
+            p.skip_lf = false
+            if tok is .Chars(data) && data.starts_with("\n") {
+                if data.len() == 1 { continue }
+                p.process(.Chars(data[1..].clone()))
+                continue
+            }
+        }
+        p.process(tok)
+        if tok is .Eof { p.done = true }
+        if p.ready != float.dom.NIL {
+            let script = p.ready
+            p.ready = float.dom.NIL
+            return script
+        }
+    }
+    float.dom.NIL
+}
+
+/// Splices `text` in at the current point, as `document.write` does.
+pub fn Parser.write(mut p: Parser, text: str) {
+    let next = Vec.with_capacity<u8>(p.tok.input.len() + text.len())
+    let add = normalize_newlines(text)
+    next.append_copy(add)
+    for i in p.tok.at..p.tok.input.len() { next.push(p.tok.input[i]) }
+    p.tok.input = move next
+    p.tok.at = 0
+}
+
+// --- The stack of open elements ---
+
+priv fn Parser.top(p: Parser) -> u32 {
+    let n = p.stack.len()
+    if n == 0 { float.dom.NIL } else { p.stack[n - 1] }
+}
+
+/// The current node, or the context element when a fragment is at its root.
+priv fn Parser.adjusted(p: Parser) -> u32 {
+    if p.stack.len() == 1 && p.context != float.dom.NIL { p.context } else { p.top() }
+}
+
+priv fn Parser.top_is(p: Parser, name: str) -> bool { p.doc.is_html(p.top(), name) }
+
+priv fn Parser.pop(mut p: Parser) {
+    let n = p.stack.len()
+    if n == 0 { return }
+    let id = p.stack[n - 1]
+    p.stack.truncate(n - 1)
+    if p.doc.is_html(id, "option") { p.doc.sync_selected_content(id) }
+}
+
+/// Copies the chosen option into the `<selectedcontent>` of its `<select>`, if it has one.
+pub fn float.dom.Doc.sync_selected_content(mut d: float.dom.Doc, option: u32) {
+    let select = d.nodes[option].parent
+    while select != float.dom.NIL && !d.is_html(select, "select") { select = d.nodes[select].parent }
+    if select == float.dom.NIL || d.has_attr(select, "multiple") { return }
+    let target = float.dom.NIL
+    let chosen = float.dom.NIL
+    let marked = false
+    let at = d.next_in(select, select)
+    while at != float.dom.NIL {
+        if target == float.dom.NIL && d.is_html(at, "selectedcontent") { target = at }
+        if d.is_html(at, "option") {
+            if d.has_attr(at, "selected") {
+                chosen = at
+                marked = true
+            } else if chosen == float.dom.NIL && !marked {
+                chosen = at
+            }
+        }
+        at = d.next_in(at, select)
+    }
+    if target == float.dom.NIL || chosen != option { return }
+    while d.nodes[target].first != float.dom.NIL { d.detach(d.nodes[target].first) }
+    let kid = d.nodes[option].first
+    while kid != float.dom.NIL {
+        let made = d.clone_node(kid, true)
+        d.append(target, made)
+        kid = d.nodes[kid].next
+    }
+}
+
+/// Pops up to and including the nearest HTML element called `name`.
+priv fn Parser.pop_through(mut p: Parser, name: str) {
+    while p.stack.len() > 0 {
+        let hit = p.top_is(name)
+        p.pop()
+        if hit { return }
+    }
+}
+
+priv fn Parser.pop_through_id(mut p: Parser, id: u32) {
+    while p.stack.len() > 0 {
+        let hit = p.top() == id
+        p.pop()
+        if hit { return }
+    }
+}
+
+priv fn Parser.on_stack(p: Parser, id: u32) -> bool {
+    for s in p.stack {
+        if s == id { return true }
+    }
+    false
+}
+
+priv fn Parser.has_open(p: Parser, name: str) -> bool {
+    for s in p.stack {
+        if p.doc.is_html(s, name) { return true }
+    }
+    false
+}
+
+/// Whether nodes are going into a template, where the form element pointer has no say.
+priv fn Parser.in_a_template(p: Parser) -> bool {
+    p.has_open("template") || p.doc.is_html(p.context, "template")
+}
+
+priv fn Parser.bounds(p: Parser, id: u32, scope: Scope) -> bool {
+    let name: view str = p.doc.nodes[id].name
+    match p.doc.nodes[id].ns {
+        .Html => {
+            if scope is .Table { return name == "html" || name == "table" || name == "template" }
+            if scope is .List && (name == "ol" || name == "ul") { return true }
+            if scope is .Button && name == "button" { return true }
+            match name {
+                "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template" => true,
+                _ => false,
+            }
+        },
+        .Math => {
+            if scope is .Table { return false }
+            match name {
+                "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" => true,
+                _ => false,
+            }
+        },
+        .Svg => !(scope is .Table) && (name == "foreignObject" || name == "desc" || name == "title"),
+    }
+}
+
+priv fn Parser.in_scope(p: Parser, name: str, scope: Scope) -> bool {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        if p.doc.is_html(p.stack[i], name) { return true }
+        if p.bounds(p.stack[i], scope) { return false }
+    }
+    false
+}
+
+priv fn Parser.id_in_scope(p: Parser, id: u32) -> bool {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        if p.stack[i] == id { return true }
+        if p.bounds(p.stack[i], .Default) { return false }
+    }
+    false
+}
+
+priv fn Parser.heading_in_scope(p: Parser) -> bool {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let id = p.stack[i]
+        if p.doc.nodes[id].ns is .Html && is_heading(p.doc.nodes[id].name) { return true }
+        if p.bounds(id, .Default) { return false }
+    }
+    false
+}
+
+priv fn Parser.imply_ends(mut p: Parser, except: str) {
+    loop {
+        let id = p.top()
+        if id == float.dom.NIL || !(p.doc.nodes[id].ns is .Html) { return }
+        if p.doc.nodes[id].name == except || !is_implied_end(p.doc.nodes[id].name) { return }
+        p.pop()
+    }
+}
+
+priv fn Parser.imply_all_ends(mut p: Parser) {
+    loop {
+        let id = p.top()
+        if id == float.dom.NIL || !(p.doc.nodes[id].ns is .Html) { return }
+        if !is_implied_end(p.doc.nodes[id].name) && !is_table_part(p.doc.nodes[id].name) { return }
+        p.pop()
+    }
+}
+
+priv fn Parser.close_p(mut p: Parser) {
+    p.imply_ends("p")
+    p.pop_through("p")
+}
+
+priv fn Parser.close_p_if_open(mut p: Parser) {
+    if p.in_scope("p", .Button) { p.close_p() }
+}
+
+/// Pops until the current node is one of the named elements, a template or the root.
+priv fn Parser.clear_to(mut p: Parser, a: str, b: str, c: str) {
+    while p.stack.len() > 0 {
+        if p.top_is(a) || p.top_is(b) || p.top_is(c) || p.top_is("template") || p.top_is("html") { return }
+        p.pop()
+    }
+}
+
+// --- Inserting nodes ---
+
+priv fn Parser.place(p: Parser, override: u32) -> Place {
+    let target = if override == float.dom.NIL { p.top() } else { override }
+    let spot = Place { parent: target, before: float.dom.NIL }
+    let in_table = p.doc.is_html(target, "table") || p.doc.is_html(target, "tbody") || p.doc.is_html(target, "tfoot") || p.doc.is_html(target, "thead") || p.doc.is_html(target, "tr")
+    if p.foster && in_table {
+        let i = p.stack.len()
+        spot.parent = p.stack[0]
+        while i > 0 {
+            i -= 1
+            let id = p.stack[i]
+            if p.doc.is_html(id, "template") {
+                spot.parent = id
+                break
+            }
+            if p.doc.is_html(id, "table") {
+                if p.doc.nodes[id].parent != float.dom.NIL {
+                    spot = Place { parent: p.doc.nodes[id].parent, before: id }
+                } else {
+                    spot.parent = p.stack[i - 1]
+                }
+                break
+            }
+        }
+    }
+    if p.doc.nodes[spot.parent].content != float.dom.NIL {
+        spot = Place { parent: p.doc.nodes[spot.parent].content, before: float.dom.NIL }
+    }
+    spot
+}
+
+priv fn Parser.put(mut p: Parser, id: u32, spot: Place) {
+    p.doc.insert(spot.parent, id, spot.before)
+}
+
+priv fn Parser.open_ns(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, ns: float.dom.Ns) -> u32 {
+    let spot = p.place(float.dom.NIL)
+    let id = p.doc.element(name, ns, attrs.clone())
+    p.put(id, spot)
+    p.stack.push(id)
+    id
+}
+
+priv fn Parser.open(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>) -> u32 {
+    p.open_ns(name, attrs, .Html)
+}
+
+priv fn Parser.open_void(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>) {
+    p.open(name, attrs)
+    p.pop()
+}
+
+priv fn Parser.open_raw(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, mode: Mode) {
+    p.open(name, attrs)
+    p.tok.mode = mode
+    p.back = p.phase
+    p.phase = .Text
+}
+
+priv fn Parser.add_text(mut p: Parser, data: str) {
+    if data.is_empty() { return }
+    let spot = p.place(float.dom.NIL)
+    if p.doc.nodes[spot.parent].kind is .Document { return }
+    let prev = if spot.before == float.dom.NIL { p.doc.nodes[spot.parent].last } else { p.doc.nodes[spot.before].prev }
+    if prev != float.dom.NIL && p.doc.nodes[prev].kind is .Text {
+        p.doc.nodes[prev].data.push(data)
+        return
+    }
+    let id = p.doc.text(data)
+    p.put(id, spot)
+}
+
+/// Adds a comment or processing instruction, last under `parent` or at the usual place for `NIL`.
+priv fn Parser.add_note(mut p: Parser, tok: Token, parent: u32) {
+    let spot = if parent == float.dom.NIL { p.place(float.dom.NIL) } else { Place { parent, before: float.dom.NIL } }
+    if tok is .Comment(data) {
+        let id = p.doc.add(float.dom.Node { kind: .Comment, data: data.clone() })
+        p.put(id, spot)
+    }
+    if tok is .Pi { target, data } {
+        let id = p.doc.add(float.dom.Node { kind: .Pi, name: target.clone(), data: data.clone() })
+        p.put(id, spot)
+    }
+}
+
+// --- Active formatting elements ---
+
+priv fn same_attrs(a: Vec<float.dom.Attr>, b: Vec<float.dom.Attr>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        if !(for y in b { if x == y { break true } } else { false }) { return false }
+    }
+    true
+}
+
+priv fn Parser.remember(mut p: Parser, id: u32) {
+    let same: u64 = 0
+    let oldest: u64 = 0
+    let i = p.active.len()
+    while i > 0 {
+        i -= 1
+        let other = p.active[i]
+        if other == float.dom.NIL { break }
+        if p.doc.nodes[other].name == p.doc.nodes[id].name && same_attrs(p.doc.nodes[other].attrs, p.doc.nodes[id].attrs) {
+            same += 1
+            oldest = i
+        }
+    }
+    if same >= 3 { cut(mut p.active, oldest) }
+    p.active.push(id)
+}
+
+priv fn Parser.rebuild(mut p: Parser) {
+    let n = p.active.len()
+    if n == 0 || p.active[n - 1] == float.dom.NIL || p.on_stack(p.active[n - 1]) { return }
+    let i = n - 1
+    while i > 0 && p.active[i - 1] != float.dom.NIL && !p.on_stack(p.active[i - 1]) { i -= 1 }
+    while i < n {
+        let old = p.active[i]
+        let name = p.doc.nodes[old].name.clone()
+        let attrs = p.doc.nodes[old].attrs.clone()
+        let made = p.open(name, attrs)
+        p.active[i] = made
+        i += 1
+    }
+}
+
+priv fn Parser.clear_to_marker(mut p: Parser) {
+    while p.active.len() > 0 {
+        let last = p.active[p.active.len() - 1]
+        p.active.truncate(p.active.len() - 1)
+        if last == float.dom.NIL { return }
+    }
+}
+
+priv fn index_of(xs: Vec<u32>, id: u32) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cut(mut xs: Vec<u32>, at: u64) {
+    let _ = xs.remove(at) ?? 0
+}
+
+priv fn slip(mut xs: Vec<u32>, at: u64, id: u32) {
+    xs.insert(at, id) catch { NotFound {} => () }
+}
+
+priv fn drop_id(mut xs: Vec<u32>, id: u32) {
+    if index_of(xs, id) is .Some(i) { cut(mut xs, i) }
+}
+
+priv fn Parser.active_named(p: Parser, name: str) -> u32 {
+    let i = p.active.len()
+    while i > 0 {
+        i -= 1
+        if p.active[i] == float.dom.NIL { break }
+        if p.doc.nodes[p.active[i]].name == name { return p.active[i] }
+    }
+    float.dom.NIL
+}
+
+priv fn Parser.is_special_id(p: Parser, id: u32) -> bool {
+    let name: view str = p.doc.nodes[id].name
+    match p.doc.nodes[id].ns {
+        .Html => is_special(name),
+        .Math => p.bounds(id, .Default),
+        .Svg => p.bounds(id, .Default),
+    }
+}
+
+/// The adoption agency: untangles a misnested formatting element.
+priv fn Parser.adopt(mut p: Parser, name: str) {
+    if p.top_is(name) && index_of(p.active, p.top()) is .None {
+        p.pop()
+        return
+    }
+    for _ in 0..8u64 {
+        let fmt = p.active_named(name)
+        if fmt == float.dom.NIL {
+            p.close_other(name)
+            return
+        }
+        let .Some(fmt_at) = index_of(p.stack, fmt) else {
+            drop_id(mut p.active, fmt)
+            return
+        }
+        if !p.id_in_scope(fmt) { return }
+        let furthest = float.dom.NIL
+        let far_at: u64 = 0
+        for i in fmt_at + 1..p.stack.len() {
+            if p.is_special_id(p.stack[i]) {
+                furthest = p.stack[i]
+                far_at = i
+                break
+            }
+        }
+        if furthest == float.dom.NIL {
+            p.pop_through_id(fmt)
+            drop_id(mut p.active, fmt)
+            return
+        }
+        let common = p.stack[fmt_at - 1]
+        let .Some(bookmark) = index_of(p.active, fmt) else { return }
+        let last = furthest
+        let node_at = far_at
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            node_at -= 1
+            let node = p.stack[node_at]
+            if node == fmt { break }
+            let spot = index_of(p.active, node)
+            if steps > 3 && spot is .Some(i) {
+                cut(mut p.active, i)
+                if i < bookmark { bookmark -= 1 }
+                spot = .None
+            }
+            let .Some(slot) = spot else {
+                cut(mut p.stack, node_at)
+                continue
+            }
+            let attrs = p.doc.nodes[node].attrs.clone()
+            let tag = p.doc.nodes[node].name.clone()
+            let made = p.doc.element(tag, .Html, move attrs)
+            p.active[slot] = made
+            p.stack[node_at] = made
+            if last == furthest { bookmark = slot + 1 }
+            p.doc.append(made, last)
+            last = made
+        }
+        let spot = p.place(common)
+        p.doc.detach(last)
+        p.put(last, spot)
+        let attrs = p.doc.nodes[fmt].attrs.clone()
+        let made = p.doc.element(name, .Html, move attrs)
+        while p.doc.nodes[furthest].first != float.dom.NIL {
+            let kid = p.doc.nodes[furthest].first
+            p.doc.append(made, kid)
+        }
+        p.doc.append(furthest, made)
+        if index_of(p.active, fmt) is .Some(i) {
+            cut(mut p.active, i)
+            if i < bookmark { bookmark -= 1 }
+        }
+        slip(mut p.active, std.num.min(bookmark, p.active.len()), made)
+        drop_id(mut p.stack, fmt)
+        let .Some(at) = index_of(p.stack, furthest) else { return }
+        slip(mut p.stack, at + 1, made)
+    }
+}
+
+/// An end tag with no rule of its own.
+priv fn Parser.close_other(mut p: Parser, name: str) {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let id = p.stack[i]
+        if p.doc.is_html(id, name) {
+            p.imply_ends(name)
+            p.pop_through_id(id)
+            return
+        }
+        if p.is_special_id(id) { return }
+    }
+}
+
+// --- Dispatch ---
+
+priv fn Parser.is_math_text(p: Parser, id: u32) -> bool {
+    if !(p.doc.nodes[id].ns is .Math) { return false }
+    match p.doc.nodes[id].name {
+        "mi" | "mo" | "mn" | "ms" | "mtext" => true,
+        _ => false,
+    }
+}
+
+priv fn Parser.is_html_point(p: Parser, id: u32) -> bool {
+    let name: view str = p.doc.nodes[id].name
+    match p.doc.nodes[id].ns {
+        .Html => false,
+        .Svg => name == "foreignObject" || name == "desc" || name == "title",
+        .Math => {
+            if name != "annotation-xml" { return false }
+            let .Some(raw) = p.doc.attr(id, "encoding") else { return false }
+            let enc = std.text.ascii_lower_str(raw.to_owned())
+            enc == "text/html" || enc == "application/xhtml+xml"
+        },
+    }
+}
+
+priv fn Parser.uses_html_rules(p: Parser, tok: Token) -> bool {
+    let id = p.adjusted()
+    if id == float.dom.NIL || p.doc.nodes[id].ns is .Html || tok is .Eof { return true }
+    if tok is .Chars { return p.is_math_text(id) || p.is_html_point(id) }
+    if tok is .Start { name, .. } {
+        if p.is_math_text(id) && name != "mglyph" && name != "malignmark" { return true }
+        if p.doc.nodes[id].ns is .Math && p.doc.nodes[id].name == "annotation-xml" && name == "svg" { return true }
+        return p.is_html_point(id)
+    }
+    false
+}
+
+priv fn Parser.process(mut p: Parser, tok: Token) {
+    let rules = p.phase
+    if p.uses_html_rules(tok) { p.by_phase(rules, tok) } else { p.foreign(tok) }
+}
+
+priv fn splits_text(phase: Phase) -> bool {
+    !(phase is .InBody | .Text | .InTable | .InTableText | .InTbody | .InRow | .InCell | .InCaption | .InTemplate)
+}
+
+priv fn is_blank(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if !is_space(c) { return false }
+    }
+    true
+}
+
+priv fn Parser.by_phase(mut p: Parser, phase: Phase, tok: Token) {
+    if tok is .Chars(data) && splits_text(phase) {
+        // These modes treat white space and other text differently, so take one run at a time.
+        let b: [u8] = data
+        let end: u64 = 0
+        while end < b.len() && is_space(b[end]) == is_space(b[0]) { end += 1 }
+        if end < b.len() {
+            p.process(.Chars(data[..end].clone()))
+            p.process(.Chars(data[end..].clone()))
+            return
+        }
+    }
+    match phase {
+        .Initial => p.initial(tok),
+        .BeforeHtml => p.before_html(tok),
+        .BeforeHead => p.before_head(tok),
+        .InHead => p.in_head(tok),
+        .InHeadNoscript => p.in_head_noscript(tok),
+        .AfterHead => p.after_head(tok),
+        .InBody => p.in_body(tok),
+        .Text => p.in_text(tok),
+        .InTable => p.in_table(tok),
+        .InTableText => p.in_table_text(tok),
+        .InCaption => p.in_caption(tok),
+        .InColgroup => p.in_colgroup(tok),
+        .InTbody => p.in_tbody(tok),
+        .InRow => p.in_row(tok),
+        .InCell => p.in_cell(tok),
+        .InTemplate => p.in_template(tok),
+        .AfterBody => p.after_body(tok),
+        .InFrameset => p.in_frameset(tok),
+        .AfterFrameset => p.after_frameset(tok),
+        .AfterAfterBody => p.after_after_body(tok),
+        .AfterAfterFrameset => p.after_after_frameset(tok),
+    }
+}
+
+priv fn Parser.again(mut p: Parser, phase: Phase, tok: Token) {
+    p.phase = phase
+    p.process(tok)
+}
+
+priv fn is_note(tok: Token) -> bool { tok is .Comment | .Pi }
+
+priv fn blank_text(tok: Token) -> bool {
+    if tok is .Chars(data) { is_blank(data) } else { false }
+}
+
+priv fn start_is(tok: Token, want: str) -> bool {
+    if tok is .Start { name, .. } { name == want } else { false }
+}
+
+priv fn end_is(tok: Token, want: str) -> bool {
+    if tok is .End(name) { name == want } else { false }
+}
+
+priv fn Parser.reset_phase(mut p: Parser) {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let last = i == 0
+        let id = if last && p.context != float.dom.NIL { p.context } else { p.stack[i] }
+        if p.doc.nodes[id].ns is .Html {
+            let found: Option<Phase> = match p.doc.nodes[id].name {
+                "td" | "th" => if last { .None } else { .Some(.InCell) },
+                "tr" => .Some(.InRow),
+                "tbody" | "thead" | "tfoot" => .Some(.InTbody),
+                "caption" => .Some(.InCaption),
+                "colgroup" => .Some(.InColgroup),
+                "table" => .Some(.InTable),
+                "template" => .Some(p.templates[p.templates.len() - 1]),
+                "head" => if last { .None } else { .Some(.InHead) },
+                "body" => .Some(.InBody),
+                "frameset" => .Some(.InFrameset),
+                "html" => if p.head == float.dom.NIL { .Some(.BeforeHead) } else { .Some(.AfterHead) },
+                _ => .None,
+            }
+            if found is .Some(f) {
+                p.phase = f
+                return
+            }
+        }
+        if last { break }
+    }
+    p.phase = .InBody
+}
+
+// --- Insertion modes ---
+
+priv fn Parser.initial(mut p: Parser, tok: Token) {
+    if blank_text(tok) { return }
+    if is_note(tok) {
+        p.add_note(tok, p.root)
+        return
+    }
+    if tok is .Doctype { name, public_id, system_id, quirks } {
+        let id = p.doc.add(float.dom.Node {
+            kind: .Doctype
+            name: name.clone() ?? ""
+            public_id: public_id.clone() ?? ""
+            system_id: system_id.clone() ?? ""
+        })
+        p.doc.append(p.root, id)
+        p.doc.quirks = quirks_of(name.clone() ?? "", public_id, system_id, quirks)
+        p.phase = .BeforeHtml
+        return
+    }
+    p.doc.quirks = .Yes
+    p.again(.BeforeHtml, tok)
+}
+
+priv fn Parser.open_root(mut p: Parser, attrs: Vec<float.dom.Attr>) {
+    let id = p.doc.element("html", .Html, attrs.clone())
+    p.doc.append(p.root, id)
+    p.stack.push(id)
+}
+
+priv fn Parser.before_html(mut p: Parser, tok: Token) {
+    if tok is .Doctype || blank_text(tok) { return }
+    if is_note(tok) {
+        p.add_note(tok, p.root)
+        return
+    }
+    if tok is .Start { name, attrs, .. } && name == "html" {
+        p.open_root(attrs)
+        p.phase = .BeforeHead
+        return
+    }
+    if tok is .End(name) && !(name == "head" || name == "body" || name == "html" || name == "br") { return }
+    p.open_root([])
+    p.again(.BeforeHead, tok)
+}
+
+priv fn Parser.before_head(mut p: Parser, tok: Token) {
+    if tok is .Doctype || blank_text(tok) { return }
+    if is_note(tok) {
+        p.add_note(tok, float.dom.NIL)
+        return
+    }
+    if start_is(tok, "html") {
+        p.in_body(tok)
+        return
+    }
+    if tok is .Start { name, attrs, .. } && name == "head" {
+        p.head = p.open("head", attrs)
+        p.phase = .InHead
+        return
+    }
+    if tok is .End(name) && !(name == "head" || name == "body" || name == "html" || name == "br") { return }
+    p.head = p.open("head", [])
+    p.again(.InHead, tok)
+}
+
+priv fn Parser.in_head(mut p: Parser, tok: Token) {
+    match tok {
+        .Doctype => return,
+        .Comment | .Pi => {
+            p.add_note(tok, float.dom.NIL)
+            return
+        },
+        .Chars(data) => {
+            if is_blank(data) {
+                p.add_text(data)
+                return
+            }
+        },
+        .Start { name, attrs, .. } => {
+            match name {
+                "html" => {
+                    p.in_body(tok)
+                    return
+                },
+                "base" | "basefont" | "bgsound" | "link" | "meta" => {
+                    p.open_void(name, attrs)
+                    return
+                },
+                "title" => {
+                    p.open_raw(name, attrs, .Rcdata)
+                    return
+                },
+                "noframes" | "style" => {
+                    p.open_raw(name, attrs, .Rawtext)
+                    return
+                },
+                "noscript" => {
+                    if p.scripting {
+                        p.open_raw(name, attrs, .Rawtext)
+                    } else {
+                        p.open(name, attrs)
+                        p.phase = .InHeadNoscript
+                    }
+                    return
+                },
+                "script" => {
+                    p.open_raw(name, attrs, .Script)
+                    return
+                },
+                "template" => {
+                    p.open(name, attrs)
+                    p.active.push(float.dom.NIL)
+                    p.phase = .InTemplate
+                    p.templates.push(.InTemplate)
+                    return
+                },
+                "head" => return,
+                _ => {},
+            }
+        },
+        .End(name) => {
+            match name {
+                "head" => {
+                    p.pop()
+                    p.phase = .AfterHead
+                    return
+                },
+                "template" => {
+                    p.end_template()
+                    return
+                },
+                "body" | "html" | "br" => {},
+                _ => return,
+            }
+        },
+        .Eof => {},
+    }
+    p.pop()
+    p.again(.AfterHead, tok)
+}
+
+priv fn Parser.end_template(mut p: Parser) {
+    if !p.has_open("template") { return }
+    p.imply_all_ends()
+    p.pop_through("template")
+    p.clear_to_marker()
+    if p.templates.len() > 0 { p.templates.truncate(p.templates.len() - 1) }
+    p.reset_phase()
+}
+
+priv fn Parser.in_head_noscript(mut p: Parser, tok: Token) {
+    if tok is .Doctype { return }
+    if start_is(tok, "html") {
+        p.in_body(tok)
+        return
+    }
+    if end_is(tok, "noscript") {
+        p.pop()
+        p.phase = .InHead
+        return
+    }
+    if blank_text(tok) || is_note(tok) {
+        p.in_head(tok)
+        return
+    }
+    if tok is .Start { name, .. } {
+        match name {
+            "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style" => {
+                p.in_head(tok)
+                return
+            },
+            "head" | "noscript" => return,
+            _ => {},
+        }
+    }
+    if tok is .End(name) && name != "br" { return }
+    p.pop()
+    p.again(.InHead, tok)
+}
+
+priv fn Parser.after_head(mut p: Parser, tok: Token) {
+    match tok {
+        .Doctype => return,
+        .Comment | .Pi => {
+            p.add_note(tok, float.dom.NIL)
+            return
+        },
+        .Chars(data) => {
+            if is_blank(data) {
+                p.add_text(data)
+                return
+            }
+        },
+        .Start { name, attrs, .. } => {
+            match name {
+                "html" => {
+                    p.in_body(tok)
+                    return
+                },
+                "body" => {
+                    p.open(name, attrs)
+                    p.frameset_ok = false
+                    p.phase = .InBody
+                    return
+                },
+                "frameset" => {
+                    p.open(name, attrs)
+                    p.phase = .InFrameset
+                    return
+                },
+                "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => {
+                    let head = p.head
+                    p.stack.push(head)
+                    p.in_head(tok)
+                    drop_id(mut p.stack, head)
+                    return
+                },
+                "head" => return,
+                _ => {},
+            }
+        },
+        .End(name) => {
+            match name {
+                "template" => {
+                    p.in_head(tok)
+                    return
+                },
+                "body" | "html" | "br" => {},
+                _ => return,
+            }
+        },
+        .Eof => {},
+    }
+    p.open("body", [])
+    p.again(.InBody, tok)
+}
+
+priv fn Parser.body_text(mut p: Parser, data: str) {
+    let text = if data.contains("\0") { data.replace("\0", "") } else { data.clone() }
+    if text.is_empty() { return }
+    p.rebuild()
+    p.add_text(text)
+    // Text inside a template is not page content, so it doesn't rule out a frameset.
+    if !is_blank(text) && !p.has_open("template") { p.frameset_ok = false }
+}
+
+priv fn Parser.in_body(mut p: Parser, tok: Token) {
+    match tok {
+        .Doctype => {},
+        .Chars(data) => p.body_text(data),
+        .Comment | .Pi => p.add_note(tok, float.dom.NIL),
+        .Eof => {
+            if p.templates.len() > 0 { p.in_template(tok) } else { p.finish() }
+        },
+        .Start { name, attrs, self_closing } => p.body_start(tok, name, attrs, self_closing),
+        .End(name) => p.body_end(tok, name),
+    }
+}
+
+priv fn Parser.finish(mut p: Parser) {
+    while p.stack.len() > 0 { p.pop() }
+}
+
+priv fn Parser.merge_attrs(mut p: Parser, id: u32, attrs: Vec<float.dom.Attr>) {
+    for a in attrs {
+        if !p.doc.has_attr(id, a.name) { p.doc.set_attr(id, a.name, a.value) }
+    }
+}
+
+priv fn Parser.body_start(mut p: Parser, tok: Token, name: str, attrs: Vec<float.dom.Attr>, self_closing: bool) {
+    if is_plain_block(name) || name == "p" {
+        p.close_p_if_open()
+        p.open(name, attrs)
+        return
+    }
+    if is_heading(name) {
+        p.close_p_if_open()
+        let id = p.top()
+        if id != float.dom.NIL && p.doc.nodes[id].ns is .Html && is_heading(p.doc.nodes[id].name) { p.pop() }
+        p.open(name, attrs)
+        return
+    }
+    match name {
+        "html" => {
+            if !p.has_open("template") && p.stack.len() > 0 { p.merge_attrs(p.stack[0], attrs) }
+        },
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => {
+            p.in_head(tok)
+            if name == "template" { p.frameset_ok = false }
+        },
+        "body" => {
+            if p.stack.len() < 2 || !p.doc.is_html(p.stack[1], "body") || p.has_open("template") { return }
+            p.frameset_ok = false
+            p.merge_attrs(p.stack[1], attrs)
+        },
+        "frameset" => {
+            if p.stack.len() < 2 || !p.doc.is_html(p.stack[1], "body") || !p.frameset_ok { return }
+            p.doc.detach(p.stack[1])
+            while p.stack.len() > 1 { p.pop() }
+            p.open(name, attrs)
+            p.phase = .InFrameset
+        },
+        "pre" | "listing" => {
+            p.close_p_if_open()
+            p.open(name, attrs)
+            p.skip_lf = true
+            p.frameset_ok = false
+        },
+        "form" => {
+            let templated = p.in_a_template()
+            if p.form != float.dom.NIL && !templated { return }
+            p.close_p_if_open()
+            let id = p.open(name, attrs)
+            if !templated { p.form = id }
+        },
+        "li" => p.open_item(name, attrs, "li", "li"),
+        "dd" | "dt" => p.open_item(name, attrs, "dd", "dt"),
+        "plaintext" => {
+            p.close_p_if_open()
+            p.open(name, attrs)
+            p.tok.mode = .Plaintext
+        },
+        "button" => {
+            if p.in_scope("button", .Default) {
+                p.imply_ends("")
+                p.pop_through("button")
+            }
+            p.rebuild()
+            p.open(name, attrs)
+            p.frameset_ok = false
+        },
+        "a" => {
+            let old = p.active_named("a")
+            if old != float.dom.NIL {
+                p.adopt("a")
+                drop_id(mut p.active, old)
+                drop_id(mut p.stack, old)
+            }
+            p.rebuild()
+            p.remember(p.open(name, attrs))
+        },
+        "nobr" => {
+            p.rebuild()
+            if p.in_scope("nobr", .Default) {
+                p.adopt("nobr")
+                p.rebuild()
+            }
+            p.remember(p.open(name, attrs))
+        },
+        "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u" => {
+            p.rebuild()
+            p.remember(p.open(name, attrs))
+        },
+        "applet" | "marquee" | "object" => {
+            p.rebuild()
+            p.open(name, attrs)
+            p.active.push(float.dom.NIL)
+            p.frameset_ok = false
+        },
+        "table" => {
+            if !(p.doc.quirks is .Yes) { p.close_p_if_open() }
+            p.open(name, attrs)
+            p.frameset_ok = false
+            p.phase = .InTable
+        },
+        "area" | "br" | "embed" | "img" | "keygen" | "wbr" => {
+            p.rebuild()
+            p.open_void(name, attrs)
+            p.frameset_ok = false
+        },
+        "input" => {
+            if p.doc.is_html(p.context, "select") { return }
+            if p.in_scope("select", .Default) { p.pop_through("select") }
+            p.rebuild()
+            p.open_void(name, attrs)
+            if !hidden_input(attrs) { p.frameset_ok = false }
+        },
+        "param" | "source" | "track" => p.open_void(name, attrs),
+        "hr" => {
+            p.close_p_if_open()
+            if p.in_scope("select", .Default) { p.imply_ends("") }
+            p.open_void(name, attrs)
+            p.frameset_ok = false
+        },
+        "image" => p.body_start(.Start { name: "img", attrs: attrs.clone(), self_closing }, "img", attrs, self_closing),
+        "textarea" => {
+            p.open_raw(name, attrs, .Rcdata)
+            p.skip_lf = true
+            p.frameset_ok = false
+        },
+        "xmp" => {
+            p.close_p_if_open()
+            p.rebuild()
+            p.frameset_ok = false
+            p.open_raw(name, attrs, .Rawtext)
+        },
+        "iframe" => {
+            p.frameset_ok = false
+            p.open_raw(name, attrs, .Rawtext)
+        },
+        "noembed" => p.open_raw(name, attrs, .Rawtext),
+        "noscript" => {
+            if p.scripting {
+                p.open_raw(name, attrs, .Rawtext)
+            } else {
+                p.rebuild()
+                let _ = p.open(name, attrs)
+            }
+        },
+        "select" => {
+            if p.doc.is_html(p.context, "select") { return }
+            if p.in_scope("select", .Default) {
+                p.pop_through("select")
+                return
+            }
+            p.rebuild()
+            p.open(name, attrs)
+            p.frameset_ok = false
+        },
+        "option" => {
+            if p.in_scope("select", .Default) {
+                p.imply_ends("optgroup")
+            } else if p.top_is("option") {
+                p.pop()
+            }
+            p.rebuild()
+            let _ = p.open(name, attrs)
+        },
+        "optgroup" => {
+            if p.in_scope("select", .Default) {
+                p.imply_ends("")
+            } else if p.top_is("option") {
+                p.pop()
+            }
+            p.rebuild()
+            let _ = p.open(name, attrs)
+        },
+        "rb" | "rtc" => {
+            if p.in_scope("ruby", .Default) { p.imply_ends("") }
+            let _ = p.open(name, attrs)
+        },
+        "rp" | "rt" => {
+            if p.in_scope("ruby", .Default) { p.imply_ends("rtc") }
+            let _ = p.open(name, attrs)
+        },
+        "math" | "svg" => {
+            p.rebuild()
+            let ns: float.dom.Ns = if name == "svg" { .Svg } else { .Math }
+            let fixed = attrs.clone()
+            fix_attrs(mut fixed, ns)
+            p.open_ns(name, fixed, ns)
+            if self_closing { p.pop() }
+        },
+        "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {},
+        _ => {
+            p.rebuild()
+            let _ = p.open(name, attrs)
+        },
+    }
+}
+
+priv fn hidden_input(attrs: Vec<float.dom.Attr>) -> bool {
+    for a in attrs {
+        if a.name == "type" { return std.text.ascii_lower_str(a.value) == "hidden" }
+    }
+    false
+}
+
+/// Opens a list item, closing an earlier `a` or `b` that is still open around it.
+priv fn Parser.open_item(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, a: str, b: str) {
+    p.frameset_ok = false
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let id = p.stack[i]
+        if p.doc.is_html(id, a) || p.doc.is_html(id, b) {
+            let open = p.doc.nodes[id].name.clone()
+            p.imply_ends(open)
+            p.pop_through(open)
+            break
+        }
+        if p.is_special_id(id) && !(p.doc.is_html(id, "address") || p.doc.is_html(id, "div") || p.doc.is_html(id, "p")) { break }
+    }
+    p.close_p_if_open()
+    let _ = p.open(name, attrs)
+}
+
+priv fn Parser.body_end(mut p: Parser, tok: Token, name: str) {
+    if is_plain_block(name) || name == "button" || name == "listing" || name == "pre" || name == "select" {
+        if !p.in_scope(name, .Default) { return }
+        p.imply_ends("")
+        p.pop_through(name)
+        return
+    }
+    if is_heading(name) {
+        if !p.heading_in_scope() { return }
+        p.imply_ends("")
+        while p.stack.len() > 0 {
+            let id = p.top()
+            let hit = p.doc.nodes[id].ns is .Html && is_heading(p.doc.nodes[id].name)
+            p.pop()
+            if hit { return }
+        }
+        return
+    }
+    if is_formatting(name) {
+        p.adopt(name)
+        return
+    }
+    match name {
+        "template" => p.end_template(),
+        "body" => {
+            if p.in_scope("body", .Default) { p.phase = .AfterBody }
+        },
+        "html" => {
+            if p.in_scope("body", .Default) { p.again(.AfterBody, tok) }
+        },
+        "form" => {
+            if p.in_a_template() {
+                if !p.in_scope("form", .Default) { return }
+                p.imply_ends("")
+                p.pop_through("form")
+            } else {
+                let id = p.form
+                p.form = float.dom.NIL
+                if id == float.dom.NIL || !p.id_in_scope(id) { return }
+                p.imply_ends("")
+                drop_id(mut p.stack, id)
+            }
+        },
+        "p" => {
+            if !p.in_scope("p", .Button) { p.open("p", []) }
+            p.close_p()
+        },
+        "li" => {
+            if !p.in_scope("li", .List) { return }
+            p.imply_ends("li")
+            p.pop_through("li")
+        },
+        "dd" | "dt" => {
+            if !p.in_scope(name, .Default) { return }
+            p.imply_ends(name)
+            p.pop_through(name)
+        },
+        "applet" | "marquee" | "object" => {
+            if !p.in_scope(name, .Default) { return }
+            p.imply_ends("")
+            p.pop_through(name)
+            p.clear_to_marker()
+        },
+        "br" => p.body_start(tok, "br", [], false),
+        _ => p.close_other(name),
+    }
+}
+
+priv fn Parser.in_text(mut p: Parser, tok: Token) {
+    if tok is .Chars(data) {
+        p.add_text(data)
+        return
+    }
+    let id = p.top()
+    p.pop()
+    p.phase = p.back
+    if tok is .Eof {
+        p.process(tok)
+    } else if p.doc.is_html(id, "script") {
+        p.ready = id
+    }
+}
+
+priv fn Parser.top_in_table(p: Parser) -> bool {
+    p.top_is("table") || p.top_is("tbody") || p.top_is("template") || p.top_is("tfoot") || p.top_is("thead") || p.top_is("tr")
+}
+
+priv fn Parser.fostered(mut p: Parser, tok: Token) {
+    p.foster = true
+    p.in_body(tok)
+    p.foster = false
+}
+
+priv fn Parser.in_table(mut p: Parser, tok: Token) {
+    match tok {
+        .Doctype => return,
+        .Comment | .Pi => {
+            p.add_note(tok, float.dom.NIL)
+            return
+        },
+        .Chars => {
+            if p.top_in_table() {
+                p.table_text = ""
+                p.back = p.phase
+                p.again(.InTableText, tok)
+                return
+            }
+        },
+        .Start { name, attrs, .. } => {
+            match name {
+                "caption" => {
+                    p.clear_to("table", "table", "table")
+                    p.active.push(float.dom.NIL)
+                    p.open(name, attrs)
+                    p.phase = .InCaption
+                    return
+                },
+                "colgroup" => {
+                    p.clear_to("table", "table", "table")
+                    p.open(name, attrs)
+                    p.phase = .InColgroup
+                    return
+                },
+                "col" => {
+                    p.clear_to("table", "table", "table")
+                    p.open("colgroup", [])
+                    p.again(.InColgroup, tok)
+                    return
+                },
+                "tbody" | "tfoot" | "thead" => {
+                    p.clear_to("table", "table", "table")
+                    p.open(name, attrs)
+                    p.phase = .InTbody
+                    return
+                },
+                "td" | "th" | "tr" => {
+                    p.clear_to("table", "table", "table")
+                    p.open("tbody", [])
+                    p.again(.InTbody, tok)
+                    return
+                },
+                "table" => {
+                    if p.in_scope("table", .Table) {
+                        p.pop_through("table")
+                        p.reset_phase()
+                        p.process(tok)
+                    }
+                    return
+                },
+                "style" | "script" | "template" => {
+                    p.in_head(tok)
+                    return
+                },
+                "input" => {
+                    if hidden_input(attrs) {
+                        p.open_void(name, attrs)
+                        return
+                    }
+                },
+                "form" => {
+                    let templated = p.in_a_template()
+                    if templated || p.form == float.dom.NIL {
+                        let id = p.open(name, attrs)
+                        if !templated { p.form = id }
+                        p.pop()
+                    }
+                    return
+                },
+                _ => {},
+            }
+        },
+        .End(name) => {
+            match name {
+                "table" => {
+                    if p.in_scope("table", .Table) {
+                        p.pop_through("table")
+                        p.reset_phase()
+                    }
+                    return
+                },
+                "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return,
+                "template" => {
+                    p.end_template()
+                    return
+                },
+                _ => {},
+            }
+        },
+        .Eof => {
+            p.in_body(tok)
+            return
+        },
+    }
+    p.fostered(tok)
+}
+
+priv fn Parser.in_table_text(mut p: Parser, tok: Token) {
+    if tok is .Chars(data) {
+        p.table_text.push(data.replace("\0", ""))
+        return
+    }
+    let text = std.mem.replace(mut p.table_text, "")
+    if is_blank(text) { p.add_text(text) } else { p.fostered(.Chars(move text)) }
+    let rules = p.back
+    p.again(rules, tok)
+}
+
+priv fn Parser.end_caption(mut p: Parser) -> bool {
+    if !p.in_scope("caption", .Table) { return false }
+    p.imply_ends("")
+    p.pop_through("caption")
+    p.clear_to_marker()
+    p.phase = .InTable
+    true
+}
+
+priv fn Parser.in_caption(mut p: Parser, tok: Token) {
+    if tok is .End(name) {
+        match name {
+            "caption" => {
+                p.end_caption()
+                return
+            },
+            "table" => {
+                if p.end_caption() { p.process(tok) }
+                return
+            },
+            "body" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return,
+            _ => {},
+        }
+    }
+    if tok is .Start { name, .. } && (is_table_part(name) || name == "col") {
+        if p.end_caption() { p.process(tok) }
+        return
+    }
+    p.in_body(tok)
+}
+
+priv fn Parser.in_colgroup(mut p: Parser, tok: Token) {
+    match tok {
+        .Doctype => return,
+        .Comment | .Pi => {
+            p.add_note(tok, float.dom.NIL)
+            return
+        },
+        .Chars(data) => {
+            if is_blank(data) {
+                p.add_text(data)
+                return
+            }
+        },
+        .Start { name, attrs, .. } => {
+            match name {
+                "html" => {
+                    p.in_body(tok)
+                    return
+                },
+                "col" => {
+                    p.open_void(name, attrs)
+                    return
+                },
+                "template" => {
+                    p.in_head(tok)
+                    return
+                },
+                _ => {},
+            }
+        },
+        .End(name) => {
+            match name {
+                "colgroup" => {
+                    if p.top_is("colgroup") {
+                        p.pop()
+                        p.phase = .InTable
+                    }
+                    return
+                },
+                "col" => return,
+                "template" => {
+                    p.in_head(tok)
+                    return
+                },
+                _ => {},
+            }
+        },
+        .Eof => {
+            p.in_body(tok)
+            return
+        },
+    }
+    if !p.top_is("colgroup") { return }
+    p.pop()
+    p.again(.InTable, tok)
+}
+
+priv fn Parser.in_tbody(mut p: Parser, tok: Token) {
+    if tok is .Start { name, attrs, .. } {
+        match name {
+            "tr" => {
+                p.clear_to("tbody", "tfoot", "thead")
+                p.open(name, attrs)
+                p.phase = .InRow
+                return
+            },
+            "th" | "td" => {
+                p.clear_to("tbody", "tfoot", "thead")
+                p.open("tr", [])
+                p.again(.InRow, tok)
+                return
+            },
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                p.leave_tbody(tok)
+                return
+            },
+            _ => {},
+        }
+    }
+    if tok is .End(name) {
+        match name {
+            "tbody" | "tfoot" | "thead" => {
+                if !p.in_scope(name, .Table) { return }
+                p.clear_to("tbody", "tfoot", "thead")
+                p.pop()
+                p.phase = .InTable
+                return
+            },
+            "table" => {
+                p.leave_tbody(tok)
+                return
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => return,
+            _ => {},
+        }
+    }
+    p.in_table(tok)
+}
+
+priv fn Parser.leave_tbody(mut p: Parser, tok: Token) {
+    if !(p.in_scope("tbody", .Table) || p.in_scope("thead", .Table) || p.in_scope("tfoot", .Table)) { return }
+    p.clear_to("tbody", "tfoot", "thead")
+    p.pop()
+    p.again(.InTable, tok)
+}
+
+priv fn Parser.end_row(mut p: Parser) -> bool {
+    if !p.in_scope("tr", .Table) { return false }
+    p.clear_to("tr", "tr", "tr")
+    p.pop()
+    p.phase = .InTbody
+    true
+}
+
+priv fn Parser.in_row(mut p: Parser, tok: Token) {
+    if tok is .Start { name, attrs, .. } {
+        match name {
+            "th" | "td" => {
+                p.clear_to("tr", "tr", "tr")
+                p.open(name, attrs)
+                p.phase = .InCell
+                p.active.push(float.dom.NIL)
+                return
+            },
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => {
+                if p.end_row() { p.process(tok) }
+                return
+            },
+            _ => {},
+        }
+    }
+    if tok is .End(name) {
+        match name {
+            "tr" => {
+                p.end_row()
+                return
+            },
+            "table" => {
+                if p.end_row() { p.process(tok) }
+                return
+            },
+            "tbody" | "tfoot" | "thead" => {
+                if p.in_scope(name, .Table) && p.end_row() { p.process(tok) }
+                return
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => return,
+            _ => {},
+        }
+    }
+    p.in_table(tok)
+}
+
+priv fn Parser.end_cell(mut p: Parser, name: str) {
+    p.imply_ends("")
+    p.pop_through(name)
+    p.clear_to_marker()
+    p.phase = .InRow
+}
+
+/// Closes whichever cell is open. Answers whether there was one.
+priv fn Parser.close_cell(mut p: Parser) -> bool {
+    if p.in_scope("td", .Table) {
+        p.end_cell("td")
+        return true
+    }
+    if p.in_scope("th", .Table) {
+        p.end_cell("th")
+        return true
+    }
+    false
+}
+
+priv fn Parser.in_cell(mut p: Parser, tok: Token) {
+    if tok is .End(name) {
+        match name {
+            "td" | "th" => {
+                if p.in_scope(name, .Table) { p.end_cell(name) }
+                return
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" => return,
+            "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                if p.in_scope(name, .Table) && p.close_cell() { p.process(tok) }
+                return
+            },
+            _ => {},
+        }
+    }
+    if tok is .Start { name, .. } && (is_table_part(name) || name == "col") {
+        if p.close_cell() { p.process(tok) }
+        return
+    }
+    p.in_body(tok)
+}
+
+priv fn Parser.in_template(mut p: Parser, tok: Token) {
+    match tok {
+        .Chars | .Comment | .Pi | .Doctype => p.in_body(tok),
+        .Start { name, .. } => {
+            let next: Phase = match name {
+                "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => {
+                    p.in_head(tok)
+                    return
+                },
+                "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => .InTable,
+                "col" => .InColgroup,
+                "tr" => .InTbody,
+                "td" | "th" => .InRow,
+                _ => .InBody,
+            }
+            if p.templates.len() > 0 { p.templates.truncate(p.templates.len() - 1) }
+            p.templates.push(next)
+            p.again(next, tok)
+        },
+        .End(name) => { if name == "template" { p.end_template() } },
+        .Eof => {
+            if !p.has_open("template") {
+                p.finish()
+                return
+            }
+            p.pop_through("template")
+            p.clear_to_marker()
+            if p.templates.len() > 0 { p.templates.truncate(p.templates.len() - 1) }
+            p.reset_phase()
+            p.process(tok)
+        },
+    }
+}
+
+priv fn Parser.after_body(mut p: Parser, tok: Token) {
+    if blank_text(tok) {
+        p.in_body(tok)
+        return
+    }
+    if is_note(tok) {
+        p.add_note(tok, p.stack[0])
+        return
+    }
+    if tok is .Doctype { return }
+    if start_is(tok, "html") {
+        p.in_body(tok)
+        return
+    }
+    if end_is(tok, "html") {
+        if p.context == float.dom.NIL { p.phase = .AfterAfterBody }
+        return
+    }
+    if tok is .Eof {
+        p.finish()
+        return
+    }
+    p.again(.InBody, tok)
+}
+
+priv fn Parser.in_frameset(mut p: Parser, tok: Token) {
+    match tok {
+        .Chars(data) => { if is_blank(data) { p.add_text(data) } },
+        .Comment | .Pi => p.add_note(tok, float.dom.NIL),
+        .Doctype => {},
+        .Start { name, attrs, .. } => {
+            match name {
+                "html" => p.in_body(tok),
+                "frameset" => { let _ = p.open(name, attrs) },
+                "frame" => p.open_void(name, attrs),
+                "noframes" => p.in_head(tok),
+                _ => {},
+            }
+        },
+        .End(name) => {
+            if name == "frameset" && p.stack.len() > 1 {
+                p.pop()
+                if p.context == float.dom.NIL && !p.top_is("frameset") { p.phase = .AfterFrameset }
+            }
+        },
+        .Eof => p.finish(),
+    }
+}
+
+priv fn Parser.after_frameset(mut p: Parser, tok: Token) {
+    match tok {
+        .Chars(data) => { if is_blank(data) { p.add_text(data) } },
+        .Comment | .Pi => p.add_note(tok, float.dom.NIL),
+        .Doctype => {},
+        .Start { name, .. } => {
+            if name == "html" { p.in_body(tok) }
+            if name == "noframes" { p.in_head(tok) }
+        },
+        .End(name) => { if name == "html" { p.phase = .AfterAfterFrameset } },
+        .Eof => p.finish(),
+    }
+}
+
+priv fn Parser.after_after_body(mut p: Parser, tok: Token) {
+    if is_note(tok) {
+        p.add_note(tok, p.root)
+    } else if tok is .Doctype || blank_text(tok) || start_is(tok, "html") {
+        p.in_body(tok)
+    } else if tok is .Eof {
+        p.finish()
+    } else {
+        p.again(.InBody, tok)
+    }
+}
+
+priv fn Parser.after_after_frameset(mut p: Parser, tok: Token) {
+    if is_note(tok) {
+        p.add_note(tok, p.root)
+    } else if blank_text(tok) || start_is(tok, "html") {
+        p.in_body(tok)
+    } else if start_is(tok, "noframes") {
+        p.in_head(tok)
+    } else if tok is .Eof {
+        p.finish()
+    }
+}
+
+// --- SVG and MathML ---
+
+priv fn Parser.leave_foreign(mut p: Parser, tok: Token) {
+    loop {
+        let id = p.top()
+        if id == float.dom.NIL || p.doc.nodes[id].ns is .Html || p.is_math_text(id) || p.is_html_point(id) { break }
+        p.pop()
+    }
+    let rules = p.phase
+    p.by_phase(rules, tok)
+}
+
+priv fn Parser.foreign(mut p: Parser, tok: Token) {
+    match tok {
+        .Doctype | .Eof => {},
+        .Chars(data) => {
+            p.add_text(data.replace("\0", "\u{fffd}"))
+            if !is_blank(data.replace("\0", "")) { p.frameset_ok = false }
+        },
+        .Comment | .Pi => p.add_note(tok, float.dom.NIL),
+        .Start { name, attrs, self_closing } => {
+            let styled = name == "font" && (for a in attrs { if a.name == "color" || a.name == "face" || a.name == "size" { break true } } else { false })
+            if breaks_out(name) || styled {
+                p.leave_foreign(tok)
+                return
+            }
+            let ns = p.doc.nodes[p.adjusted()].ns
+            let fixed = attrs.clone()
+            fix_attrs(mut fixed, ns)
+            p.open_ns(if ns is .Svg { svg_tag(name) } else { name.clone() }, fixed, ns)
+            if self_closing { p.pop() }
+        },
+        .End(name) => {
+            if name == "br" || name == "p" {
+                p.leave_foreign(tok)
+                return
+            }
+            let i = p.stack.len() - 1
+            while i > 0 {
+                let id = p.stack[i]
+                if same_folded(p.doc.nodes[id].name, name) {
+                    p.pop_through_id(id)
+                    return
+                }
+                i -= 1
+                if p.doc.nodes[p.stack[i]].ns is .Html {
+                    let rules = p.phase
+                    p.by_phase(rules, tok)
+                    return
+                }
+            }
+        },
+    }
+}

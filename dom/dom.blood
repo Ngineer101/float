@@ -1,0 +1,237 @@
+/// The document tree: one arena of nodes addressed by `u32` ids, linked by parent and siblings.
+namespace float.dom
+
+/// The id that means "no node".
+pub const NIL: u32 = 0xffff_ffff
+
+/// The document node is always the first node in its arena.
+pub const ROOT: u32 = 0
+
+@derive(Copy, Eq, Show)
+pub enum Ns {
+    Html
+    Svg
+    Math
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttrNs {
+    None
+    Xlink
+    Xml
+    Xmlns
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Document
+    Fragment
+    Doctype
+    Element
+    Text
+    Comment
+    Pi
+}
+
+@derive(Copy, Eq, Show)
+pub enum Quirks {
+    No
+    Limited
+    Yes
+}
+
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str
+    pub value: str
+    pub ns: AttrNs = .None
+}
+
+/// One node. `name` is a tag name, doctype name or instruction target; `data` is character data.
+pub struct Node {
+    pub kind: Kind
+    pub ns: Ns = .Html
+    pub name: str = ""
+    pub data: str = ""
+    pub public_id: str = ""
+    pub system_id: str = ""
+    pub attrs: Vec<Attr> = []
+    pub parent: u32 = NIL
+    pub first: u32 = NIL
+    pub last: u32 = NIL
+    pub prev: u32 = NIL
+    pub next: u32 = NIL
+    /// The content fragment of a `<template>`.
+    pub content: u32 = NIL
+}
+
+pub struct Doc {
+    pub nodes: Vec<Node>
+    pub quirks: Quirks = .No
+}
+
+pub fn Doc.new() -> Doc {
+    Doc { nodes: [Node { kind: .Document }] }
+}
+
+pub fn Doc.add(mut d: Doc, move n: Node) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(move n)
+    id
+}
+
+pub fn Doc.element(mut d: Doc, name: str, ns: Ns, move attrs: Vec<Attr>) -> u32 {
+    let id = d.add(Node { kind: .Element, ns, name: name.clone(), attrs: move attrs })
+    if ns is .Html && name == "template" {
+        let content = d.add(Node { kind: .Fragment })
+        d.nodes[id].content = content
+    }
+    id
+}
+
+pub fn Doc.text(mut d: Doc, data: str) -> u32 {
+    d.add(Node { kind: .Text, data: data.clone() })
+}
+
+/// Whether `id` is the HTML element called `name`.
+pub fn Doc.is_html(d: Doc, id: u32, name: str) -> bool {
+    id != NIL && d.nodes[id].kind is .Element && d.nodes[id].ns is .Html && d.nodes[id].name == name
+}
+
+pub fn Doc.attr(d: Doc, id: u32, name: str) -> Option<view str> {
+    for a in d.nodes[id].attrs {
+        if a.name == name { return .Some(a.value) }
+    }
+    .None
+}
+
+pub fn Doc.has_attr(d: Doc, id: u32, name: str) -> bool {
+    d.attr(id, name) is .Some
+}
+
+pub fn Doc.set_attr(mut d: Doc, id: u32, name: str, value: str) {
+    for i in 0..d.nodes[id].attrs.len() {
+        if d.nodes[id].attrs[i].name == name {
+            d.nodes[id].attrs[i].value = value.clone()
+            return
+        }
+    }
+    d.nodes[id].attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+pub fn Doc.remove_attr(mut d: Doc, id: u32, name: str) {
+    d.nodes[id].attrs.retain { a => a.name != name }
+}
+
+/// Takes `id` out of its parent, leaving its own children attached.
+pub fn Doc.detach(mut d: Doc, id: u32) {
+    let parent = d.nodes[id].parent
+    if parent == NIL { return }
+    let prev = d.nodes[id].prev
+    let next = d.nodes[id].next
+    if prev == NIL { d.nodes[parent].first = next } else { d.nodes[prev].next = next }
+    if next == NIL { d.nodes[parent].last = prev } else { d.nodes[next].prev = prev }
+    d.nodes[id].parent = NIL
+    d.nodes[id].prev = NIL
+    d.nodes[id].next = NIL
+}
+
+/// Puts `id` before `before`, or last when `before` is `NIL`.
+pub fn Doc.insert(mut d: Doc, parent: u32, id: u32, before: u32) {
+    if id == before { return }
+    d.detach(id)
+    let prev = if before == NIL { d.nodes[parent].last } else { d.nodes[before].prev }
+    d.nodes[id].parent = parent
+    d.nodes[id].prev = prev
+    d.nodes[id].next = before
+    if prev == NIL { d.nodes[parent].first = id } else { d.nodes[prev].next = id }
+    if before == NIL { d.nodes[parent].last = id } else { d.nodes[before].prev = id }
+}
+
+pub fn Doc.append(mut d: Doc, parent: u32, id: u32) {
+    d.insert(parent, id, NIL)
+}
+
+/// Whether `id` is `ancestor` or sits below it.
+pub fn Doc.inside(d: Doc, id: u32, ancestor: u32) -> bool {
+    let at = id
+    while at != NIL {
+        if at == ancestor { return true }
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+/// The node after `id` in document order that is still below `top`, or `NIL`.
+pub fn Doc.next_in(d: Doc, id: u32, top: u32) -> u32 {
+    if d.nodes[id].first != NIL { return d.nodes[id].first }
+    d.next_skipping(id, top)
+}
+
+/// Like `next_in`, but passes over the children of `id`.
+pub fn Doc.next_skipping(d: Doc, id: u32, top: u32) -> u32 {
+    let at = id
+    while at != NIL && at != top {
+        if d.nodes[at].next != NIL { return d.nodes[at].next }
+        at = d.nodes[at].parent
+    }
+    NIL
+}
+
+/// Every text node below `id`, joined.
+pub fn Doc.text_content(d: Doc, id: u32) -> str {
+    if d.nodes[id].kind is .Text | .Comment | .Pi { return d.nodes[id].data.clone() }
+    let out = ""
+    let at = d.next_in(id, id)
+    while at != NIL {
+        if d.nodes[at].kind is .Text { out.push(d.nodes[at].data) }
+        at = d.next_in(at, id)
+    }
+    out
+}
+
+/// Copies `id` within the arena, with its children when `deep`.
+pub fn Doc.clone_node(mut d: Doc, id: u32, deep: bool) -> u32 {
+    let copy = d.add(Node {
+        kind: d.nodes[id].kind
+        ns: d.nodes[id].ns
+        name: d.nodes[id].name.clone()
+        data: d.nodes[id].data.clone()
+        public_id: d.nodes[id].public_id.clone()
+        system_id: d.nodes[id].system_id.clone()
+        attrs: d.nodes[id].attrs.clone()
+    })
+    let content = d.nodes[id].content
+    if content != NIL {
+        let inner = d.clone_node(content, deep)
+        d.nodes[copy].content = inner
+    }
+    if deep {
+        let kid = d.nodes[id].first
+        while kid != NIL {
+            let made = d.clone_node(kid, true)
+            d.append(copy, made)
+            kid = d.nodes[kid].next
+        }
+    }
+    copy
+}
+
+/// The first HTML element called `name` in document order.
+pub fn Doc.find(d: Doc, name: str) -> u32 {
+    let at = d.next_in(ROOT, ROOT)
+    while at != NIL {
+        if d.is_html(at, name) { return at }
+        at = d.next_in(at, ROOT)
+    }
+    NIL
+}
+
+pub fn Doc.by_id(d: Doc, id: str) -> u32 {
+    let at = d.next_in(ROOT, ROOT)
+    while at != NIL {
+        if d.attr(at, "id") is .Some(v) && v == id { return at }
+        at = d.next_in(at, ROOT)
+    }
+    NIL
+}

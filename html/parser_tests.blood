@@ -1,0 +1,120 @@
+/// Runs the WPT tree construction suite in `testdata/tree`.
+namespace float.html
+
+priv fn dump(d: float.dom.Doc, id: u32, depth: u64, mut out: str) {
+    let kid = d.nodes[id].first
+    while kid != float.dom.NIL {
+        let n: view float.dom.Node = d.nodes[kid]
+        let pad = "| "
+        for _ in 0..depth { pad.push("  ") }
+        match n.kind {
+            .Doctype => {
+                out.push("$pad<!DOCTYPE ${n.name}")
+                if !n.public_id.is_empty() || !n.system_id.is_empty() { out.push(" \"${n.public_id}\" \"${n.system_id}\"") }
+                out.push(">\n")
+            },
+            .Text => out.push("$pad\"${n.data}\"\n"),
+            .Comment => out.push("$pad<!-- ${n.data} -->\n"),
+            .Pi => out.push("$pad<?${n.name} ${n.data}?>\n"),
+            .Element => {
+                let ns = match n.ns { .Html => "", .Svg => "svg ", .Math => "math " }
+                out.push("$pad<$ns${n.name}>\n")
+                let rows: Vec<str> = []
+                for a in n.attrs {
+                    let an = match a.ns { .None => "", .Xlink => "xlink ", .Xml => "xml ", .Xmlns => "xmlns " }
+                    rows.push("$pad  $an${a.name}=\"${a.value}\"\n")
+                }
+                rows.sort()
+                for r in rows { out.push(r) }
+                if n.content != float.dom.NIL {
+                    out.push("$pad  content\n")
+                    dump(d, n.content, depth + 2, mut out)
+                }
+            },
+            .Document | .Fragment => {},
+        }
+        dump(d, kid, depth + 1, mut out)
+        kid = d.nodes[kid].next
+    }
+}
+
+struct Case { data: str, context: str, script: Option<bool>, want: str }
+
+priv fn parse_cases(text: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    let section = ""
+    let cur = Case { data: "", context: "", script: .None, want: "" }
+    for line in "$text\n\n#data".split("\n") {
+        if line == "#data" {
+            if !cur.want.is_empty() {
+                while cur.want.ends_with("\n\n") { cur.want = cur.want[..cur.want.len() - 1].clone() }
+                if cur.data.ends_with("\n") { cur.data = cur.data[..cur.data.len() - 1].clone() }
+                out.push(std.mem.replace(mut cur, Case { data: "", context: "", script: .None, want: "" }))
+            }
+            section = "data"
+        } else if line == "#description" {
+            section = "description"
+        } else if line == "#errors" || line == "#new-errors" {
+            section = "errors"
+        } else if line == "#document-fragment" {
+            section = "context"
+        } else if line == "#script-on" {
+            cur.script = .Some(true)
+        } else if line == "#script-off" {
+            cur.script = .Some(false)
+        } else if line == "#document" {
+            section = "want"
+        } else if section == "data" {
+            cur.data.push("$line\n")
+        } else if section == "context" {
+            cur.context = line.clone()
+        } else if section == "want" {
+            cur.want.push("$line\n")
+        }
+    }
+    out
+}
+
+priv fn run_case(c: Case, scripting: bool) -> str {
+    let out = ""
+    if c.context.is_empty() {
+        let d = parse(c.data, scripting)
+        dump(d, float.dom.ROOT, 0, mut out)
+        return out
+    }
+    let d = float.dom.Doc.new()
+    let ctx = if c.context.starts_with("svg ") {
+        d.element(c.context[4..], .Svg, [])
+    } else if c.context.starts_with("math ") {
+        d.element(c.context[5..], .Math, [])
+    } else {
+        d.element(c.context, .Html, [])
+    }
+    let made = parse_fragment(mut d, ctx, c.data, scripting)
+    dump(d, made, 0, mut out)
+    out
+}
+
+test "wpt tree construction suite" {
+    provide { std.sys.Host } {
+        let failed: Vec<str> = []
+        let passed: u64 = 0
+        for entry in std.sys.Fs.list("testdata/tree")? {
+            if !entry.name.ends_with(".dat") { continue }
+            // These expect the scripts in the page to have run.
+            if entry.name.starts_with("scripted_") { continue }
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read("testdata/tree/${entry.name}")?)
+            for c in parse_cases(text) {
+                for scripting in [false, true] {
+                    if c.script is .Some(s) && s != scripting { continue }
+                    let got = run_case(c, scripting)
+                    if got == c.want { passed += 1 } else { failed.push("== ${entry.name} script=$scripting ctx=${c.context}\n${c.data}\n-- want\n${c.want}-- got\n$got") }
+                }
+            }
+        }
+        for f in failed { std.sys.Stdio.eprintln(f) }
+        std.sys.Stdio.eprintln("tree: $passed passed, ${failed.len()} failed")
+        assert failed.len() == 0
+        assert passed > 3000
+    }
+}
