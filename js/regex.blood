@@ -122,7 +122,7 @@ pub fn compile_regex(source: str, flags: str, mut atoms: Atoms) -> Regex fails {
     r.emit(.Save(1))
     r.emit(.Match)
     for n in r.names { r.re.names.push((atoms.of(n.0), n.1)) }
-    if !r.re.icase && r.re.prog.len() > 1 && r.re.prog[1] is .Char(c) && c < 0x10000 { r.re.first = c }
+    if !r.re.icase && r.re.prog.len() > 1 && r.re.prog[1] is .Char(c) && c < 0x20000 { if c & 1 == 0 { r.re.first = c >> 1 } }
     move r.re
 }
 
@@ -616,65 +616,95 @@ priv fn fold(c: u32, unicode: bool) -> u32 {
     if v < 128 { c } else { v }
 }
 
-/// Character sets by property. General categories are close approximations.
+/// Character sets by property, from the tables in `unicode.blood`.
 priv fn property_ranges(name: str, mut out: Vec<(u32, u32)>) -> bool {
     let key = name.clone()
-    for p in ["General_Category=", "gc=", "Script=", "sc=", "Script_Extensions=", "scx="] { if key.starts_with(p) { key = key[p.len()..].clone() } }
-    let list: Vec<(u32, u32)> = []
-    match key {
-        "Any" => { list = [(0, LAST)] },
-        "ASCII" => { list = [(0, 127)] },
-        "ASCII_Hex_Digit" | "AHex" | "Hex_Digit" => { list = [(48, 57), (65, 70), (97, 102)] },
-        "White_Space" | "space" => { list = [(9, 13), (32, 32), (0x85, 0x85), (0xa0, 0xa0), (0x1680, 0x1680), (0x2000, 0x200a), (0x2028, 0x2029), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000)] },
-        "L" | "Letter" | "Alphabetic" | "Alpha" | "ID_Start" | "IDS" | "XID_Start" => { list = letters() },
-        "ID_Continue" | "IDC" | "XID_Continue" => {
-            list = letters()
-            for x in [(48u32, 57u32), (95, 95), (0xb7, 0xb7), (0x300, 0x36f)] { list.push(x) }
-        },
-        "Lu" | "Uppercase_Letter" | "Uppercase" | "Upper" => list = cased(true),
-        "Ll" | "Lowercase_Letter" | "Lowercase" | "Lower" => list = cased(false),
-        "Lo" | "Other_Letter" => { list = [(0xaa, 0xaa), (0xba, 0xba), (0x5d0, 0x5ea), (0x620, 0x63f), (0x641, 0x64a), (0x904, 0x939), (0xe01, 0xe30), (0x3041, 0x3096), (0x30a1, 0x30fa), (0x3400, 0x4dbf), (0x4e00, 0x9fff), (0xac00, 0xd7a3), (0x20000, 0x3134a)] },
-        "M" | "Mark" | "Mn" | "Nonspacing_Mark" | "Combining_Mark" => { list = [(0x300, 0x36f), (0x483, 0x489), (0x591, 0x5bd), (0x610, 0x61a), (0x64b, 0x65f), (0x900, 0x903), (0x93a, 0x93c), (0x93e, 0x94f), (0x1ab0, 0x1aff), (0x1dc0, 0x1dff), (0x20d0, 0x20ff), (0xfe00, 0xfe0f), (0xfe20, 0xfe2f), (0xe0100, 0xe01ef)] },
-        "N" | "Number" => { list = [(48, 57), (0xb2, 0xb3), (0xb9, 0xb9), (0xbc, 0xbe), (0x660, 0x669), (0x6f0, 0x6f9), (0x966, 0x96f), (0x2070, 0x2070), (0x2074, 0x2079), (0x2080, 0x2089), (0x2150, 0x218b), (0x2460, 0x249b), (0x24ea, 0x24ff), (0x2776, 0x2793), (0x3007, 0x3007), (0x3021, 0x3029), (0xff10, 0xff19), (0x1d7ce, 0x1d7ff)] },
-        "Nd" | "Decimal_Number" | "digit" => { list = [(48, 57), (0x660, 0x669), (0x6f0, 0x6f9), (0x7c0, 0x7c9), (0x966, 0x96f), (0x9e6, 0x9ef), (0xe50, 0xe59), (0xff10, 0xff19), (0x1d7ce, 0x1d7ff)] },
-        "P" | "Punctuation" | "punct" => { list = [(33, 35), (37, 42), (44, 47), (58, 59), (63, 64), (91, 93), (95, 95), (123, 123), (125, 125), (0xa1, 0xa1), (0xa7, 0xa7), (0xab, 0xab), (0xb6, 0xb7), (0xbb, 0xbb), (0xbf, 0xbf), (0x2010, 0x2027), (0x2030, 0x205e), (0x207d, 0x207e), (0x208d, 0x208e), (0x2308, 0x230b), (0x2768, 0x2775), (0x3001, 0x3003), (0x3008, 0x3011), (0x3014, 0x301f), (0xff01, 0xff03), (0xff05, 0xff0a), (0xff0c, 0xff0f)] },
-        "S" | "Symbol" => { list = [(36, 36), (43, 43), (60, 62), (94, 94), (96, 96), (124, 124), (126, 126), (0xa2, 0xa6), (0xa8, 0xa9), (0xac, 0xac), (0xae, 0xb1), (0xb4, 0xb4), (0xb8, 0xb8), (0xd7, 0xd7), (0xf7, 0xf7), (0x20a0, 0x20c0), (0x2100, 0x214f), (0x2190, 0x23ff), (0x2500, 0x2767), (0x2794, 0x27c4), (0x2900, 0x2982), (0x2b00, 0x2bff), (0x1f000, 0x1faff)] },
-        "Sc" | "Currency_Symbol" => { list = [(36, 36), (0xa2, 0xa5), (0x20a0, 0x20c0)] },
-        "Z" | "Separator" | "Zs" | "Space_Separator" => { list = [(32, 32), (0xa0, 0xa0), (0x1680, 0x1680), (0x2000, 0x200a), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000)] },
-        "Cc" | "Control" | "cntrl" => { list = [(0, 31), (127, 159)] },
-        "Emoji" => { list = [(35, 35), (42, 42), (48, 57), (0xa9, 0xa9), (0xae, 0xae), (0x203c, 0x203c), (0x2049, 0x2049), (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x21aa), (0x231a, 0x23ff), (0x25aa, 0x27bf), (0x2934, 0x2935), (0x2b05, 0x2b55), (0x1f004, 0x1faff)] },
-        "Emoji_Presentation" | "EPres" | "Extended_Pictographic" | "ExtPict" => { list = [(0x231a, 0x231b), (0x23e9, 0x23f3), (0x25fd, 0x25fe), (0x2614, 0x2615), (0x2648, 0x2653), (0x26aa, 0x26ab), (0x26bd, 0x26be), (0x2705, 0x2705), (0x2728, 0x2728), (0x274c, 0x274e), (0x2753, 0x2757), (0x2795, 0x2797), (0x2b1b, 0x2b1c), (0x2b50, 0x2b55), (0x1f004, 0x1f004), (0x1f0cf, 0x1f0cf), (0x1f18e, 0x1f19a), (0x1f1e6, 0x1f202), (0x1f300, 0x1f64f), (0x1f680, 0x1f6ff), (0x1f7e0, 0x1f7eb), (0x1f90c, 0x1faff)] },
-        "Latin" | "Latn" => { list = [(65, 90), (97, 122), (0xaa, 0xaa), (0xba, 0xba), (0xc0, 0xd6), (0xd8, 0xf6), (0xf8, 0x2b8), (0x1e00, 0x1eff), (0x2c60, 0x2c7f), (0xa722, 0xa787), (0xff21, 0xff3a), (0xff41, 0xff5a)] },
-        "Greek" | "Grek" => { list = [(0x370, 0x373), (0x375, 0x377), (0x37a, 0x37d), (0x37f, 0x37f), (0x384, 0x384), (0x386, 0x386), (0x388, 0x3e1), (0x3f0, 0x3ff), (0x1f00, 0x1ffe)] },
-        "Cyrillic" | "Cyrl" => { list = [(0x400, 0x484), (0x487, 0x52f), (0x1c80, 0x1c88), (0x2de0, 0x2dff), (0xa640, 0xa69f)] },
-        "Hebrew" | "Hebr" => { list = [(0x591, 0x5f4), (0xfb1d, 0xfb4f)] },
-        "Arabic" | "Arab" => { list = [(0x600, 0x604), (0x606, 0x6ff), (0x750, 0x77f), (0x8a0, 0x8ff), (0xfb50, 0xfdff), (0xfe70, 0xfefc)] },
-        "Thai" => { list = [(0xe01, 0xe3a), (0xe40, 0xe5b)] },
-        "Han" | "Hani" => { list = [(0x2e80, 0x2fd5), (0x3005, 0x3005), (0x3007, 0x3007), (0x3021, 0x3029), (0x3038, 0x303b), (0x3400, 0x4dbf), (0x4e00, 0x9fff), (0xf900, 0xfad9), (0x20000, 0x323af)] },
-        "Hiragana" | "Hira" => { list = [(0x3041, 0x3096), (0x309d, 0x309f)] },
-        "Katakana" | "Kana" => { list = [(0x30a1, 0x30fa), (0x30fd, 0x30ff), (0x31f0, 0x31ff), (0xff66, 0xff9d)] },
-        "Hangul" | "Hang" => { list = [(0x1100, 0x11ff), (0x3131, 0x318e), (0xa960, 0xa97c), (0xac00, 0xd7fb)] },
-        _ => return false,
+    let kind = ""
+    if (try name.find("=")).ok() is .Some(i) {
+        kind = name[..i].clone()
+        key = name[i + 1..].clone()
+        if !(kind == "General_Category" || kind == "gc" || kind == "Script" || kind == "sc" || kind == "Script_Extensions" || kind == "scx") { return false }
     }
-    for x in list { out.push(x) }
-    true
-}
-
-priv fn letters() -> Vec<(u32, u32)> {
-    [(65, 90), (97, 122), (0xaa, 0xaa), (0xb5, 0xb5), (0xba, 0xba), (0xc0, 0xd6), (0xd8, 0xf6), (0xf8, 0x2c1), (0x2c6, 0x2d1), (0x2e0, 0x2e4), (0x370, 0x374), (0x376, 0x37d), (0x37f, 0x37f), (0x386, 0x386), (0x388, 0x3f5), (0x3f7, 0x481), (0x48a, 0x556), (0x561, 0x587), (0x5d0, 0x5ea), (0x620, 0x64a), (0x671, 0x6d3), (0x904, 0x939), (0x958, 0x961), (0x985, 0x9b9), (0xe01, 0xe30), (0x10a0, 0x10ff), (0x1100, 0x1248), (0x1e00, 0x1fbc), (0x2071, 0x2071), (0x207f, 0x207f), (0x2102, 0x2102), (0x210a, 0x2113), (0x2119, 0x211d), (0x2124, 0x212d), (0x2c00, 0x2dde), (0x3005, 0x3006), (0x3031, 0x3035), (0x3041, 0x3096), (0x309d, 0x309f), (0x30a1, 0x30fa), (0x30fc, 0x318e), (0x31a0, 0x31bf), (0x3400, 0x4dbf), (0x4e00, 0xa48c), (0xa4d0, 0xa60c), (0xa640, 0xa66e), (0xa680, 0xa69d), (0xa722, 0xa788), (0xac00, 0xd7a3), (0xf900, 0xfad9), (0xfb00, 0xfdfb), (0xfe70, 0xfefc), (0xff21, 0xff3a), (0xff41, 0xff5a), (0xff66, 0xffdc), (0x10000, 0x100fa), (0x10400, 0x1049d), (0x1d400, 0x1d7cb), (0x20000, 0x323af)]
-}
-
-/// Letters that change when their case is mapped away from the one asked for.
-priv fn cased(upper: bool) -> Vec<(u32, u32)> {
-    let out: Vec<(u32, u32)> = []
-    for x in [(65u32, 591u32), (880, 1366), (4256, 4351), (7680, 8191), (8544, 8584), (11264, 11507), (42560, 42900), (65313, 65370), (66560, 66639)] {
-        for c in x.0..x.1 + 1 {
-            let s = ""
-            push_unit(mut s, c)
-            if (if upper { std.text.lower(s) != s } else { std.text.upper(s) != s }) { out.push((c, c)) }
+    if kind.starts_with("s") || kind.starts_with("S") {
+        let short = short_name(LONG_SCRIPTS, key)
+        if short.is_empty() { return false }
+        let more = kind.ends_with("x") || kind.ends_with("s")
+        let wanted: Vec<bool> = [x.split("+").contains(short) for x in (if more { SCRIPT_SETS_NAMES } else { SCRIPTS_NAMES }).split(" ")]
+        let at: u32 = 0
+        let table: [u8] = if more { SCRIPT_SETS } else { SCRIPTS }
+        let i: u64 = 0
+        while i < table.len() {
+            let n = digits36(table, mut i)
+            i += 1
+            let k = digits36(table, mut i)
+            i += 1
+            if wanted[k] { out.push((at, at + n - 1)) }
+            at += n
         }
+        return true
     }
-    out
+    let short = short_name(CATEGORY_NAMES, key)
+    if !short.is_empty() {
+        let table: [u8] = CATEGORIES
+        let w: [u8] = short
+        let at: u32 = 0
+        let i: u64 = 0
+        while i < table.len() {
+            let n = if table[i] < 'A' || table[i] > 'Z' { digits36(table, mut i) } else { 1 }
+            let hit = if short == "LC" { table[i] == 'L' && (table[i + 1] == 'L' || table[i + 1] == 'U' || table[i + 1] == 'T') } else { table[i] == w[0] && (w.len() == 1 || table[i + 1] + 32 == w[1]) }
+            if hit { out.push((at, at + n - 1)) }
+            at += n
+            i += 2
+        }
+        return true
+    }
+    if !kind.is_empty() { return false }
+    match key {
+        "Any" => { out.push((0, LAST)); return true },
+        "ASCII" => { out.push((0, 127)); return true },
+        "ASCII_Hex_Digit" | "AHex" => { for x in [(48u32, 57u32), (65, 70), (97, 102)] { out.push(x) }; return true },
+        "Hex_Digit" | "Hex" => { for x in [(48u32, 57u32), (65, 70), (97, 102), (0xff10, 0xff19), (0xff21, 0xff26), (0xff41, 0xff46)] { out.push(x) }; return true },
+        "White_Space" | "space" => { for x in [(9u32, 13u32), (32, 32), (0x85, 0x85), (0xa0, 0xa0), (0x1680, 0x1680), (0x2000, 0x200a), (0x2028, 0x2029), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000)] { out.push(x) }; return true },
+        "Assigned" => {
+            let none: Vec<(u32, u32)> = []
+            let _ = property_ranges("Cn", mut none)
+            for x in invert(tidy(move none)) { out.push(x) }
+            return true
+        },
+        _ => {},
+    }
+    for row in PROPERTIES.split(",") {
+        let parts = row.split(" ")
+        if parts[0] != key && parts[1] != key { continue }
+        let at: u32 = 0
+        for j in 2..parts.len() {
+            let i: u64 = 0
+            let n = digits36(parts[j], mut i)
+            if j % 2 == 1 { out.push((at, at + n - 1)) }
+            at += n
+        }
+        if parts.len() % 2 == 1 { out.push((at, LAST)) }
+        return true
+    }
+    false
+}
+
+/// The short form of a name listed as "Lu Uppercase_Letter,..", or nothing.
+priv fn short_name(list: str, name: str) -> str {
+    for row in list.split(",") {
+        let parts = row.split(" ")
+        for n in parts { if n == name { return parts[0].clone() } }
+    }
+    ""
+}
+
+priv fn digits36(b: [u8], mut i: u64) -> u32 {
+    let n: u32 = 0
+    while i < b.len() && ((b[i] >= '0' && b[i] <= '9') || (b[i] >= 'a' && b[i] <= 'z')) {
+        n = n * 36 + (if b[i] <= '9' { b[i] - '0' } else { b[i] - 'a' + 10 }).to_u32()
+        i += 1
+    }
+    n
 }
 
 // Writing instructions

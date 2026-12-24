@@ -380,6 +380,11 @@ pub fn Compiler.module_code(mut c: Compiler, a: Ast, main: u32) -> u32 fails { S
     c.finish()
 }
 
+/// A `var` can't share its name with what is declared around it.
+priv fn Compiler.no_clash(c: Compiler, vars: Vec<u32>, lets: Vec<(u32, bool)>) fails { SyntaxError } {
+    for x in lets { for v in vars { if v == x.0 { fail c.bad("a name is declared twice") } } }
+}
+
 priv fn Compiler.no_twins(c: Compiler, lets: Vec<(u32, bool)>) fails { SyntaxError } {
     if lets.len() < 12 {
         for i in 0..lets.len() { for j in 0..i { if lets[i].0 == lets[j].0 { fail c.bad("a name is declared twice") } } }
@@ -471,6 +476,16 @@ priv fn Compiler.function_code(mut c: Compiler, a: Ast, id: u32, own_name: u32) 
                 c.bind(a, k, true)?
             }
         }
+    }
+    if f.implicit && f.role is .Derived {
+        c.levels[l].code.wants_args = true
+        c.get(K_FUNCTION)
+        c.get(K_NEW)
+        let _ = c.emit(.Parent)
+        let _ = c.emit(.Rest(0))
+        let _ = c.emit(.SuperSpread)
+        c.set_this()
+        let _ = c.emit(.Pop)
     }
     let params: Vec<u32> = []
     for k in f.params { bound_names(a, k, mut params) }
@@ -581,7 +596,26 @@ priv fn Compiler.open_block(mut c: Compiler, a: Ast, body: Vec<u32>) fails { Syn
     for s in body { lexical_names(a, s, mut lets, false) }
     if lets.is_empty() { return }
     let strict = c.levels[c.levels.len() - 1].code.strict
-    if strict { c.no_twins(lets)? }
+    let vars: Vec<u32> = []
+    for s in body { var_names(a, s, mut vars, false, true) }
+    c.no_clash(vars, lets)?
+    if strict { c.no_twins(lets)? } else {
+        // Old scripts may repeat plain functions, but nothing else.
+        let plain: Vec<u32> = []
+        for s in body { if a.nodes[s] is .Declare { name, value } && a.nodes[value] is .Func(k) && !a.funcs[k].is_gen && !a.funcs[k].is_async { plain.push(name) } }
+        let kept: Set<u32> = Set.new()
+        let once: Vec<(u32, bool)> = []
+        for x in lets {
+            if !plain.contains(x.0) { once.push(x); continue }
+            let n: u64 = 0
+            for y in lets { if y.0 == x.0 { n += 1 } }
+            for y in plain { if y == x.0 { n -= 1 } }
+            if n > 0 || !kept.contains(x.0) { once.push(x) }
+            let _ = kept.insert(x.0)
+        }
+        c.no_twins(once)?
+        lets = once
+    }
     c.declare_lexical(lets)
     for s in body {
         if a.nodes[s] is .Declare { name, value } && a.nodes[value] is .Func(k) {
@@ -683,6 +717,10 @@ priv fn Compiler.leave_to(mut c: Compiler, route: Route) { let n = c.levels[c.le
 priv fn Compiler.statement(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
     let l = c.levels.len() - 1
     c.levels[l].at = a.at[n]
+    if c.levels[l].result != NIL && a.nodes[n] is .If { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } | .Try { .. } | .Switch { .. } {
+        let _ = c.emit(.Undef)
+        let _ = c.emit(.Put(c.levels[l].result))
+    }
     match a.nodes[n] {
         .Expr(e) => {
             let slot = c.levels[l].result
@@ -758,6 +796,9 @@ priv fn Compiler.statement(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError 
                         let lets: Vec<(u32, bool)> = []
                         lexical_names(a, init, mut lets, true)
                         c.no_twins(lets)?
+                        let vars: Vec<u32> = []
+                        var_names(a, body, mut vars, false, false)
+                        c.no_clash(vars, lets)?
                         c.declare_lexical(lets)
                         if kind is .Let { for i in mark..c.scope() { fresh.push(c.levels[l].active[i]) } }
                     }
@@ -887,6 +928,9 @@ priv fn Compiler.for_each(mut c: Compiler, a: Ast, decl: Option<Decl>, to: u32, 
         bound_names(a, to, mut names)
         for w in names { lets.push((w, decl is .Some(.Const))) }
         c.no_twins(lets)?
+        let vars: Vec<u32> = []
+        var_names(a, body, mut vars, false, false)
+        c.no_clash(vars, lets)?
         // The object can't see the loop's names, but they do hide outer ones from it.
         c.declare_lexical(lets)
     }
@@ -974,6 +1018,14 @@ priv fn Compiler.try_statement(mut c: Compiler, a: Ast, n: u32) fails { SyntaxEr
             bound_names(a, param, mut names)
             let lets = [(w, false) for w in names]
             c.no_twins(lets)?
+            let inner: Vec<(u32, bool)> = []
+            if a.nodes[handler] is .Block(body) { for s in body { lexical_names(a, s, mut inner, false) } }
+            for x in inner { for y in names { if x.0 == y { fail c.bad("a name is declared twice") } } }
+            if !(a.nodes[param] is .Name(_)) {
+                let vars: Vec<u32> = []
+                var_names(a, handler, mut vars, false, false)
+                c.no_clash(vars, lets)?
+            }
             c.declare_lexical(lets)
             c.bind(a, param, true)?
         }

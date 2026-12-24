@@ -41,6 +41,8 @@ $.methods(globalThis, { $262: { global: globalThis, gc() {}, evalScript(s) { ret
 priv struct Files {
     root: str
     known: Map<str, str> = Map.new()
+    /// Engines that have run a set of harness files already.
+    ready: Map<str, float.js.Vm> = Map.new()
 }
 
 priv fn Files.get(mut f: Files, name: str) -> str needs { std.sys.Fs } {
@@ -69,19 +71,25 @@ priv fn load(mut vm: float.js.Vm, dir: str) needs { std.sys.Fs } {
 
 /// Why a test fails, or nothing if it passes.
 priv fn run(fresh: float.js.Vm, mut files: Files, path: str, src: str, m: Meta, strict: bool) -> str needs { std.sys.Fs } {
-    let vm = fresh.clone()
-    vm.budget = 60_000_000
     let raw = m.flags.contains("raw")
     let wait = m.flags.contains("async")
-    if !raw {
-        let names: Vec<str> = ["assert.js", "sta.js"]
-        if wait { names.push("doneprintHandle.js") }
-        for n in m.includes { names.push(n.clone()) }
-        for n in names {
-            let _ = vm.evaluate(files.get(n), n) catch { float.js.Thrown { v } => { return "harness $n: ${vm.explain(v)}" } }
+    let key = if raw { "raw" } else { "${m.flags.contains("async")} ${std.text.join(m.includes, " ")}" }
+    if !files.ready.contains(key) {
+        let vm = fresh.clone()
+        if !raw {
+            let names: Vec<str> = ["assert.js", "sta.js"]
+            if wait { names.push("doneprintHandle.js") }
+            for n in m.includes { names.push(n.clone()) }
+            for n in names {
+                let _ = vm.evaluate(files.get(n), n) catch { float.js.Thrown { v } => { return "harness $n: ${vm.explain(v)}" } }
+            }
         }
+        vm.console.clear()
+        vm.steps_run = 0
+        files.ready.insert(key.clone(), move vm)
     }
-    vm.console.clear()
+    let vm = files.ready.get_cloned(key) ?? fresh.clone()
+    vm.budget = if path.contains("property-escapes") { 400_000_000 } else { 30_000_000 }
     let threw = ""
     let bad = false
     let name = "file://${files.root}/$path"

@@ -1510,6 +1510,8 @@ fn Vm.rare(mut vm: Vm, op: Op, floor: u64) -> bool fails { Thrown } {
             let resumed = vm.frames[top].resumed
             let p = vm.promise_of(v)?
             vm.suspend(co)
+            // Not free for another request: it still works on this one.
+            if vm.objs[co].kind is .Co(c) { vm.cos[c].state = .Running }
             vm.subscribe(p, .Resume(co))
             let (_, is_gen, promise) = vm.co_facts(co)
             vm.early = if resumed || is_gen { .Undef } else { .Obj(promise) }

@@ -187,7 +187,7 @@ priv fn Parser.item_inner(mut x: Parser) -> u32 fails { SyntaxError } {
         x.t = t
         x.end = end
     }
-    if x.module && x.word(K_IMPORT) {
+    if x.module && x.depth == 0 && x.word(K_IMPORT) {
         let mark = x.l.at
         let t = x.t
         let end = x.end
@@ -197,7 +197,7 @@ priv fn Parser.item_inner(mut x: Parser) -> u32 fails { SyntaxError } {
         x.t = t
         x.end = end
     }
-    if x.module && x.word(K_EXPORT) { return x.export_statement()? }
+    if x.module && x.depth == 0 && x.word(K_EXPORT) { return x.export_statement()? }
     x.statement()?
 }
 
@@ -856,7 +856,7 @@ priv fn Parser.class(mut x: Parser, named: bool) -> u32 fails { SyntaxError } {
         x.member(mut props, mut ctor, base != NIL)?
     }
     if ctor == NIL {
-        x.ast.funcs.push(Func { name, params: [], body: [], role: if base == NIL { .Ctor } else { .Derived }, strict: true, from: at, to: x.end, simple: false })
+        x.ast.funcs.push(Func { name, params: [], body: [], role: if base == NIL { .Ctor } else { .Derived }, strict: true, from: at, to: x.end, implicit: true })
         ctor = x.ast.funcs.len().to_u32() - 1
     } else {
         x.ast.funcs[ctor].name = name
@@ -1427,6 +1427,9 @@ priv fn Parser.primary(mut x: Parser) -> u32 fails { SyntaxError } {
             if v == p("/") || v == p("/=") {
                 x.t = x.l.regex(at)?
                 let .Regex { body, flags } = x.t.t else { fail x.bad("expected a regular expression") }
+                let source = x.l.atoms.names[body].clone()
+                let marks = x.l.atoms.names[flags].clone()
+                let _ = compile_regex(source, marks, mut x.l.atoms) catch { BadRegex { why } => fail SyntaxError { why: "Invalid regular expression: /$source/$marks: $why", at } }
                 x.step()?
                 return x.node(.Regex { body, flags }, at)
             }

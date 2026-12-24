@@ -190,6 +190,8 @@ pub struct Func {
     pub uses_args: bool = false
     /// Whether its parameters are plain names.
     pub simple: bool = true
+    /// Stands in for the constructor a class leaves out.
+    pub implicit: bool = false
 }
 
 pub struct Ast {

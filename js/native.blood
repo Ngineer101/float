@@ -988,7 +988,7 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
         // A script may look at the clock in a loop, so let it move with the work done.
         .Now => .Num(std.f64.floor(vm.now + (vm.steps_run / 50_000).to_f64())),
         .Date => {
-            let .Obj(o) = v else { return .Undef }
+            let .Obj(o) = v else { fail vm.wrong("this is not a Date object.") }
             if !(vm.objs[o].kind is .Date(_)) { fail vm.wrong("this is not a Date object.") }
             if vm.arg(a, 1) is .Num(n) { vm.objs[o].kind = .Date(n) }
             if vm.objs[o].kind is .Date(t) { .Num(t) } else { .Undef }
