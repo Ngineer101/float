@@ -1,0 +1,552 @@
+/// The browser's own part: a window with a bar, tabs and the page in front. It shows what the
+/// tabs' processes send and passes on what the user does; no page ever runs in here.
+namespace float.ui
+
+/// How tall the row with the address is, and those that only show at times.
+priv const ROW: f64 = 40.0
+priv const TABS: f64 = 32.0
+priv const FIND: f64 = 36.0
+/// How tall one choice of a menu is.
+priv const LINE: f64 = 24.0
+
+/// A tab as the window knows it.
+priv struct Pane {
+    id: u64
+    wire: float.host.Wire
+    child: std.sys.IoChild
+    title: str = ""
+    cursor: str = ""
+    url: str = ""
+    back: bool = false
+    on: bool = false
+    busy: bool = false
+    /// The last picture of the page, and how far down it was taken.
+    w: u64 = 0
+    h: u64 = 0
+    px: Vec<u8> = []
+    y: f64 = 0.0
+    tall: f64 = 0.0
+    fresh: bool = false
+}
+
+/// What a menu is for.
+priv enum Use { Choice, Page { link: str, picture: str } }
+
+priv struct Popup {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    use_: Use
+}
+
+pub struct Shell {
+    win: Window
+    bar: float.tab.Tab
+    menu: float.tab.Tab
+    popup: Option<Popup> = .None
+    panes: Vec<Pane> = []
+    at: u64 = 0
+    next_id: u64 = 10
+    listener: std.os.Fd
+    path: str
+    program: str
+    home: str
+    saves: str
+    /// Whether keys go to the bar rather than the page.
+    on_bar: bool = false
+    /// Which part a button went down in, until it comes up again.
+    drag: u8 = 0
+    finding: bool = false
+    word: str = ""
+    count: str = ""
+    note: str = ""
+    /// What the bar and the menu looked like when they were last painted.
+    bar_seen: str = ""
+    menu_seen: str = ""
+    told: str = ""
+    mouse: (f64, f64)
+}
+
+pub const BLANK: str = "about:blank"
+
+/// Runs the browser until its window closes. Its files go under `home`.
+pub fn browse(url: str, w: u64, h: u64, home: str, saves: str) needs { float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { NoDisplay } {
+    let win = open(w, h, "Float")?
+    if (try home.rfind("/")).ok() is .Some(i) { std.sys.Fs.make_dir_all(home[..i]) ?? () }
+    for dir in [home.clone(), "$home/sites", "$home/run"] { std.sys.Fs.create_dir_mode(dir, 0o700) ?? () }
+    tidy("$home/run")
+    forget("$home/cookies")
+    let path = "$home/run/${std.sys.Process.pid()}"
+    std.sys.Fs.remove(path) ?? ()
+    let listener = std.sys.Unix.listen_with_mode(path, 4, 0o600) catch { _ => { win.close(); fail NoDisplay { why: "$path can't be made" } } }
+    let bar = own_page(bar_text(), float.css.Screen { width: w.to_f64(), height: ROW })
+    let menu = own_page(menu_text(), float.css.Screen { width: 200.0, height: 200.0 })
+    let program = std.sys.Process.self_path() ?? "float"
+    let s = Shell { win: move win, bar: move bar, menu: move menu, listener: move listener, path: path.clone(), program, home: home.clone(), saves: saves.clone(), mouse: (0.0, 0.0) }
+    s.add(url)
+    if url == BLANK { s.edit("where") }
+    while s.step() {}
+    let Shell { win: x, panes, listener: l, .. } = move s
+    for p in move panes { let Pane { wire, child, .. } = move p; finish(move wire, move child) }
+    std.sys.Net.close(move l) ?? ()
+    std.sys.Fs.remove(path) ?? ()
+    x.close()
+}
+
+/// Lets a tab's process write down what it has to, and ends it.
+priv fn finish(move wire: float.host.Wire, move child: std.sys.IoChild) needs { std.sys.Net, std.sys.Process } {
+    wire.queue(float.host.msg('X'))
+    let _ = child.wait_within(400_000_000) ?? .None
+    wire.close()
+    child.abort()
+}
+
+/// Clears away what browsers that ended suddenly have left.
+priv fn tidy(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let owner = e.name.clone()
+        if (try owner.find("-")).ok() is .Some(i) { owner = owner[..i].clone() }
+        let pid = std.num.parse_u64(owner) ?? 0
+        if pid == 0 { continue }
+        std.sys.Process.kill(pid, 0) catch { _ => std.sys.Fs.remove("$dir/${e.name}") ?? () }
+    }
+}
+
+/// Drops the cookies that were only for the last time the browser ran.
+priv fn forget(path: str) needs { std.sys.Fs, float.page.Web } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return }
+    let j = float.net.Jar.load(text)
+    j.drop_passing()
+    std.sys.Fs.write(path, std.bytes.of_str(j.save(float.page.Web.now()))) ?? ()
+}
+
+priv fn own_page(text: str, screen: float.css.Screen) -> float.tab.Tab needs { float.page.Web, std.sys.Fs } {
+    let a = float.page.Answer { url: "about:float", kind: "text/html;charset=utf-8", body: std.bytes.of_str(text) }
+    let t = float.tab.show(a, float.tab.Setting { screen, faces: float.paint.Faces.load() })
+    let _ = t.turn()
+    let _ = t.turn()
+    t
+}
+
+fn Shell.top(s: Shell) -> f64 { ROW + (if s.panes.len() > 1 { TABS } else { 0.0 }) + (if s.finding { FIND } else { 0.0 }) }
+
+fn Shell.below(s: Shell) -> f64 { std.num.max(s.win.h.to_f64() - s.top(), 1.0) }
+
+/// Opens an address in a tab of its own.
+fn Shell.add(mut s: Shell, url: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let c = std.sys.command(s.program)
+    c.args = ["--tab-process", s.path.clone(), s.home.clone(), s.saves.clone()]
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return }
+    let fd = std.sys.Unix.accept(s.listener) catch { _ => { child.abort(); return } }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let id = s.next_id
+    s.next_id += 1
+    let w = float.host.wire(move fd)
+    w.watch(mut s.win.poller, id, true)
+    let i = std.num.min(s.at + 1, s.panes.len())
+    s.panes.push(Pane { id, wire: move w, child: move child })
+    for k in 0..s.panes.len() - 1 - i { let a = s.panes.len() - 1 - k; s.panes.swap(a, a - 1) }
+    s.at = i
+    s.on_bar = false
+    s.fit()
+    s.go(url, false)
+}
+
+fn Shell.say(mut s: Shell, move m: float.host.Msg) needs { std.sys.Net } { s.panes[s.at].wire.queue(move m) }
+
+fn Shell.go(mut s: Shell, url: str, again: bool) needs { std.sys.Net } {
+    let m = float.host.msg('G')
+    m.text(url)
+    m.flag(again)
+    s.note = ""
+    s.say(move m)
+}
+
+fn Shell.travel(mut s: Shell, steps: f64) needs { std.sys.Net } { let m = float.host.msg('B'); m.num(steps); s.say(move m) }
+
+/// Lets the bar and the page fill the window again.
+fn Shell.fit(mut s: Shell) needs { float.page.Web, std.sys.Net } {
+    s.bar.resize(s.win.w.to_f64(), s.top())
+    let m = float.host.msg('Z')
+    m.num(s.win.w.to_f64())
+    m.num(s.below())
+    s.say(move m)
+    s.popup = .None
+    s.bar_seen = ""
+    s.panes[s.at].fresh = true
+}
+
+fn Shell.edit(mut s: Shell, field: str) needs { float.page.Web } {
+    s.on_bar = true
+    s.bar.run("edit(\"$field\")")
+}
+
+/// One round: paints what is new, waits for something to happen, and sees to it.
+fn Shell.step(mut s: Shell) -> bool needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let wait = s.bar.turn()
+    let other = if s.popup is .Some(_) { s.menu.turn() } else { -1.0 }
+    if other >= 0.0 && (wait < 0.0 || other < wait) { wait = other }
+    s.tell_bar()
+    s.paint()
+    for i in 0..s.panes.len() { let id = s.panes[i].id; s.panes[i].wire.watch(mut s.win.poller, id, false) }
+    let events = s.win.next(if wait >= 0.0 { std.num.max(wait, 16.0) } else { wait })
+    for id in std.mem.take(mut s.win.ready) {
+        for i in 0..s.panes.len() { if s.panes[i].id == id { s.panes[i].wire.push(); s.panes[i].wire.pull() } }
+    }
+    for i in 0..s.panes.len() {
+        loop { if s.panes[i].wire.next() is .Some(g) { s.heard(i, mut g) } else { break } }
+    }
+    for e in events {
+        if e is .Close { return false }
+        s.handle(e)
+        s.obey()
+        if s.panes.is_empty() { return false }
+    }
+    let i: u64 = 0
+    while i < s.panes.len() { if s.panes[i].wire.broken { s.shut(i) } else { i += 1 } }
+    if s.panes.is_empty() { return false }
+    if s.bar.take_copy() is .Some(text) { s.win.offer(text) }
+    true
+}
+
+/// What a tab has to say.
+fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    match g.kind {
+        'W' => {
+            let w = g.whole()
+            let h = g.whole()
+            s.panes[i].y = g.num()
+            s.panes[i].tall = g.num()
+            let px = g.bytes()
+            if w > 0 && w <= 16384 && h <= 16384 && px.len() == w * h * 4 { s.panes[i].w = w; s.panes[i].h = h; s.panes[i].px = move px; s.panes[i].fresh = true }
+            s.panes[i].wire.queue(float.host.msg('R'))
+        },
+        'I' => {
+            s.panes[i].title = g.text()
+            s.panes[i].cursor = g.text()
+            if i == s.at && s.mouse.1 >= s.top() && s.popup is .None { s.point(s.panes[i].cursor.clone()) }
+        },
+        'A' => { s.panes[i].url = g.text(); s.panes[i].back = g.flag(); s.panes[i].on = g.flag(); if i == s.at { s.count = "" } },
+        'L' => { s.panes[i].busy = g.flag() },
+        'N' => { if i == s.at { s.count = g.text() } },
+        'S' => { s.note = g.text() },
+        'Y' => { let t = g.text(); if i == s.at { s.win.offer(t) } },
+        'B' => { let url = g.text(); if s.panes.len() < 100 { s.add(url) } },
+        'U' if i == s.at => {
+            let x = g.num()
+            let y = g.num()
+            let w = g.num()
+            let h = g.num()
+            let at = g.num()
+            s.pop(x, y + h + s.top(), std.num.max(w, 60.0), at, g.texts(), move Use.Choice)
+        },
+        'J' if i == s.at => {
+            let x = g.num()
+            let y = g.num()
+            let link = g.text()
+            let picture = g.text()
+            let items: Vec<str> = []
+            if !link.is_empty() { items.push("Open link in new tab"); items.push("Copy link address") }
+            if !picture.is_empty() { items.push("Copy picture address"); items.push("Save picture") }
+            items.push(if s.panes[i].back { "Back" } else { "\u{1}Back" })
+            items.push(if s.panes[i].on { "Forward" } else { "\u{1}Forward" })
+            items.push("Reload")
+            items.push("View source")
+            s.pop(x, y + s.top(), 190.0, -1.0, items, move Use.Page { link, picture })
+        },
+        _ => {},
+    }
+}
+
+/// Shows a menu at a place in the window, moved so that it fits.
+fn Shell.pop(mut s: Shell, x: f64, y: f64, w: f64, at: f64, items: Vec<str>, move use_: Use) needs { float.page.Web } {
+    if items.is_empty() { return }
+    let high = s.win.h.to_f64()
+    let wide = std.num.min(w, s.win.w.to_f64())
+    let h = std.num.min(items.len().to_f64() * LINE + 8.0, std.num.min(high, 400.0))
+    s.popup = .Some(Popup { x: std.f64.round(std.num.clamp(x, 0.0, s.win.w.to_f64() - wide)), y: std.f64.round(std.num.clamp(y, 0.0, high - h)), w: std.f64.round(wide), h, use_ })
+    s.menu.resize(std.f64.round(wide), h)
+    let list = [quote(t) for t in items]
+    s.menu.run("show([${std.text.join(list, ",")}], $at)")
+    s.menu_seen = ""
+}
+
+fn Shell.unpop(mut s: Shell) { s.popup = .None; s.panes[s.at].fresh = true }
+
+fn Shell.point(mut s: Shell, shape: str) needs { std.sys.Net } {
+    s.win.point(match shape {
+        "pointer" => .Hand,
+        "text" | "vertical-text" => .Text,
+        "wait" | "progress" => .Wait,
+        "crosshair" => .Cross,
+        "move" | "grab" | "grabbing" | "all-scroll" => .Move,
+        "ew-resize" | "e-resize" | "w-resize" | "col-resize" => .AcrossSize,
+        "ns-resize" | "n-resize" | "s-resize" | "row-resize" => .DownSize,
+        _ => .Arrow,
+    })
+}
+
+/// Tells the page in front what the user did.
+fn Shell.send(mut s: Shell, what: str, nums: Vec<f64>, words: Vec<str>) needs { std.sys.Net } {
+    let m = float.host.msg('E')
+    m.text(what)
+    m.nums(nums)
+    m.texts(words)
+    s.say(move m)
+}
+
+fn Shell.handle(mut s: Shell, e: Event) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let top = s.top()
+    if s.popup is .Some(p) {
+        let (px, py, pw, ph) = (p.x, p.y, p.w, p.h)
+        match e {
+            .Move { x, y, held, .. } => { s.win.point(.Arrow); let _ = s.menu.tell("move", [x - px, y - py, 0.0, held.to_f64()], []); return },
+            .Down { x, y, button, held } => {
+                if x < px || y < py || x >= px + pw || y >= py + ph { s.unpop(); s.drag = 0; return }
+                let _ = s.menu.tell("down", [x - px, y - py, button.to_f64(), held.to_f64()], [])
+                return
+            },
+            .Up { x, y, button, held } => { if s.drag == 0 && x >= px && y >= py && x < px + pw && y < py + ph { let _ = s.menu.tell("up", [x - px, y - py, button.to_f64(), held.to_f64()], []) } else { s.drag = 0; s.send("up", [x, y - top, button.to_f64(), held.to_f64()], []) }; return },
+            .Wheel { x, y, dx, dy, held } => { let _ = s.menu.tell("wheel", [x - px, y - py, dx, dy, held.to_f64()], []); return },
+            .Key { key, code, held, .. } => { if key == "Escape" || key == "Tab" { s.unpop() } else { let _ = s.menu.tell("key", [held.to_f64(), 0.0], [key.clone(), code.clone(), ""]) }; return },
+            .KeyUp { .. } => return,
+            _ => {},
+        }
+    }
+    match e {
+        .Size { .. } => s.fit(),
+        .Bare => { s.bar_seen = ""; s.menu_seen = ""; s.panes[s.at].fresh = true },
+        .Move { x, y, buttons, held } => {
+            let was_up = s.mouse.1 < top
+            s.mouse = (x, y)
+            let up = if s.drag == 0 { y < top } else { s.drag == 1 }
+            if up {
+                if !was_up { s.send("leave", [], []) }
+                let _ = s.bar.tell("move", [x, y, buttons.to_f64(), held.to_f64()], [])
+                s.point(s.bar.ask("cursor"))
+            } else {
+                if was_up { let _ = s.bar.tell("leave", [], []) }
+                s.send("move", [x, y - top, buttons.to_f64(), held.to_f64()], [])
+                s.point(s.panes[s.at].cursor.clone())
+            }
+        },
+        .Down { x, y, button, held } => {
+            if button == 3 { s.travel(-1.0); return }
+            if button == 4 { s.travel(1.0); return }
+            s.on_bar = y < top
+            s.drag = if s.on_bar { 1 } else { 2 }
+            if s.on_bar { let _ = s.bar.tell("down", [x, y, button.to_f64(), held.to_f64()], []) } else {
+                s.bar.run("document.activeElement?.blur()")
+                s.send("down", [x, y - top, button.to_f64(), held.to_f64()], [])
+            }
+        },
+        .Up { x, y, button, held } => {
+            let on = s.drag
+            s.drag = 0
+            if on == 1 { let _ = s.bar.tell("up", [x, y, button.to_f64(), held.to_f64()], []) } else if on == 2 { s.send("up", [x, y - top, button.to_f64(), held.to_f64()], []) }
+        },
+        .Wheel { x, y, dx, dy, held } => { if y >= top { s.send("wheel", [x, y - top, dx, dy, held.to_f64()], []) } },
+        .Key { key, code, text, held, again } => {
+            if s.shortcut(key, held) { return }
+            let nums: Vec<f64> = [held.to_f64(), if again { 1.0 } else { 0.0 }]
+            if s.on_bar { let _ = s.bar.tell("key", nums, [key.clone(), code.clone(), text.clone()]) } else { s.send("key", nums, [key.clone(), code.clone(), text.clone()]) }
+        },
+        .KeyUp { key, code, held } => { if s.on_bar { let _ = s.bar.tell("keyUp", [held.to_f64(), 0.0], [key.clone(), code.clone()]) } else { s.send("keyUp", [held.to_f64(), 0.0], [key.clone(), code.clone()]) } },
+        .Paste { text } => { if s.on_bar { let _ = s.bar.tell("paste", [], [text.clone()]) } else { s.send("paste", [], [text.clone()]) } },
+        .Close => {},
+    }
+}
+
+/// The browser's own keys. Answers whether this was one of them.
+fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let control = held & 4 != 0
+    let alt = held & 8 != 0
+    let low = std.text.ascii_lower_str(key)
+    if alt && !control {
+        match key { "ArrowLeft" => { s.travel(-1.0); return true }, "ArrowRight" => { s.travel(1.0); return true }, "Home" => { s.go(BLANK, false); return true }, _ => {} }
+        if low == "d" { s.edit("where"); return true }
+    }
+    if key == "F5" { s.again(); return true }
+    if key == "F6" { s.edit("where"); return true }
+    if key == "Escape" && s.finding { s.stop_finding(); return true }
+    if !control { return false }
+    match low {
+        "l" => s.edit("where"),
+        "t" => { s.add(BLANK); s.edit("where") },
+        "w" => s.shut(s.at),
+        "r" => s.again(),
+        "u" => { let url = "view-source:${s.panes[s.at].url}"; s.add(url) },
+        "f" => { s.finding = true; s.fit(); s.edit("word") },
+        "v" => s.win.paste(),
+        "tab" | "pagedown" => s.turn_to((s.at + (if held & 1 != 0 { s.panes.len() - 1 } else { 1 })) % s.panes.len()),
+        "pageup" => s.turn_to((s.at + s.panes.len() - 1) % s.panes.len()),
+        _ => return false,
+    }
+    true
+}
+
+fn Shell.again(mut s: Shell) needs { std.sys.Net } { let url = s.panes[s.at].url.clone(); s.go(url, true) }
+
+fn Shell.turn_to(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Net } { if i < s.panes.len() { s.at = i; s.on_bar = false; s.count = ""; s.fit() } }
+
+fn Shell.shut(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    if i >= s.panes.len() { return }
+    let .Some(p) = (try s.panes.remove(i)).ok() else { return }
+    let Pane { wire, child, .. } = move p
+    wire.forget(mut s.win.poller)
+    finish(move wire, move child)
+    if s.panes.is_empty() { return }
+    if s.at > i || s.at == s.panes.len() { s.at -= 1 }
+    s.fit()
+}
+
+fn Shell.stop_finding(mut s: Shell) needs { float.page.Web, std.sys.Net } { s.finding = false; s.word = ""; s.count = ""; s.on_bar = false; s.fit() }
+
+/// Does what the bar or a menu asked for.
+fn Shell.obey(mut s: Shell) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    if s.menu.take_going() is .Some(a) { if s.popup is .Some(_) { let (_, more) = asked(a.url); s.pick(std.num.parse_u64(more) ?? 0) } }
+    let .Some(ask) = s.bar.take_going() else { return }
+    if s.panes.is_empty() { return }
+    let (what, more) = asked(ask.url)
+    match what {
+        "back" => s.travel(-1.0),
+        "on" => s.travel(1.0),
+        "again" => s.again(),
+        "tab" => { s.add(BLANK); s.edit("where") },
+        "go" => { s.on_bar = false; s.go(meant(more), false) },
+        "page" => { s.on_bar = false },
+        "show" => s.turn_to(std.num.parse_u64(more) ?? 0),
+        "close" => s.shut(std.num.parse_u64(more) ?? 0),
+        "found" => s.stop_finding(),
+        "find" | "after" | "before" => {
+            let m = float.host.msg('F')
+            m.text(more)
+            m.num(if what == "before" { -1.0 } else { 1.0 })
+            s.say(move m)
+        },
+        _ => {},
+    }
+}
+
+/// What an address of the browser's own pages asks for, and the rest of it.
+priv fn asked(url: str) -> (str, str) {
+    if !url.starts_with("float:") { return ("", "") }
+    let rest = url[6..].clone()
+    let i = rest.find("?") catch { NotFound {} => return (rest, "") }
+    let more = rest[i + 1..].clone()
+    (rest[..i].clone(), float.url.decode(more))
+}
+
+/// Does what was picked from the menu.
+fn Shell.pick(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let .Some(p) = std.mem.take(mut s.popup) else { return }
+    s.unpop()
+    match p.use_ {
+        .Choice => { let m = float.host.msg('D'); m.num(i.to_f64()); s.say(move m) },
+        .Page { link, picture } => {
+            let n = i
+            if !link.is_empty() { if n == 0 { s.add(link); return }; if n == 1 { s.win.offer(link); return }; n -= 2 }
+            if !picture.is_empty() {
+                if n == 0 { s.win.offer(picture); return }
+                if n == 1 { let m = float.host.msg('V'); m.text(picture); s.say(move m); return }
+                n -= 2
+            }
+            match n { 0 => s.travel(-1.0), 1 => s.travel(1.0), 2 => s.again(), _ => { let url = "view-source:${s.panes[s.at].url}"; s.add(url) } }
+        },
+    }
+}
+
+/// Turns what was typed into an address, or a search when it can't be one.
+pub fn meant(typed: str) -> str {
+    let t: str = typed.trim().clone()
+    if t.is_empty() { return BLANK }
+    if t.starts_with("/") { return "file://$t" }
+    for s in ["http:", "https:", "file:", "data:", "about:", "view-source:"] { if std.text.ascii_lower_str(t).starts_with(s) { return t } }
+    let host = t.clone()
+    for mark in ["/", "?", "#"] { if (try host.find(mark)).ok() is .Some(i) { host = host[..i].clone() } }
+    let near = host == "localhost" || host.starts_with("localhost:") || host.starts_with("127.") || host.starts_with("[")
+    if !t.contains(" ") && (near || (host.contains(".") && !host.starts_with(".") && !host.ends_with("."))) { return "${if near { "http" } else { "https" }}://$t" }
+    "https://duckduckgo.com/html/?q=${float.url.encode(t, " \"#&+%<>'")}"
+}
+
+/// A text as a script would write it.
+priv fn quote(t: str) -> str {
+    let out = "\""
+    for c: u32 in t.chars() { if c < 32 || c == '"' || c == '\\' || c == '<' || c == 0x2028 || c == 0x2029 { out.push("\\u{"); out.push(hex(c)); out.push("}") } else { std.text.push_char(mut out, std.text.Char.check(c) ?? std.text.Char(0xfffd)) } }
+    "$out\""
+}
+
+priv fn hex(c: u32) -> str {
+    let out = ""
+    let k: u32 = 12
+    loop {
+        let i = (c >> k & 15).to_u64()
+        out.push("0123456789abcdef"[i..i + 1])
+        if k == 0 { return out }
+        k -= 4
+    }
+}
+
+fn Shell.tell_bar(mut s: Shell) needs { float.page.Web, std.sys.Net } {
+    let names: Vec<str> = []
+    for i in 0..s.panes.len() { names.push(quote(if s.panes[i].title.is_empty() { s.panes[i].url.clone() } else { s.panes[i].title.clone() })) }
+    let p: view Pane = s.panes[s.at]
+    let url = if p.url == BLANK { "" } else { p.url.clone() }
+    let line = "show([${std.text.join(names, ",")}], ${s.at}, ${quote(url)}, ${p.back}, ${p.on}, ${p.busy}, ${s.finding}, ${quote(s.count)}, ${quote(s.note)})"
+    if line == s.told { return }
+    let title = if p.title.is_empty() { "Float" } else { "${p.title} – Float" }
+    s.told = line.clone()
+    s.bar.run(line)
+    s.win.title(title)
+}
+
+fn Shell.paint(mut s: Shell) needs { std.sys.Net } {
+    let top = s.top()
+    s.bar.refresh()
+    let look = float.host.look_of(s.bar.page())
+    if look != s.bar_seen {
+        s.bar_seen = look
+        let c = float.paint.Canvas.new(s.win.w, top.to_u64())
+        s.bar.draw(mut c)
+        s.win.show(c, 0, 0)
+    }
+    if s.panes[s.at].fresh {
+        s.panes[s.at].fresh = false
+        s.menu_seen = ""
+        let h = s.below()
+        let c = float.paint.Canvas.new(s.win.w, h.to_u64())
+        let p: view Pane = s.panes[s.at]
+        if p.w == c.w && p.h <= c.h { for i in 0..p.px.len() { c.px[i] = p.px[i] } } else {
+            for y in 0..std.num.min(p.h, c.h) { for x in 0..std.num.min(p.w, c.w) * 4 { c.px[y * c.w * 4 + x] = p.px[y * p.w * 4 + x] } }
+        }
+        // A thin mark of how far down the page is.
+        if p.tall > h {
+            let long = std.num.max(h * h / p.tall, 24.0)
+            let r = float.paint.Rect { x: s.win.w.to_f64() - 7.0, y: p.y / (p.tall - h) * (h - long), w: 5.0, h: long }
+            c.fill(r, r, float.css.Rgba { r: 90, g: 95, b: 105, a: 110 })
+        }
+        s.win.show(c, 0, top.to_u64())
+    }
+    if s.popup is .Some(p) {
+        let (x, y, w, h) = (p.x.to_u64(), p.y.to_u64(), p.w.to_u64(), p.h.to_u64())
+        s.menu.refresh()
+        let seen = float.host.look_of(s.menu.page())
+        if seen != s.menu_seen {
+            s.menu_seen = seen
+            let c = float.paint.Canvas.new(w, h)
+            s.menu.draw(mut c)
+            s.win.show(c, x, y)
+        }
+    }
+}
+
+test "what is typed" {
+    assert meant("example.com/a b") == "https://duckduckgo.com/html/?q=example.com/a%20b"
+    assert meant("example.com") == "https://example.com"
+    assert meant("localhost:80/x") == "http://localhost:80/x"
+    assert meant("blood lang") == "https://duckduckgo.com/html/?q=blood%20lang"
+    assert meant("HTTP://a.b") == "HTTP://a.b"
+    assert meant(" ") == BLANK
+    assert quote("a\"</script>\n") == "\"a\\u{0022}\\u{003c}/script>\\u{000a}\""
+}

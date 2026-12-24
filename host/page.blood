@@ -1,0 +1,196 @@
+/// The process that runs one page. It has no files, no network and no window: whatever it needs
+/// comes from its keeper, who doesn't take its word for anything.
+namespace float.host
+
+/// The keeper, and what it said while something else was being waited for.
+pub struct Line {
+    wire: Wire
+    early: Vec<Got> = []
+}
+
+/// The world as a page's process sees it.
+pub layer Caged(line: view std.sync.Mutex<Line>): float.page.Web needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { [float.page.failed(a.url, "this process has no network") for a in asks] }
+    fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
+    fn pause(ms: f64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+    fn secret() -> Vec<u8> { std.sys.Random.bytes(32) ?? [] }
+    fn load(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> {
+        let m = msg('L')
+        m.num(asks.len().to_f64())
+        for a in asks { m.ask(a) }
+        let g = line.with { mut l => l.ask(move m) }
+        let out: Vec<float.page.Answer> = []
+        for _ in 0..asks.len() { out.push(g.answer()) }
+        out
+    }
+    fn bake(lines: Vec<str>) -> str {
+        let m = msg('C')
+        m.texts(lines)
+        let g = line.with { mut l => l.ask(move m) }
+        g.text()
+    }
+}
+
+/// Asks the keeper something and waits for the answer. Without a keeper there is nothing to live for.
+fn Line.ask(mut l: Line, move m: Msg) -> Got needs { std.sys.Net, std.sys.Process } {
+    l.wire.say(move m)
+    loop {
+        let .Some(g) = l.wire.hear() else { std.sys.Process.exit(0); return Got { kind: 0, b: [] } }
+        if g.kind == 'A' { return g }
+        l.early.push(move g)
+    }
+}
+
+/// What the page's process has already told about its page.
+priv struct Told {
+    title: str = ""
+    cursor: str = ""
+    icon: str = ""
+    look: str = ""
+    lines: u64 = 0
+    /// Whether the window has shown the last picture, and so wants another.
+    ready: bool = true
+}
+
+/// Runs one page for the keeper listening at `path`.
+pub fn page_main(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Cage } {
+    let fd = std.sys.Unix.connect(path) catch { _ => return }
+    let poller = std.sys.Poll.open() catch { _ => { std.sys.Net.close(move fd) ?? (); return } }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let faces = float.paint.Faces.load()
+    let line = std.sync.Mutex.new<Line>(Line { wire: wire(move fd) })
+    // From here on nothing can be opened any more.
+    let why = lock()
+    if !why.is_empty() { std.sys.Stdio.eprintln("float: pages run without a sandbox: $why") }
+    provide { Caged(line) } {
+        live(line, move faces, mut poller)
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    let Line { wire: w, .. } = std.sync.Mutex.into_inner(move line)
+    w.close()
+}
+
+fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
+    let first = line.with { mut l => l.wire.hear() }
+    let .Some(g) = first else { return }
+    if g.kind != 'O' { return }
+    let answer = g.answer()
+    let screen = float.css.Screen { width: g.num(), height: g.num() }
+    let kept = g.texts()
+    let session = g.texts()
+    let before = g.whole()
+    let state = g.text()
+    let y = g.num()
+    let tab = float.tab.show(answer, float.tab.Setting { screen, faces: move faces, net: float.net.Net { far: true }, kept, session })
+    tab.paced = true
+    tab.place(before, state)
+    let told = Told {}
+    loop {
+        let wait = tab.turn()
+        if y > 0.0 && tab.page().tall >= y + screen.height || (y > 0.0 && tab.stage is .Loaded) { tab.scroll(y); y = 0.0 }
+        if !tell(line, mut tab, mut told) { return }
+        let out: Vec<std.sys.PollEvent> = []
+        let none = line.with { mut l => l.early.is_empty() }
+        if none { let _ = std.sys.Poll.wait(mut poller, mut out, if wait < 0.0 { .None } else { .Some((wait * 1.0e6).to_u64()) }) ?? 0 }
+        let list = line.with { mut l => l.all(out.len() > 0) }
+        for i in 0..list.len() {
+            // Only the last of several moves matters.
+            if list[i].kind == 'E' && i + 1 < list.len() && list[i + 1].kind == 'E' && moves(list[i].b) && moves(list[i + 1].b) { continue }
+            if !handle(line, mut tab, mut told, mut list[i]) { return }
+        }
+        let gone = line.with { mut l => l.wire.broken }
+        if gone { return }
+    }
+}
+
+priv fn moves(b: [u8]) -> bool { b.len() > 8 && b[0] == 4 && b[4] == 'm' }
+
+fn Line.all(mut l: Line, more: bool) -> Vec<Got> needs { std.sys.Net } {
+    let list = std.mem.take(mut l.early)
+    if more { l.wire.pull() }
+    loop { if l.wire.next() is .Some(g) { list.push(move g) } else { break } }
+    list
+}
+
+/// Does what the keeper says. Answers false when the page has to go.
+fn handle(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told, mut g: Got) -> bool needs { float.page.Web, std.sys.Net } {
+    match g.kind {
+        'E' => { let what = g.text(); let nums = g.nums(); let _ = tab.tell(what, nums, g.texts()) },
+        'Z' => { let w = g.num(); tab.resize(w, g.num()); told.ready = true; told.look = "" },
+        'R' => { told.ready = true },
+        'P' => { told.look = "" },
+        'H' => { let _ = tab.travel(g.num().to_i64()) },
+        'D' => tab.choose(g.num()),
+        'F' => {
+            let word = g.text()
+            let m = msg('N')
+            m.text(tab.find(word, g.num()))
+            line.with { mut l => l.wire.say(move m) }
+        },
+        'Q' => {
+            tab.leave()
+            told.lines = tab.vm.console.len()
+            let _ = tell(line, mut tab, mut told)
+            line.with { mut l => l.wire.say(msg('Q')) }
+            return false
+        },
+        _ => {},
+    }
+    true
+}
+
+/// Passes on whatever is new about the page. Answers false when nobody listens.
+fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> bool needs { float.page.Web, std.sys.Net } {
+    let list: Vec<Msg> = []
+    for m in std.mem.take(mut tab.vm.world[0].moves) { let x = msg('M'); x.text(m.0); x.flag(m.1); x.text(m.2); list.push(move x) }
+    let steps = std.mem.replace(mut tab.vm.world[0].travel, 0)
+    if steps != 0 {
+        // The page's own part of the history first, then the tab's.
+        let x = msg(if tab.travel(steps) { 'm' } else { 'T' })
+        x.num(steps.to_f64())
+        list.push(move x)
+    }
+    if std.mem.replace(mut tab.vm.world[0].kept_changed, false) { let x = msg('K'); x.texts(tab.vm.world[0].kept); list.push(move x) }
+    if std.mem.replace(mut tab.vm.world[0].session_changed, false) { let x = msg('S'); x.texts(tab.vm.world[0].session); list.push(move x) }
+    for u in std.mem.take(mut tab.vm.world[0].opens) { let x = msg('B'); x.text(u); list.push(move x) }
+    if tab.take_copy() is .Some(t) { let x = msg('Y'); x.text(t); list.push(move x) }
+    while told.lines < tab.vm.console.len() { let x = msg('X'); x.text(tab.vm.console[told.lines]); told.lines += 1; list.push(move x) }
+    let title = tab.ask("title")
+    let cursor = tab.ask("cursor")
+    let icon = tab.ask("icon")
+    if title != told.title || cursor != told.cursor || icon != told.icon {
+        let x = msg('I')
+        x.text(title); x.text(cursor); x.text(icon)
+        list.push(move x)
+        told.title = title; told.cursor = cursor; told.icon = icon
+    }
+    if tab.menu() is .Some(m) { let x = msg('U'); for n in m.place { x.num(n) }; x.num(m.at); x.texts(m.items); list.push(move x) }
+    if tab.context() is .Some(c) { let x = msg('J'); x.num(c.0); x.num(c.1); x.text(c.2); x.text(c.3); list.push(move x) }
+    let replacing = tab.vm.world[0].replacing
+    if tab.take_going() is .Some(a) { let x = msg('G'); x.ask(a); x.flag(replacing); list.push(move x) }
+    if told.ready {
+        tab.refresh()
+        let p = tab.page()
+        let look = look_of(p)
+        if look != told.look {
+            told.look = look
+            told.ready = false
+            let w = std.num.clamp(p.screen.width, 1.0, 16384.0).to_u64()
+            let h = std.num.clamp(p.screen.height, 1.0, 16384.0).to_u64()
+            let c = float.paint.Canvas.new(w, h)
+            tab.draw(mut c)
+            let x = msg('W')
+            x.num(w.to_f64()); x.num(h.to_f64())
+            x.num(tab.page().scroll_y); x.num(std.f64.ceil(tab.page().tall))
+            x.bytes(c.px)
+            list.push(move x)
+        }
+    }
+    line.with { mut l => for m in move list { l.wire.say(move m) }; !l.wire.broken }
+}
+
+/// Tells one look of a page from another.
+pub fn look_of(p: float.page.Page) -> str {
+    let c = if p.caret is .Some(c) { "${c.node} ${c.from} ${c.to}" } else { "" }
+    "${p.looks} ${p.scroll_x} ${p.scroll_y} ${p.pics.by_url.len()} ${p.scene.focus} $c"
+}

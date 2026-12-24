@@ -19,6 +19,8 @@ pub struct Net {
     pub strict: Map<str, f64> = Map.new()
     /// Whether to turn addresses typed as `http:` into `https:` first.
     pub quiet: bool = true
+    /// Whether another process does all this, and this one only asks it.
+    pub far: bool = false
 }
 
 pub const AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"
@@ -93,6 +95,7 @@ priv fn simple(a: float.page.Ask) -> bool {
 
 /// Fetches files side by side, following redirects and keeping every rule of the web on the way.
 pub fn Net.load(mut n: Net, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { float.page.Web } {
+    if n.far { return float.page.Web.load(asks) }
     let trips: Vec<Trip> = []
     for a in asks { trips.push(n.start(a)) }
     loop {

@@ -13,12 +13,6 @@ pub enum Stage {
     Loaded
 }
 
-/// One stop in a tab's history.
-pub struct Stop {
-    pub url: str
-    pub y: f64 = 0.0
-}
-
 pub struct Tab {
     pub vm: float.js.Vm
     /// Functions of the web's own script for the browser to call.
@@ -29,10 +23,11 @@ pub struct Tab {
     xml: str = ""
     /// Scripts that run once the markup is read.
     later: Vec<u32> = []
-    pub past: Vec<Stop> = []
-    pub at: u64 = 0
     /// How far the page's clock runs ahead of the real one, in milliseconds.
     ahead: f64 = 0.0
+    /// Whether someone is watching, so that frames shouldn't come faster than they can be seen.
+    pub paced: bool = false
+    framed: f64 = 0.0
 }
 
 /// What a page is made with.
@@ -42,6 +37,7 @@ pub struct Setting {
     pub net: float.net.Net = float.net.Net {}
     /// `localStorage`, for the origin of the page to open.
     pub kept: Vec<str> = []
+    pub session: Vec<str> = []
     /// Whether to note where scripts spend their time.
     pub sampling: bool = false
 }
@@ -53,10 +49,15 @@ priv fn error_page(a: float.page.Answer) -> str {
 
 /// Opens an address, up to the point where its markup is about to be read.
 pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.Web } {
-    let Setting { screen, faces, net, kept, sampling: how_loud } = move how
     let first = ask.clone()
     first.headers.push(("float-kind", "page"))
-    let a = net.load([first])[0].clone()
+    let a = how.net.load([first])[0].clone()
+    show(a, move how)
+}
+
+/// Opens a page that has already been fetched.
+pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.Web } {
+    let Setting { screen, faces, net, kept, session, sampling: how_loud } = move how
     let vm = float.js.start()
     vm.sampling = how_loud
     let secret = float.page.Web.secret()
@@ -68,6 +69,7 @@ pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.We
     vm.world[0].net = move net
     vm.world[0].secret = move secret
     vm.world[0].kept = move kept
+    vm.world[0].session = move session
     vm.base_url = a.url.clone()
     let charset = if a.status == 0 { "UTF-8" } else { float.page.charset_of(a.body, a.kind, if float.page.plain_kind(a.kind).ends_with("html") { "windows-1252" } else { "UTF-8" }) }
     let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a, charset) }
@@ -80,7 +82,7 @@ pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.We
         vm.world[0].page.doc.xmls.insert(float.dom.ROOT)
         xml = std.mem.take(mut markup)
     }
-    Tab { vm: move vm, hooks, xml, parser: float.html.Parser.new(markup, true), past: [Stop { url: a.url.clone() }] }
+    Tab { vm: move vm, hooks, xml, parser: float.html.Parser.new(markup, true) }
 }
 
 fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val needs { float.page.Web } {
@@ -244,6 +246,13 @@ priv fn reason(status: u64) -> str {
     match status { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
 }
 
+/// Trades cookies with whoever keeps them, when that is another process.
+priv fn Tab.bake(mut t: Tab, always: bool) needs { float.page.Web } {
+    if !t.vm.world[0].net.far || (!always && t.vm.world[0].baked.is_empty()) { return }
+    let lines = std.mem.take(mut t.vm.world[0].baked)
+    t.vm.world[0].net.jar = float.net.Jar.load(float.page.Web.bake(lines))
+}
+
 /// Does everything there is to do now. Answers in how many milliseconds the page wants another
 /// turn, or a negative number when it doesn't.
 pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
@@ -251,12 +260,14 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     for _ in 0..50 {
         t.vm.world[0].page.refresh()
         let busy = false
+        t.bake(false)
         if t.vm.wanted.len() > 0 { busy = true; t.serve_modules() }
         let files = std.mem.take(mut t.vm.world[0].page.wanted)
         if files.len() > 0 { busy = true; t.give(files) }
         let list = std.mem.take(mut t.vm.world[0].requests)
         if list.len() > 0 { busy = true; t.answer(list) }
         if !busy { break }
+        t.bake(true)
     }
     if t.stage is .Loading && t.vm.world[0].requests.len() == 0 {
         t.stage = .Loaded
@@ -264,7 +275,12 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
         let _ = t.call("tick", [.Bool(true)])
         return 0.0
     }
-    let next = if t.call("tick", [.Bool(true)]) is .Num(n) { n } else { -1.0 }
+    // A page that wants every frame gets sixty of them a second.
+    let now = float.page.Web.now() + t.ahead
+    let frame = !t.paced || now - t.framed >= 15.0 || now < t.framed
+    if frame { t.framed = now }
+    let next = if t.call("tick", [.Bool(frame)]) is .Num(n) { n } else { -1.0 }
+    if t.paced && next >= 0.0 && next < 4.0 { next = if frame { 15.0 } else { 4.0 } }
     if t.vm.wanted.len() > 0 || t.vm.world[0].requests.len() > 0 { 0.0 } else { next }
 }
 
@@ -290,58 +306,119 @@ pub fn Tab.settle(mut t: Tab, limit: f64) needs { float.page.Web } {
     t.vm.world[0].page.refresh()
 }
 
-/// Goes where the page or the user asked to go. Answers whether there was anywhere to go.
+/// Goes where the page asked to go, all within this process. Answers whether there was anywhere.
 pub fn Tab.follow(mut t: Tab) -> bool needs { float.page.Web } {
-    for m in std.mem.take(mut t.vm.world[0].moves) {
-        if m.1 { t.past[t.at].url = m.0.clone() } else {
-            t.past[t.at].y = t.vm.world[0].page.scroll_y
-            t.past.truncate(t.at + 1)
-            t.past.push(Stop { url: m.0.clone() })
-            t.at += 1
-        }
-    }
-    let steps = std.mem.replace(mut t.vm.world[0].travel, 0)
-    if steps != 0 {
-        let to = t.at.to_i64() + steps
-        if to >= 0 && to < t.past.len().to_i64() {
-            let url = t.past[to.to_u64()].url.clone()
-            t.past[t.at].y = t.vm.world[0].page.scroll_y
-            t.move_to(float.page.Ask { url, from: "" })
-            t.at = to.to_u64()
-            return true
-        }
-    }
-    let .Some(ask) = std.mem.take(mut t.vm.world[0].going) else { return false }
-    let replacing = t.vm.world[0].replacing
-    t.past[t.at].y = t.vm.world[0].page.scroll_y
-    t.move_to(ask)
-    let url = t.vm.world[0].page.url.clone()
-    if replacing { t.past[t.at].url = url } else {
-        t.past.truncate(t.at + 1)
-        t.past.push(Stop { url })
-        t.at += 1
-    }
-    true
-}
-
-pub fn Tab.go(mut t: Tab, url: str) { t.vm.world[0].going = .Some(float.page.Ask { url: url.clone() }); t.vm.world[0].replacing = false }
-
-/// Replaces the page with another one, keeping the history, the cookies and the fonts.
-priv fn Tab.move_to(mut t: Tab, ask: float.page.Ask) needs { float.page.Web } {
+    let .Some(ask) = t.take_going() else { return false }
     let _ = t.call("leave", [])
-    let past = std.mem.take(mut t.past)
-    let at = t.at
     let screen = t.vm.world[0].page.screen
     let faces = t.vm.world[0].page.take_faces()
     let net = std.mem.replace(mut t.vm.world[0].net, float.net.Net {})
-    let same = (float.url.parse(t.vm.world[0].page.url, .None) ?? float.url.Url {}).origin() == (float.url.parse(ask.url, .None) ?? float.url.Url {}).origin()
-    let session = if same { t.vm.world[0].session.clone() } else { [] }
-    let kept = if same { t.vm.world[0].kept.clone() } else { [] }
-    t = open(ask, Setting { screen, faces: move faces, net: move net, kept })
-    t.vm.world[0].session = session
-    t.past = move past
-    t.at = at
+    t = open(ask, Setting { screen, faces: move faces, net: move net })
+    true
 }
+
+pub fn Tab.go(mut t: Tab, url: str) { t.vm.world[0].going = .Some(float.page.Ask { url: url.clone() }) }
+
+/// Goes through what the page itself put into the history. Answers whether that got there.
+pub fn Tab.travel(mut t: Tab, steps: i64) -> bool needs { float.page.Web } { t.call("travelled", [.Num(steps.to_f64())]) is .Bool(true) }
+
+/// Tells a page that has just been opened how long the history before it is, what a script had
+/// said about this stop, and how far down it was.
+pub fn Tab.place(mut t: Tab, before: u64, state: str) needs { float.page.Web } {
+    let args: Vec<float.js.Val> = [.Num(before.to_f64()), t.vm.str(state.clone())]
+    let _ = t.call("placed", args)
+}
+
+/// Lets the page say goodbye.
+pub fn Tab.leave(mut t: Tab) needs { float.page.Web } { let _ = t.call("leave", []) }
 
 /// The page this tab shows.
 pub fn Tab.page(t: Tab) -> view float.page.Page { t.vm.world[0].page }
+
+// What a window tells the page. Places are measured from the page's upper left corner on screen.
+
+/// Tells the page about the mouse or a key; `held` has the modifier keys as bits. Answers whether
+/// the page made use of it.
+pub fn Tab.tell(mut t: Tab, what: str, numbers: Vec<f64>, words: Vec<str>) -> bool needs { float.page.Web } {
+    let args: Vec<float.js.Val> = [t.vm.str(what.clone())]
+    let list: Vec<float.js.Val> = []
+    for n in numbers { list.push(.Num(n)) }
+    for w in words { list.push(t.vm.str(w.clone())) }
+    args.push(t.vm.array(move list))
+    t.call("input", args) is .Bool(true)
+}
+
+/// Asks the page for a word: its `title`, or the `cursor` it wants.
+pub fn Tab.ask(mut t: Tab, what: str) -> str needs { float.page.Web } { if t.call(what, []) is .Str(s) { t.vm.own(s) } else { "" } }
+
+/// Runs a line of the browser's own script in the page.
+pub fn Tab.run(mut t: Tab, line: str) needs { float.page.Web } {
+    t.vm.set_clock(float.page.Web.now() + t.ahead)
+    t.vm.budget = t.vm.steps_run + TURN
+    let _ = t.vm.evaluate(line, "float") catch { float.js.Thrown { .. } => .Undef }
+    let _ = t.call("jobs", [])
+}
+
+/// Gives the page another size.
+pub fn Tab.resize(mut t: Tab, w: f64, h: f64) needs { float.page.Web } {
+    t.vm.world[0].page.resize(w, h)
+    let _ = t.call("resized", [])
+}
+
+/// What the page has copied since this was last asked.
+pub fn Tab.take_copy(mut t: Tab) -> Option<str> { std.mem.take(mut t.vm.world[0].copied) }
+
+/// Where the page wants to go, taken from it so that the browser can decide.
+pub fn Tab.take_going(mut t: Tab) -> Option<float.page.Ask> { std.mem.take(mut t.vm.world[0].going) }
+
+/// Looks for a word in the page and scrolls to it, telling how many there are.
+pub fn Tab.find(mut t: Tab, word: str, step: f64) -> str needs { float.page.Web } {
+    let args: Vec<float.js.Val> = [t.vm.str(word.clone()), .Num(step)]
+    if t.call("find", args) is .Str(s) { t.vm.own(s) } else { "" }
+}
+
+pub fn Tab.refresh(mut t: Tab) { t.vm.world[0].page.refresh() }
+
+/// Paints what the window shows of the page.
+pub fn Tab.draw(mut t: Tab, mut c: float.paint.Canvas) {
+    let x = t.vm.world[0].page.scroll_x
+    let y = t.vm.world[0].page.scroll_y
+    t.vm.world[0].page.draw(mut c, x, y)
+}
+
+/// A `<select>` the user has opened, for the window to show its choices.
+pub struct Menu {
+    /// Left, top, width and height of the field on the screen.
+    pub place: [f64; 4]
+    pub at: f64
+    pub items: Vec<str>
+}
+
+/// The choices the page wants shown, once each time it does.
+pub fn Tab.menu(mut t: Tab) -> Option<Menu> needs { float.page.Web } {
+    let v = t.call("menu", [])
+    if !(v is .Obj(_)) { return .None }
+    let list = t.vm.list_of(v) catch { float.js.Thrown { .. } => return .None }
+    if list.len() < 5 { return .None }
+    let n: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..5u64 { if list[i] is .Num(x) { n[i] = x } }
+    let items: Vec<str> = []
+    for x in list[5..] { items.push(if x is .Str(s) { t.vm.own(s) } else { "" }) }
+    .Some(Menu { place: [n[0], n[1], n[2], n[3]], at: n[4], items })
+}
+
+/// Picks one of the shown choices.
+pub fn Tab.choose(mut t: Tab, i: f64) needs { float.page.Web } { let _ = t.call("choose", [.Num(i)]) }
+
+pub fn Tab.scroll(mut t: Tab, y: f64) needs { float.page.Web } { t.run("scrollTo(0, $y)") }
+
+/// Where the user has asked for a menu, with the link and the picture that are there.
+pub fn Tab.context(mut t: Tab) -> Option<(f64, f64, str, str)> needs { float.page.Web } {
+    let v = t.call("context", [])
+    if !(v is .Obj(_)) { return .None }
+    let list = t.vm.list_of(v) catch { float.js.Thrown { .. } => return .None }
+    if list.len() != 4 { return .None }
+    let x = if list[0] is .Num(n) { n } else { 0.0 }
+    let y = if list[1] is .Num(n) { n } else { 0.0 }
+    .Some((x, y, if list[2] is .Str(s) { t.vm.own(s) } else { "" }, if list[3] is .Str(s) { t.vm.own(s) } else { "" }))
+}

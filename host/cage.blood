@@ -1,0 +1,91 @@
+/// The sandbox around a page's process: a filter in the kernel that lets it compute, use memory and
+/// talk over the sockets it already has, and refuses it everything else.
+namespace float.host
+
+/// The system calls a sandbox is made with.
+pub extern service Cage {
+    fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+    fn install(what: i32, mode: u64, @ptr program: [u64], c: u64, d: u64) -> i32 = "prctl"
+    fn limit(what: i32, @ptr most: [u64]) -> i32 = "setrlimit"
+    /// Finds a byte, which is one way to learn where a buffer is.
+    fn seek(@ptr b: [u64], byte: i32, n: u64) -> u64 = "memchr"
+}
+
+/// Calls by number, for the two kinds of processor. Those that map memory come first; they may
+/// not make any of it runnable.
+priv const X86: [u32; 29] = [9, 10, 0, 1, 3, 5, 7, 11, 12, 13, 14, 15, 24, 25, 28, 35, 44, 45, 46, 47, 60, 131, 202, 219, 228, 230, 231, 318, 271]
+priv const X86_POLL: [u32; 4] = [232, 233, 281, 441]
+priv const ARM: [u32; 26] = [222, 226, 63, 64, 57, 80, 73, 215, 214, 134, 135, 139, 124, 216, 233, 101, 206, 207, 211, 212, 93, 132, 98, 128, 113, 115]
+priv const ARM_POLL: [u32; 5] = [94, 278, 21, 22, 441]
+
+priv const ALLOW: u64 = 0x7fff_0000
+priv const REFUSE: u64 = 0x0005_0001
+priv const KILL: u64 = 0x8000_0000
+
+/// One step of the filter: what to do, how far to jump when it holds and when it doesn't, a number.
+fn step(code: u64, yes: u64, no: u64, k: u64) -> u64 { code | yes << 16 | no << 24 | k << 32 }
+
+priv fn table(mut out: Vec<u64>, calls: Vec<u32>) {
+    out.push(step(0x20, 0, 0, 0))
+    for i in 0..calls.len() {
+        if i < 2 {
+            // The third argument's low half holds what the memory may be used for.
+            out.push(step(0x15, 0, 4, calls[i].to_u64()))
+            out.push(step(0x20, 0, 0, 32))
+            out.push(step(0x45, 1, 0, 4))
+            out.push(step(0x06, 0, 0, ALLOW))
+            out.push(step(0x06, 0, 0, REFUSE))
+        } else {
+            out.push(step(0x15, 0, 1, calls[i].to_u64()))
+            out.push(step(0x06, 0, 0, ALLOW))
+        }
+    }
+    out.push(step(0x06, 0, 0, REFUSE))
+}
+
+fn program() -> Vec<u64> {
+    let x: Vec<u64> = []
+    let calls: Vec<u32> = []
+    for n in X86 { calls.push(n) }
+    for n in X86_POLL { calls.push(n) }
+    table(mut x, calls)
+    let a: Vec<u64> = []
+    calls = []
+    for n in ARM { calls.push(n) }
+    for n in ARM_POLL { calls.push(n) }
+    table(mut a, calls)
+    let out: Vec<u64> = [step(0x20, 0, 0, 4), step(0x15, 0, x.len(), 0xc000_003e)]
+    for s in x { out.push(s) }
+    out.push(step(0x15, 0, a.len(), 0xc000_00b7))
+    for s in a { out.push(s) }
+    out.push(step(0x06, 0, 0, KILL))
+    out
+}
+
+/// Shuts this process in for good. Answers what went wrong, or nothing.
+pub fn lock() -> str needs { Cage } {
+    // Dies with its keeper, leaves no memory for others to look at, and takes no more than 4 GiB.
+    let _ = Cage.prctl(1, 9, 0, 0, 0)
+    let _ = Cage.prctl(4, 0, 0, 0, 0)
+    let _ = Cage.limit(9, [4 << 30, 4 << 30])
+    if Cage.prctl(38, 1, 0, 0, 0) != 0 { return "the system can't promise to give it no more rights" }
+    let steps = program()
+    let at = Cage.seek(steps, 0x20, 1)
+    if at == 0 || Cage.install(22, 2, [steps.len(), at], 0, 0) != 0 { return "the system refuses the filter" }
+    defer keep(steps)
+    ""
+}
+
+priv fn keep<T>(_v: T) {}
+
+/// Asks to be told when nobody looks after this process any more.
+pub fn die_with_parent() needs { Cage } { let _ = Cage.prctl(1, 9, 0, 0, 0) }
+
+test "the filter's jumps stay inside it" {
+    let p = program()
+    for i in 0..p.len() {
+        let code = p[i] & 0xffff
+        if code & 7 == 5 { assert i + 1 + (p[i] >> 16 & 255) < p.len() && i + 1 + (p[i] >> 24 & 255) < p.len() }
+    }
+    assert p.len() < 4096
+}

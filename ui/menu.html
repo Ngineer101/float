@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset=utf-8>
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  body { background: #fff; color: #222; font: 13px sans-serif; border: 1px solid #b9bec6; padding: 3px 0; min-height: 100vh; cursor: default }
+  div { height: 24px; line-height: 24px; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  div:hover, .at { background: #3b7ded; color: #fff }
+  .no { color: #aaa; background: none }
+</style>
+<body>
+<script>
+  let at = -1;
+  const mark = (i) => { document.querySelector(".at")?.classList.remove("at"); at = i; const e = document.body.children[i]; if (e) { e.classList.add("at"); e.scrollIntoView({ block: "nearest" }); } };
+  const pick = (i) => { if (!document.body.children[i]?.classList.contains("no")) location.href = "float:pick?" + i; };
+  function show(items, first) {
+    document.body.replaceChildren(...items.map((text, i) => {
+      const d = document.createElement("div"), off = text.startsWith("\u0001");
+      d.textContent = (off ? text.slice(1) : text) || "\u00a0"; if (off) d.className = "no";
+      d.onmouseup = () => pick(i); return d;
+    }));
+    mark(first);
+  }
+  onkeydown = (e) => {
+    const n = document.body.children.length;
+    if (e.key === "ArrowDown") mark(Math.min(n - 1, at + 1)); else if (e.key === "ArrowUp") mark(Math.max(0, at - 1)); else if (e.key === "Enter" || e.key === " ") pick(at); else return;
+    e.preventDefault();
+  };
+</script>

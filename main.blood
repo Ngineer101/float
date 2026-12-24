@@ -2,8 +2,9 @@
 namespace float
 
 priv const USAGE: str = """
-    usage: float [options] <address or file>
-      --png <file>      where to write the picture (default: page.png)
+    usage: float [options] [<address or file>]
+    opens a window, unless told otherwise:
+      --png <file>      draw the page to a picture instead
       --size <w>x<h>    the window's size (default: 1024x768)
       --full            draw the whole page, not only the first screen
       --rects           print where every element is
@@ -11,7 +12,7 @@ priv const USAGE: str = """
 
 priv struct Options {
     target: str = ""
-    png: str = "page.png"
+    png: str = ""
     w: u64 = 1024
     h: u64 = 768
     full: bool = false
@@ -45,7 +46,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
         }
         i += 1
     }
-    if o.target.is_empty() || o.w == 0 || o.h == 0 { .None } else { .Some(o) }
+    if o.w == 0 || o.h == 0 || (o.target.is_empty() && (o.rects || !o.png.is_empty())) { .None } else { .Some(o) }
 }
 
 /// Turns what was typed into an address.
@@ -57,13 +58,39 @@ priv fn address(target: str) -> str needs { std.sys.Fs, std.sys.Env } {
     "file://$here/$target"
 }
 
+/// Shows a window, if the arguments ask for one. Answers whether they did.
+priv fn window(o: Options) -> bool needs { float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if !o.png.is_empty() || o.rects { return false }
+    let user = std.sys.Env.var("HOME") ?? "/tmp"
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"
+    let url = if o.target.is_empty() { float.ui.BLANK } else { address(o.target) }
+    float.ui.browse(url, o.w, o.h, "$data/float", "$user/Downloads") catch {
+        float.ui.NoDisplay { why } => { std.sys.Stdio.eprintln("float: $why; --png draws the page to a file"); std.sys.Process.exit(1) },
+    }
+    true
+}
+
+/// Float is several processes: this one, with the window, starts one for each tab, and each of
+/// those one for the page it shows.
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(float.net.wires()) } {
-        let .Some(o) = read_options(std.os.args()) else {
-            std.sys.Stdio.eprintln(USAGE)
-            std.sys.Process.exit(2)
-            return
+    let args: Vec<str> = []
+    provide { std.sys.Host } { args = std.os.args() }
+    if args.len() == 2 && args[0] == "--page-process" {
+        provide { std.sys.Host, float.host.Cage } { float.host.page_main(args[1]) }
+        return
+    }
+    if args.len() == 4 && args[0] == "--tab-process" {
+        provide { std.sys.Host, float.host.Cage, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(float.net.wires()) } {
+            provide { http.Client.Decompress(256 * 1024 * 1024), float.net.Live } { float.host.keeper_main(args[1], args[2], args[3])? }
         }
+        return
+    }
+    let .Some(o) = read_options(args) else {
+        provide { std.sys.Host } { std.sys.Stdio.eprintln(USAGE); std.sys.Process.exit(2) }
+        return
+    }
+    provide { std.sys.Host, float.page.Files } { if window(o) { return } }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(float.net.wires()) } {
         let url = address(o.target)
         let screen = float.css.Screen { width: o.w.to_f64(), height: o.h.to_f64() }
         provide { http.Client.Decompress(256 * 1024 * 1024), float.net.Live } {

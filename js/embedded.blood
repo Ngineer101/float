@@ -3359,8 +3359,9 @@ const follow = (a, ev) => {
   const p = partsOf(a);
   if (!p) return;
   if (p[1] === "javascript:") { try { const r = (0, eval)(decodeURIComponent(p[0].slice(11))); if (typeof r === "string") document.body.innerHTML = r; } catch (x) { report(x); } return; }
-  if (a.hasAttribute("download")) return;
-  navigate(e, e.getAttribute("target") ?? $.call($.query, docOf(e), "base[target]")?.getAttribute("target") ?? "", p[0]);
+  if (a.hasAttribute("download")) { $.go("download:" + p[0], "GET", "", "", false, true); return; }
+  if (ev.ctrlKey || ev.metaKey) { $.go(p[0], "GET", "", "", false, true); return; }
+  navigate(a, a.getAttribute("target") ?? $.call($.query, docOf(a), "base[target]")?.getAttribute("target") ?? "", p[0]);
 };
 
 // Focus
@@ -3766,7 +3767,7 @@ const goTo = (to, replacing) => {
     entries.splice(place_ + (replacing ? 0 : 1), Infinity, { state: null, url: p[0] });
     place_ = entries.length - 1;
     $.pageUrl(p[0]);
-    $.moved(p[0], replacing);
+    $.moved(p[0], replacing, "null");
     toFragment();
     queueTask(() => { fire(window, "popstate", { state: null }, PopStateEvent); fire(window, "hashchange", { oldURL: now, newURL: p[0] }, HashChangeEvent); });
     return;
@@ -3783,12 +3784,12 @@ const toFragment = () => {
   if (e) { for (let d = e.closest("details:not([open])"); d; d = d.parentElement?.closest("details:not([open])")) d.open = true; reveal(e, "start"); } else if (lower(id) === "top") window.scrollTo(0, 0);
 };
 const entries = [{ state: null, url: $.pageUrl() }];
-let place_ = 0;
+let place_ = 0, stopsBefore = 0;
 class History {
   constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); }
-  get length() { return Math.max(entries.length, 1); } get state() { return entries[place_].state; } get scrollRestoration() { return of(this).restore ?? "auto"; } set scrollRestoration(v) { of(this).restore = v; }
+  get length() { return stopsBefore + entries.length; } get state() { return entries[place_].state; } get scrollRestoration() { return of(this).restore ?? "auto"; } set scrollRestoration(v) { of(this).restore = v; }
   pushState(state, _, url = null) { enter(state, url, false); } replaceState(state, _, url = null) { enter(state, url, true); }
-  go(n = 0) { n = whole(n); if (n === 0) { location.reload(); return; } if (place_ + n < 0 || place_ + n >= entries.length) { $.travel(n); return; } queueTask(() => { const from = entries[place_].url; place_ += n; const e = entries[place_]; $.pageUrl(e.url); $.moved(e.url, true); fire(window, "popstate", { state: e.state }, PopStateEvent); if (from.replace(/#.*/, "") === e.url.replace(/#.*/, "") && from !== e.url) { toFragment(); fire(window, "hashchange", { oldURL: from, newURL: e.url }, HashChangeEvent); } }); }
+  go(n = 0) { n = whole(n); if (n === 0) { location.reload(); return; } $.travel(n); }
   back() { this.go(-1); } forward() { this.go(1); }
 }
 const enter = (state, url, replacing) => {
@@ -3797,7 +3798,8 @@ const enter = (state, url, replacing) => {
   if (url !== null && url !== undefined) { const p = $.url(str(url), baseOf(document), document.characterSet); if (!p || p[10] !== here().origin || p[10] === "null" && p[0].replace(/[?#].*/, "") !== to.replace(/[?#].*/, "")) oops("SecurityError", `'${url}' is on another site.`); to = p[0]; }
   if (replacing) entries[place_] = { state, url: to }; else { entries.splice(place_ + 1, Infinity, { state, url: to }); place_++; }
   $.pageUrl(to);
-  $.moved(to, replacing);
+  let kept = "null"; try { kept = JSON.stringify(state) ?? "null"; } catch { }
+  $.moved(to, replacing, kept);
 };
 const history = new History(own);
 
@@ -4117,7 +4119,8 @@ const navigate = (from, target, url, method = "GET", body = "", type = "") => {
   else if (target && name !== "_self" && name !== "_blank") frame = [...$.call($.queryAll, document, "iframe")].find((e) => e.name === target) ?? null;
   if (frame) { goFrame(frame, url, method, body, type); return; }
   if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
-  if (method === "GET" && name !== "_blank" && frame !== null) { goTo(url, false); return; }
+  if (name === "_blank" || frame === null) { if (method === "GET") { $.go(url, "GET", "", "", false, true); return; } }
+  else if (method === "GET") { goTo(url, false); return; }
   $.go(url, method, body, type, false);
 };
 const loadFrame = (e) => {
@@ -4186,7 +4189,7 @@ class Storage {
   removeItem(k) { const s = of(this); if (s.map.delete(str(k))) s.save?.(); } clear() { of(this).map.clear(); of(this).save?.(); }
 }
 const storageTraps = { get(o, k) { if (typeof k === "string" && !(k in o)) return o.getItem(k) ?? undefined; const v = Reflect.get(o, k, o); return typeof v === "function" ? v.bind(o) : v; }, set(o, k, v) { o.setItem(k, v); return true; }, deleteProperty(o, k) { o.removeItem(k); return true; }, has(o, k) { return k in o || of(o).map.has(k); }, ownKeys(o) { return [...of(o).map.keys()]; }, getOwnPropertyDescriptor(o, k) { const v = of(o).map.get(k); return v === undefined ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; } };
-const storage = (kept, save) => { const s = new Storage(own); of(s).map = new Map(kept); of(s).save = save; return new Proxy(s, storageTraps); };
+const storage = (kept, save) => { const s = new Storage(own); of(s).map = new Map(kept); of(s).save = save; const p = new Proxy(s, storageTraps); own.set(p, of(s)); return p; };
 class Navigator {
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
@@ -4270,7 +4273,7 @@ const functions = {
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
   alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
   postMessage(v, to = "/", _ = undefined) { v = structuredClone(v); if (isObj(to)) to = to.targetOrigin ?? "/"; if (to !== "*" && to !== "/" && $.url(str(to))?.[10] !== location.origin) return; queueTask(() => fire(window, "message", { data: v, origin: location.origin, source: window }, MessageEvent)); },
-  open(u = "") { if (u) goTo(u, false); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
+  open(u = "", name = "_blank") { if (u) navigate(document.documentElement, name || "_blank", $.url(str(u), baseOf(document))?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`)); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
 let scrollQueued = false;
 const scrolled = () => { if (scrollQueued) return; scrollQueued = true; frames.push({ id: ++frameId, f: () => { scrollQueued = false; fire(document, "scroll", { bubbles: true }); fire(document, "scrollend", { bubbles: true }); } }); };
@@ -4323,6 +4326,8 @@ const type = (e, text, how) => {
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
 const focusables = () => $.call($.queryAll, document, "a[href], area[href], input, button, select, textarea, summary, [tabindex], iframe, [contenteditable]").filter((e) => canFocus(e) && e.tabIndex >= 0 && $.call($.metrics, e)[6]).map((e, i) => [e, e.tabIndex || Infinity, i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map((x) => x[0]);
+let asked = null, opened = null, chooser = null;
+let finding = { word: "", at: 0 };
 const hooks = {
   tick, jobs() { $.jobs(); },
   answer(id, ok, status, text, url, headers, bytes) { const f = asks.get(id); asks.delete(id); if (f) f({ ok, status, text, url, headers, bytes }); },
@@ -4352,7 +4357,18 @@ const hooks = {
   leave() { fire(window, "pagehide", { persisted: false }, PageTransitionEvent); fire(window, "unload"); },
   unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) ? v.stack || show(v, 0, []) : str(v))); },
   resized() { fire(window, "resize"); }, scrolled,
-  travelled(state) { },
+  /** Goes through the part of the history that this page made itself; answers whether that got there. */
+  travelled(n) {
+    if (place_ + n < 0 || place_ + n >= entries.length) return false;
+    const from = entries[place_].url, e = entries[place_ += n];
+    $.pageUrl(e.url);
+    if (e.url.includes("#") || from.includes("#")) toFragment();
+    fire(window, "popstate", { state: e.state }, PopStateEvent);
+    if (from !== e.url && from.replace(/#.*$/, "") === e.url.replace(/#.*$/, "")) fire(window, "hashchange", { oldURL: from, newURL: e.url }, HashChangeEvent);
+    return true;
+  },
+  /** Tells the page how many stops the tab made before it, and what a script said about this one. */
+  placed(count, state) { stopsBefore = count; if (state) try { entries[0].state = JSON.parse(state); } catch { } },
   move(x, y, buttons, held) {
     const t = $.at(x, y) ?? document.documentElement;
     if (!t) return;
@@ -4376,6 +4392,7 @@ const hooks = {
     let f = t; while (f && !canFocus(f)) f = f.parentElement;
     const l = t.closest?.("label")?.control;
     if (f || !l) setFocus(f ?? null, { preventScroll: true });
+    if (button === 0 && t.closest) { const l = t.closest("select"); if (l && !l.multiple && !(l.size > 1) && !disabledNow(l)) opened = chooser = l; }
     if (f && typing(f)) f.setSelectionRange(...(mouse.count > 1 ? [0, f.value.length] : [0, 0].fill($.caretAt(f, x, y))));
   },
   up(x, y, button, held) {
@@ -4385,13 +4402,41 @@ const hooks = {
     let c = mouse.down; while (c && !c.contains(t)) c = c.parentElement;
     mouse.down = null;
     if (!c) return;
-    if (button === 0) { point("click", c, x, y, init); if (mouse.count === 2) point("dblclick", c, x, y, init); } else { if (button === 2) point("contextmenu", c, x, y, init); point("auxclick", c, x, y, init); }
+    if (button === 0) { point("click", c, x, y, init); if (mouse.count === 2) point("dblclick", c, x, y, init); } else { if (button === 2 && point("contextmenu", c, x, y, init)) asked = [x, y, c.closest?.("a[href], area[href]")?.href ?? "", c.localName === "img" ? c.currentSrc || c.src : ""]; if (point("auxclick", c, x, y, init) && button === 1) { const l = c.closest?.("a[href], area[href]"); if (l) $.go(l.href, "GET", "", "", false, true); } }
   },
   wheel(x, y, dx, dy, held) {
     const t = $.at(x, y) ?? document.documentElement;
     if (!fire(t, "wheel", { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held }, WheelEvent)) return;
     for (let e = t; e && !isRoot(e); e = e.parentElement) { if (!/auto|scroll/.test($.call($.style, e, "overflow"))) continue; const a = $.call($.scrolled, e); scrollBox(e, a[0] + dx, a[1] + dy); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) return; }
     window.scrollBy(dx, dy);
+  },
+  /** What the window saw: the mouse, or a key with its name, place and text. */
+  input(what, a) {
+    const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
+    Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
+    const held = { ...keysHeld };
+    switch (what) {
+      case "move": h.move(a[0], a[1], a[2], held); return true; case "down": h.down(a[0], a[1], a[2], held); return true; case "up": h.up(a[0], a[1], a[2], held); return true;
+      case "wheel": h.wheel(a[0], a[1], a[2], a[3], held); return true; case "leave": $.hover(null); return true;
+      case "key": return h.key(a[2], a[3], a[4], held, !!a[1]); case "keyUp": h.keyUp(a[2], a[3], held); return true; case "paste": h.paste(a[0]); return true;
+    }
+    return false;
+  },
+  cursor() {
+    const e = mouse.over;
+    if (!e?.isConnected) return "default";
+    const c = $.call($.style, e, "cursor");
+    if (c && c !== "auto") return c;
+    return e.closest("a[href], area[href], label, summary, button, select") ? (e.closest("a[href], area[href]") ? "pointer" : "default") : typing(e) ? "text" : "default";
+  },
+  /** Scrolls to the next place where the page says `word`, and tells how many there are. */
+  find(word, step) {
+    const w = lower(word), all = [];
+    if (w) { const walk = document.createTreeWalker(document.body ?? document, 4); for (let n = walk.nextNode(); n; n = walk.nextNode()) if (lower(n.data).includes(w) && $.call($.rects, n.parentNode)?.length && !/^(script|style|title|textarea)$/.test(n.parentNode.localName)) all.push(n.parentNode); }
+    if (word !== finding.word) finding = { word, at: 0 }; else finding.at = all.length ? (finding.at + step + all.length) % all.length : 0;
+    const e = all[finding.at];
+    if (e) { const r = rectOf(e); if (r.top < 0 || r.bottom > innerHeight) window.scrollTo(pageXOffset, pageYOffset + r.top - innerHeight / 3); }
+    return w ? `${all.length ? finding.at + 1 : 0} of ${all.length}` : "";
   },
   /** A key going down; `text` is what it types. Answers whether the page made use of it. */
   key(key, code, text, held, again) {
@@ -4423,8 +4468,11 @@ const hooks = {
   },
   keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; if (t) fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); },
   paste(text) { if (typing(focused)) type(focused, text, "insertFromPaste"); },
-  /** Picks the next choice of a `<select>` that was clicked. */
-  choices(e) { return e?.localName === "select" ? optionsOf(e).map((o) => o.label) : null; }, choose(e, i) { e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
+  /** Where the user asked for a menu, and the link and the picture there. */
+  context() { const a = asked; asked = null; return a; },
+  /** Where the `<select>` is that was just opened, which choice it has, and all of them. */
+  menu() { const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
+  choose(i) { const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));

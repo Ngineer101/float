@@ -1,0 +1,215 @@
+/// The talk between Float's processes: short messages over a socket.
+namespace float.host
+
+/// A message being written: a letter for its kind, then its parts in order.
+pub struct Msg { b: std.bytes.Bytes }
+
+pub fn msg(kind: u8) -> Msg { let b = std.bytes.Bytes.new(); b.push_u32_le(0); b.push_byte(kind); Msg { b: move b } }
+
+fn Msg.size(mut m: Msg, n: u64) { m.b.push_u32_le(n.to_u32()) }
+
+pub fn Msg.num(mut m: Msg, v: f64) { m.b.push_u64_le(std.f64.to_bits(v)) }
+
+pub fn Msg.flag(mut m: Msg, v: bool) { m.b.push_byte(if v { 1 } else { 0 }) }
+
+pub fn Msg.bytes(mut m: Msg, v: [u8]) { m.size(v.len()); m.b.push_bytes(v) }
+
+pub fn Msg.text(mut m: Msg, v: str) { m.bytes(std.bytes.of_str(v)) }
+
+pub fn Msg.nums(mut m: Msg, v: Vec<f64>) { m.size(v.len()); for x in v { m.num(x) } }
+
+pub fn Msg.texts(mut m: Msg, v: Vec<str>) { m.size(v.len()); for x in v { m.text(x) } }
+
+pub fn Msg.pairs(mut m: Msg, v: Vec<(str, str)>) { m.size(v.len()); for x in v { m.text(x.0); m.text(x.1) } }
+
+pub fn Msg.ask(mut m: Msg, a: float.page.Ask) {
+    m.text(a.url); m.text(a.method); m.bytes(a.body); m.text(a.kind); m.pairs(a.headers); m.flag(a.script); m.text(a.from)
+}
+
+pub fn Msg.answer(mut m: Msg, a: float.page.Answer) {
+    m.text(a.url); m.num(a.status.to_f64()); m.text(a.kind); m.pairs(a.headers); m.bytes(a.body); m.text(a.why)
+}
+
+/// The message as it goes over the wire.
+fn Msg.done(move m: Msg) -> std.bytes.Bytes {
+    let Msg { b } = move m
+    b.put_u32_le(0, (b.len() - 4).to_u32())
+    b
+}
+
+/// A message that came. Reading past its end gives nothing, rather than trusting the sender.
+pub struct Got {
+    pub kind: u8
+    b: Vec<u8>
+    at: u64 = 0
+}
+
+fn Got.size(mut g: Got) -> u64 {
+    if g.at + 4 > g.b.len() { g.at = g.b.len(); return 0 }
+    let n = get32(g.b, g.at).to_u64()
+    g.at += 4
+    n
+}
+
+/// A count of parts that each take at least one byte.
+fn Got.count(mut g: Got) -> u64 { std.num.min(g.size(), g.b.len() - g.at) }
+
+pub fn Got.num(mut g: Got) -> f64 {
+    if g.at + 8 > g.b.len() { g.at = g.b.len(); return 0.0 }
+    let bits: u64 = 0
+    for i in 0..8u64 { bits = bits | g.b[g.at + i].to_u64() << (i * 8) }
+    g.at += 8
+    let v = std.f64.from_bits(bits)
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// A number that counts something.
+pub fn Got.whole(mut g: Got) -> u64 { std.num.clamp(g.num(), 0.0, 9.0e15).to_u64() }
+
+pub fn Got.flag(mut g: Got) -> bool { if g.at >= g.b.len() { return false }; g.at += 1; g.b[g.at - 1] != 0 }
+
+pub fn Got.bytes(mut g: Got) -> Vec<u8> { let n = g.count(); let v = g.b[g.at..g.at + n].to_vec(); g.at += n; v }
+
+pub fn Got.text(mut g: Got) -> str { std.text.from_utf8_lossy(g.bytes()) }
+
+pub fn Got.nums(mut g: Got) -> Vec<f64> { let out: Vec<f64> = []; for _ in 0..g.count() { out.push(g.num()) }; out }
+
+pub fn Got.texts(mut g: Got) -> Vec<str> { let out: Vec<str> = []; for _ in 0..g.count() { out.push(g.text()) }; out }
+
+pub fn Got.pairs(mut g: Got) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for _ in 0..g.count() { let a = g.text(); let b = g.text(); out.push((a, b)) }; out }
+
+pub fn Got.ask(mut g: Got) -> float.page.Ask {
+    let url = g.text()
+    let method = g.text()
+    let body = g.bytes()
+    let kind = g.text()
+    let headers = g.pairs()
+    let script = g.flag()
+    float.page.Ask { url, method, body: move body, kind, headers: move headers, script, from: g.text() }
+}
+
+pub fn Got.answer(mut g: Got) -> float.page.Answer {
+    let url = g.text()
+    let status = g.whole()
+    let kind = g.text()
+    let headers = g.pairs()
+    let body = g.bytes()
+    float.page.Answer { url, status, kind, headers: move headers, body: move body, why: g.text() }
+}
+
+fn get32(b: [u8], i: u64) -> u32 { b[i].to_u32() | b[i + 1].to_u32() << 8 | b[i + 2].to_u32() << 16 | b[i + 3].to_u32() << 24 }
+
+/// What one process may send another in a single message.
+priv const LARGEST: u64 = 512 * 1024 * 1024
+
+/// One end of the talk.
+pub struct Wire {
+    fd: std.os.Fd
+    came: std.bytes.Bytes
+    /// What is waiting for the other side to have room, and how much of it has gone.
+    out: std.bytes.Bytes
+    gone: u64 = 0
+    pub broken: bool = false
+}
+
+pub fn wire(move fd: std.os.Fd) -> Wire { Wire { fd: move fd, came: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
+
+pub fn Wire.close(move w: Wire) needs { std.sys.Net } { let Wire { fd, .. } = move w; std.sys.Net.close(move fd) ?? () }
+
+/// Sends a message, waiting until it has gone.
+pub fn Wire.say(mut w: Wire, move m: Msg) needs { std.sys.Net } {
+    if w.broken { return }
+    let b = (move m).done()
+    std.sys.Net.send(w.fd, b.view_of()) catch { _ => { w.broken = true } }
+}
+
+/// Puts a message in line without ever waiting, for the side that must not be held up.
+pub fn Wire.queue(mut w: Wire, move m: Msg) needs { std.sys.Net } {
+    if w.broken { return }
+    let b = (move m).done()
+    w.out.push_bytes(b.view_of())
+    w.push()
+}
+
+pub fn Wire.waiting(w: Wire) -> bool { !w.broken && w.gone < w.out.len() }
+
+/// Sends as much of the line as there is room for.
+pub fn Wire.push(mut w: Wire) needs { std.sys.Net } {
+    while w.waiting() {
+        let n = std.sys.Net.send_from(w.fd, w.out, w.gone) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return,
+            _ => { w.broken = true; return },
+        }
+        if n == 0 { return }
+        w.gone += n
+    }
+    w.out = std.bytes.Bytes.new()
+    w.gone = 0
+}
+
+/// Takes in what has come, once a poll says that something has.
+pub fn Wire.pull(mut w: Wire) needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(w.fd, mut w.came, 4 << 20) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        _ => 0,
+    }
+    if n == 0 { w.broken = true }
+}
+
+/// The next whole message, when there is one.
+pub fn Wire.next(mut w: Wire) -> Option<Got> {
+    let have = w.came.len()
+    if have < 5 { return .None }
+    let all = w.came.view_of()
+    let n = get32(all, 0).to_u64()
+    if n == 0 || n > LARGEST { w.broken = true; w.came = std.bytes.Bytes.new(); return .None }
+    if have < 4 + n { return .None }
+    let g = Got { kind: all[4], b: all[5..4 + n].to_vec() }
+    let rest = all[4 + n..].to_vec()
+    w.came = std.bytes.Bytes.new()
+    w.came.push_bytes(rest)
+    .Some(g)
+}
+
+/// The next message, waiting for it. Nothing when the other side has gone.
+pub fn Wire.hear(mut w: Wire) -> Option<Got> needs { std.sys.Net } {
+    loop {
+        if w.next() is .Some(g) { return .Some(g) }
+        if w.broken { return .None }
+        w.pull()
+    }
+}
+
+test "messages arrive as they were sent" {
+    provide { std.sys.Host } {
+    let (a, b) = std.sys.Unix.pair()?
+    let from = wire(move a)
+    let to = wire(move b)
+    let m = msg('A')
+    m.num(-2.5)
+    m.texts(["one", "", "drei ß"])
+    m.answer(float.page.Answer { url: "u", status: 404, headers: [("a", "b")], body: [1, 2, 3] })
+    from.say(move m)
+    from.say(msg('Z'))
+    let .Some(g) = to.hear() else { assert false; return }
+    assert g.kind == 'A' && g.num() == -2.5
+    assert g.texts() == ["one", "", "drei ß"]
+    let got = g.answer()
+    assert got.status == 404 && got.body == [1, 2, 3] && got.headers == [("a", "b")]
+    assert g.text() == "" && g.num() == 0.0 && g.texts().len() == 0
+    let .Some(z) = to.hear() else { assert false; return }
+    assert z.kind == 'Z'
+    from.close()
+    assert to.hear() is .None
+    to.close()
+    }
+}
+
+/// Has a poller look out for this wire, the first time or once more.
+pub fn Wire.watch(w: Wire, mut p: std.sys.Poller, id: u64, first: bool) needs { std.sys.Poll } {
+    let i = std.sys.Interest.of(.Readable)
+    if w.waiting() { i = i.with(.Writable) }
+    if first { std.sys.Poll.register_fd(mut p, w.fd.borrow(), std.sys.Token { raw: id }, i) ?? () } else { std.sys.Poll.modify_fd(mut p, w.fd.borrow(), std.sys.Token { raw: id }, i) ?? () }
+}
+
+pub fn Wire.forget(w: Wire, mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.deregister_fd(mut p, w.fd.borrow()) ?? () }

@@ -139,10 +139,13 @@ pub struct World {
     /// Where to go next, and whether that replaces this page in the history.
     pub going: Option<float.page.Ask> = .None
     pub replacing: bool = false
+    /// Addresses to open in tabs of their own.
+    pub opens: Vec<str> = []
     /// Text from `document.write` that the parser should read next.
     pub written: str = ""
-    /// Changes to the address that need no loading, and whether each replaces the last.
-    pub moves: Vec<(str, bool)> = []
+    /// Changes to the address that need no loading, and whether each replaces the last,
+    /// with what a script said about it.
+    pub moves: Vec<(str, bool, str)> = []
     /// How many steps to go through the history.
     pub travel: i64 = 0
     /// Text put on the clipboard.
@@ -151,11 +154,14 @@ pub struct World {
     pub kept: Vec<str> = []
     pub session: Vec<str> = []
     pub kept_changed: bool = false
+    pub session_changed: bool = false
     /// Files behind `blob:` addresses.
     pub blobs: Map<str, float.page.Answer> = Map.new()
     /// Real randomness, and how much was made of it.
     pub secret: Vec<u8> = []
     drawn: u64 = 0
+    /// Cookies scripts have set that the keeper of the cookies hasn't heard of.
+    pub baked: Vec<str> = []
     /// What fetches files, which also keeps the cookies.
     pub net: float.net.Net = float.net.Net {}
 }
@@ -173,10 +179,10 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 1, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("ask", 6, .Ask), ("go", 5, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("write", 1, .Write),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("write", 1, .Write),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
-        ("moved", 2, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
+        ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
         ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 1, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
     ]
@@ -478,6 +484,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return .Undef
         },
         .Go => {
+            if vm.arg(a, 5) is .Bool(on) && on { let to = vm.str_arg(a, 0); w.opens.push(to); return .Undef }
             w.going = .Some(float.page.Ask { url: vm.str_arg(a, 0), method: if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { "GET" }, body: vm.bytes_arg(a, 2), kind: vm.str_arg(a, 3), from: w.page.url.clone() })
             w.replacing = vm.arg(a, 4) is .Bool(on) && on
             return .Undef
@@ -507,7 +514,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let from = float.url.parse(w.page.url, .None) ?? float.url.Url {}
             if !(from.scheme is "http" | "https") { return vm.str("") }
             let now = vm.clock()
-            if v is .Str(_) { let s = vm.str_arg(a, 0); w.net.jar.set(s, from, now, true); return .Undef }
+            if v is .Str(_) { let s = vm.str_arg(a, 0); w.net.jar.set(s, from, now, true); if w.net.far { w.baked.push(s) }; return .Undef }
             return vm.str(w.net.jar.get(from, now, true, false, true))
         },
         .Title => { if v is .Str(_) { w.page.url = vm.str_arg(a, 0) }; return vm.str(w.page.url.clone()) },
@@ -535,7 +542,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         .Supports => return .Bool(float.css.accepts(vm.str_arg(a, 0), vm.str_arg(a, 1))),
         .Touch => { w.page.touch(float.page.STYLE); return .Undef },
         .Quirks => return .Bool(w.page.doc.quirks is .Yes),
-        .Moved => { let to = vm.str_arg(a, 0); w.moves.push((to, vm.arg(a, 1) is .Bool(on) && on)); return .Undef },
+        .Moved => { let to = vm.str_arg(a, 0); w.moves.push((to, vm.arg(a, 1) is .Bool(on) && on, vm.str_arg(a, 2))); return .Undef },
         .Travel => { w.travel = vm.num_arg(a, 0).to_i64(); return .Undef },
         .Target => { w.page.scene.target = vm.str_arg(a, 0); w.page.touch(float.page.STYLE); return .Undef },
         .Press => { w.page.scene.active = vm.node_of(v); w.page.touch(float.page.STYLE); return .Undef },
@@ -544,7 +551,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let list = vm.list_of(vm.arg(a, 1))?
             let out: Vec<str> = []
             for x in list { out.push(vm.to_text(x)?) }
-            if v is .Bool(on) && on { w.kept = move out; w.kept_changed = true } else { w.session = move out }
+            if v is .Bool(on) && on { w.kept = move out; w.kept_changed = true } else { w.session = move out; w.session_changed = true }
             return .Undef
         },
         .Stored => {

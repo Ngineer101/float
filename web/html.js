@@ -619,8 +619,9 @@ const follow = (a, ev) => {
   const p = partsOf(a);
   if (!p) return;
   if (p[1] === "javascript:") { try { const r = (0, eval)(decodeURIComponent(p[0].slice(11))); if (typeof r === "string") document.body.innerHTML = r; } catch (x) { report(x); } return; }
-  if (a.hasAttribute("download")) return;
-  navigate(e, e.getAttribute("target") ?? $.call($.query, docOf(e), "base[target]")?.getAttribute("target") ?? "", p[0]);
+  if (a.hasAttribute("download")) { $.go("download:" + p[0], "GET", "", "", false, true); return; }
+  if (ev.ctrlKey || ev.metaKey) { $.go(p[0], "GET", "", "", false, true); return; }
+  navigate(a, a.getAttribute("target") ?? $.call($.query, docOf(a), "base[target]")?.getAttribute("target") ?? "", p[0]);
 };
 
 // Focus

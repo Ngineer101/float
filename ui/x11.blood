@@ -1,0 +1,487 @@
+/// A window on an X11 display, talked to directly over its socket.
+namespace float.ui
+
+/// What the keyboard's modifier keys were doing: 1 shift, 4 control, 8 alt, 64 the system key.
+pub enum Event {
+    Move { x: f64, y: f64, buttons: u32, held: u32 }
+    /// Buttons as the web counts them: 0 left, 1 middle, 2 right, 3 back, 4 forward.
+    Down { x: f64, y: f64, button: u32, held: u32 }
+    Up { x: f64, y: f64, button: u32, held: u32 }
+    Wheel { x: f64, y: f64, dx: f64, dy: f64, held: u32 }
+    /// `key` and `code` are named as the web names them; `text` is what the key types.
+    Key { key: str, code: str, text: str, held: u32, again: bool }
+    KeyUp { key: str, code: str, held: u32 }
+    Size { w: u64, h: u64 }
+    /// Some of the window has to be painted again.
+    Bare
+    Paste { text: str }
+    Close
+}
+
+pub enum Pointer { Arrow, Hand, Text, Wait, Cross, Move, AcrossSize, DownSize }
+
+/// A display that isn't there, or that doesn't want this program.
+pub struct NoDisplay { pub why: str }
+
+pub struct Window {
+    fd: std.os.Fd
+    pub poller: std.sys.Poller
+    buf: Vec<u8> = []
+    next_id: u32
+    root: u32
+    id: u32 = 0
+    gc: u32 = 0
+    depth: u8
+    pub w: u64
+    pub h: u64
+    /// Requests sent so far, which is how answers are told apart.
+    sent: u32 = 0
+    first_key: u32
+    per_key: u64 = 0
+    keys: Vec<u32> = []
+    atoms: Vec<u32> = []
+    pointers: Vec<u32> = []
+    pointer: u64 = 0
+    clip: str = ""
+    owner: bool = false
+    /// The key that is down, to tell when it repeats.
+    held_key: u32 = 0
+    seen: Vec<Event> = []
+    /// Tokens of other things the window's poller was asked to look out for, and that are ready.
+    pub ready: Vec<u64> = []
+    gone: bool = false
+}
+
+priv const NAMES: [str; 11] = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "FLOAT_PASTE", "WM_CLASS", "_NET_WM_PID", "ATOM_PAIR", "_NET_WM_ICON_NAME"]
+priv const PROTOCOLS: u64 = 0
+priv const DELETE: u64 = 1
+priv const TITLE: u64 = 2
+priv const UTF8: u64 = 3
+priv const CLIPBOARD: u64 = 4
+priv const TARGETS: u64 = 5
+priv const PASTE: u64 = 6
+priv const CLASS: u64 = 7
+
+fn put16(mut b: Vec<u8>, v: u64) { b.push((v & 255).to_u8()); b.push((v >> 8 & 255).to_u8()) }
+fn put32(mut b: Vec<u8>, v: u64) { put16(mut b, v & 0xffff); put16(mut b, v >> 16 & 0xffff) }
+fn put_all(mut b: Vec<u8>, s: [u8]) { for x in s { b.push(x) } }
+fn pad(mut b: Vec<u8>) { while b.len() % 4 != 0 { b.push(0) } }
+fn get16(b: [u8], i: u64) -> u32 { b[i].to_u32() | b[i + 1].to_u32() << 8 }
+fn get32(b: [u8], i: u64) -> u32 { get16(b, i) | get16(b, i + 2) << 16 }
+/// A coordinate, which may be left of or above the window.
+fn place(b: [u8], i: u64) -> f64 { let v = get16(b, i).to_f64(); if v >= 32768.0 { v - 65536.0 } else { v } }
+
+/// The secret that shows the display this program may use it.
+priv fn cookie(number: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("XAUTHORITY") ?? "$home/.Xauthority"
+    let b = std.sys.Fs.read(path) ?? []
+    let i: u64 = 2
+    while i + 2 <= b.len() {
+        let parts: Vec<Vec<u8>> = []
+        for _ in 0..4 {
+            if i + 2 > b.len() { return [] }
+            let n = (b[i].to_u64() << 8) | b[i + 1].to_u64()
+            i += 2
+            if i + n > b.len() { return [] }
+            parts.push(b[i..i + n].to_vec())
+            i += n
+        }
+        i += 2
+        if std.text.from_utf8_lossy(parts[2]) == "MIT-MAGIC-COOKIE-1" && (parts[1].is_empty() || std.text.from_utf8_lossy(parts[1]) == number) { return parts[3].clone() }
+    }
+    []
+}
+
+/// Opens a window on the display `DISPLAY` names.
+pub fn open(w: u64, h: u64, title: str) -> Window needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { NoDisplay } {
+    let name = std.sys.Env.var("DISPLAY") ?? ""
+    if name.is_empty() { fail NoDisplay { why: "DISPLAY isn't set" } }
+    let .Some(colon) = (try name.find(":")).ok() else { fail NoDisplay { why: "DISPLAY is '$name', which names no display" } }
+    let number = name[colon + 1..].clone()
+    if (try number.find(".")).ok() is .Some(dot) { number = number[..dot].clone() }
+    let secret = cookie(number)
+    let fd = std.sys.Unix.connect("/tmp/.X11-unix/X$number") catch { _ => fail NoDisplay { why: "no display answers at $name" } }
+    let hello: Vec<u8> = ['l', 0]
+    put16(mut hello, 11)
+    put16(mut hello, 0)
+    let kind = if secret.is_empty() { "" } else { "MIT-MAGIC-COOKIE-1" }
+    put16(mut hello, kind.len())
+    put16(mut hello, secret.len())
+    put16(mut hello, 0)
+    put_all(mut hello, std.bytes.of_str(kind))
+    pad(mut hello)
+    put_all(mut hello, secret)
+    pad(mut hello)
+    let poller = std.sys.Poll.open() catch { _ => { std.sys.Net.close(move fd) ?? (); fail NoDisplay { why: "the system won't let Float wait for the display" } } }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let win = Window { fd: move fd, poller: move poller, next_id: 0, root: 0, depth: 24, w, h, first_key: 8 }
+    win.send(hello)
+    let ok = win.fill(8)
+    if ok { ok = win.fill(8 + get16(win.buf, 6).to_u64() * 4) }
+    if !ok || win.buf[0] != 1 {
+        win.close()
+        fail NoDisplay { why: "the display turned Float away" }
+    }
+    let b = std.mem.take(mut win.buf)
+    win.next_id = get32(b, 12)
+    let vendor = get16(b, 24).to_u64()
+    let at = 40 + (vendor + 3) / 4 * 4 + b[29].to_u64() * 8
+    win.root = get32(b, at)
+    win.depth = b[at + 38]
+    win.first_key = b[34].to_u32()
+    let last_key = b[35].to_u32()
+    win.id = win.fresh()
+    // Told about keys, buttons, moves, new sizes and bare parts.
+    let make: Vec<u8> = []
+    for v in [win.id, win.root] { put32(mut make, v.to_u64()) }
+    put32(mut make, 0)
+    for v in [w, h, 0, 1] { put16(mut make, v) }
+    put32(mut make, 0)
+    put32(mut make, 0x810)
+    put32(mut make, 1)
+    put32(mut make, 0x2_804f)
+    win.request(1, 0, make)
+    for n in NAMES {
+        let ask: Vec<u8> = []
+        put16(mut ask, n.len())
+        put16(mut ask, 0)
+        put_all(mut ask, std.bytes.of_str(n))
+        win.request(16, 0, ask)
+        let a = win.answer()
+        win.atoms.push(if a.len() >= 12 { get32(a, 8) } else { 0 })
+    }
+    win.property(win.atoms[PROTOCOLS], 4, 32, le32(win.atoms[DELETE]))
+    win.property(win.atoms[CLASS], 31, 8, std.bytes.of_str("float\0Float\0"))
+    win.title(title)
+    win.gc = win.fresh()
+    let gc: Vec<u8> = []
+    for v in [win.gc, win.id, 0u32] { put32(mut gc, v.to_u64()) }
+    win.request(55, 0, gc)
+    win.request(101, 0, [win.first_key.to_u8(), (last_key - win.first_key + 1).to_u8(), 0, 0])
+    let map = win.answer()
+    if map.len() >= 32 {
+        win.per_key = map[1].to_u64()
+        let i: u64 = 32
+        while i + 4 <= map.len() { win.keys.push(get32(map, i)); i += 4 }
+    }
+    win.make_pointers()
+    win.request(8, 0, le32(win.id))
+    win
+}
+
+fn le32(v: u32) -> Vec<u8> { let b: Vec<u8> = []; put32(mut b, v.to_u64()); b }
+
+fn Window.fresh(mut w: Window) -> u32 { let id = w.next_id; w.next_id += 1; id }
+
+fn Window.send(mut w: Window, b: [u8]) needs { std.sys.Net } { if !w.gone { std.sys.Net.send(w.fd, b) catch { _ => { w.gone = true } } } }
+
+fn Window.request(mut w: Window, op: u8, detail: u8, body: Vec<u8>) needs { std.sys.Net } {
+    let b: Vec<u8> = [op, detail]
+    put16(mut b, (body.len() + 3) / 4 + 1)
+    put_all(mut b, body)
+    pad(mut b)
+    w.sent += 1
+    w.send(b)
+}
+
+fn Window.property(mut w: Window, name: u32, kind: u32, bits: u8, data: Vec<u8>) needs { std.sys.Net } { w.give(w.id, name, kind, bits, data) }
+
+fn Window.give(mut w: Window, to: u32, name: u32, kind: u32, bits: u8, data: Vec<u8>) needs { std.sys.Net } {
+    let b: Vec<u8> = []
+    for v in [to, name, kind, bits.to_u32(), (data.len() / (bits.to_u64() / 8)).to_u32()] { put32(mut b, v.to_u64()) }
+    put_all(mut b, data)
+    w.request(18, 0, b)
+}
+
+/// Reads until at least `n` bytes are here. Answers false when the display has gone.
+fn Window.fill(mut w: Window, n: u64) -> bool needs { std.sys.Net } {
+    while w.buf.len() < n {
+        if w.gone { return false }
+        let more = std.bytes.Bytes.new()
+        let got = std.sys.Net.recv_upto(w.fd, mut more, 1 << 20) ?? 0
+        if got == 0 { w.gone = true; return false }
+        put_all(mut w.buf, more.view_of())
+    }
+    true
+}
+
+/// Waits for the answer to the last request, keeping the events that come before it.
+fn Window.answer(mut w: Window) -> Vec<u8> needs { std.sys.Net } {
+    loop {
+        if !w.fill(32) { return [] }
+        let n: u64 = 32
+        if w.buf[0] == 1 { n += get32(w.buf, 4).to_u64() * 4 }
+        if !w.fill(n) { return [] }
+        let b = w.buf[..n].to_vec()
+        w.buf = w.buf[n..].to_vec()
+        if b[0] == 1 { return b }
+        if b[0] == 0 { return [] }
+        w.read(b, .None)
+    }
+}
+
+pub fn Window.close(move w: Window) needs { std.sys.Net, std.sys.Poll } {
+    let Window { fd, poller, .. } = move w
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+pub fn Window.title(mut w: Window, text: str) needs { std.sys.Net } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 1000 { raw = raw[..1000].to_vec() }
+    w.property(w.atoms[TITLE], w.atoms[UTF8], 8, raw)
+    w.property(39, 31, 8, raw)
+}
+
+priv fn Window.make_pointers(mut w: Window) needs { std.sys.Net } {
+    let font = w.fresh()
+    let b = le32(font)
+    put16(mut b, 6)
+    put16(mut b, 0)
+    put_all(mut b, std.bytes.of_str("cursor"))
+    w.request(45, 0, b)
+    for shape in [68u64, 60, 152, 150, 34, 52, 108, 116] {
+        let id = w.fresh()
+        let c = le32(id)
+        for _ in 0..2 { put32(mut c, font.to_u64()) }
+        put16(mut c, shape)
+        put16(mut c, shape + 1)
+        for v in [0u64, 0, 0, 65535, 65535, 65535] { put16(mut c, v) }
+        w.request(94, 0, c)
+        w.pointers.push(id)
+    }
+    w.pointer = 99
+    w.point(.Arrow)
+}
+
+/// Changes what the mouse looks like over the window.
+pub fn Window.point(mut w: Window, p: Pointer) needs { std.sys.Net } {
+    let i: u64 = match p { .Arrow => 0, .Hand => 1, .Text => 2, .Wait => 3, .Cross => 4, .Move => 5, .AcrossSize => 6, .DownSize => 7 }
+    if w.pointer == i { return }
+    w.pointer = i
+    let b = le32(w.id)
+    put32(mut b, 0x4000)
+    put32(mut b, w.pointers[i].to_u64())
+    w.request(2, 0, b)
+}
+
+/// Puts a picture into the window, its upper left corner at `x`, `y`.
+pub fn Window.show(mut w: Window, c: float.paint.Canvas, x: u64, y: u64) needs { std.sys.Net } {
+    if c.w == 0 { return }
+    // A request holds no more than 256 KiB.
+    let rows = std.num.max(1, 260_000 / (c.w * 4))
+    let from: u64 = 0
+    while from < c.h {
+        let n = std.num.min(rows, c.h - from)
+        let b = Vec.with_capacity<u8>(24 + n * c.w * 4)
+        b.push(72)
+        b.push(2)
+        put16(mut b, 6 + n * c.w)
+        put32(mut b, w.id.to_u64())
+        put32(mut b, w.gc.to_u64())
+        for v in [c.w, n, x, y + from] { put16(mut b, v) }
+        b.push(0)
+        b.push(w.depth)
+        put16(mut b, 0)
+        let i = from * c.w * 4
+        let end = i + n * c.w * 4
+        while i < end {
+            b.push(c.px[i + 2])
+            b.push(c.px[i + 1])
+            b.push(c.px[i])
+            b.push(255)
+            i += 4
+        }
+        w.sent += 1
+        w.send(b)
+        from += n
+    }
+}
+
+/// Everything that has happened, after waiting up to `ms` milliseconds for something to. A
+/// negative number waits for as long as it takes.
+pub fn Window.next(mut w: Window, ms: f64) -> Vec<Event> needs { std.sys.Net, std.sys.Poll } {
+    if w.seen.is_empty() && w.buf.len() < 32 {
+        let out: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut w.poller, mut out, if ms < 0.0 { .None } else { .Some((ms * 1.0e6).to_u64()) }) ?? 0
+        for e in out { if e.token.raw == 1 { let _ = w.fill(w.buf.len() + 1) } else { w.ready.push(e.token.raw) } }
+    }
+    while w.buf.len() >= 32 {
+        let n: u64 = if w.buf[0] == 1 { 32 + get32(w.buf, 4).to_u64() * 4 } else { 32 }
+        if !w.fill(n) { break }
+        let b = w.buf[..n].to_vec()
+        w.buf = w.buf[n..].to_vec()
+        let after: Option<Vec<u8>> = if w.buf.len() >= 32 { .Some(w.buf[..32].to_vec()) } else { .None }
+        w.read(b, after)
+    }
+    if w.gone { w.seen.push(.Close) }
+    std.mem.take(mut w.seen)
+}
+
+/// Turns what the display says into events. `after` is what it said next.
+fn Window.read(mut w: Window, b: Vec<u8>, after: Option<Vec<u8>>) needs { std.sys.Net } {
+    let x = place(b, 24)
+    let y = place(b, 26)
+    let state = get16(b, 28)
+    let held = state & 77
+    match b[0] & 127 {
+        2 => {
+            let k = b[1].to_u32()
+            let again = w.held_key == k
+            w.held_key = k
+            let (key, text) = w.key(k, state)
+            w.seen.push(.Key { key, code: code(k), text, held, again })
+        },
+        3 => {
+            let k = b[1].to_u32()
+            // A key that repeats is let go and pressed in the same instant.
+            if after is .Some(n) && n[0] & 127 == 2 && n[1] == b[1] && get32(n, 4) == get32(b, 4) { return }
+            w.held_key = 0
+            let (key, _) = w.key(k, state)
+            w.seen.push(.KeyUp { key, code: code(k), held })
+        },
+        4 => match b[1] {
+            1 | 2 | 3 => w.seen.push(.Down { x, y, button: b[1].to_u32() - 1, held }),
+            4 | 5 => {
+                let d: f64 = if b[1] == 4 { -80.0 } else { 80.0 }
+                w.seen.push(if held & 1 != 0 { .Wheel { x, y, dx: d, dy: 0.0, held } } else { .Wheel { x, y, dx: 0.0, dy: d, held } })
+            },
+            6 | 7 => w.seen.push(.Wheel { x, y, dx: if b[1] == 6 { -80.0 } else { 80.0 }, dy: 0.0, held }),
+            8 | 9 => w.seen.push(.Down { x, y, button: b[1].to_u32() - 5, held }),
+            _ => {},
+        },
+        5 => match b[1] {
+            1 | 2 | 3 => w.seen.push(.Up { x, y, button: b[1].to_u32() - 1, held }),
+            _ => {},
+        },
+        6 => {
+            let buttons = (if state & 256 != 0 { 1u32 } else { 0 }) | (if state & 512 != 0 { 4u32 } else { 0 }) | (if state & 1024 != 0 { 2u32 } else { 0 })
+            // Only the last of several moves in a row matters.
+            if w.seen.len() > 0 && w.seen[w.seen.len() - 1] is .Move { .. } { let _ = w.seen.pop() ?? .Bare }
+            w.seen.push(.Move { x, y, buttons, held })
+        },
+        12 => { if get16(b, 16) == 0 { w.seen.push(.Bare) } },
+        22 => {
+            let nw = get16(b, 20).to_u64()
+            let nh = get16(b, 22).to_u64()
+            if nw != w.w || nh != w.h { w.w = nw; w.h = nh; w.seen.push(.Size { w: nw, h: nh }) }
+        },
+        29 => { w.owner = false },
+        30 => w.lend(b),
+        31 => {
+            if get32(b, 20) == 0 { return }
+            let ask = le32(w.id)
+            for v in [w.atoms[PASTE], 0u32, 0, 0x100000] { put32(mut ask, v.to_u64()) }
+            w.request(20, 1, ask)
+            let a = w.answer()
+            if a.len() >= 32 { let n = std.num.min(get32(a, 16).to_u64(), a.len() - 32); w.seen.push(.Paste { text: std.text.from_utf8_lossy(a[32..32 + n]) }) }
+        },
+        33 => { if get32(b, 12) == w.atoms[DELETE] { w.seen.push(.Close) } },
+        _ => {},
+    }
+}
+
+/// Hands the copied text to another program.
+fn Window.lend(mut w: Window, b: Vec<u8>) needs { std.sys.Net } {
+    let to = get32(b, 12)
+    let want = get32(b, 20)
+    let into = if get32(b, 24) == 0 { want } else { get32(b, 24) }
+    let done = into
+    if want == w.atoms[TARGETS] {
+        let list = le32(w.atoms[TARGETS])
+        put32(mut list, w.atoms[UTF8].to_u64())
+        w.give(to, into, 4, 32, list)
+    } else if want == w.atoms[UTF8] || want == 31 { w.give(to, into, want, 8, std.bytes.of_str(w.clip)) } else { done = 0 }
+    let out = le32(to)
+    put32(mut out, 0)
+    out.push(31)
+    out.push(0)
+    put16(mut out, 0)
+    for v in [get32(b, 4), to, get32(b, 16), want, done, 0u32] { put32(mut out, v.to_u64()) }
+    w.request(25, 0, out)
+}
+
+/// Keeps text for other programs to paste.
+pub fn Window.offer(mut w: Window, text: str) needs { std.sys.Net } {
+    // What one property can carry.
+    w.clip = if text.len() > 200_000 { std.text.from_utf8_lossy(text[..text.floor_char_boundary(200_000)]) } else { text.clone() }
+    w.owner = true
+    let b = le32(w.id)
+    put32(mut b, w.atoms[CLIPBOARD].to_u64())
+    put32(mut b, 0)
+    w.request(22, 0, b)
+}
+
+/// Asks for the copied text, which comes as a `Paste`.
+pub fn Window.paste(mut w: Window) needs { std.sys.Net } {
+    if w.owner { w.seen.push(.Paste { text: w.clip.clone() }); return }
+    let b = le32(w.id)
+    for v in [w.atoms[CLIPBOARD], w.atoms[UTF8], w.atoms[PASTE], 0u32] { put32(mut b, v.to_u64()) }
+    w.request(24, 0, b)
+}
+
+fn Window.sym(w: Window, k: u32, column: u64) -> u32 {
+    if k < w.first_key || w.per_key == 0 || column >= w.per_key { return 0 }
+    let i = (k - w.first_key).to_u64() * w.per_key + column
+    if i < w.keys.len() { w.keys[i] } else { 0 }
+}
+
+/// A key's name and what it types.
+fn Window.key(w: Window, k: u32, state: u32) -> (str, str) {
+    let shift = state & 1 != 0
+    let third: u64 = if state & 128 != 0 { 4 } else { 0 }
+    let plain = w.sym(k, third)
+    let up = w.sym(k, third + 1)
+    if up == 0 { up = plain }
+    if plain == 0 { plain = w.sym(k, 0) }
+    // The number pad types digits while Num Lock is on.
+    let pad = w.sym(k, 1) >= 0xff80 && w.sym(k, 1) <= 0xffbd
+    let s = if pad { if (state & 16 != 0) != shift { up } else { plain } } else if shift { up } else { plain }
+    let named = name_of(s)
+    if !named.0.is_empty() { return named }
+    let c = char_of(s)
+    if c == 0 { return ("Unidentified", "") }
+    let text = ""
+    std.text.push_char(mut text, std.text.Char.check(c) ?? std.text.Char(0xfffd))
+    if state & 2 != 0 && !shift { text = std.text.ascii_upper_str(text) }
+    (text.clone(), text)
+}
+
+priv fn char_of(s: u32) -> u32 {
+    if s >= 0x20 && s < 0x100 { s } else if s >= 0x100_0100 && s < 0x111_0000 { s - 0x100_0000 } else if s == 0x20ac { s } else if s >= 0xffaa && s <= 0xffb9 { s - 0xff80 } else if s == 0xffbd { 61 } else { 0 }
+}
+
+priv fn name_of(s: u32) -> (str, str) {
+    match s {
+        0xff0d | 0xff8d => ("Enter", "\n"), 0xff08 => ("Backspace", ""), 0xff09 | 0xfe20 => ("Tab", ""), 0xff1b => ("Escape", ""),
+        0xffff | 0xff9f => ("Delete", ""), 0xff63 | 0xff9e => ("Insert", ""), 0xff50 | 0xff95 => ("Home", ""), 0xff57 | 0xff9c => ("End", ""),
+        0xff51 | 0xff96 => ("ArrowLeft", ""), 0xff52 | 0xff97 => ("ArrowUp", ""), 0xff53 | 0xff98 => ("ArrowRight", ""), 0xff54 | 0xff99 => ("ArrowDown", ""),
+        0xff55 | 0xff9a => ("PageUp", ""), 0xff56 | 0xff9b => ("PageDown", ""), 0xffe1 | 0xffe2 => ("Shift", ""), 0xffe3 | 0xffe4 => ("Control", ""),
+        0xffe9 | 0xffea => ("Alt", ""), 0xffeb | 0xffec => ("Meta", ""), 0xffe5 => ("CapsLock", ""), 0xff7f => ("NumLock", ""), 0xfe03 => ("AltGraph", ""), 0xff67 => ("ContextMenu", ""),
+        _ => if s >= 0xffbe && s <= 0xffc9 { ("F${s - 0xffbd}", "") } else { ("", "") },
+    }
+}
+
+priv const ROWS: [(u32, str); 4] = [(24, "QWERTYUIOP"), (38, "ASDFGHJKL"), (52, "ZXCVBNM"), (10, "1234567890")]
+
+/// Where a key sits, whatever it types.
+priv fn code(k: u32) -> str {
+    for r in ROWS {
+        if k >= r.0 && (k - r.0).to_u64() < r.1.len() { let c = r.1[(k - r.0).to_u64()..(k - r.0).to_u64() + 1].clone(); return if r.0 == 10 { "Digit$c" } else { "Key$c" } }
+    }
+    match k {
+        9 => "Escape", 20 => "Minus", 21 => "Equal", 22 => "Backspace", 23 => "Tab", 34 => "BracketLeft", 35 => "BracketRight", 36 => "Enter", 37 => "ControlLeft",
+        47 => "Semicolon", 48 => "Quote", 49 => "Backquote", 50 => "ShiftLeft", 51 => "Backslash", 59 => "Comma", 60 => "Period", 61 => "Slash", 62 => "ShiftRight",
+        64 => "AltLeft", 65 => "Space", 66 => "CapsLock", 104 => "NumpadEnter", 105 => "ControlRight", 108 => "AltRight", 110 => "Home", 111 => "ArrowUp", 112 => "PageUp",
+        113 => "ArrowLeft", 114 => "ArrowRight", 115 => "End", 116 => "ArrowDown", 117 => "PageDown", 118 => "Insert", 119 => "Delete", 133 => "MetaLeft", 134 => "MetaRight",
+        _ => if k >= 67 && k <= 76 { "F${k - 66}" } else if k == 95 || k == 96 { "F${k - 84}" } else { "" },
+    }
+}
+
+test "keys have the names the web gives them" {
+    assert name_of(0xff52).0 == "ArrowUp"
+    assert name_of(0xffc0).0 == "F3"
+    assert code(38) == "KeyA" && code(19) == "Digit0" && code(65) == "Space"
+    assert char_of(0xe9) == 0xe9 && char_of(0x100_0441) == 0x441
+}

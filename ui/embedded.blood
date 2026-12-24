@@ -1,0 +1,94 @@
+/// Made by tools/embed.sh from ui/bar.html. Don't edit.
+namespace float.ui
+
+pub fn bar_text() -> str { r##"<!doctype html>
+<meta charset=utf-8>
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  body { background: #f1f2f4; color: #222; font: 13px sans-serif; overflow: hidden; user-select: none; cursor: default }
+  #tabs { display: flex; height: 32px; padding: 4px 6px 0; gap: 2px }
+  #tabs[hidden] { display: none }
+  .tab { flex: 0 1 200px; min-width: 40px; display: flex; align-items: center; padding: 0 4px 0 10px; border-radius: 7px 7px 0 0; color: #666 }
+  .tab.on { background: #fff; color: #222 }
+  .tab span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .tab b { flex: none; width: 18px; height: 18px; line-height: 17px; text-align: center; font-weight: 400; border-radius: 9px }
+  .tab b:hover, #row button:hover { background: #dcdfe4 }
+  #row { display: flex; align-items: center; height: 40px; padding: 0 6px; gap: 2px; background: #fff; border-bottom: 1px solid #d8dbe0 }
+  #row button { flex: none; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: #444; font: 17px sans-serif }
+  #row button:disabled { color: #c4c7cc; background: none }
+  input { flex: 1; min-width: 0; height: 28px; margin: 0 4px; padding: 0 10px; border: 1px solid transparent; border-radius: 14px; background: #eef0f3; color: #222; font: 14px sans-serif; outline: 0 }
+  input:focus { background: #fff; border-color: #3b7ded }
+  #find { display: none; align-items: center; height: 36px; padding: 0 6px; background: #fff; border-bottom: 1px solid #d8dbe0 }
+  #find.on { display: flex }
+  #note { flex: none; max-width: 40%; padding: 0 8px; color: #2a6b3a; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .busy { color: #3b7ded !important }
+  #count { padding: 0 8px; color: #777 }
+</style>
+<div id=tabs hidden></div>
+<div id=row>
+  <button id=back title=Back>&#8592;</button><button id=on title=Forward>&#8594;</button><button id=again title=Reload>&#8635;</button>
+  <input id=where spellcheck=false placeholder="Search or enter an address">
+  <span id=note></span>
+  <button id=more title="New tab">+</button>
+</div>
+<div id=find><input id=word placeholder="Find in page"><span id=count></span></div>
+<script>
+  const $ = (id) => document.getElementById(id), tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
+  let shown = "";
+  $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell("again"); $("more").onclick = () => tell("tab");
+  $("where").onfocus = () => $("where").select();
+  $("where").onkeydown = (e) => {
+    if (e.key === "Enter") { tell("go", $("where").value); $("where").blur(); }
+    if (e.key === "Escape") { $("where").value = shown; $("where").blur(); tell("page"); }
+  };
+  $("word").oninput = () => tell("find", $("word").value);
+  $("word").onkeydown = (e) => { if (e.key === "Enter") tell(e.shiftKey ? "before" : "after", $("word").value); if (e.key === "Escape") tell("found"); };
+  /** Shows what the browser is doing: its tabs, and the page in front. */
+  function show(tabs, at, url, back, on, busy, finding, count, note) {
+    const box = $("tabs");
+    box.hidden = tabs.length < 2;
+    box.replaceChildren(...tabs.map((title, i) => {
+      const t = document.createElement("div"), name = document.createElement("span"), x = document.createElement("b");
+      t.className = i === at ? "tab on" : "tab"; name.textContent = title || "New tab"; x.textContent = "\u00d7";
+      t.append(name, x); t.onmousedown = () => tell("show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
+      return t;
+    }));
+    if (url !== shown) { shown = url; $("where").value = url; }
+    $("back").disabled = !back; $("on").disabled = !on;
+    $("find").classList.toggle("on", finding);
+    $("count").textContent = count; $("note").textContent = note;
+    $("again").classList.toggle("busy", busy);
+  }
+  function edit(id) { $(id).focus(); $(id).select(); }
+</script>
+"## }
+
+pub fn menu_text() -> str { r##"<!doctype html>
+<meta charset=utf-8>
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  body { background: #fff; color: #222; font: 13px sans-serif; border: 1px solid #b9bec6; padding: 3px 0; min-height: 100vh; cursor: default }
+  div { height: 24px; line-height: 24px; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  div:hover, .at { background: #3b7ded; color: #fff }
+  .no { color: #aaa; background: none }
+</style>
+<body>
+<script>
+  let at = -1;
+  const mark = (i) => { document.querySelector(".at")?.classList.remove("at"); at = i; const e = document.body.children[i]; if (e) { e.classList.add("at"); e.scrollIntoView({ block: "nearest" }); } };
+  const pick = (i) => { if (!document.body.children[i]?.classList.contains("no")) location.href = "float:pick?" + i; };
+  function show(items, first) {
+    document.body.replaceChildren(...items.map((text, i) => {
+      const d = document.createElement("div"), off = text.startsWith("\u0001");
+      d.textContent = (off ? text.slice(1) : text) || "\u00a0"; if (off) d.className = "no";
+      d.onmouseup = () => pick(i); return d;
+    }));
+    mark(first);
+  }
+  onkeydown = (e) => {
+    const n = document.body.children.length;
+    if (e.key === "ArrowDown") mark(Math.min(n - 1, at + 1)); else if (e.key === "ArrowUp") mark(Math.max(0, at - 1)); else if (e.key === "Enter" || e.key === " ") pick(at); else return;
+    e.preventDefault();
+  };
+</script>
+"## }

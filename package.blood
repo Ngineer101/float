@@ -3,6 +3,7 @@ Package {
     name: "float"
     version: "0.1.0"
     entry: "float.main"
+    ffi: Ffi { symbols: ["prctl", "setrlimit", "memchr"] }
     toolchain: "0.0.22"
     deps: [
         Dep { name: "color", source: .Blood }

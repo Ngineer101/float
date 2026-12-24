@@ -25,6 +25,8 @@ pub struct Cookie {
 
 pub struct Jar {
     pub list: Vec<Cookie> = []
+    /// What was set since these were last asked for.
+    pub fresh: Vec<Cookie> = []
 }
 
 /// Endings under which anyone can have a name, besides plain top-level domains.
@@ -118,16 +120,18 @@ pub fn Jar.set(mut j: Jar, line: str, from: float.url.Url, now: f64, script: boo
     if c.secure && !is_safe(from) || (any_site && !c.secure) { return }
     if c.name.starts_with("__Secure-") && !c.secure { return }
     if c.name.starts_with("__Host-") && !(c.secure && c.host_only && c.path == "/") { return }
+    for t in [c.name.clone(), c.value.clone(), c.path.clone()] { let raw: [u8] = t; for x in raw { if x < 32 || x == 127 { return } } }
     let old = c.expires > 0.0 && c.expires <= now
     for i in 0..j.list.len() {
         if j.list[i].name == c.name && j.list[i].domain == c.domain && j.list[i].path == c.path {
             // Neither a script nor an unsafe page may replace what is out of its reach.
             if (script && j.list[i].http_only) || (j.list[i].secure && !is_safe(from)) { return }
-            if old { let _ = try j.list.remove(i) } else { j.list[i] = move c }
+            j.fresh.push(c.clone())
+            if old { let _ = try j.list.remove(i) } else { j.list[i] = c.clone() }
             return
         }
     }
-    if !old && j.list.len() < 3000 { j.list.push(move c) }
+    if !old && j.list.len() < 3000 { j.fresh.push(c.clone()); j.list.push(move c) }
 }
 
 /// The cookies for an address. `cross` says that another site asks, and `top` that the user goes there.
@@ -146,11 +150,19 @@ pub fn Jar.get(j: Jar, u: float.url.Url, now: f64, script: bool, cross: bool, to
     std.text.join(words, "; ")
 }
 
-/// Cookies worth keeping between runs, one to a line.
+/// Takes in a cookie as it is, in place of the one it stands for.
+pub fn Jar.put(mut j: Jar, c: Cookie) {
+    for i in 0..j.list.len() {
+        if j.list[i].name == c.name && j.list[i].domain == c.domain && j.list[i].path == c.path && j.list[i].host_only == c.host_only { j.list[i] = c.clone(); return }
+    }
+    j.list.push(c.clone())
+}
+
+/// All cookies, one to a line.
 pub fn Jar.save(j: Jar, now: f64) -> str {
     let out = ""
     for c in j.list {
-        if c.expires <= now { continue }
+        if c.expires != 0.0 && c.expires <= now { continue }
         let how = match c.same_site { .Strict => "s", .Lax => "l", .Any => "a" }
         out.push("${c.domain}\t${if c.host_only { "1" } else { "0" }}\t${c.path}\t${if c.secure { "1" } else { "0" }}\t${if c.http_only { "1" } else { "0" }}\t$how\t${c.expires}\t${c.name}\t${c.value}\n")
     }
@@ -233,4 +245,26 @@ test "cookies" {
 test "near and far" {
     for h in ["localhost", "127.0.0.1", "192.168.1.1", "172.20.0.3", "[::1]", "printer.local"] { assert is_near(h) }
     for h in ["example.com", "8.8.8.8", "172.32.0.1", "[2606:4700::1]"] { assert !is_near(h) }
+}
+
+/// Lets go of cookies past their time.
+pub fn Jar.drop_old(mut j: Jar, now: f64) {
+    let list = std.mem.take(mut j.list)
+    for c in list { if c.expires == 0.0 || c.expires > now { j.list.push(c.clone()) } }
+}
+
+/// Lets go of the cookies that were only for as long as the browser runs.
+pub fn Jar.drop_passing(mut j: Jar) {
+    let list = std.mem.take(mut j.list)
+    for c in list { if c.expires != 0.0 { j.list.push(c.clone()) } }
+}
+
+/// The cookies a page's scripts may see.
+pub fn Jar.seen(j: Jar, u: float.url.Url, now: f64) -> Jar {
+    let out = Jar {}
+    for c in j.list {
+        if c.http_only || (c.secure && !is_safe(u)) || (c.expires > 0.0 && c.expires <= now) { continue }
+        if if c.host_only { c.domain == u.host } else { covers(c.domain, u.host) } { out.list.push(c.clone()) }
+    }
+    out
 }

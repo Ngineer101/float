@@ -45,6 +45,10 @@ pub service Web {
     fn pause(ms: f64)
     /// Bytes nobody can guess, or none when there are none to be had.
     fn secret() -> Vec<u8>
+    /// Fetches with every rule of the web kept by someone else, for a page that isn't trusted to.
+    fn load(asks: Vec<Ask>) -> Vec<Answer> { [failed(a.url, "there is nobody to ask") for a in asks] }
+    /// Sets cookies as a page's scripts may, and answers with those they may see, as a jar's lines.
+    fn bake(lines: Vec<str>) -> str { "" }
 }
 
 /// Reads local files and nothing else.
@@ -115,6 +119,8 @@ pub struct Page {
     pub tall: f64 = 0.0
     pub wide: f64 = 0.0
     pub dirty: u8 = SHEETS
+    /// Goes up whenever the page has to be painted again, scrolling aside.
+    pub looks: u64 = 0
     /// Files to fetch and hand to `give`.
     pub wanted: Vec<Want> = []
     /// Everything that couldn't be loaded.
@@ -266,7 +272,14 @@ pub fn Page.refresh(mut p: Page) {
     p.rects = e.rects(p.doc.nodes.len())
     p.engine = .Some(move e)
     p.dirty = CLEAN
+    p.looks += 1
     p.scroll_to(p.scroll_x, p.scroll_y)
+}
+
+/// Gives the page another size, and room for its media queries to change their minds.
+pub fn Page.resize(mut p: Page, w: f64, h: f64) {
+    p.screen = float.css.Screen { width: w, height: h }
+    p.touch(SHEETS)
 }
 
 pub fn Page.scroll_to(mut p: Page, x: f64, y: f64) {
@@ -311,6 +324,7 @@ pub fn Page.sheet_text(p: Page, url: str) -> Option<str> {
 }
 
 pub fn Page.scroll_box(mut p: Page, node: u32, x: f64, y: f64) {
+    p.looks += 1
     if std.mem.take(mut p.engine) is .Some(e) {
         let engine = move e
         let b = engine.box_of(node)
