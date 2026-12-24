@@ -525,7 +525,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return vm.bytes_value(move out)
         },
         .Document => return vm.wrap(mut w, float.dom.ROOT),
-        .Base64 => return vm.str(base64(vm.bytes_arg(a, 0))),
+        .Base64 => return vm.str(float.page.base64(vm.bytes_arg(a, 0))),
         .Unbase64 => { let s = vm.str_arg(a, 0); let raw = float.page.unbase64(s); return vm.bytes_value(move raw) },
         .Digest => {
             let data = vm.bytes_arg(a, 1)
@@ -946,23 +946,7 @@ fn Vm.bytes_arg(mut vm: Vm, a: Args, i: u64) -> Vec<u8> {
     bytes_of(vm.str_arg(a, i))
 }
 
-priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-fn base64(b: Vec<u8>) -> str {
-    let digits: [u8] = DIGITS
-    let out = Vec.with_capacity<u8>(b.len() / 3 * 4 + 4)
-    let i: u64 = 0
-    while i < b.len() {
-        let n = std.num.min(b.len() - i, 3)
-        let x = (b[i].to_u32() << 16) | (if n > 1 { b[i + 1].to_u32() << 8 } else { 0 }) | (if n > 2 { b[i + 2].to_u32() } else { 0 })
-        out.push(digits[(x >> 18).to_u64()])
-        out.push(digits[((x >> 12) & 63).to_u64()])
-        out.push(if n > 1 { digits[((x >> 6) & 63).to_u64()] } else { '=' })
-        out.push(if n > 2 { digits[(x & 63).to_u64()] } else { '=' })
-        i += 3
-    }
-    std.text.from_utf8_lossy(out)
-}
 
 /// Bytes nobody can guess: a hash of the secret and a counter.
 fn World.random(mut w: World, n: u64) -> Vec<u8> {
@@ -978,6 +962,6 @@ fn World.random(mut w: World, n: u64) -> Vec<u8> {
 }
 
 test "bytes as base64" {
-    assert base64(bytes_of("hi!")) == "aGkh"
-    assert base64(bytes_of("a")) == "YQ=="
+    assert float.page.base64(bytes_of("hi!")) == "aGkh"
+    assert float.page.base64(bytes_of("a")) == "YQ=="
 }

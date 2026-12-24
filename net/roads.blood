@@ -1,0 +1,136 @@
+/// The way out: names, proxies, and which certificates to believe.
+namespace float.net
+
+/// A proxy every connection has to go through, as `HTTPS_PROXY` names it.
+pub struct Proxy {
+    pub host: str = ""
+    pub port: u16 = 0
+    /// What to show it, when it wants a name and a password.
+    pub pass: str = ""
+    /// Hosts to reach without it.
+    pub except: Vec<str> = []
+}
+
+/// Reads the settings other programs go by, too.
+pub fn read_proxy() -> Proxy needs { std.sys.Env } {
+    let said = std.sys.Env.var("https_proxy") ?? (std.sys.Env.var("HTTPS_PROXY") ?? "")
+    let but = std.sys.Env.var("no_proxy") ?? (std.sys.Env.var("NO_PROXY") ?? "")
+    proxy_of(said, but)
+}
+
+fn proxy_of(said: str, but: str) -> Proxy {
+    let u = float.url.parse(if said.contains("://") || said.is_empty() { said.clone() } else { "http://$said" }, .None) ?? float.url.Url {}
+    if u.scheme != "http" || u.host.is_empty() { return Proxy {} }
+    let p = Proxy { host: u.host.clone(), port: std.num.parse_u16(u.port) ?? 80 }
+    if !u.user.is_empty() { p.pass = float.page.base64(std.bytes.of_str("${float.url.decode(u.user.clone())}:${float.url.decode(u.password.clone())}")) }
+    for x in but.split(",") { let t = std.text.ascii_lower_str(x.trim()); if !t.is_empty() { p.except.push(t) } }
+    p
+}
+
+fn Proxy.takes(p: Proxy, host: str) -> bool {
+    if p.host.is_empty() || is_near(host) { return false }
+    for x in p.except {
+        let bare: str = if x.starts_with("*.") { x[2..].clone() } else if x.starts_with(".") { x[1..].clone() } else { x.clone() }
+        if x == "*" || host == bare || host.ends_with(".$bare") { return false }
+    }
+    true
+}
+
+/// The proxy, and the hosts behind it. These get stand-in addresses from a range set aside for
+/// testing, since only the proxy knows the real ones.
+pub struct Road {
+    proxy: Proxy
+    names: Vec<str> = []
+}
+
+pub fn road(move proxy: Proxy) -> std.sync.Shared<std.sync.Mutex<Road>> { std.sync.Shared.new_mutex<Road>(Road { proxy: move proxy }) }
+
+/// The stand-in address of a host, when the proxy sees to it.
+fn Road.stand_in(mut r: Road, host: str) -> Option<str> {
+    if !r.proxy.takes(host) { return .None }
+    let i = r.names.len()
+    for k in 0..r.names.len() { if r.names[k] == host { i = k } }
+    if i == r.names.len() { r.names.push(host.clone()) }
+    .Some("198.${18 + (i >> 16 & 1)}.${i >> 8 & 255}.${i & 255}")
+}
+
+/// Finds hosts.
+pub layer Names(r: std.sync.Shared<std.sync.Mutex<Road>>): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if std.sync.Shared.with_mutex<Road, Option<str>>(r, |mut x: Road| x.stand_in(host)) is .Some(a) { return [a] }
+        let got = provide { http.DnsLookup } { http.HostLookup.resolve(host)? }
+        if is_near(host) { return got }
+        // A name out on the web that leads into this network is a trick.
+        let out: Vec<str> = []
+        for a in got { if !is_near(if a.contains(":") { "[$a]" } else { a.clone() }) { out.push(a.clone()) } }
+        if out.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        out
+    }
+}
+
+/// Makes connections, through the proxy where there is one.
+pub layer Roads(r: std.sync.Shared<std.sync.Mutex<Road>>): std.sys.Net needs { std.sys.Dns, std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let i = stand_in(addr)
+        if i < 0 { return std.sys.Net.connect_start(addr)? }
+        let (p, host) = std.sync.Shared.with_mutex<Road, (Proxy, str)>(r, |mut x: Road| (x.proxy.clone(), if i.to_u64() < x.names.len() { x.names[i.to_u64()].clone() } else { "" }))
+        std.os.TcpConnectStart.Connected { fd: tunnel(p, host, addr.port())? }
+    }
+    ..
+}
+
+/// Which name an address stands in for, or a negative number.
+priv fn stand_in(a: std.sys.SocketAddr) -> i64 {
+    let text = std.text.show(a)
+    if !text.starts_with("198.18.") && !text.starts_with("198.19.") { return -1 }
+    let n: Vec<u64> = []
+    let end = (try text.find(":")).ok() ?? text.len()
+    for x in text[..end].clone().split(".") { n.push(std.num.parse_u64(x) ?? 0) }
+    if n.len() != 4 { return -1 }
+    ((n[1] - 18) << 16 | n[2] << 8 | n[3]).to_i64()
+}
+
+/// Has the proxy connect to a host.
+priv fn tunnel(p: Proxy, host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let list = provide { http.DnsLookup } { http.HostLookup.resolve(p.host) catch { _ => [] } }
+    for a in list {
+        let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, p.port), .None) catch { _ => continue }
+        let auth = if p.pass.is_empty() { "" } else { "Proxy-Authorization: Basic ${p.pass}\r\n" }
+        std.sys.Net.send(fd, std.bytes.of_str("CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\n$auth\r\n")) catch { e => { std.sys.Net.close(move fd) ?? (); fail e } }
+        // Read no further than the blank line: what follows belongs to the other side.
+        let head = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut head, 1) ?? 0
+            let b = head.view_of()
+            if n == 0 || b.len() > 16384 { std.sys.Net.close(move fd) ?? (); fail std.sys.io_of(std.os.ECONNREFUSED, "the proxy hung up on $host") }
+            if b.len() >= 4 && b[b.len() - 1] == '\n' && b[b.len() - 3] == '\n' { break }
+        }
+        let said = std.text.from_utf8_lossy(head.view_of())
+        if !said.starts_with("HTTP/1.1 2") && !said.starts_with("HTTP/1.0 2") {
+            std.sys.Net.close(move fd) ?? ()
+            let line = [x.clone() for x in said.split("\r\n")][0].clone()
+            fail std.sys.io_of(std.os.ECONNREFUSED, "the proxy doesn't let Float reach $host: $line")
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close(move fd) ?? (); fail e } }
+        return fd
+    }
+    fail std.sys.io_of(std.os.ECONNREFUSED, "the proxy ${p.host} can't be reached")
+}
+
+/// The certificates in a file, where the user names one, in place of the system's.
+pub layer Trust(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.is_empty() { return std.sys.TlsRoots.system_roots()? }
+        let b = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(path, mut b)?
+        std.sys.RootSource.Pem { bytes: move b }
+    }
+}
+
+test "what goes through a proxy" {
+    let p = proxy_of("http://me:p%40ss@proxy.test:3128", "localhost, .corp.test,example.org")
+    assert p.host == "proxy.test" && p.port == 3128 && p.pass == "bWU6cEBzcw=="
+    assert p.takes("a.test") && !p.takes("x.corp.test") && !p.takes("example.org") && !p.takes("www.example.org") && !p.takes("127.0.0.1")
+    assert !proxy_of("", "").takes("a.test")
+}

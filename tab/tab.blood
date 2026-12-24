@@ -222,6 +222,7 @@ priv fn Tab.answer(mut t: Tab, list: Vec<float.js.Request>) needs { float.page.W
     let asks: Vec<float.page.Ask> = []
     for r in list { asks.push(r.ask.clone()) }
     let got = t.vm.world[0].net.load(asks)
+    t.bake(true)
     for i in 0..list.len() {
         let a: view float.page.Answer = got[i]
         let heads: Vec<float.js.Val> = []
@@ -247,7 +248,7 @@ priv fn reason(status: u64) -> str {
 }
 
 /// Trades cookies with whoever keeps them, when that is another process.
-priv fn Tab.bake(mut t: Tab, always: bool) needs { float.page.Web } {
+pub fn Tab.bake(mut t: Tab, always: bool) needs { float.page.Web } {
     if !t.vm.world[0].net.far || (!always && t.vm.world[0].baked.is_empty()) { return }
     let lines = std.mem.take(mut t.vm.world[0].baked)
     t.vm.world[0].net.jar = float.net.Jar.load(float.page.Web.bake(lines))

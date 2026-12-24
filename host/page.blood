@@ -84,6 +84,7 @@ fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: s
     let tab = float.tab.show(answer, float.tab.Setting { screen, faces: move faces, net: float.net.Net { far: true }, kept, session })
     tab.paced = true
     tab.place(before, state)
+    tab.bake(true)
     let told = Told {}
     loop {
         let wait = tab.turn()

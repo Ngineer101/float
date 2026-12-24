@@ -504,3 +504,21 @@ test "data addresses" {
     assert read_data("data:text/plain;base64,aGkh").body == [104, 105, 33]
     assert read_data("data:,a%20b").body.len() == 3
 }
+
+pub fn base64(b: Vec<u8>) -> str {
+    let digits: [u8] = DIGITS
+    let out = Vec.with_capacity<u8>(b.len() / 3 * 4 + 4)
+    let i: u64 = 0
+    while i < b.len() {
+        let n = std.num.min(b.len() - i, 3)
+        let x = (b[i].to_u32() << 16) | (if n > 1 { b[i + 1].to_u32() << 8 } else { 0 }) | (if n > 2 { b[i + 2].to_u32() } else { 0 })
+        out.push(digits[(x >> 18).to_u64()])
+        out.push(digits[((x >> 12) & 63).to_u64()])
+        out.push(if n > 1 { digits[((x >> 6) & 63).to_u64()] } else { '=' })
+        out.push(if n > 2 { digits[(x & 63).to_u64()] } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
