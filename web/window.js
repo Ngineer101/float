@@ -355,7 +355,7 @@ const loadLink = (e) => {
 };
 const sheets = new Map();
 const scriptKind = (e) => { const t = lower((e.getAttribute("type") ?? (e.getAttribute("language") ? "text/" + e.getAttribute("language") : "")).trim()); return t === "" || /^(text|application)\/(x-)?(java|ecma|j|live)script(1\.\d)?$/.test(t) ? "classic" : t === "module" ? "module" : t === "importmap" ? "importmap" : ""; };
-const execute = (e, text, url) => { const saved = running; running = e; try { $.run(text, url); } catch (x) { report(x); } running = saved; $.jobs(); };
+const execute = (e, text, url) => { const saved = running, w = viewOf(e); running = e; try { $.run(text, url, w); } catch (x) { report(x, w); } running = saved; $.jobs(); };
 const importMap = (text) => { try { const m = JSON.parse(text), out = []; for (const [k, v] of Object.entries(m.imports ?? {})) out.push(/^(\.{0,2}\/|[a-z]+:)/i.test(k) ? $.url(k, baseOf(document))?.[0] ?? k : k, $.url(v, baseOf(document))?.[0] ?? v); $.importMap(out); } catch (x) { report(x); } };
 let moduleId = 0;
 const runModule = (e, text) => { const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
@@ -369,7 +369,7 @@ const runScript = (e) => {
   if (kind === "classic" && e.noModule) return;
   if (kind === "importmap") { importMap(e.text); return; }
   if (kind === "module") { runModule(e, e.text); return; }
-  if (src === null) { execute(e, e.text, `${$.pageUrl()}`); return; }
+  if (src === null) { execute(e, e.text, docOf(e).URL); return; }
   if (!e.src || src === "") { queueTask(() => fire(e, "error")); return; }
   loadScript(e, !e.async);
 };
@@ -385,9 +385,81 @@ const loadScript = (e, inOrder) => {
 };
 const finishScript = ({ e, got }) => { if (!got.ok || got.status >= 400) { fire(e, "error"); return; } execute(e, new TextDecoder(/charset=["']?([\w-]+)/i.exec(headerIn(got, "content-type"))?.[1] ?? "utf-8").decode(got.bytes), got.url); fire(e, "load"); };
 const headerIn = (a, k) => { for (let i = 0; i < a.headers.length; i += 2) if (lower(a.headers[i]) === k) return a.headers[i + 1]; return ""; };
-/** Frames hold a document of their own, without scripts. */
-const frameOf = (e) => { if (!e.isConnected) return null; const s = of(e); if (!s.frame) { const d = $.parseDoc(e.getAttribute("srcdoc") ?? "<!doctype html>"); const w = Object.create(EventTarget.prototype); s.frame = { document: d, window: Object.assign(w, { document: d, parent: window, top: window, frameElement: e, location: { href: "about:blank" }, postMessage() { }, get self() { return w; }, get window() { return w; } }) }; for (const k of Object.getOwnPropertyNames(window)) if (/^[A-Z]/.test(k) && !(k in w)) $.hide(w, k, window[k], 5); } return s.frame; };
-const loadFrame = (e) => { const s = of(e); s.frame = undefined; const url = e.src; if (!url || /^(about|javascript):/.test(url)) { queueTask(() => fire(e, "load")); return; } ask("GET", url, ["float-kind", "frame"], "", (a) => { if (a.ok && $.url(a.url)?.[10] === here().origin && here().origin !== "null") { s.frame = undefined; const text = $.bytes(a.bytes), f = frameOf(e); if (f) { while (f.document.firstChild) f.document.firstChild.remove(); const d = $.parseDoc(text); while (d.firstChild) insert(f.document, d.firstChild, null); } } fire(e, "load"); }, false); };
+/** Frames hold a document of their own, whose scripts don't run yet. */
+const frameDoc = (text, kind, url, view) => {
+  const d = /[\/+]xml\b/.test(kind) ? $.parseDoc(text, kind) : $.parseDoc(/^text\/html/.test(kind) || kind === "" ? text : /^image\//.test(kind) ? `<!doctype html><img src="${url}">` : `<!doctype html><pre>${escapeXml(text)}</pre>`);
+  Object.assign(of(d), { url, view, kind: kind || "text/html" });
+  return d;
+};
+const frameOf = (e) => {
+  if (!e.isConnected) return null;
+  const s = of(e);
+  if (s.frame) return s.frame;
+  const w = Object.create(EventTarget.prototype), f = s.frame = { window: w, document: null, url: "about:blank" };
+  const place = { get href() { return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
+  ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
+  Object.defineProperties(w, Object.getOwnPropertyDescriptors({
+    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return window; }, get top() { return window; }, get frameElement() { return e; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
+    get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
+    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return dispatchPublic(w, ev); }, postMessage(data) { const copied = structuredClone(data); queueTask(() => dispatch(w, new MessageEvent("message", { data: copied, origin: location.origin, source: window }))); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo() { }, scroll() { }, scrollBy() { },
+  }));
+  for (const k of Object.getOwnPropertyNames(window)) if (!(k in w) && !/^\d+$/.test(k)) { const v = Object.getOwnPropertyDescriptor(window, k).value; if (v !== undefined) $.hide(w, k, v, 5); }
+  handlers(w, [...globalEvents, ...windowEvents]);
+  of(w).frameOf = e;
+  f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
+  $.call($.flag, f.document, "quirks", true);
+  return f;
+};
+/** Puts a document into a frame, runs its scripts one after another and then tells that it is there. */
+const fillFrame = (e, text, kind, url, done) => {
+  const f = frameOf(e);
+  if (!f) return;
+  of(f.document).view = null;
+  f.url = url;
+  const d = f.document = frameDoc(text, kind, url, f.window), w = f.window, list = [...$.call($.queryAll, d, "script")];
+  of(d).stage = "loading";
+  $.touch();
+  if (e.sandbox?.length && !e.sandbox.contains("allow-scripts")) list.length = 0;
+  const late = [];
+  const next = () => {
+    if (f.document !== d || !e.isConnected) return;
+    const s = list.shift() ?? late.shift();
+    if (!s) {
+      of(d).stage = "interactive"; fire(d, "readystatechange"); fire(d, "DOMContentLoaded", { bubbles: true });
+      const wait = [...$.call($.queryAll, d, "iframe")].filter((x) => of(x).turn === undefined);
+      for (const x of wait) loadFrame(x);
+      queueTask(() => { if (f.document !== d) return; of(d).stage = "complete"; fire(d, "readystatechange"); fire(w, "load"); done(); });
+      return;
+    }
+    if (!s.isConnected || of(s).started) return next();
+    const how = scriptKind(s), src = s.getAttribute("src");
+    if (how !== "classic" || s.noModule) return next();
+    if (src !== null && s.defer && !of(s).late) { of(s).late = true; late.push(s); return next(); }
+    of(s).started = true;
+    if (src === null) { execute(s, s.text, d.URL); return next(); }
+    ask("GET", s.src, ["float-kind", "script"], "", (a) => { finishScript({ e: s, got: a }); next(); }, false);
+  };
+  next();
+};
+const goFrame = (e, url) => {
+  const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn === turn && e.isConnected) fire(e, "load"); };
+  url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
+  if (/^javascript:/.test(url)) return;
+  if (/^about:/.test(url)) { const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
+  if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
+  ask("GET", url, ["float-kind", "frame"], "", (a) => {
+    if (s.turn !== turn || !e.isConnected) return;
+    const to = a.ok ? $.url(a.url) : null;
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); fillFrame(e, new TextDecoder(/charset=["']?([\w-]+)/i.exec(headerIn(a, "content-type"))?.[1] ?? "utf-8").decode(a.bytes), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done); return; }
+    done();
+  }, false);
+};
+const loadFrame = (e) => {
+  const s = of(e);
+  if (e.hasAttribute("srcdoc")) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => fire(e, "load")); }); return; }
+  frameOf(e);
+  goFrame(e, e.getAttribute("src") ?? "");
+};
 
 // Watching sizes and places
 

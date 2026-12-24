@@ -1,0 +1,247 @@
+/// Freeing what scripts can no longer reach.
+namespace float.js
+
+/// What was found alive so far, and what still has to be looked into.
+struct Marks {
+    objs: Vec<bool>
+    texts: Vec<bool>
+    cells: Vec<bool>
+    bigs: Vec<bool>
+    todo: Vec<u32> = []
+    halves: Vec<u32> = []
+    open: Vec<u32> = []
+    /// Weak tables, whose values only live as long as their keys.
+    weak: Vec<u32> = []
+}
+
+priv fn Marks.obj(mut m: Marks, o: u32) {
+    if o.to_u64() < m.objs.len() && !m.objs[o] { m.objs[o] = true; m.todo.push(o) }
+}
+
+priv fn Marks.cell(mut m: Marks, c: u32) {
+    if c.to_u64() < m.cells.len() && !m.cells[c] { m.cells[c] = true; m.open.push(c) }
+}
+
+priv fn Marks.text(mut m: Marks, s: u32) {
+    if s >= HEAP && (s - HEAP).to_u64() < m.texts.len() && !m.texts[s - HEAP] { m.texts[s - HEAP] = true; m.halves.push(s - HEAP) }
+}
+
+priv fn Marks.val(mut m: Marks, v: Val) {
+    match v {
+        .Obj(o) => m.obj(o),
+        .Str(s) => m.text(s),
+        .Cell(c) => m.cell(c),
+        .Big(b) => { m.bigs[b] = true },
+        _ => {},
+    }
+}
+
+priv fn Marks.vals(mut m: Marks, l: Vec<Val>) { for v in l { m.val(v) } }
+
+priv fn Marks.frame(mut m: Marks, f: Frame) {
+    m.obj(f.func)
+    m.obj(f.co)
+    m.val(f.this)
+    m.val(f.target)
+    m.val(f.args)
+}
+
+priv fn Marks.wake(mut m: Marks, w: Wake) {
+    match w {
+        .Then { ok, bad, to } => { m.val(ok); m.val(bad); m.obj(to) },
+        .Resume(o) => m.obj(o),
+        .Follow(o) => m.obj(o),
+    }
+}
+
+/// Follows everything found until nothing new turns up.
+priv fn Vm.trace(mut vm: Vm, mut m: Marks) {
+    loop {
+        if (try m.halves.pop()).ok() is .Some(t) {
+            if vm.texts[t].left != NIL { m.text(vm.texts[t].left); m.text(vm.texts[t].right) }
+            continue
+        }
+        if (try m.open.pop()).ok() is .Some(c) { m.val(vm.cells[c]); continue }
+        let .Some(o) = (try m.todo.pop()).ok() else { break }
+        let x: view Obj = vm.objs[o]
+        m.vals(x.slots)
+        m.vals(x.items)
+        for c in x.cells { m.cell(c) }
+        m.obj(vm.shapes[x.shape].proto)
+        match x.kind {
+            .Func { home, brand, .. } => { m.obj(home); if brand != NIL { m.vals(vm.brands[brand]) } },
+            .Bound { f, this } => { m.obj(f); m.val(this) },
+            .Accessor { get, set } => { m.val(get); m.val(set) },
+            .Wrapped(v) => m.val(v),
+            .Table(t) | .Set(t) => { m.vals(vm.tables[t].keys); m.vals(vm.tables[t].values) },
+            .WeakMap(t) => m.weak.push(t),
+            .ArrayIter { of, .. } => m.obj(of),
+            .TableIter { of, .. } => m.obj(of),
+            .TextIter { of, .. } => m.text(of),
+            .NameIter { of, .. } => m.obj(of),
+            .AsyncIter { of, next } => { m.val(of); m.val(next) },
+            .Co(c) => {
+                m.frame(vm.cos[c].frame)
+                m.vals(vm.cos[c].stack)
+                m.obj(vm.cos[c].promise)
+                for q in vm.cos[c].queue { m.val(q.1); m.obj(q.2) }
+            },
+            .Promise(p) => {
+                m.val(vm.promises[p].value)
+                for r in vm.promises[p].then { m.wake(r.wake) }
+            },
+            .Settle { promise, twin, .. } => { m.obj(promise); m.obj(twin) },
+            .Capability { resolve, reject } => { m.val(resolve); m.val(reject) },
+            .Proxy { target, handler, .. } => { m.obj(target); m.obj(handler) },
+            .Revoke(p) => m.obj(p),
+            .Typed { buffer, .. } => m.obj(buffer),
+            .View { buffer, .. } => m.obj(buffer),
+            _ => {},
+        }
+    }
+}
+
+priv fn Marks.has(m: Marks, v: Val) -> bool {
+    match v {
+        .Obj(o) => m.objs[o],
+        .Hole => false,
+        _ => true,
+    }
+}
+
+/// Whether so much was made since last time that looking for garbage pays off.
+pub fn Vm.is_full(vm: Vm) -> bool { vm.made > vm.made_limit || vm.made_bytes > vm.bytes_limit }
+
+/// Frees what can't be reached any more. Only right while no native function holds on to
+/// something that nothing else knows of.
+pub fn Vm.collect(mut vm: Vm) {
+    let m = Marks { objs: flags(vm.objs.len()), texts: flags(vm.texts.len()), cells: flags(vm.cells.len()), bigs: flags(vm.bigs.len()) }
+    for i in 0..vm.base_objs { m.obj(i.to_u32()) }
+    m.vals(vm.stack)
+    m.vals(vm.held)
+    for f in vm.frames { m.frame(f) }
+    for o in vm.realms { m.obj(o) }
+    m.val(vm.early)
+    m.val(vm.run_modules)
+    m.val(vm.make_constant)
+    m.val(vm.natives)
+    for o in vm.template_objs { m.obj(o) }
+    for o in vm.unhandled { m.obj(o) }
+    for o in vm.joining { m.obj(o) }
+    for k in vm.lex.keys() { if vm.lex.lookup(k) is .Some(c) { m.cell(c.0) } }
+    for i in (if vm.job > 0 { vm.job - 1 } else { 0 })..vm.jobs.len() { m.wake(vm.jobs[i].wake); m.val(vm.jobs[i].v) }
+    for p in vm.pending { m.obj(p.promise) }
+    for x in vm.modules {
+        for k in x.cells.keys() { if x.cells.lookup(k) is .Some(c) { m.cell(c) } }
+        for c in x.scope { m.cell(c) }
+        m.obj(x.promise)
+        m.obj(x.space)
+        m.obj(x.meta)
+    }
+    for w in vm.world {
+        for o in w.wrappers { if o != NIL { m.obj(o) } }
+        for k in w.protos.keys() { if w.protos.lookup(k) is .Some(o) { m.obj(o) } }
+    }
+    vm.trace(mut m)
+    // A weak table's values may lead to keys of another, so this goes round until it settles.
+    loop {
+        let found = false
+        let tables = m.weak.clone()
+        for t in tables {
+            for i in 0..vm.tables[t].keys.len() {
+                if !m.has(vm.tables[t].keys[i]) { continue }
+                let v = vm.tables[t].values[i]
+                let fresh = match v { .Obj(o) => !m.objs[o], .Str(s) => s >= HEAP && !m.texts[s - HEAP], .Big(b) => !m.bigs[b], _ => false }
+                if fresh { m.val(v); found = true }
+            }
+        }
+        if !found { break }
+        vm.trace(mut m)
+    }
+    vm.sweep(m)
+}
+
+priv fn flags(n: u64) -> Vec<bool> {
+    let l: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { l.push(false) }
+    l
+}
+
+priv fn Vm.sweep(mut vm: Vm, m: Marks) {
+    let live: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..vm.objs.len() {
+        if m.objs[i] {
+            live += 1
+            if vm.objs[i].kind is .WeakRef(v) && !m.has(v) { vm.objs[i].kind = .WeakRef(.Undef) }
+            if vm.objs[i].kind is .WeakMap(t) { vm.thin(m, t) }
+            if vm.objs[i].kind is .WeakSet(t) { vm.thin(m, t) }
+            if vm.objs[i].kind is .Buffer(b) { bytes += vm.buffers[b].len() }
+            continue
+        }
+        match vm.objs[i].kind {
+            .Free => continue,
+            .Table(t) | .Set(t) | .WeakMap(t) | .WeakSet(t) => { vm.tables[t] = Table {}; vm.free_tables.push(t) },
+            .Co(c) => { vm.cos[c] = Coroutine { frame: Frame { code: 0, base: 0 } }; vm.free_cos.push(c) },
+            .Promise(p) => { vm.promises[p] = Promise {}; vm.free_promises.push(p) },
+            .Buffer(b) => { vm.buffers[b] = []; vm.free_buffers.push(b) },
+            _ => {},
+        }
+        let s = vm.objs[i].shape
+        if vm.shapes[s].own { vm.shapes[s] = Shape { proto: NIL } }
+        vm.objs[i] = Obj { shape: 0, kind: .Free }
+        vm.free.push(i.to_u32())
+    }
+    vm.free_texts.clear()
+    for i in 0..vm.texts.len() {
+        if m.texts[i] { live += 1; bytes += vm.texts[i].s.len(); continue }
+        if !vm.texts[i].free { vm.texts[i] = Text { s: "", free: true } }
+        vm.free_texts.push(i.to_u32())
+    }
+    vm.free_cells.clear()
+    for i in 0..vm.cells.len() { if m.cells[i] { live += 1 } else { vm.cells[i] = .Undef; vm.free_cells.push(i.to_u32()) } }
+    vm.free_bigs.clear()
+    for i in 0..vm.bigs.len() { if !m.bigs[i] { vm.free_bigs.push(i.to_u32()) } }
+    // Addresses are used again, so nothing may remember what lay at them.
+    vm.epoch += 1
+    vm.matched = NIL
+    vm.made = 0
+    vm.made_bytes = 0
+    vm.made_limit = std.num.max(live, 400_000)
+    vm.bytes_limit = std.num.max(bytes, 64_000_000)
+}
+
+/// Drops the entries of a weak table whose keys are gone.
+priv fn Vm.thin(mut vm: Vm, m: Marks, t: u32) {
+    let gone = false
+    for k in vm.tables[t].keys { if !m.has(k) { gone = true; break } }
+    if !gone { return }
+    let old = std.mem.replace(mut vm.tables[t], Table {})
+    for i in 0..old.keys.len() {
+        if !m.has(old.keys[i]) { continue }
+        let h = vm.hash_of(old.keys[i])
+        let at = vm.tables[t].keys.len().to_u32()
+        vm.tables[t].keys.push(old.keys[i])
+        vm.tables[t].values.push(old.values[i])
+        vm.tables[t].count += 1
+        vm.tables[t].index.push_entry(h, at)
+    }
+}
+
+/// Keeps a value for good.
+pub fn Vm.hold(mut vm: Vm, v: Val) { vm.held.push(v) }
+
+/// Runs the garbage collector if it is time. For between calls, when nothing is running.
+pub fn Vm.tidy(mut vm: Vm) { if vm.depth == 0 && vm.is_full() { vm.collect() } }
+
+test "garbage goes and the rest stays" {
+    let vm = start()
+    let src = "let keep = []; let w = new WeakMap(); let k = {}; w.set(k, 'x'.repeat(100) + 1); for (let i = 0; i < 3000; i++) { const o = { i, s: 'item number ' + i + ' of a list that is long' }; w.set(o, o); if (i % 1000 === 0) keep.push(() => o.s); } function* g() { yield 1; yield { a: 2 }; } let it = g(); it.next();"
+    let _ = vm.evaluate(src, "a") catch { Thrown { .. } => assert false }
+    let before = vm.free.len()
+    vm.collect()
+    assert vm.free.len() > before + 2000
+    vm.collect()
+    let more = vm.evaluate("for (let i = 0; i < 5000; i++) keep.push({ i }); keep[1]() + w.get(k).length + it.next().value.a", "b") catch { Thrown { .. } => .Undef }
+    assert vm.explain(more) == "item number 1000 of a list that is long1012"
+}

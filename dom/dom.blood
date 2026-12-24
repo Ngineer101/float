@@ -97,6 +97,16 @@ pub struct Doc {
     /// Shadow roots by their element, and the other way round.
     pub shadows: Map<u32, u32> = Map.new()
     pub hosts: Map<u32, u32> = Map.new()
+    /// The documents that were read as XML.
+    pub xmls: Set<u32> = Set.new()
+    /// Checkboxes that are neither on nor off.
+    pub mixed: Set<u32> = Set.new()
+    /// Open dialogs and popovers, which lie over everything else.
+    pub on_top: Set<u32> = Set.new()
+    /// Custom elements whose class is known.
+    pub defined: Set<u32> = Set.new()
+    /// Fields that scripts have found fault with.
+    pub invalid: Set<u32> = Set.new()
 }
 
 /// What a field holds now.
@@ -104,6 +114,43 @@ pub fn Doc.value_of(d: Doc, id: u32) -> str {
     if d.values.get_view(id) is .Some(v) { return v.to_owned() }
     if d.nodes[id].name == "textarea" { return d.text_content(id) }
     if d.attr(id, "value") is .Some(v) { v.to_owned() } else { "" }
+}
+
+/// Whether names in selectors match this element whatever their case.
+pub fn Doc.folds(d: Doc, id: u32) -> bool { d.nodes[id].ns is .Html && !d.xmls.contains(d.nodes[id].owner) }
+
+pub fn Doc.kind_of_input(d: Doc, id: u32) -> str {
+    if d.attr(id, "type") is .Some(t) { std.text.ascii_lower_str(t.to_owned()) } else { "text" }
+}
+
+/// Whether a control is disabled, by itself or by the fieldset or group around it.
+pub fn Doc.is_disabled(d: Doc, id: u32) -> bool {
+    if d.has_attr(id, "disabled") { return true }
+    let inner = id
+    let at = d.nodes[id].parent
+    if d.nodes[id].name == "option" { return at != NIL && d.is_html(at, "optgroup") && d.has_attr(at, "disabled") }
+    if d.nodes[id].name == "optgroup" { return false }
+    while at != NIL {
+        if d.is_html(at, "fieldset") && d.has_attr(at, "disabled") {
+            // What is in the first legend stays usable.
+            let legend = d.nodes[at].first
+            while legend != NIL && !d.is_html(legend, "legend") { legend = d.nodes[legend].next }
+            if legend == NIL || legend != inner { return true }
+        }
+        inner = at
+        at = d.nodes[at].parent
+    }
+    false
+}
+
+/// Whether what a control holds is not what it asks for.
+pub fn Doc.is_invalid(d: Doc, id: u32) -> bool {
+    let name: view str = d.nodes[id].name
+    if name == "button" || name == "fieldset" || d.is_disabled(id) || d.has_attr(id, "readonly") { return false }
+    if d.invalid.contains(id) { return true }
+    if !d.has_attr(id, "required") { return false }
+    if name == "select" { return false }
+    match d.kind_of_input(id) { "checkbox" | "radio" => !d.is_checked(id), _ => d.value_of(id).is_empty() }
 }
 
 pub fn Doc.is_checked(d: Doc, id: u32) -> bool {

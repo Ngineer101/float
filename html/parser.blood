@@ -89,6 +89,7 @@ pub fn parse_beside(mut doc: float.dom.Doc, input: [u8]) -> u32 {
     let root = p.doc.add(float.dom.Node { kind: .Document })
     p.root = root
     while p.advance() != float.dom.NIL {}
+    if p.doc.quirks is .Yes { p.doc.nodes[root].data = "BackCompat" }
     p.doc.quirks = quirks
     let at = root
     while at != float.dom.NIL { if at != root { p.doc.nodes[at].owner = root }; at = p.doc.next_in(at, root) }

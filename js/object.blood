@@ -647,8 +647,8 @@ pub fn Vm.place_key(mut vm: Vm, i: f64) -> Key {
 
 // Globals
 
-fn Vm.global_value(mut vm: Vm, name: u32, cache: u32, needed: bool) -> Val fails { Thrown } {
-    if vm.lex.lookup(name) is .Some(x) {
+fn Vm.global_value(mut vm: Vm, realm: u64, name: u32, cache: u32, needed: bool) -> Val fails { Thrown } {
+    if vm.lex.lookup(realm << 32 | name.to_u64()) is .Some(x) {
         let c = x.0
         let v = vm.cells[c]
         if v is .Tdz { fail vm.fault(.Reference, "Cannot access '${vm.atoms.names[name]}' before initialization") }
@@ -656,15 +656,15 @@ fn Vm.global_value(mut vm: Vm, name: u32, cache: u32, needed: bool) -> Val fails
         vm.caches[cache] = Cache { shape: 1, epoch: 0, slot: c }
         return v
     }
-    let g = vm.global
+    let g = vm.realms[realm]
     if vm.own_slot(g, .Name(name))? is .Some(s) { return vm.slot_value(s, .Obj(g))? }
     if vm.has(g, .Name(name))? { return vm.get(.Obj(g), .Name(name))? }
     if name == A_UNDEFINED || !needed { return .Undef }
     fail vm.fault(.Reference, "${vm.atoms.names[name]} is not defined")
 }
 
-fn Vm.put_global(mut vm: Vm, name: u32, v: Val, strict: bool) fails { Thrown } {
-    if vm.lex.lookup(name) is .Some(x) {
+fn Vm.put_global(mut vm: Vm, realm: u64, name: u32, v: Val, strict: bool) fails { Thrown } {
+    if vm.lex.lookup(realm << 32 | name.to_u64()) is .Some(x) {
         let c = x.0
         let konst = x.1
         if vm.cells[c] is .Tdz { fail vm.fault(.Reference, "Cannot access '${vm.atoms.names[name]}' before initialization") }
@@ -672,7 +672,7 @@ fn Vm.put_global(mut vm: Vm, name: u32, v: Val, strict: bool) fails { Thrown } {
         vm.cells[c] = v
         return
     }
-    let g = vm.global
+    let g = vm.realms[realm]
     if strict && !vm.has(g, .Name(name))? { fail vm.fault(.Reference, "${vm.atoms.names[name]} is not defined") }
     vm.set(.Obj(g), .Name(name), v, strict)?
 }

@@ -37,6 +37,14 @@ pub enum State {
     Placeholder
     Scope
     FocusWithin
+    Editable
+    Mixed
+    Default
+    Modal
+    Popped
+    Invalid
+    Valid
+    Defined
     /// Valid but never true here, such as `:visited`.
     Never
 }
@@ -44,10 +52,14 @@ pub enum State {
 @derive(Eq, Show)
 pub enum Simple {
     Any
-    Tag(str)
+    Tag { low: str, name: str }
+    /// In no namespace at all.
+    NoSpace
     Id(str)
     Class(str)
-    Attr { name: str, op: u8, value: str, fold: bool }
+    Attr { low: str, name: str, any: bool, op: u8, value: str, fold: bool }
+    Lang(Vec<str>)
+    Dir(bool)
     Is(Vec<Selector>)
     Where(Vec<Selector>)
     Not(Vec<Selector>)
@@ -106,113 +118,90 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
     let steps: Vec<Step> = []
     let pseudo: Pseudo = .None
     let join: Join = if relative { .Descendant } else { .Same }
-    let parts: Vec<Simple> = []
-    let i: u64 = 0
     let nested = false
-    if t.len() == 0 { fail Bad {} }
-    while i < t.len() {
-        match t[i] {
-            .Space | .Delim => {
-                let next: Join = .Descendant
-                let explicit = false
-                if t[i] is .Space { i = skip_space(t, i) }
-                if i < t.len() && t[i] is .Delim(c) {
-                    if join_of(c) is .Some(j) {
-                        next = j
-                        explicit = true
-                        i = skip_space(t, i + 1)
-                    } else if c == '*' {
-                        if parts.len() > 0 {
-                            steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
-                            join = .Descendant
-                        }
-                        parts.push(.Any)
-                        i += 1
-                        continue
-                    } else if c == '.' && i + 1 < t.len() && t[i + 1] is .Ident(name) {
-                        if i > 0 && t[i - 1] is .Space && parts.len() > 0 {
-                            steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
-                            join = .Descendant
-                        }
+    let i = skip_space(t, 0)
+    // A leading combinator, as in `:has(> a)` or a nested rule.
+    if (relative || parent.len() > 0) && i < t.len() && t[i] is .Delim(c) && join_of(c) is .Some(first) {
+        i = skip_space(t, i + 1)
+        join = first
+        if !relative {
+            steps.push(Step { join: .Same, parts: [.Is(parent.clone())] })
+            nested = true
+        }
+    }
+    loop {
+        let parts: Vec<Simple> = []
+        let from = i
+        i = parse_type(t, i, mut parts)?
+        while i < t.len() {
+            if !(pseudo is .None) && !(t[i] is .Colon | .Space) { fail Bad {} }
+            match t[i] {
+                .Hash(name) => { parts.push(.Id(name.clone())); i += 1 },
+                .Delim(c) => {
+                    if c == '.' {
+                        if i + 1 >= t.len() { fail Bad {} }
+                        let .Ident(name) = t[i + 1] else { fail Bad {} }
                         parts.push(.Class(name.clone()))
                         i += 2
-                        continue
                     } else if c == '&' {
-                        if i > 0 && t[i - 1] is .Space && parts.len() > 0 {
-                            steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
-                            join = .Descendant
-                        }
                         nested = true
-                        parts.push(if parent.len() > 0 { .Is(parent.clone()) } else { .State(.Root) })
+                        parts.push(if parent.len() > 0 { .Is(parent.clone()) } else { .State(.Scope) })
                         i += 1
-                        continue
+                    } else { break }
+                },
+                .Open(c) => {
+                    if c != '[' { fail Bad {} }
+                    let end = skip_value(t, i)
+                    if !(t[end - 1] is .Close) && end < t.len() { fail Bad {} }
+                    parts.push(parse_attr(inside(t[i..end]))?)
+                    i = end
+                },
+                .Colon => {
+                    let double = i + 1 < t.len() && t[i + 1] is .Colon
+                    i += if double { 2 } else { 1 }
+                    if i >= t.len() { fail Bad {} }
+                    let end = skip_value(t, i)
+                    if t[i] is .Ident(raw) {
+                        let name = std.text.ascii_lower_str(raw)
+                        if name == "before" {
+                            pseudo = .Before
+                        } else if name == "after" {
+                            pseudo = .After
+                        } else if name == "first-line" || name == "first-letter" {
+                            pseudo = .Other
+                        } else if double {
+                            if !known_part(name) { fail Bad {} }
+                            pseudo = .Other
+                        } else {
+                            parts.push(plain_pseudo(name)?)
+                        }
+                    } else if t[i] is .Func(name) {
+                        let name = std.text.ascii_lower_str(name)
+                        if double {
+                            if name != "part" && name != "slotted" && name != "highlight" && !name.starts_with("view-transition") { fail Bad {} }
+                            pseudo = .Other
+                        } else { parts.push(func_pseudo(name, inside(t[i..end]), parent)?) }
                     } else {
                         fail Bad {}
                     }
-                }
-                if parts.len() == 0 {
-                    // A leading combinator, as in `:has(> a)` or a nested rule.
-                    if explicit && (relative || parent.len() > 0) && steps.len() == 0 {
-                        if !relative {
-                            steps.push(Step { join: .Same, parts: [.Is(parent.clone())] })
-                            nested = true
-                        }
-                        join = next
-                        continue
-                    }
-                    fail Bad {}
-                }
-                if i >= t.len() {
-                    if explicit { fail Bad {} }
-                    break
-                }
-                steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
-                join = next
-            },
-            .Ident(name) => {
-                if parts.len() > 0 { fail Bad {} }
-                parts.push(.Tag(std.text.ascii_lower_str(name)))
-                i += 1
-            },
-            .Hash(name) => {
-                parts.push(.Id(name.clone()))
-                i += 1
-            },
-            .Open(c) => {
-                if c != '[' { fail Bad {} }
-                let end = skip_value(t, i)
-                parts.push(parse_attr(inside(t[i..end]))?)
-                i = end
-            },
-            .Colon => {
-                let double = i + 1 < t.len() && t[i + 1] is .Colon
-                i += if double { 2 } else { 1 }
-                if i >= t.len() { fail Bad {} }
-                let end = skip_value(t, i)
-                if t[i] is .Ident(raw) {
-                    let name = std.text.ascii_lower_str(raw)
-                    if name == "before" {
-                        pseudo = .Before
-                    } else if name == "after" {
-                        pseudo = .After
-                    } else if double || name == "first-line" || name == "first-letter" {
-                        pseudo = .Other
-                    } else {
-                        parts.push(plain_pseudo(name)?)
-                    }
-                } else if t[i] is .Func(name) {
-                    if double { pseudo = .Other } else { parts.push(func_pseudo(name, inside(t[i..end]), parent)?) }
-                } else {
-                    fail Bad {}
-                }
-                if parts.len() == 0 { parts.push(.Any) }
-                i = end
-            },
-            _ => fail Bad {},
+                    i = end
+                },
+                _ => break,
+            }
         }
+        if i == from { fail Bad {} }
+        if parts.len() == 0 { parts.push(.Any) }
+        steps.push(Step { join, parts: move parts })
+        let gap = i
+        i = skip_space(t, i)
+        if i >= t.len() { break }
+        if !(pseudo is .None) { fail Bad {} }
+        join = .Descendant
+        if t[i] is .Delim(c) && join_of(c) is .Some(next) {
+            join = next
+            i = skip_space(t, i + 1)
+        } else if i == gap { fail Bad {} }
     }
-    if parts.len() == 0 { fail Bad {} }
-    steps.push(Step { join, parts: move parts })
     if parent.len() > 0 && !nested && !relative {
         steps[0].join = .Descendant
         steps.insert(0, Step { join: .Same, parts: [.Is(parent.clone())] }) catch { NotFound {} => fail Bad {} }
@@ -221,22 +210,67 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
     Selector { steps: move steps, pseudo, weight }
 }
 
+priv fn known_part(name: str) -> bool {
+    match name {
+        "marker" | "selection" | "placeholder" | "backdrop" | "file-selector-button" | "cue" | "target-text" | "spelling-error" | "grammar-error" | "details-content" | "view-transition" => true,
+        _ => name.starts_with("-webkit-"),
+    }
+}
+
+/// Reads a tag name or `*`, with the namespace before it if there is one.
+priv fn parse_type(t: [Tok], from: u64, mut parts: Vec<Simple>) -> u64 fails { Bad } {
+    let i = from
+    let none = false
+    if i + 1 < t.len() && t[i + 1] is .Delim('|') && t[i] is .Delim('*') { i += 2 } else if i < t.len() && t[i] is .Delim('|') { i += 1; none = true }
+    if i >= t.len() { if i != from { fail Bad {} }; return i }
+    if t[i] is .Ident(name) {
+        parts.push(.Tag { low: std.text.ascii_lower_str(name), name: name.clone() })
+        i += 1
+    } else if t[i] is .Delim('*') {
+        parts.push(.Any)
+        i += 1
+    } else if i != from { fail Bad {} }
+    if none { parts.push(.NoSpace) }
+    // No prefix can have been declared.
+    if i < t.len() && t[i] is .Delim('|') { fail Bad {} }
+    i
+}
+
 priv fn parse_attr(t: Vec<Tok>) -> Simple fails { Bad } {
     let w = [x.clone() for x in t if !(x is .Space)]
+    let any = false
+    if w.len() > 1 && w[0] is .Delim('*') && w[1] is .Delim('|') { any = true; w = w[2..].to_vec() } else if w.len() > 0 && w[0] is .Delim('|') { w = w[1..].to_vec() }
     if w.len() == 0 { fail Bad {} }
-    let .Ident(raw) = w[0] else { fail Bad {} }
-    let name = std.text.ascii_lower_str(raw)
-    if w.len() == 1 { return .Attr { name: move name, op: 0, value: "", fold: false } }
+    let .Ident(name) = w[0] else { fail Bad {} }
+    let low = std.text.ascii_lower_str(name)
+    if w.len() == 1 { return .Attr { low, name: name.clone(), any, op: 0, value: "", fold: false } }
     let .Delim(op) = w[1] else { fail Bad {} }
-    let at: u64 = if op == '=' { 2 } else { 3 }
+    let at: u64 = 2
+    if op != '=' {
+        if !(op == '~' || op == '|' || op == '^' || op == '$' || op == '*') || w.len() < 3 || !(w[2] is .Delim('=')) { fail Bad {} }
+        at = 3
+    }
     if at >= w.len() { fail Bad {} }
     let value = match w[at] {
         .Str(s) => s.clone(),
         .Ident(s) => s.clone(),
         _ => fail Bad {},
     }
-    let fold = name == "type" || name == "dir" || name == "lang" || (at + 1 < w.len() && w[at + 1] is .Ident(f) && (f == "i" || f == "I"))
-    .Attr { name: move name, op, value: move value, fold }
+    let fold = folds(low)
+    if at + 1 < w.len() {
+        let .Ident(f) = w[at + 1] else { fail Bad {} }
+        if f == "i" || f == "I" { fold = true } else if f == "s" || f == "S" { fold = false } else { fail Bad {} }
+        if at + 2 < w.len() { fail Bad {} }
+    }
+    .Attr { low, name: name.clone(), any, op, value: move value, fold }
+}
+
+/// Attributes of HTML whose values match whatever their case.
+priv fn folds(name: str) -> bool {
+    match name {
+        "accept" | "accept-charset" | "align" | "alink" | "axis" | "bgcolor" | "charset" | "checked" | "clear" | "codetype" | "color" | "compact" | "declare" | "defer" | "dir" | "direction" | "disabled" | "enctype" | "face" | "frame" | "hreflang" | "http-equiv" | "lang" | "language" | "link" | "media" | "method" | "multiple" | "nohref" | "noresize" | "noshade" | "nowrap" | "readonly" | "rel" | "rev" | "rules" | "scope" | "scrolling" | "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" | "vlink" => true,
+        _ => false,
+    }
 }
 
 priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
@@ -263,8 +297,16 @@ priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
         "last-of-type" => .Nth { a: 0, b: 1, last: true, typed: true },
         "only-child" => .Is([Selector { steps: [Step { join: .Same, parts: [.Nth { a: 0, b: 1, last: false, typed: false }, .Nth { a: 0, b: 1, last: true, typed: false }] }], weight: 0x100 }]),
         "only-of-type" => .Is([Selector { steps: [Step { join: .Same, parts: [.Nth { a: 0, b: 1, last: false, typed: true }, .Nth { a: 0, b: 1, last: true, typed: true }] }], weight: 0x100 }]),
-        "visited" | "autofill" | "invalid" | "user-invalid" | "fullscreen" | "modal" | "popover-open" | "indeterminate" | "default" | "playing" | "paused" => .State(.Never),
-        "valid" | "user-valid" | "defined" | "read-write" | "read-only" => .Any,
+        "read-write" => .State(.Editable),
+        "read-only" => .Not([Selector { steps: [Step { join: .Same, parts: [.State(.Editable)] }], weight: 0x100 }]),
+        "indeterminate" => .State(.Mixed),
+        "default" => .State(.Default),
+        "modal" => .State(.Modal),
+        "popover-open" => .State(.Popped),
+        "invalid" => .State(.Invalid),
+        "valid" => .State(.Valid),
+        "defined" => .State(.Defined),
+        "visited" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "fullscreen" | "playing" | "paused" | "muted" | "seeking" | "buffering" | "stalled" | "volume-locked" | "current" | "past" | "future" | "host" | "in-range" | "out-of-range" | "picture-in-picture" | "xr-overlay" | "target-current" | "active-view-transition" => .State(.Never),
         _ => fail Bad {},
     }
 }
@@ -287,10 +329,18 @@ priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple 
         "nth-of-type" => parse_nth(args, false, true)?,
         "nth-last-of-type" => parse_nth(args, true, true)?,
         "lang" => {
-            if args.len() == 0 { fail Bad {} }
-            let .Ident(l) = args[0] else { fail Bad {} }
-            .Attr { name: "lang", op: '|', value: l.clone(), fold: true }
+            let list: Vec<str> = []
+            for part in split_commas(args) {
+                for x in part { match x { .Space => {}, .Ident(l) => list.push(std.text.ascii_lower_str(l)), .Str(l) => list.push(std.text.ascii_lower_str(l)), .Delim('*') => list.push("*"), _ => fail Bad {} } }
+            }
+            if list.len() == 0 { fail Bad {} }
+            .Lang(move list)
         },
+        "dir" => {
+            for x in args { if x is .Ident(l) { return .Dir(std.text.ascii_lower_str(l) == "rtl") } }
+            fail Bad {}
+        },
+        "state" | "host" | "host-context" | "active-view-transition-type" => .State(.Never),
         _ => fail Bad {},
     }
 }
@@ -330,10 +380,10 @@ priv fn weigh(steps: Vec<Step>) -> u64 {
     for s in steps {
         for p in s.parts {
             w += match p {
-                .Any | .Where => 0,
+                .Any | .NoSpace | .Where => 0,
                 .Tag => 1,
                 .Id => 0x10000,
-                .Class | .Attr | .Nth | .State => 0x100,
+                .Class | .Attr | .Nth | .Lang | .Dir | .State => 0x100,
                 .Is(l) => heaviest(l),
                 .Not(l) => heaviest(l),
                 .Has(l) => heaviest(l),
@@ -442,14 +492,54 @@ priv fn attr_matches(have: str, op: u8, want: str) -> bool {
     }
 }
 
+priv fn same_folded(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if float.html.lower(a[i]) != float.html.lower(b[i]) { return false } }
+    true
+}
+
 priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
     match p {
         .Any => true,
-        .Tag(t) => d.nodes[id].name == t || (!(d.nodes[id].ns is .Html) && std.text.ascii_lower_str(d.nodes[id].name) == t),
-        .Id(v) => if d.attr(id, "id") is .Some(have) { have == v } else { false },
-        .Class(v) => if d.attr(id, "class") is .Some(have) { has_word(have, v) } else { false },
-        .Attr { name, op, value, fold } => {
-            let .Some(have) = d.attr(id, name) else { return false }
+        .Tag { low, name } => if d.folds(id) { d.nodes[id].name == low } else { d.nodes[id].name == name },
+        .NoSpace => d.nodes[id].ns is .Null,
+        .Id(v) => if d.attr(id, "id") is .Some(have) { if d.quirks is .Yes { same_folded(have, v) } else { have == v } } else { false },
+        .Class(v) => if d.attr(id, "class") is .Some(have) { if d.quirks is .Yes { let l: str = have.to_owned(); has_word(std.text.ascii_lower_str(l), std.text.ascii_lower_str(v)) } else { has_word(have, v) } } else { false },
+        .Lang(l) => {
+            let at = id
+            while at != float.dom.NIL {
+                if d.nodes[at].kind is .Element && d.attr(at, "lang") is .Some(raw) {
+                    let have = std.text.ascii_lower_str(raw.to_owned())
+                    for want in l { if (want == "*" && !have.is_empty()) || (!want.is_empty() && (have == want || have.starts_with("$want-"))) || (want.starts_with("*-") && have.contains(want[1..])) { return true } }
+                    return false
+                }
+                at = d.nodes[at].parent
+            }
+            false
+        },
+        .Dir(rtl) => {
+            let at = id
+            while at != float.dom.NIL {
+                if d.nodes[at].kind is .Element && d.attr(at, "dir") is .Some(raw) {
+                    let have = std.text.ascii_lower_str(raw.to_owned())
+                    if have == "rtl" { return rtl }
+                    if have == "ltr" { return !rtl }
+                }
+                at = d.nodes[at].parent
+            }
+            !rtl
+        },
+        .Attr { low, name, any, op, value, fold } => {
+            let html = d.folds(id)
+            let want: view str = if html { low } else { name }
+            let found: Option<view str> = .None
+            for a in d.nodes[id].attrs {
+                if a.name != want { if !(any && a.name == name) { continue } }
+                if !any && !(a.ns is .None) { continue }
+                found = .Some(a.value)
+                break
+            }
+            let .Some(have) = found else { return false }
             if op == 0 { return true }
             if fold {
                 let low: str = have.to_owned()
@@ -467,7 +557,6 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
             false
         },
         .Nth { a, b, last, typed } => {
-            if d.nodes[id].parent == float.dom.NIL { return false }
             let n: i64 = 1
             let at = id
             loop {
@@ -513,8 +602,28 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
         .FocusWithin => d.inside(scene.focus, id),
         .Focus => scene.focus == id,
         .Checked => (name == "input" || name == "option") && d.is_checked(id),
-        .Disabled => is_control(name) && d.has_attr(id, "disabled"),
-        .Enabled => is_control(name) && !d.has_attr(id, "disabled"),
+        .Disabled => is_control(name) && d.is_disabled(id),
+        .Enabled => is_control(name) && !d.is_disabled(id),
+        .Editable => {
+            if name == "input" || name == "textarea" {
+                if d.has_attr(id, "readonly") || d.is_disabled(id) { return false }
+                if name == "textarea" { return true }
+                return match d.kind_of_input(id) { "checkbox" | "radio" | "button" | "submit" | "reset" | "file" | "image" | "hidden" | "range" | "color" => false, _ => true }
+            }
+            let at = id
+            while at != float.dom.NIL && d.nodes[at].kind is .Element {
+                if d.attr(at, "contenteditable") is .Some(v) { return !(v == "false") }
+                at = d.nodes[at].parent
+            }
+            false
+        },
+        .Mixed => (name == "input" && d.mixed.contains(id)) || (name == "progress" && !d.has_attr(id, "value")),
+        .Default => (name == "option" && d.has_attr(id, "selected")) || (name == "input" && d.has_attr(id, "checked")),
+        .Modal => d.on_top.contains(id) && name == "dialog",
+        .Popped => d.on_top.contains(id) && d.has_attr(id, "popover"),
+        .Invalid => is_control(name) && name != "option" && name != "optgroup" && d.is_invalid(id),
+        .Valid => is_control(name) && name != "option" && name != "optgroup" && !d.is_invalid(id),
+        .Defined => !name.contains("-") || d.defined.contains(id),
         .Empty => {
             let kid = d.nodes[id].first
             while kid != float.dom.NIL {
@@ -524,8 +633,8 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
             true
         },
         .Target => !scene.target.is_empty() && (if d.attr(id, "id") is .Some(v) { v == scene.target } else { false }),
-        .Required => is_control(name) && d.has_attr(id, "required"),
-        .Optional => is_control(name) && !d.has_attr(id, "required"),
+        .Required => (name == "input" || name == "select" || name == "textarea") && d.has_attr(id, "required"),
+        .Optional => (name == "input" || name == "select" || name == "textarea") && !d.has_attr(id, "required"),
         .Open => d.has_attr(id, "open"),
         .Placeholder => d.has_attr(id, "placeholder") && d.value_of(id).is_empty(),
     }
@@ -570,6 +679,11 @@ test "selectors match" {
     assert hits(page, "* b") == "e"
     assert hits(page, "p..x") == "invalid"
     assert hits(page, "p >") == "invalid"
+    assert hits(page, "*|p.x") == "c"
+    assert hits(page, "|p") == ""
+    assert hits(page, "[*|lang|=en]") == "b"
+    assert hits(page, "x|p") == "invalid"
+    assert hits(page, "p[lang='en' x]") == "invalid"
 }
 
 test "specificity" {

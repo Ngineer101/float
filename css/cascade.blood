@@ -67,7 +67,11 @@ priv const DEFAULTS: str = """
     ruby { display: inline }
     rt { font-size: 50% }
     iframe { border: 2px solid #c0c0c0 }
+    [popover]:not(:popover-open, dialog[open]) { display: none }
+    [popover] { position: fixed; left: 0; right: 0; top: 0; bottom: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 0.25em; overflow: auto; background: white; color: black }
+    :popover-open, dialog:modal { z-index: 2147483000 }
     dialog { position: absolute; left: 0; right: 0; width: fit-content; margin: auto; border: 3px solid; padding: 1em; background: white; color: black }
+    dialog:modal { position: fixed; top: 0; bottom: 0; height: fit-content; max-width: calc(100% - 2em - 6px); max-height: calc(100% - 2em - 6px); overflow: auto }
     option { white-space: nowrap }
     """
 
@@ -117,11 +121,11 @@ priv fn Index.of(rules: Vec<Rule>) -> Index {
                 match p {
                     .Id(n) => { id = n.clone() },
                     .Class(n) => { class = n.clone() },
-                    .Tag(n) => { tag = n.clone() },
+                    .Tag { low, .. } => { tag = low.clone() },
                     _ => {},
                 }
             }
-            if !id.is_empty() { file(mut x.ids, id, v) } else if !class.is_empty() { file(mut x.classes, class, v) } else if !tag.is_empty() { file(mut x.tags, tag, v) } else { x.rest.push(v) }
+            if !id.is_empty() { file(mut x.ids, std.text.ascii_lower_str(id), v) } else if !class.is_empty() { file(mut x.classes, std.text.ascii_lower_str(class), v) } else if !tag.is_empty() { file(mut x.tags, tag, v) } else { x.rest.push(v) }
         }
     }
     x
@@ -147,11 +151,11 @@ priv fn test_rules(rules: Vec<Rule>, list: Vec<u64>, d: float.dom.Doc, scene: Sc
 priv fn Index.find(x: Index, rules: Vec<Rule>, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo) -> Vec<Hit> {
     let hits: Vec<Hit> = []
     if d.attr(id, "id") is .Some(v) {
-        let key: str = v.to_owned()
+        let key = std.text.ascii_lower_str(v.to_owned())
         if x.ids.get_view(key) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
     }
     if d.attr(id, "class") is .Some(v) {
-        let all: str = v.to_owned()
+        let all = std.text.ascii_lower_str(v.to_owned())
         let seen: Vec<str> = []
         for w in all.replace("\n", " ").replace("\t", " ").split(" ") {
             if w.is_empty() || seen.contains(w) { continue }

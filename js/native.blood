@@ -1032,7 +1032,10 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
         .Eval => {
             let .Str(s) = v else { return v }
             let text = vm.own(s)
-            vm.evaluate(text, "eval")?
+            let old = std.mem.replace(mut vm.realm, vm.realm_here())
+            let out = try vm.evaluate(text, "eval")
+            vm.realm = old
+            out?
         },
         .Log => { let s = vm.to_text(v)?; vm.console.push(s); .Undef },
         .Job => { vm.jobs.push(Job { wake: .Then { ok: v, bad: .Undef, to: NIL }, reject: false, v: .Undef }); .Undef },
@@ -1438,9 +1441,15 @@ fn Vm.make_regex(mut vm: Vm, body: u32, flags: u32) -> Val fails { Thrown } {
     let o = vm.make(vm.p.regex, .Plain)
     let source = vm.atoms.names[body].clone()
     let f = vm.atoms.names[flags].clone()
-    let re = compile_regex(source, f, mut vm.atoms) catch { BadRegex { why } => fail vm.fault(.Syntax, "Invalid regular expression: /$source/$f: $why") }
-    vm.regexes.push(move re)
-    vm.objs[o].kind = .Regex(vm.regexes.len().to_u32() - 1)
+    let key = body.to_u64() << 32 | flags.to_u64()
+    let known = vm.regex_seen.lookup(key) ?? NIL
+    if known == NIL {
+        let re = compile_regex(source, f, mut vm.atoms) catch { BadRegex { why } => fail vm.fault(.Syntax, "Invalid regular expression: /$source/$f: $why") }
+        vm.regexes.push(move re)
+        known = vm.regexes.len().to_u32() - 1
+        vm.regex_seen.insert(key, known)
+    }
+    vm.objs[o].kind = .Regex(known)
     vm.add_slot(o, A_LASTINDEX, .Num(0.0), WRITABLE)
     .Obj(o)
 }

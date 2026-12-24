@@ -401,6 +401,7 @@ fn Vm.big_against(vm: Vm, b: u32, n: f64) -> i32 {
 // Bigints
 
 pub fn Vm.big(mut vm: Vm, move b: std.bigint.BigInt) -> Val {
+    if (try vm.free_bigs.pop()).ok() is .Some(id) { vm.bigs[id] = move b; return .Big(id) }
     vm.bigs.push(move b)
     .Big(vm.bigs.len().to_u32() - 1)
 }

@@ -2,7 +2,7 @@
 /// Each test prints what failed, and then how many of its subtests passed.
 namespace float.tools.wpt
 
-const REPORT: str = r##"add_completion_callback((tests, status) => { console.log("\u0001" + JSON.stringify([status.status, status.message ?? "", tests.map((t) => [t.status, t.name, t.message ?? ""])])); });"##
+const REPORT: str = r##"setup({ output: false }); add_completion_callback((tests, status) => { console.log("\u0001" + JSON.stringify([status.status, status.message ?? "", tests.map((t) => [t.status, t.name, t.message ?? ""])])); });"##
 const SITE: str = "http://web-platform.test:8000"
 
 /// Serves the tests' folder the way their own server does, as far as that takes no code.
@@ -73,8 +73,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             i += 1
             if i % shards != shard || i < first { continue }
             print("> $i $path")
-            let tab = float.tab.open(float.page.Ask { url: "$SITE/$path" }, float.tab.Setting { screen: float.css.Screen { width: 800.0, height: 600.0 }, faces: float.paint.Faces.fixed() })
+            let tab = float.tab.open(float.page.Ask { url: "$SITE/$path" }, float.tab.Setting { screen: float.css.Screen { width: 800.0, height: 600.0 }, faces: float.paint.Faces.fixed(), sampling: loud })
             tab.settle(12000.0)
+            if loud { print(tab.vm.hot_spots()) }
             let told = false
             for line in tab.vm.console {
                 if line.starts_with("\u{1}") { print("= ${line[1..]}"); told = true } else if loud { print("| $line") }

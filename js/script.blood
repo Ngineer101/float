@@ -55,6 +55,7 @@ pub fn start() -> Vm {
     vm.p.array = vm.make(base, .Array)
     vm.array_shape = vm.root(vm.p.array)
     vm.global = vm.make(base, .Plain)
+    vm.realms.push(vm.global)
     for name in ["iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable", "unscopables", "match", "matchAll", "replace", "search", "split"] {
         let text = vm.atoms.of("Symbol.$name")
         vm.syms.push(Sym { text })
@@ -73,6 +74,7 @@ pub fn start() -> Vm {
         .Undef
     } }
     vm.booting = false
+    vm.base_objs = vm.objs.len()
     vm.epoch += 1
     vm
 }
@@ -115,9 +117,10 @@ pub fn Vm.explain(mut vm: Vm, v: Val) -> str {
 fn Vm.compiler(mut vm: Vm, source: str, name: str, library: bool) -> Compiler {
     let id = LIBRARY
     if !library || vm.sources.is_empty() {
-        if vm.sources.is_empty() && !library { vm.sources.push(""); vm.source_names.push("library") }
+        if vm.sources.is_empty() && !library { vm.sources.push(""); vm.source_names.push("library"); vm.source_realms.push(0) }
         vm.sources.push(source.clone())
         vm.source_names.push(name.clone())
+        vm.source_realms.push(vm.realm)
         id = vm.sources.len().to_u32() - 1
     }
     let c = Compiler {}
@@ -126,14 +129,15 @@ fn Vm.compiler(mut vm: Vm, source: str, name: str, library: bool) -> Compiler {
     c.template_base = vm.templates.len().to_u32()
     c.source = id
     if library { c.own_name = vm.atoms.of("$$"); c.own_call = vm.atoms.of("call") }
-    c.indexes = Vec.with_capacity(vm.atoms.names.len())
-    for n in vm.atoms.names { c.indexes.push(index_of_text(n) != NIL) }
+    c.indexes = std.mem.take(mut vm.indexes)
+    for i in c.indexes.len()..vm.atoms.names.len() { c.indexes.push(index_of_text(vm.atoms.names[i]) != NIL) }
     c
 }
 
 /// Takes in what a compiler made.
 fn Vm.adopt(mut vm: Vm, move c: Compiler) {
     let made = move c
+    vm.indexes = std.mem.take(mut made.indexes)
     for x in made.codes { vm.codes.push(x.clone()) }
     for _ in 0..made.caches { vm.caches.push(Cache {}) }
     for t in made.templates { vm.templates.push(t.clone()); vm.template_objs.push(NIL) }
@@ -156,7 +160,7 @@ pub fn Vm.evaluate(mut vm: Vm, source: str, name: str) -> Val fails { Thrown } {
     vm.adopt(move c)
     let shape = vm.root(vm.p.function)
     let f = vm.alloc(Obj { shape, kind: .Func { code, home: NIL, brand: NIL } })
-    vm.call(.Obj(f), .Obj(vm.global), [])?
+    vm.call(.Obj(f), .Obj(vm.realms[vm.realm_of(code.to_u64())]), [])?
 }
 
 /// A closure of the function expression that a program consists of.
@@ -166,7 +170,7 @@ fn Vm.function_from(mut vm: Vm, ast: Ast, main: u32, source: str, name: str, lib
     vm.adopt(move c)
     let shape = vm.root(vm.p.function)
     let f = vm.alloc(Obj { shape, kind: .Func { code, home: NIL, brand: NIL } })
-    vm.call(.Obj(f), .Obj(vm.global), [])?
+    vm.call(.Obj(f), .Obj(vm.realms[vm.realm_of(code.to_u64())]), [])?
 }
 
 /// `new Function(..)` and its relatives: 1 for generators, 2 for async functions, 3 for both.
@@ -186,7 +190,10 @@ fn Vm.make_function(mut vm: Vm, how: u8, args: Val) -> Val fails { Thrown } {
     vm.atoms = move atoms
     if bad is .Some(e) { fail vm.fault(.Syntax, e.why) }
     let head = "${if wait { "async " } else { "" }}function${if gen { "*" } else { "" }} anonymous"
-    vm.function_from(ast, main, "$head($params\n) {\n$body\n}", "anonymous", false)?
+    let old = std.mem.replace(mut vm.realm, vm.realm_here())
+    let out = try vm.function_from(ast, main, "$head($params\n) {\n$body\n}", "anonymous", false)
+    vm.realm = old
+    out?
 }
 
 /// `Function.prototype.toString`

@@ -36,7 +36,7 @@ pub fn encode(s: str, also: str) -> str {
         let c = b[i]
         let plain = c > 32 && c < 127
         if plain { for x in set { if x == c { plain = false } } }
-        if c == 32 && !also.contains(" ") { plain = true }
+        if c == 32 { plain = false; for x in set { if x == 32 { plain = true } } }
         if plain { continue }
         out.push(s[from..i])
         let v = c.to_u64()

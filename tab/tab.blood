@@ -25,6 +25,8 @@ pub struct Tab {
     hooks: float.js.Val = .Undef
     pub stage: Stage = .Parsing
     parser: float.html.Parser
+    /// The whole text of a page that is XML.
+    xml: str = ""
     /// Scripts that run once the markup is read.
     later: Vec<u32> = []
     pub past: Vec<Stop> = []
@@ -40,6 +42,8 @@ pub struct Setting {
     pub net: float.net.Net = float.net.Net {}
     /// `localStorage`, for the origin of the page to open.
     pub kept: Vec<str> = []
+    /// Whether to note where scripts spend their time.
+    pub sampling: bool = false
 }
 
 priv fn error_page(a: float.page.Answer) -> str {
@@ -49,11 +53,12 @@ priv fn error_page(a: float.page.Answer) -> str {
 
 /// Opens an address, up to the point where its markup is about to be read.
 pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.Web } {
-    let Setting { screen, faces, net, kept } = move how
+    let Setting { screen, faces, net, kept, sampling: how_loud } = move how
     let first = ask.clone()
     first.headers.push(("float-kind", "page"))
     let a = net.load([first])[0].clone()
     let vm = float.js.start()
+    vm.sampling = how_loud
     let secret = float.page.Web.secret()
     vm.seed = 1
     if secret.len() >= 8 { for i in 0..8u64 { vm.seed = ((vm.seed & 0x00ff_ffff_ffff_ffff) << 8) | secret[i].to_u64() } }
@@ -66,7 +71,14 @@ pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.We
     vm.base_url = a.url.clone()
     let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a) }
     let hooks = vm.boot_web()
-    Tab { vm: move vm, hooks, parser: float.html.Parser.new(markup, true), past: [Stop { url: a.url.clone() }] }
+    vm.hold(hooks)
+    let xml = ""
+    if a.status != 0 && is_xml(a.kind) {
+        vm.world[0].page.doc.nodes[0].data = float.page.plain_kind(a.kind)
+        vm.world[0].page.doc.xmls.insert(float.dom.ROOT)
+        xml = std.mem.take(mut markup)
+    }
+    Tab { vm: move vm, hooks, xml, parser: float.html.Parser.new(markup, true), past: [Stop { url: a.url.clone() }] }
 }
 
 fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val needs { float.page.Web } {
@@ -76,6 +88,34 @@ fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val need
 }
 
 /// Lets the parser and the page take turns at holding the document.
+/// Reads a page that is XML, all of it before any of its scripts runs.
+priv fn Tab.parse_xml(mut t: Tab) needs { float.page.Web } {
+    let text = std.mem.take(mut t.xml)
+    let why = ""
+    try { float.html.parse_xml(mut t.vm.world[0].page.doc, float.dom.ROOT, text)? } catch { float.html.Malformed { why: w, .. } => { why = w } }
+    if !why.is_empty() { float.html.note_error(mut t.vm.world[0].page.doc, float.dom.ROOT, why) }
+    t.vm.world[0].page.touch(float.page.SHEETS)
+    let _ = t.call("grown", [])
+    let list: Vec<u32> = []
+    for i in 0..t.vm.world[0].page.doc.nodes.len().to_u32() { if t.vm.world[0].page.doc.is_html(i, "script") { list.push(i) } }
+    for s in list { t.script(s) }
+}
+
+/// Runs a script the parser has come to, fetches it first, or puts it off.
+priv fn Tab.script(mut t: Tab, script: u32) needs { float.page.Web } {
+    t.need_sheets()
+    let e = t.vm.node_value(script)
+    if t.call("script", [e]) is .Num(n) {
+        if n == 1.0 { t.run_file(script) }
+        if n == 2.0 { t.later.push(script) }
+    }
+}
+
+priv fn is_xml(kind: str) -> bool {
+    let k = float.page.plain_kind(kind)
+    k == "text/xml" || k == "application/xml" || (k.ends_with("+xml") && k != "image/svg+xml")
+}
+
 priv fn Tab.trade(mut t: Tab) {
     let doc = std.mem.replace(mut t.parser.doc, float.dom.Doc.new())
     t.parser.doc = std.mem.replace(mut t.vm.world[0].page.doc, move doc)
@@ -83,6 +123,7 @@ priv fn Tab.trade(mut t: Tab) {
 
 /// Reads the markup to its end, running scripts on the way.
 fn Tab.parse(mut t: Tab) needs { float.page.Web } {
+    if !t.xml.is_empty() { t.parse_xml() }
     loop {
         t.trade()
         let script = t.parser.advance()
@@ -90,12 +131,7 @@ fn Tab.parse(mut t: Tab) needs { float.page.Web } {
         t.vm.world[0].page.touch(float.page.SHEETS)
         if script == float.dom.NIL { break }
         let _ = t.call("grown", [])
-        t.need_sheets()
-        let e = t.vm.node_value(script)
-        if t.call("script", [e]) is .Num(n) {
-            if n == 1.0 { t.run_file(script) }
-            if n == 2.0 { t.later.push(script) }
-        }
+        t.script(script)
         let more = std.mem.take(mut t.vm.world[0].written)
         if !more.is_empty() { t.parser.write(more) }
     }

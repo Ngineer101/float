@@ -1,0 +1,388 @@
+/// XML: a reader for well-formed documents, and writing them back out.
+namespace float.html
+
+const XHTML: str = "http://www.w3.org/1999/xhtml"
+const SVG: str = "http://www.w3.org/2000/svg"
+const MATHML: str = "http://www.w3.org/1998/Math/MathML"
+const XML: str = "http://www.w3.org/XML/1998/namespace"
+const XMLNS: str = "http://www.w3.org/2000/xmlns/"
+const XLINK: str = "http://www.w3.org/1999/xlink"
+
+/// Why markup isn't well-formed, and where.
+pub struct Malformed {
+    pub why: str
+    pub at: u64
+}
+
+struct Reader {
+    b: Vec<u8>
+    at: u64 = 0
+    /// Prefixes in scope and what they stand for, innermost last.
+    spaces: Vec<(str, str)> = []
+    /// Entities the document declares.
+    entities: Map<str, str> = Map.new()
+    /// How much text entities have put in, so that they can't grow without end.
+    grown: u64 = 0
+    /// Whether the names HTML gives to characters may be used too.
+    html_names: bool = false
+}
+
+priv fn is_name_start(c: u8) -> bool { is_alpha(c) || c == '_' || c == ':' || c >= 128 }
+priv fn is_name_byte(c: u8) -> bool { is_name_start(c) || is_digit(c) || c == '-' || c == '.' || c == 0xb7 }
+
+fn Reader.bad(r: Reader, why: str) -> Malformed { Malformed { why: why.clone(), at: r.at } }
+fn Reader.here(r: Reader, word: str) -> bool { starts_at(r.b, r.at, word) }
+fn Reader.skip(mut r: Reader) { while r.at < r.b.len() && is_space(r.b[r.at]) { r.at += 1 } }
+fn Reader.take(r: Reader, from: u64, to: u64) -> str { std.text.from_utf8_lossy(r.b[from..to]) }
+
+priv fn starts_at(b: Vec<u8>, at: u64, word: str) -> bool {
+    let w: [u8] = word
+    at + w.len() <= b.len() && std.bytes.eq(b[at..at + w.len()], w)
+}
+
+fn Reader.name(mut r: Reader) -> str fails { Malformed } {
+    let from = r.at
+    if r.at >= r.b.len() || !is_name_start(r.b[r.at]) { fail r.bad("a name was expected") }
+    while r.at < r.b.len() && is_name_byte(r.b[r.at]) { r.at += 1 }
+    r.take(from, r.at)
+}
+
+/// Reads up to `end`, and past it.
+fn Reader.until(mut r: Reader, end: str, what: str) -> str fails { Malformed } {
+    let from = r.at
+    while r.at < r.b.len() {
+        if r.here(end) {
+            let s = r.take(from, r.at)
+            r.at += end.len()
+            return s
+        }
+        r.at += 1
+    }
+    r.at = from
+    fail r.bad("$what isn't closed")
+}
+
+/// Reads a reference after its `&`. Answers the character it stands for, or none after putting
+/// the text of an entity in its place.
+fn Reader.reference(mut r: Reader, in_attr: bool) -> Option<str> fails { Malformed } {
+    let from = r.at
+    while r.at < r.b.len() && r.b[r.at] != ';' && r.at - from < 64 { r.at += 1 }
+    if r.at >= r.b.len() || r.b[r.at] != ';' { r.at = from; fail r.bad("an ampersand has to be written as &amp;") }
+    let name = r.take(from, r.at)
+    r.at += 1
+    if name.starts_with("#") {
+        let digits: str = name[1..].clone()
+        let code: u64 = 0
+        let hex = digits.starts_with("x")
+        let raw: [u8] = digits
+        let i: u64 = if hex { 1 } else { 0 }
+        if i >= raw.len() { fail r.bad("&$name; is not a character") }
+        while i < raw.len() {
+            let c = raw[i] | 32
+            let v: u64 = if is_digit(raw[i]) { (raw[i] - '0').to_u64() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { fail r.bad("&$name; is not a character") }
+            code = std.num.min(code * (if hex { 16 } else { 10 }) + v, 0x11_0000)
+            i += 1
+        }
+        if code == 0 || code > 0x10_ffff || (code >= 0xd800 && code < 0xe000) || (code < 32 && code != 9 && code != 10 && code != 13) { fail r.bad("&$name; is not a character") }
+        let out = ""
+        std.text.push_char(mut out, std.text.Char(code.to_u32()))
+        return .Some(out)
+    }
+    match name {
+        "lt" => return .Some("<"),
+        "gt" => return .Some(">"),
+        "amp" => return .Some("&"),
+        "quot" => return .Some("\""),
+        "apos" => return .Some("'"),
+        _ => {},
+    }
+    if r.entities.get_view(name) is .Some(v) {
+        let text: str = v.to_owned()
+        r.grown += text.len() + 16
+        if r.grown > 1_000_000 { fail r.bad("the entities grow too large") }
+        if in_attr { return .Some(text) }
+        let rest = r.b[r.at..].to_vec()
+        let raw: [u8] = text
+        r.b.truncate(r.at)
+        for c in raw { r.b.push(c) }
+        r.b.append_copy(rest)
+        return .None
+    }
+    if r.html_names {
+        let plain = "&$name;"
+        let v = attr_value(plain)
+        if v != plain { return .Some(v) }
+    }
+    fail r.bad("the entity &$name; is not known")
+}
+
+fn Reader.quoted(mut r: Reader) -> str fails { Malformed } {
+    let q = if r.at < r.b.len() { r.b[r.at] } else { 0 }
+    if q != '"' && q != '\'' { fail r.bad("a quoted value was expected") }
+    r.at += 1
+    let out: Vec<u8> = []
+    loop {
+        if r.at >= r.b.len() { fail r.bad("a value isn't closed") }
+        let c = r.b[r.at]
+        r.at += 1
+        if c == q { break }
+        if c == '<' { fail r.bad("a value can't hold <") }
+        if c == '&' { if r.reference(true)? is .Some(s) { let raw: [u8] = s; for c in raw { out.push(c) } } } else { out.push(if is_space(c) { ' ' } else { c }) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn Reader.lookup(r: Reader, prefix: str) -> Option<str> {
+    if prefix == "xml" { return .Some(XML) }
+    if prefix == "xmlns" { return .Some(XMLNS) }
+    let i = r.spaces.len()
+    while i > 0 {
+        i -= 1
+        if r.spaces[i].0 == prefix { return .Some(r.spaces[i].1.clone()) }
+    }
+    if prefix.is_empty() { .Some("") } else { .None }
+}
+
+/// The part before a name's colon, and the part after.
+priv fn halves(name: str) -> (str, str) {
+    if (try name.find(":")).ok() is .Some(i) { (name[..i].clone(), name[i + 1..].clone()) } else { ("", name.clone()) }
+}
+
+pub fn float.dom.Doc.space_id(mut d: float.dom.Doc, uri: str) -> u32 {
+    for i in 0..d.spaces.len() { if d.spaces[i] == uri { return i.to_u32() } }
+    d.spaces.push(uri.clone())
+    (d.spaces.len() - 1).to_u32()
+}
+
+pub fn float.dom.Doc.ns_of(mut d: float.dom.Doc, uri: str) -> float.dom.Ns {
+    if uri.is_empty() { .Null } else if uri == XHTML { .Html } else if uri == SVG { .Svg } else if uri == MATHML { .Math } else { .Other(d.space_id(uri)) }
+}
+
+fn Reader.doctype(mut r: Reader, mut d: float.dom.Doc) -> u32 fails { Malformed } {
+    r.skip()
+    let name = r.name()?
+    let node = float.dom.Node { kind: .Doctype, name }
+    r.skip()
+    if r.here("PUBLIC") {
+        r.at += 6
+        r.skip()
+        node.public_id = r.quoted()?
+        r.skip()
+        node.system_id = r.quoted()?
+        if node.public_id.starts_with("-//W3C//DTD XHTML") || node.public_id.starts_with("-//W3C//DTD MathML") || node.public_id.starts_with("-//WAPFORUM") { r.html_names = true }
+    } else if r.here("SYSTEM") {
+        r.at += 6
+        r.skip()
+        node.system_id = r.quoted()?
+    }
+    r.skip()
+    if r.here("[") {
+        r.at += 1
+        loop {
+            r.skip()
+            if r.at >= r.b.len() { fail r.bad("the document type isn't closed") }
+            if r.here("]") { r.at += 1; break }
+            if r.here("<!--") { r.at += 4; let _ = r.until("-->", "a comment")?; continue }
+            if r.here("<?") { r.at += 2; let _ = r.until("?>", "an instruction")?; continue }
+            if r.here("<!ENTITY") {
+                r.at += 8
+                r.skip()
+                let outside = r.here("%")
+                if outside { r.at += 1; r.skip() }
+                let key = r.name()?
+                r.skip()
+                if r.at < r.b.len() && (r.b[r.at] == '"' || r.b[r.at] == '\'') {
+                    let end = if r.b[r.at] == '"' { "\"" } else { "'" }
+                    r.at += 1
+                    let v = r.until(end, "an entity")?
+                    // Characters written as numbers count at once, other entities where it is used.
+                    let v = v.replace("&#60;", "<").replace("&#38;", "&").replace("&#x3C;", "<").replace("&#x26;", "&").replace("&#34;", "\"").replace("&#39;", "'")
+                    if !outside && !r.entities.contains(key) { r.entities.insert(key, v) }
+                }
+                let _ = r.until(">", "a declaration")?
+                continue
+            }
+            if r.here("<!") {
+                while r.at < r.b.len() && r.b[r.at] != '>' {
+                    let c = r.b[r.at]
+                    r.at += 1
+                    if c == '"' || c == '\'' { let _ = r.until(if c == '"' { "\"" } else { "'" }, "a value")? }
+                }
+                r.at += 1
+                continue
+            }
+            if r.here("%") { let _ = r.until(";", "a reference")?; continue }
+            fail r.bad("this can't be in a document type")
+        }
+        r.skip()
+    }
+    if !r.here(">") { fail r.bad("the document type isn't closed") }
+    r.at += 1
+    d.add(move node)
+}
+
+/// Reads a start tag after its `<`. Answers the element and whether it is closed already.
+fn Reader.tag(mut r: Reader, mut d: float.dom.Doc) -> (u32, bool) fails { Malformed } {
+    let full = r.name()?
+    let raw: Vec<(str, str)> = []
+    let closed = false
+    loop {
+        let from = r.at
+        r.skip()
+        if r.here("/>") { r.at += 2; closed = true; break }
+        if r.here(">") { r.at += 1; break }
+        if r.at == from { fail r.bad("the tag $full is broken") }
+        let name = r.name()?
+        r.skip()
+        if !r.here("=") { fail r.bad("the attribute $name has no value") }
+        r.at += 1
+        r.skip()
+        let value = r.quoted()?
+        for a in raw { if a.0 == name { fail r.bad("the attribute $name is there twice") } }
+        if name == "xmlns" { r.spaces.push(("", value.clone())) } else if name.starts_with("xmlns:") {
+            if value.is_empty() { fail r.bad("the namespace of $name is empty") }
+            r.spaces.push((name[6..].clone(), value.clone()))
+        }
+        raw.push((name, value))
+    }
+    let (prefix, local) = halves(full)
+    if local.is_empty() || local.contains(":") { fail r.bad("$full is not a name") }
+    let .Some(uri) = r.lookup(prefix) else { fail r.bad("the prefix $prefix stands for no namespace") }
+    let attrs: Vec<float.dom.Attr> = []
+    for a in raw {
+        let (p, l) = halves(a.0)
+        if a.0 == "xmlns" { attrs.push(float.dom.Attr { name: "xmlns", value: a.1.clone(), ns: .Xmlns }); continue }
+        if p.is_empty() { attrs.push(float.dom.Attr { name: a.0.clone(), value: a.1.clone() }); continue }
+        let .Some(space) = r.lookup(p) else { fail r.bad("the prefix $p stands for no namespace") }
+        let ns: float.dom.AttrNs = if p == "xmlns" { .Xmlns } else if space == XML { .Xml } else if space == XLINK { .Xlink } else { .Other(d.space_id(space)) }
+        attrs.push(float.dom.Attr { name: l, value: a.1.clone(), ns, prefix: p })
+    }
+    let ns = d.ns_of(uri)
+    let id = d.element(local, ns, move attrs)
+    d.nodes[id].prefix = prefix
+    (id, closed)
+}
+
+/// Reads a document into the children of `into`, a document or fragment.
+pub fn parse_xml(mut d: float.dom.Doc, into: u32, input: str) fails { Malformed } {
+    let r = Reader { b: normalize_newlines(input) }
+    if r.here("\u{feff}") { r.at = 3 }
+    // Open elements, with how many namespaces were in scope outside them and their whole name.
+    let open: Vec<(u32, u64, str)> = []
+    let text: Vec<u8> = []
+    let whole = d.nodes[into].kind is .Document
+    let had = false
+    if r.here("<?xml") && r.at + 5 < r.b.len() && is_space(r.b[r.at + 5]) { let _ = r.until("?>", "the declaration")? }
+    while r.at < r.b.len() {
+        let c = r.b[r.at]
+        let top = if open.len() > 0 { open[open.len() - 1].0 } else { into }
+        if c != '<' {
+            if c == '&' {
+                if whole && open.len() == 0 { fail r.bad("there is text outside the element") }
+                r.at += 1
+                if r.reference(false)? is .Some(s) { let raw: [u8] = s; for c in raw { text.push(c) } }
+                continue
+            }
+            if whole && open.len() == 0 {
+                if !is_space(c) { fail r.bad(if had { "there is something after the element" } else { "there is text before the element" }) }
+            } else {
+                if c == '>' && text.len() >= 2 && text[text.len() - 1] == ']' && text[text.len() - 2] == ']' { fail r.bad("text can't hold ]]>") }
+                if c < 32 && !is_space(c) { fail r.bad("there is a character XML doesn't allow") }
+                text.push(c)
+            }
+            r.at += 1
+            continue
+        }
+        if text.len() > 0 {
+            let t = d.text(std.text.from_utf8_lossy(text))
+            text.clear()
+            d.append(top, t)
+        }
+        if r.here("<!--") {
+            r.at += 4
+            let s = r.until("-->", "a comment")?
+            if s.contains("--") || s.ends_with("-") { fail r.bad("a comment can't hold --") }
+            let n = d.add(float.dom.Node { kind: .Comment, data: s })
+            d.append(top, n)
+        } else if r.here("<![CDATA[") {
+            if whole && open.len() == 0 { fail r.bad("there is text outside the element") }
+            r.at += 9
+            let s = r.until("]]>", "a CDATA section")?
+            let n = d.add(float.dom.Node { kind: .Text, name: "#cdata", data: s })
+            d.append(top, n)
+        } else if r.here("<?") {
+            r.at += 2
+            let name = r.name()?
+            if std.text.ascii_lower_str(name) == "xml" { fail r.bad("the declaration has to come first") }
+            let from = r.at
+            r.skip()
+            if r.at == from && !r.here("?>") { fail r.bad("the instruction $name is broken") }
+            let s = r.until("?>", "an instruction")?
+            let n = d.add(float.dom.Node { kind: .Pi, name, data: s })
+            d.append(top, n)
+        } else if r.here("<!DOCTYPE") {
+            if !whole || had || open.len() > 0 { fail r.bad("the document type has to come first") }
+            r.at += 9
+            let n = r.doctype(mut d)?
+            d.append(top, n)
+        } else if r.here("</") {
+            r.at += 2
+            let name = r.name()?
+            r.skip()
+            if open.len() == 0 { fail r.bad("</$name> closes nothing") }
+            let last = open[open.len() - 1].clone()
+            if last.2 != name { fail r.bad("</$name> doesn't match <${last.2}>") }
+            if !r.here(">") { fail r.bad("</$name isn't closed") }
+            r.at += 1
+            r.spaces.truncate(last.1)
+            open.truncate(open.len() - 1)
+        } else {
+            if whole && open.len() == 0 && had { fail r.bad("there is something after the element") }
+            had = true
+            r.at += 1
+            let outside = r.spaces.len()
+            let from = r.at
+            let (id, closed) = r.tag(mut d)?
+            d.append(top, id)
+            if closed { r.spaces.truncate(outside) } else {
+                let to = from
+                while is_name_byte(r.b[to]) { to += 1 }
+                if open.len() > 2000 { fail r.bad("the elements are nested too deeply") }
+                open.push((id, outside, r.take(from, to)))
+            }
+        }
+    }
+    if open.len() > 0 { fail r.bad("<${open[open.len() - 1].2}> isn't closed") }
+    if text.len() > 0 {
+        let t = d.text(std.text.from_utf8_lossy(text))
+        d.append(into, t)
+    }
+    if whole && !had { fail r.bad("there is no element") }
+}
+
+/// Shows on a document what is wrong with it.
+pub fn note_error(mut d: float.dom.Doc, into: u32, why: str) {
+    while d.nodes[into].first != float.dom.NIL { let kid = d.nodes[into].first; d.detach(kid) }
+    let ns = d.ns_of("http://www.mozilla.org/newlayout/xml/parsererror.xml")
+    let e = d.element("parsererror", ns, [])
+    let t = d.text("This page contains an error: $why")
+    d.append(e, t)
+    d.append(into, e)
+}
+
+test "XML is read strictly" {
+    let read = parsed_as("<?xml version='1.0'?><!DOCTYPE a [<!ENTITY t \"<b>x</b>\">]><a xmlns:p='urn:p' p:k='1'>&lt;&#65;&t;<p:c/><![CDATA[<>]]><?go on?></a>")
+    assert read == "<a xmlns:p=\"urn:p\" p:k=\"1\">&lt;A<b>x</b><p:c></p:c>&lt;&gt;<?go on></a>"
+    assert parsed_as("<a><b></a>") == "</a> doesn't match <b>"
+    assert parsed_as("<a/>x") == "there is something after the element"
+    assert parsed_as("<a k=1/>") == "a quoted value was expected"
+    assert parsed_as("<a>&nbsp;</a>") == "the entity &nbsp; is not known"
+}
+
+priv fn parsed_as(s: str) -> str {
+    let d = float.dom.Doc.new()
+    try { parse_xml(mut d, float.dom.ROOT, s)? } catch { Malformed { why, .. } => return why }
+    let at = d.nodes[0].first
+    while !(d.nodes[at].kind is .Element) { at = d.nodes[at].next }
+    outer_html(d, at)
+}

@@ -75,6 +75,22 @@ pub struct Vm {
     /// Made since the last collection.
     made: u64 = 0
     made_bytes: u64 = 0
+    /// How much may be made before the next one.
+    made_limit: u64 = 400_000
+    bytes_limit: u64 = 64_000_000
+    free_bigs: Vec<u32> = []
+    /// The language's own objects come first, and always stay.
+    base_objs: u64 = 0
+    /// Values the browser itself holds on to.
+    held: Vec<Val> = []
+    /// How deep runs may be nested for garbage to be collected inside them.
+    safe: u32 = 1
+    lines: Vec<Vec<u32>> = []
+    /// Whether to note now and then which function runs, and what was noted.
+    pub sampling: bool = false
+    samples: Map<str, u64> = Map.new()
+    /// Regular expressions already compiled, by pattern and flags.
+    regex_seen: Map<u64, u32> = Map.new()
     plain_shape: u32 = 0
     array_shape: u32 = 0
     stack: Vec<Val> = []
@@ -100,7 +116,13 @@ pub struct Vm {
     free_tables: Vec<u32> = []
     free_buffers: Vec<u32> = []
     /// `let`, `const` and `class` at the top of scripts: cell, and whether constant.
-    lex: Map<u32, (u32, bool)> = Map.new()
+    lex: Map<u64, (u32, bool)> = Map.new()
+    /// The global object of each realm: the page's own, and those of frames of the same origin.
+    realms: Vec<u32> = []
+    /// The realm each source belongs to, and the one for sources to come.
+    source_realms: Vec<u32> = []
+    realm: u32 = 0
+    indexes: Vec<bool> = []
     pub global: u32 = 0
     pub p: Protos = Protos {}
     pub jobs: Vec<Job> = []
@@ -258,13 +280,67 @@ pub fn Vm.peek(mut vm: Vm, o: u32, name: u32) -> Val {
     .Undef
 }
 
-pub fn Vm.line_of(vm: Vm, source: u32, at: u32) -> (u64, u64) {
-    let b: [u8] = vm.sources[source]
-    let line: u64 = 1
-    let start: u64 = 0
-    let end = std.num.min(at.to_u64(), b.len())
-    for i in 0..end { if b[i] == '\n' { line += 1; start = i + 1 } }
-    (line, end - start + 1)
+pub fn Vm.line_of(mut vm: Vm, source: u32, at: u32) -> (u64, u64) {
+    while vm.lines.len() <= source.to_u64() { vm.lines.push([]) }
+    if vm.lines[source].len() == 0 {
+        let b: [u8] = vm.sources[source]
+        let starts: Vec<u32> = [0]
+        for i in 0..b.len() { if b[i] == '\n' { starts.push(i.to_u32() + 1) } }
+        vm.lines[source] = move starts
+    }
+    let lo: u64 = 0
+    let hi = vm.lines[source].len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if vm.lines[source][mid] <= at { lo = mid } else { hi = mid }
+    }
+    (lo + 1, (at - vm.lines[source][lo]).to_u64() + 1)
+}
+
+/// Which realm a function's names are looked up in.
+fn Vm.realm_of(vm: Vm, code: u64) -> u64 {
+    let s = vm.codes[code].source
+    if s == LIBRARY { 0 } else { vm.source_realms[s].to_u64() }
+}
+
+/// The realm of whatever is running.
+fn Vm.realm_here(vm: Vm) -> u32 { if vm.frames.len() == 0 { 0 } else { vm.realm_of(vm.frames[vm.frames.len() - 1].code.to_u64()).to_u32() } }
+
+/// Runs a script whose global object is another than the page's.
+pub fn Vm.evaluate_in(mut vm: Vm, source: str, name: str, global: u32) -> Val fails { Thrown } {
+    let r: u64 = 0
+    while r < vm.realms.len() && vm.realms[r] != global { r += 1 }
+    if r == vm.realms.len() { vm.realms.push(global) }
+    let old = std.mem.replace(mut vm.realm, r.to_u32())
+    let out = try vm.evaluate(source, name)
+    vm.realm = old
+    out?
+}
+
+priv fn Vm.sample(mut vm: Vm) {
+    let i = vm.frames.len()
+    let out = ""
+    while i > 0 && out.len() < 200 {
+        i -= 1
+        let k = vm.frames[i].code.to_u64()
+        if vm.codes[k].source == LIBRARY { continue }
+        let pc = if i + 1 == vm.frames.len() { vm.pc } else { vm.frames[i].pc }
+        let at = if pc > 0 && pc - 1 < vm.codes[k].at.len() { vm.codes[k].at[pc - 1] } else { 0 }
+        let (line, column) = vm.line_of(vm.codes[k].source, at)
+        out.push("${vm.atoms.names[vm.codes[k].name]} ${vm.source_names[vm.codes[k].source]}:$line:$column < ")
+    }
+    let n = vm.samples.lookup(out) ?? 0
+    vm.samples.insert(out, n + 1)
+}
+
+/// Where scripts were most often found running.
+pub fn Vm.hot_spots(vm: Vm) -> str {
+    let list: Vec<(u64, str)> = []
+    for k in vm.samples.keys() { list.push((vm.samples.lookup(k) ?? 0, k.clone())) }
+    list.sort_by { a, b => b.0.cmp(a.0) }
+    let out = ""
+    for i in 0..std.num.min(list.len(), 12) { out.push("${list[i].0} ${list[i].1}\n") }
+    out
 }
 
 // What some kinds hold
@@ -438,7 +514,7 @@ fn Vm.invoke(mut vm: Vm, count: u64) -> bool fails { Thrown } {
 fn Vm.callee_name(vm: Vm) -> str {
     if vm.frames.len() == 0 { return "" }
     let k = vm.frames[vm.frames.len() - 1].code.to_u64()
-    if vm.pc == 0 || vm.pc > vm.codes[k].at.len() || !(vm.codes[k].ops[vm.pc - 1] is .Call(_) | .CallSpread | .New(_) | .NewSpread) { return "" }
+    if vm.codes[k].source == LIBRARY || vm.pc == 0 || vm.pc > vm.codes[k].at.len() || !(vm.codes[k].ops[vm.pc - 1] is .Call(_) | .CallSpread | .New(_) | .NewSpread) { return "" }
     let b: [u8] = vm.sources[vm.codes[k].source]
     let from = vm.codes[k].at[vm.pc - 1].to_u64()
     let i = from
@@ -468,7 +544,7 @@ fn Vm.enter(mut vm: Vm, o: u32, code: u32, n: u64, given_this: Val, target: Val,
     while vm.stack.len() < end { vm.stack.push(.Undef) }
     let this = given_this
     if !vm.codes[k].strict && !(vm.codes[k].role is .Arrow) && !(this is .Obj(_)) {
-        this = if this is .Undef | .Null { .Obj(vm.global) } else { .Obj(vm.to_object(this)?) }
+        this = if this is .Undef | .Null { .Obj(vm.realms[vm.realm_of(k)]) } else { .Obj(vm.to_object(this)?) }
     }
     if vm.frames.len() > 0 {
         let top = vm.frames.len() - 1
@@ -790,9 +866,11 @@ fn Vm.steps(mut vm: Vm, floor: u64) -> Val fails { Thrown } {
         pc += 1
         vm.pc = pc
         count += 1
-        if count & 0xffff == 0 {
-            vm.steps_run += 0x10000
+        if count & 0xfff == 0 {
+            vm.steps_run += 0x1000
             if vm.steps_run > vm.budget { fail vm.fault(.Range, "This script ran for too long") }
+            if vm.sampling { vm.sample() }
+            if vm.depth <= vm.safe && vm.is_full() { vm.collect() }
         }
         match op {
             .Nop => {},
@@ -964,14 +1042,14 @@ fn Vm.steps(mut vm: Vm, floor: u64) -> Val fails { Thrown } {
                     if v is .Tdz { fail vm.unset(k, pc) }
                     vm.stack.push(v)
                 } else {
-                    let v = vm.global_value(name, cache, true)?
+                    let v = vm.global_value(vm.realm_of(k), name, cache, true)?
                     vm.stack.push(v)
                 }
             },
-            .TryGlobal { name, cache } => { let v = vm.global_value(name, cache, false)?; vm.stack.push(v) },
+            .TryGlobal { name, cache } => { let v = vm.global_value(vm.realm_of(k), name, cache, false)?; vm.stack.push(v) },
             .PutGlobal { name, strict } => {
                 let v = vm.pop()
-                vm.put_global(name, v, strict)?
+                vm.put_global(vm.realm_of(k), name, v, strict)?
             },
             .Field { name, cache } => {
                 let v = vm.top()
@@ -1104,6 +1182,7 @@ fn Vm.name_at(vm: Vm, k: u64, pc: u64) -> str {
 fn Vm.rare(mut vm: Vm, op: Op, floor: u64) -> bool fails { Thrown } {
     let top = vm.frames.len() - 1
     let base = vm.frames[top].base
+    let k = vm.frames[top].code.to_u64()
     match op {
         .Tuck => {
             let c = vm.pop()
@@ -1114,28 +1193,32 @@ fn Vm.rare(mut vm: Vm, op: Op, floor: u64) -> bool fails { Thrown } {
             vm.stack.push(b)
         },
         .DeclareVar(name) => {
-            if vm.lex.contains(name) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
-            let g = vm.global
+            let r = vm.realm_of(k)
+            if vm.lex.contains(r << 32 | name.to_u64()) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
+            let g = vm.realms[r]
             if vm.own_slot(g, .Name(name))? is .None { vm.create(g, .Name(name), .Undef)? }
         },
         .DeclareFunc(name) => {
-            if vm.lex.contains(name) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
+            let r = vm.realm_of(k)
+            if vm.lex.contains(r << 32 | name.to_u64()) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
             let v = vm.pop()
-            let g = vm.global
+            let g = vm.realms[r]
             vm.create(g, .Name(name), v)?
         },
         .DeclareLex { name, konst } => {
-            if vm.lex.contains(name) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
+            let r = vm.realm_of(k)
+            if vm.lex.contains(r << 32 | name.to_u64()) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
             let c = vm.cell(.Tdz)
-            vm.lex.insert(name, (c, konst))
+            vm.lex.insert(r << 32 | name.to_u64(), (c, konst))
         },
         .InitLex(name) => {
             let v = vm.pop()
-            if vm.lex.lookup(name) is .Some(x) { let c = x.0; vm.cells[c] = v }
+            if vm.lex.lookup(vm.realm_of(k) << 32 | name.to_u64()) is .Some(x) { let c = x.0; vm.cells[c] = v }
         },
         .DeleteGlobal(name) => {
-            let g = vm.global
-            let v = if vm.lex.contains(name) { false } else { vm.remove(g, .Name(name))? }
+            let r = vm.realm_of(k)
+            let g = vm.realms[r]
+            let v = if vm.lex.contains(r << 32 | name.to_u64()) { false } else { vm.remove(g, .Name(name))? }
             vm.stack.push(.Bool(v))
         },
         .ThrowConst(_) => fail vm.wrong("Assignment to constant variable."),
@@ -1891,13 +1974,14 @@ pub fn Vm.subscribe(mut vm: Vm, p: u32, wake: Wake) {
 /// Runs queued promise work until there is none.
 pub fn Vm.run_jobs(mut vm: Vm) {
     while vm.job < vm.jobs.len() {
+        vm.tidy()
         let j = vm.jobs[vm.job]
         vm.job += 1
         if vm.job > 4096 {
             let rest: Vec<Job> = []
-            for i in vm.job..vm.jobs.len() { rest.push(vm.jobs[i]) }
+            for i in vm.job - 1..vm.jobs.len() { rest.push(vm.jobs[i]) }
             vm.jobs = move rest
-            vm.job = 0
+            vm.job = 1
         }
         match j.wake {
             .Resume(co) => {

@@ -116,6 +116,8 @@ pub enum Dom {
     CaretAt
     SetShadow
     Reslot
+    Flag
+    Touch
 }
 
 /// Something a script wants from the network. The answer goes back to its `answer` hook.
@@ -175,7 +177,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 2, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
-        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 1, .SetShadow), ("reslot", 1, .Reslot),
+        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 1, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
     ]
 }
 
@@ -195,10 +197,10 @@ pub fn Vm.open_page(mut vm: Vm, move page: float.page.Page) {
 /// The interface a node's object belongs to.
 priv fn interface_of(n: float.dom.Node) -> str {
     match n.kind {
-        .Document => "#document",
+        .Document => if n.data.is_empty() || n.data == "BackCompat" { "#document" } else { "#xmldocument" },
         .Fragment => "#fragment",
         .Doctype => "#doctype",
-        .Text => "#text",
+        .Text => if n.name.is_empty() { "#text" } else { "#cdata" },
         .Comment => "#comment",
         .Pi => "#pi",
         .Element => match n.ns {
@@ -239,7 +241,13 @@ fn Vm.dom(mut vm: Vm, f: Dom, this: Val, a: Args) -> Val fails { Thrown } {
         .Run => {
             let src = vm.str_arg(a, 0)
             let name = vm.str_arg(a, 1)
-            return vm.evaluate(src, name)?
+            // Nothing here is in the way of the garbage collector if nothing further out is.
+            let safe = vm.safe
+            if vm.depth == safe { vm.safe += 1 }
+            let global = if vm.arg(a, 2) is .Obj(g) { g } else { vm.global }
+            let out = try vm.evaluate_in(src, name, global)
+            vm.safe = safe
+            return out?
         },
         .Module => {
             // With a source, a module written in the page; without, one to fetch.
@@ -269,15 +277,7 @@ priv const XLINK_NS: str = "http://www.w3.org/1999/xlink"
 priv const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
 priv const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
 
-priv fn space_at(mut d: float.dom.Doc, uri: str) -> u32 {
-    for i in 0..d.spaces.len() { if d.spaces[i] == uri { return i.to_u32() } }
-    d.spaces.push(uri.clone())
-    d.spaces.len().to_u32() - 1
-}
-
-priv fn ns_of(mut d: float.dom.Doc, uri: str) -> float.dom.Ns {
-    if uri.is_empty() { .Null } else if uri == HTML_NS { .Html } else if uri == SVG_NS { .Svg } else if uri == MATH_NS { .Math } else { .Other(space_at(mut d, uri)) }
-}
+priv fn mark(mut set: Set<u32>, id: u32, on: bool) { if on { let _ = set.insert(id) } else { let _ = set.remove(id) } }
 
 /// How two nodes lie to each other, as `compareDocumentPosition` answers it.
 priv fn order(d: float.dom.Doc, a: u32, b: u32) -> u32 {
@@ -364,7 +364,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let n = match kind {
                 1 => {
                     let space = vm.str_arg(a, 2)
-                    let ns = ns_of(mut w.page.doc, space)
+                    let ns = w.page.doc.ns_of(space)
                     let prefix = ""
                     if (try name.find(":")).ok() is .Some(i) && vm.arg(a, 3) is .Bool(on) && on {
                         prefix = name[..i].clone()
@@ -375,6 +375,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                     made
                 },
                 3 => w.page.doc.text(vm.str_arg(a, 1)),
+                4 => w.page.doc.add(float.dom.Node { kind: .Text, name: "#cdata", data: move name }),
                 8 => w.page.doc.add(float.dom.Node { kind: .Comment, data: move name }),
                 7 => w.page.doc.add(float.dom.Node { kind: .Pi, name: move name, data: vm.str_arg(a, 2) }),
                 9 => w.page.doc.add(float.dom.Node { kind: .Document }),
@@ -388,6 +389,15 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .ParseDoc => {
             let text = vm.str_arg(a, 0)
+            if vm.arg(a, 1) is .Str(_) {
+                let kind = vm.str_arg(a, 1)
+                let n = w.page.doc.add(float.dom.Node { kind: .Document, data: kind })
+                let from = w.page.doc.nodes.len()
+                w.page.doc.xmls.insert(n)
+                try { float.html.parse_xml(mut w.page.doc, n, text)? } catch { float.html.Malformed { why, .. } => float.html.note_error(mut w.page.doc, n, why) }
+                for at in from..w.page.doc.nodes.len() { w.page.doc.nodes[at].owner = n }
+                return vm.wrap(mut w, n)
+            }
             let n = float.html.parse_beside(mut w.page.doc, text)
             w.page.touch(float.page.STYLE)
             return vm.wrap(mut w, n)
@@ -505,6 +515,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return vm.bytes_value(move out)
         },
         .Supports => return .Bool(float.css.accepts(vm.str_arg(a, 0), vm.str_arg(a, 1))),
+        .Touch => { w.page.touch(float.page.STYLE); return .Undef },
         .Quirks => return .Bool(w.page.doc.quirks is .Yes),
         .Moved => { let to = vm.str_arg(a, 0); w.moves.push((to, vm.arg(a, 1) is .Bool(on) && on)); return .Undef },
         .Travel => { w.travel = vm.num_arg(a, 0).to_i64(); return .Undef },
@@ -557,7 +568,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
     if id == float.dom.NIL { fail vm.wrong("Illegal invocation") }
     match f {
         .Id => .Num(id.to_f64()),
-        .Type => .Num(match w.page.doc.nodes[id].kind { .Element => 1.0, .Text => 3.0, .Pi => 7.0, .Comment => 8.0, .Document => 9.0, .Doctype => 10.0, .Fragment => 11.0 }),
+        .Type => .Num(match w.page.doc.nodes[id].kind { .Element => 1.0, .Text => if w.page.doc.nodes[id].name.is_empty() { 3.0 } else { 4.0 }, .Pi => 7.0, .Comment => 8.0, .Document => 9.0, .Doctype => 10.0, .Fragment => 11.0 }),
         .Name => {
             let n: view float.dom.Node = w.page.doc.nodes[id]
             let full = if n.prefix.is_empty() { n.name.clone() } else { "${n.prefix}:${n.name}" }
@@ -656,7 +667,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             // Local name, value, namespace, prefix.
             let name = vm.str_arg(a, 0)
             let space = vm.str_arg(a, 2)
-            let ns: float.dom.AttrNs = if space.is_empty() { .None } else if space == XLINK_NS { .Xlink } else if space == XML_NS { .Xml } else if space == XMLNS_NS { .Xmlns } else { .Other(space_at(mut w.page.doc, space)) }
+            let ns: float.dom.AttrNs = if space.is_empty() { .None } else if space == XLINK_NS { .Xlink } else if space == XML_NS { .Xml } else if space == XMLNS_NS { .Xmlns } else { .Other(w.page.doc.space_id(space)) }
             let value = vm.str_arg(a, 1)
             let prefix = vm.str_arg(a, 3)
             let found = false
@@ -686,6 +697,22 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let n = w.page.doc.clone_node(id, v is .Bool(on) && on)
             w.page.touch(float.page.STYLE)
             vm.wrap(mut w, n)
+        },
+        .Flag => {
+            let what = vm.str_arg(a, 0)
+            let on = vm.arg(a, 1) is .Bool(b) && b
+            let d: str = what
+            match d {
+                "mixed" => mark(mut w.page.doc.mixed, id, on),
+                "top" => mark(mut w.page.doc.on_top, id, on),
+                "defined" => mark(mut w.page.doc.defined, id, on),
+                "invalid" => mark(mut w.page.doc.invalid, id, on),
+                "xml" => mark(mut w.page.doc.xmls, id, on),
+                "quirks" => { w.page.doc.nodes[id].data = if on { "BackCompat" } else { "" } },
+                _ => {},
+            }
+            w.page.touch(float.page.STYLE)
+            .Undef
         },
         .Content => { let n = w.page.doc.nodes[id].content; vm.wrap(mut w, n) },
         .Inner => vm.str(float.html.inner_html(w.page.doc, id)),
@@ -743,7 +770,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let low = std.text.ascii_lower_str(name)
             let spaced = !(vm.arg(a, 1) is .Undef)
             let space = vm.str_arg(a, 1)
-            let ns: Option<float.dom.Ns> = if space == "*" { .None } else { .Some(ns_of(mut w.page.doc, space)) }
+            let ns: Option<float.dom.Ns> = if space == "*" { .None } else { .Some(w.page.doc.ns_of(space)) }
             let out: Vec<Val> = []
             let at = w.page.doc.next_in(id, id)
             while at != float.dom.NIL {
@@ -846,6 +873,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
     let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), canvas_text(), window_text()], "\n"), "web")
+    vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)
         vm.console.push("the web's scripts failed: $why")
@@ -862,6 +890,7 @@ pub fn Vm.hook(mut vm: Vm, hooks: Val, name: str, args: Vec<Val>) -> Val {
         vm.console.push("$name: $why")
         .Undef
     } }
+    vm.held.push(out)
     vm.run_jobs()
     while vm.unhandled.len() > 0 {
         for p in std.mem.take(mut vm.unhandled) {
@@ -874,6 +903,8 @@ pub fn Vm.hook(mut vm: Vm, hooks: Val, name: str, args: Vec<Val>) -> Val {
         }
         vm.run_jobs()
     }
+    vm.tidy()
+    let _ = try vm.held.pop()
     out
 }
 
