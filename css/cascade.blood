@@ -1,0 +1,462 @@
+/// The cascade: from a document and its stylesheets to a `Style` for every element.
+namespace float.css
+
+/// Float's default stylesheet, after the "Rendering" section of the HTML standard.
+priv const DEFAULTS: str = """
+    html, address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption,
+    figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup,
+    option, p, plaintext, pre, search, section, summary, ul, xmp { display: block }
+    area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
+    source, track, dialog:not([open]), [hidden], input[type=hidden] { display: none }
+    body { margin: 8px }
+    p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
+    blockquote, figure { margin: 1em 40px }
+    dd { margin-left: 40px }
+    ul, ol, menu, dir { padding-left: 40px }
+    :is(ul, ol, menu, dir) :is(ul, ol, menu, dir) { margin: 0 }
+    li { display: list-item }
+    ol { list-style-type: decimal }
+    ul ul { list-style-type: circle }
+    ul ul ul { list-style-type: square }
+    h1 { font-size: 2em; margin: .67em 0 }
+    h2 { font-size: 1.5em; margin: .83em 0 }
+    h3 { font-size: 1.17em; margin: 1em 0 }
+    h4 { margin: 1.33em 0 }
+    h5 { font-size: .83em; margin: 1.67em 0 }
+    h6 { font-size: .67em; margin: 2.33em 0 }
+    h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
+    i, em, cite, var, dfn, address { font-style: italic }
+    a:any-link { color: #0000ee; text-decoration: underline }
+    u, ins { text-decoration: underline }
+    s, strike, del { text-decoration: line-through }
+    small { font-size: smaller }
+    big { font-size: larger }
+    sub { vertical-align: sub; font-size: smaller }
+    sup { vertical-align: super; font-size: smaller }
+    code, kbd, samp, tt, pre, listing, xmp, plaintext { font-family: monospace; font-size: 13px }
+    pre code, pre kbd, pre samp { font-size: inherit }
+    pre, listing, xmp, plaintext { white-space: pre }
+    nobr { white-space: nowrap }
+    mark { background: yellow; color: black }
+    q::before { content: "\\201c" }
+    q::after { content: "\\201d" }
+    center { text-align: center }
+    hr { border: 1px solid gray; margin: .5em auto; color: gray }
+    table { display: table; border-spacing: 2px; text-indent: 0 }
+    caption { display: table-caption; text-align: center }
+    thead, tbody, tfoot { display: table-row-group; vertical-align: middle }
+    tr { display: table-row }
+    td, th { display: table-cell; padding: 1px; vertical-align: middle }
+    th { text-align: center }
+    col, colgroup { display: table-column }
+    img, svg, video, canvas, iframe, object, embed, audio { display: inline-block }
+    audio:not([controls]) { display: none }
+    input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-indent: 0; text-transform: none; letter-spacing: 0 }
+    input, textarea, select { background: white; border: 1px solid #767676; padding: 1px 2px }
+    select { border-radius: 3px; padding: 1px 4px }
+    textarea { font-family: monospace; white-space: pre-wrap }
+    button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 1px solid #767676; border-radius: 3px; padding: 1px 6px; text-align: center }
+    input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border-width: 1px; box-sizing: border-box }
+    input[type=radio] { border-radius: 50% }
+    :is(input, button, select, textarea):disabled { color: #6d6d6d }
+    fieldset { border: 2px solid #c0c0c0; margin: 0 2px; padding: .35em .75em .625em }
+    legend { padding: 0 2px }
+    details:not([open]) > :not(summary) { display: none }
+    summary { list-style: disc inside }
+    ruby { display: inline }
+    rt { font-size: 50% }
+    iframe { border: 2px solid #c0c0c0 }
+    dialog { position: absolute; left: 0; right: 0; width: fit-content; margin: auto; border: 3px solid; padding: 1em; background: white; color: black }
+    option { white-space: nowrap }
+    """
+
+/// A named set of custom properties, shared by every element that inherits it unchanged.
+priv struct Vars {
+    names: Vec<str>
+    values: Vec<Vec<Tok>>
+}
+
+/// Computed styles for a document. `of[node]` indexes `list`.
+pub struct Styles {
+    pub list: Vec<Style> = []
+    pub of: Vec<u32> = []
+    pub before: Map<u32, u32> = Map.new()
+    pub after: Map<u32, u32> = Map.new()
+    pub extras: Extras = Extras {}
+    priv vars: Vec<Vars> = []
+}
+
+/// Rules bucketed by the id, class or tag their last compound needs.
+priv struct Index {
+    ids: Map<str, Vec<u64>> = Map.new()
+    classes: Map<str, Vec<u64>> = Map.new()
+    tags: Map<str, Vec<u64>> = Map.new()
+    rest: Vec<u64> = []
+}
+
+/// A match packs a rule number and a selector number.
+priv fn pack(rule: u64, sel: u64) -> u64 { rule * 0x10000 + sel }
+
+priv fn file(mut m: Map<str, Vec<u64>>, key: str, v: u64) {
+    m.push_entry(key.clone(), v)
+}
+
+priv fn Index.of(rules: Vec<Rule>) -> Index {
+    let x = Index {}
+    for r in 0..rules.len() {
+        for s in 0..std.num.min(rules[r].selectors.len(), 0xffff) {
+            let steps: view Vec<Step> = rules[r].selectors[s].steps
+            let v = pack(r, s)
+            let id = ""
+            let class = ""
+            let tag = ""
+            for p in steps[steps.len() - 1].parts {
+                match p {
+                    .Id(n) => { id = n.clone() },
+                    .Class(n) => { class = n.clone() },
+                    .Tag(n) => { tag = n.clone() },
+                    _ => {},
+                }
+            }
+            if !id.is_empty() { file(mut x.ids, id, v) } else if !class.is_empty() { file(mut x.classes, class, v) } else if !tag.is_empty() { file(mut x.tags, tag, v) } else { x.rest.push(v) }
+        }
+    }
+    x
+}
+
+@derive(Copy)
+priv struct Hit {
+    /// Layer, then specificity, then order.
+    key: u64
+    rule: u64
+}
+
+priv fn test_rules(rules: Vec<Rule>, list: Vec<u64>, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo, mut hits: Vec<Hit>) {
+    for v in list {
+        let r = v / 0x10000
+        let s: view Selector = rules[r].selectors[v % 0x10000]
+        if s.pseudo == pseudo && s.matches(d, scene, id) {
+            hits.push(Hit { key: (rules[r].layer << 48) | (std.num.min(s.weight, 0xffffff) << 24) | r, rule: r })
+        }
+    }
+}
+
+priv fn Index.find(x: Index, rules: Vec<Rule>, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if d.attr(id, "id") is .Some(v) {
+        let key: str = v.to_owned()
+        if x.ids.get_view(key) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
+    }
+    if d.attr(id, "class") is .Some(v) {
+        let all: str = v.to_owned()
+        let seen: Vec<str> = []
+        for w in all.replace("\n", " ").replace("\t", " ").split(" ") {
+            if w.is_empty() || seen.contains(w) { continue }
+            seen.push(w.clone())
+            if x.classes.get_view(w) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
+        }
+    }
+    let tag = std.text.ascii_lower_str(d.nodes[id].name)
+    if x.tags.get_view(tag) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
+    test_rules(rules, x.rest, d, scene, id, pseudo, mut hits)
+    hits.sort_by { a, b => a.key.cmp(b.key) }
+    hits
+}
+
+priv fn uses_var(t: Vec<Tok>) -> bool {
+    for x in t {
+        if x is .Func(f) && f == "var" { return true }
+    }
+    false
+}
+
+/// Replaces each `var()`, or answers `.None` when one has neither a value nor a fallback.
+priv fn Styles.substitute(s: Styles, t: Vec<Tok>, vars: u32, depth: u64) -> Option<Vec<Tok>> {
+    if depth > 16 { return .None }
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] is .Func(f) && f == "var" {
+            let end = skip_value(t, i)
+            let args = inside(t.view_of()[i..end])
+            let comma: u64 = 0
+            while comma < args.len() && !(args[comma] is .Comma) { comma += 1 }
+            let found: Option<Vec<Tok>> = .None
+            if args.len() > 0 && args[0] is .Ident(name) && vars != NONE {
+                let env: view Vars = s.vars[vars]
+                for k in 0..env.names.len() {
+                    if env.names[k] == name { found = s.substitute(env.values[k], vars, depth + 1) }
+                }
+            }
+            if found is .None && comma < args.len() {
+                found = s.substitute(trimmed(args.view_of()[comma + 1..]), vars, depth + 1)
+            }
+            let .Some(v) = found else { return .None }
+            for x in v { out.push(x.clone()) }
+            i = end
+        } else {
+            out.push(t[i].clone())
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn Styles.define(mut s: Styles, from: u32, names: Vec<str>, values: Vec<Vec<Tok>>) -> u32 {
+    let env = if from == NONE { Vars { names: [], values: [] } } else { Vars { names: s.vars[from].names.clone(), values: s.vars[from].values.clone() } }
+    for i in 0..names.len() {
+        let at = env.names.len()
+        for k in 0..env.names.len() { if env.names[k] == names[i] { at = k } }
+        if at < env.names.len() {
+            env.values[at] = values[i].clone()
+        } else {
+            env.names.push(names[i].clone())
+            env.values.push(values[i].clone())
+        }
+    }
+    s.vars.push(move env)
+    (s.vars.len() - 1).to_u32()
+}
+
+pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Screen) -> Styles {
+    let ua = Sheet {}
+    ua.add(DEFAULTS, screen)
+    let rules: Vec<Rule> = []
+    // Layers number from zero in each sheet, so keep the sheets' own order between them.
+    for sheet in sheets {
+        for r in sheet.rules { rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: r.layer }) }
+    }
+    let c = Computer { doc_index: Index.of(rules), ua_index: Index.of(ua.rules), rules: move rules, ua: move ua.rules, screen }
+    let s = Styles {}
+    s.of = Vec.filled<u32>(d.nodes.len(), 0)
+    s.list.push(Style { display: .Block })
+    let kid = d.nodes[float.dom.ROOT].first
+    while kid != float.dom.NIL {
+        if d.nodes[kid].kind is .Element { c.element(d, scene, kid, Style { display: .Block }, 16.0, mut s) }
+        kid = d.nodes[kid].next
+    }
+    s
+}
+
+priv struct Computer {
+    rules: Vec<Rule>
+    ua: Vec<Rule>
+    doc_index: Index
+    ua_index: Index
+    screen: Screen
+}
+
+/// Copies the declarations of `hits` that are, or aren't, important.
+priv fn gather(rules: Vec<Rule>, hits: Vec<Hit>, important: bool, mut out: Vec<Decl>) {
+    for h in hits {
+        for x in rules[h.rule].decls {
+            if x.important == important { out.push(x.clone()) }
+        }
+    }
+}
+
+priv fn Computer.resolve(c: Computer, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style) -> Style {
+    let names: Vec<str> = []
+    let values: Vec<Vec<Tok>> = []
+    for x in decls {
+        if x.prop.starts_with("--") {
+            names.push(x.prop.clone())
+            values.push(x.value.clone())
+        }
+    }
+    if names.len() > 0 { st.vars = s.define(st.vars, names, values) }
+    let ready: Vec<Decl> = []
+    for x in decls {
+        if x.prop.starts_with("--") { continue }
+        if uses_var(x.value) {
+            if s.substitute(x.value, st.vars, 0) is .Some(v) { ready.push(Decl { prop: x.prop.clone(), value: trimmed(v) }) }
+        } else {
+            ready.push(x.clone())
+        }
+    }
+    let u = Units { em: parent.font_size, rem, vw: c.screen.width, vh: c.screen.height }
+    for x in ready { let _ = st.apply_font(x.prop, x.value, parent, u) }
+    for x in ready {
+        match x.prop {
+            "font-size" | "font" | "color" => {},
+            _ => st.apply(x.prop, x.value, parent, u, mut s.extras),
+        }
+    }
+    st
+}
+
+/// Turns inline-level boxes into block-level ones where the layout mode calls for it.
+priv fn blockify(d: Display) -> Display {
+    match d {
+        .Inline | .InlineBlock | .Contents => .Block,
+        .InlineFlex => .Flex,
+        .InlineGrid => .Grid,
+        .InlineTable => .Table,
+        _ => d,
+    }
+}
+
+priv fn Computer.element(c: Computer, d: float.dom.Doc, scene: Scene, id: u32, parent: Style, rem: f64, mut s: Styles) {
+    let decls: Vec<Decl> = []
+    gather(c.ua, c.ua_index.find(c.ua, d, scene, id, .None), false, mut decls)
+    if d.nodes[id].ns is .Html { hints(d, id, mut decls) }
+    let hits = c.doc_index.find(c.rules, d, scene, id, .None)
+    gather(c.rules, hits, false, mut decls)
+    let inline: Vec<Decl> = []
+    if d.attr(id, "style") is .Some(v) {
+        let src: str = v.to_owned()
+        inline = parse_decls(src)
+        for x in inline { if !x.important { decls.push(x.clone()) } }
+    }
+    gather(c.rules, hits, true, mut decls)
+    for x in inline { if x.important { decls.push(x.clone()) } }
+    let st = c.resolve(decls, parent, rem, mut s, parent.inherit())
+    let is_root = d.nodes[d.nodes[id].parent].kind is .Document
+    if is_root || st.position is .Absolute | .Fixed || !(st.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid {
+        if !(is_root && st.display is .None) { st.display = blockify(st.display) }
+    }
+    if st.position is .Absolute | .Fixed { st.float = .None }
+    s.of[id] = s.list.len().to_u32()
+    s.list.push(st)
+    if st.display is .None { return }
+    let root_size = if is_root { st.font_size } else { rem }
+    for pseudo in [Pseudo.Before, Pseudo.After] {
+        let own: Vec<Decl> = []
+        gather(c.ua, c.ua_index.find(c.ua, d, scene, id, pseudo), false, mut own)
+        let found = c.doc_index.find(c.rules, d, scene, id, pseudo)
+        gather(c.rules, found, false, mut own)
+        gather(c.rules, found, true, mut own)
+        if own.len() == 0 { continue }
+        let made = c.resolve(own, st, root_size, mut s, st.inherit())
+        if made.generated == NONE || made.display is .None { continue }
+        if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+        let at = s.list.len().to_u32()
+        s.list.push(made)
+        if pseudo is .Before { s.before.insert(id, at) } else { s.after.insert(id, at) }
+    }
+    let kid = d.nodes[id].first
+    while kid != float.dom.NIL {
+        if d.nodes[kid].kind is .Element {
+            c.element(d, scene, kid, st, root_size, mut s)
+        }
+        kid = d.nodes[kid].next
+    }
+}
+
+priv fn add_hint(mut out: Vec<Decl>, prop: str, value: str) {
+    out.push(Decl { prop: prop.clone(), value: tokenize(value) })
+}
+
+/// A legacy dimension: `120`, `120px` or `50%`.
+priv fn dimension(v: str) -> str {
+    let t = v.trim()
+    let b: [u8] = t
+    if b.len() == 0 || !float.html.is_digit(b[0]) { return "" }
+    let (n, end) = read_number(b, 0)
+    if end < b.len() && b[end] == '%' { "$n%" } else { "${n}px" }
+}
+
+priv fn attr_of(d: float.dom.Doc, id: u32, name: str) -> str {
+    if d.attr(id, name) is .Some(v) { v.to_owned() } else { "" }
+}
+
+/// Presentational attributes, as rules weaker than any the page sets.
+priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
+    if d.nodes[id].attrs.len() == 0 && !(d.nodes[id].name == "td" || d.nodes[id].name == "th") { return }
+    let name = d.nodes[id].name.clone()
+    for a in d.nodes[id].attrs {
+        match a.name {
+            "bgcolor" => add_hint(mut out, "background-color", legacy_color(a.value)),
+            "width" | "height" => {
+                match name {
+                    "img" | "table" | "td" | "th" | "video" | "canvas" | "iframe" | "embed" | "object" | "hr" | "col" | "tr" => {
+                        let v = dimension(a.value)
+                        if !v.is_empty() { add_hint(mut out, a.name, v) }
+                    },
+                    _ => {},
+                }
+            },
+            "align" => {
+                let v = std.text.ascii_lower_str(a.value)
+                if name == "img" || name == "table" {
+                    if v == "left" || v == "right" { add_hint(mut out, "float", v) }
+                    if v == "center" && name == "table" { add_hint(mut out, "margin", "0 auto") }
+                } else {
+                    add_hint(mut out, "text-align", if v == "middle" { "center" } else { v })
+                }
+            },
+            "valign" => add_hint(mut out, "vertical-align", a.value),
+            "color" => { if name == "font" { add_hint(mut out, "color", legacy_color(a.value)) } },
+            "text" => { if name == "body" { add_hint(mut out, "color", legacy_color(a.value)) } },
+            "face" => { if name == "font" { add_hint(mut out, "font-family", a.value) } },
+            "size" => {
+                if name == "font" {
+                    let n = std.num.parse_i64(a.value.replace("+", "")) ?? 3
+                    if a.value.starts_with("+") || a.value.starts_with("-") { n += 3 }
+                    let word = match std.num.clamp(n, 1, 7) { 1 => "x-small", 2 => "small", 3 => "medium", 4 => "large", 5 => "x-large", 6 => "xx-large", _ => "xxx-large" }
+                    add_hint(mut out, "font-size", word)
+                }
+            },
+            "border" => {
+                if name == "table" || name == "img" {
+                    let v = dimension(a.value)
+                    if v != "0px" { add_hint(mut out, "border", "${if v.is_empty() { "1px" } else { v }} solid gray") }
+                }
+            },
+            "cellspacing" => { if name == "table" { add_hint(mut out, "border-spacing", dimension(a.value)) } },
+            "nowrap" => { if name == "td" || name == "th" { add_hint(mut out, "white-space", "nowrap") } },
+            "type" => {
+                if name == "ol" || name == "li" {
+                    let v = match a.value { "a" => "lower-alpha", "A" => "upper-alpha", "i" => "lower-roman", "I" => "upper-roman", "1" => "decimal", _ => "" }
+                    if !v.is_empty() { add_hint(mut out, "list-style-type", v) }
+                }
+            },
+            "dir" => { if std.text.ascii_lower_str(a.value) == "rtl" { add_hint(mut out, "text-align", "right") } },
+            _ => {},
+        }
+    }
+    if name == "td" || name == "th" {
+        let at = d.nodes[id].parent
+        while at != float.dom.NIL && !d.is_html(at, "table") { at = d.nodes[at].parent }
+        if at != float.dom.NIL {
+            let pad = dimension(attr_of(d, at, "cellpadding"))
+            if !pad.is_empty() { add_hint(mut out, "padding", pad) }
+            let edge = attr_of(d, at, "border")
+            if d.has_attr(at, "border") && edge != "0" { add_hint(mut out, "border", "1px solid gray") }
+        }
+    }
+}
+
+/// `bgcolor=ff0000` is allowed to leave out its `#`.
+priv fn legacy_color(v: str) -> str {
+    let b: [u8] = v
+    if b.len() != 6 && b.len() != 3 { return v.clone() }
+    for c in b { if hex_value(c) is .None { return v.clone() } }
+    "#$v"
+}
+
+/// The style of the element with an id, for tests.
+priv fn style_of(page: str, sheet: str, id: str) -> Style {
+    let d = float.html.parse(page, false)
+    let s = Sheet {}
+    s.add(sheet, Screen {})
+    let made = compute(d, [move s], Scene {}, Screen {})
+    made.list[made.of[d.by_id(id)]]
+}
+
+test "the cascade" {
+    let page = "<body><div id=a class=k style='top:1px;left:5px!important'><p id=b>x<table width=50% bgcolor=ff0000 id=t><td id=c></table>"
+    let sheet = "div{color:red;top:2px;left:9px!important} .k{color:blue} div{color:green;width:10em;font-size:20px} p{color:inherit;margin:1em 2px;width:var(--w,7px)} #a{--w:calc(1px + 1rem)} @layer l{.k{width:1px}} td{height:initial}"
+    let a = style_of(page, sheet, "a")
+    assert a.color == Rgba { b: 255 }
+    assert a.width == px(200.0)
+    assert a.inset[TOP] == px(1.0) && a.inset[LEFT] == px(5.0)
+    let b = style_of(page, sheet, "b")
+    assert b.color == a.color && b.font_size == 20.0
+    assert b.margin[TOP] == px(20.0) && b.margin[LEFT] == px(2.0)
+    assert b.width == px(17.0)
+    let t = style_of(page, sheet, "t")
+    assert t.width == .Len { px: 0.0, pct: 50.0 } && t.background == Rgba { r: 255 }
+    assert t.display is .Table
+    assert style_of(page, sheet, "c").display is .TableCell
+}

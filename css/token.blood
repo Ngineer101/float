@@ -1,0 +1,292 @@
+/// CSS Syntax tokens and small helpers for walking them.
+namespace float.css
+
+@derive(Eq, Show)
+pub enum Tok {
+    Ident(str)
+    Func(str)
+    At(str)
+    Hash(str)
+    Str(str)
+    Url(str)
+    Num(f64)
+    Pct(f64)
+    Dim { n: f64, unit: str }
+    Delim(u8)
+    Open(u8)
+    Close(u8)
+    Colon
+    Semi
+    Comma
+    Space
+}
+
+priv fn name_start(c: u8) -> bool { float.html.is_alpha(c) || c == '_' || c >= 128 || c == '\\' }
+priv fn name_char(c: u8) -> bool { name_start(c) || float.html.is_digit(c) || c == '-' }
+
+priv fn at_or_zero(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+priv fn hex_value(c: u8) -> Option<u32> {
+    if float.html.is_digit(c) { return .Some((c - '0').to_u32()) }
+    let l = float.html.lower(c)
+    if l >= 'a' && l <= 'f' { .Some((l - 'a' + 10).to_u32()) } else { .None }
+}
+
+/// Reads the escape after a backslash at `i`, answering where it ends.
+priv fn escape(b: [u8], i: u64, mut out: Vec<u8>) -> u64 {
+    let at = i + 1
+    let code: u32 = 0
+    let n: u64 = 0
+    while n < 6 && hex_value(at_or_zero(b, at)) is .Some(v) {
+        code = code * 16 + v
+        at += 1
+        n += 1
+    }
+    if n == 0 {
+        if at < b.len() { out.push(b[at]) }
+        return at + 1
+    }
+    if float.html.is_space(at_or_zero(b, at)) { at += 1 }
+    let c = std.text.Char.check(code) ?? std.text.Char(0xfffd)
+    let s = ""
+    std.text.push_char(mut s, if code == 0 { std.text.Char(0xfffd) } else { c })
+    let raw: [u8] = s
+    for x in raw { out.push(x) }
+    at
+}
+
+priv fn read_name(b: [u8], from: u64) -> (str, u64) {
+    let out: Vec<u8> = []
+    let i = from
+    while i < b.len() && name_char(b[i]) {
+        if b[i] == '\\' {
+            i = escape(b, i, mut out)
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    (std.text.from_utf8_lossy(out), i)
+}
+
+priv fn starts_ident(b: [u8], i: u64) -> bool {
+    let c = at_or_zero(b, i)
+    if c == '-' { return at_or_zero(b, i + 1) == '-' || name_start(at_or_zero(b, i + 1)) }
+    name_start(c)
+}
+
+priv fn starts_number(b: [u8], i: u64) -> bool {
+    let at = i
+    if at_or_zero(b, at) == '+' || at_or_zero(b, at) == '-' { at += 1 }
+    if at_or_zero(b, at) == '.' { at += 1 }
+    float.html.is_digit(at_or_zero(b, at))
+}
+
+/// Reads a number at `from`, answering it with where it ends.
+pub fn read_number(b: [u8], from: u64) -> (f64, u64) {
+    let i = from
+    if at_or_zero(b, i) == '+' { i += 1 }
+    let start = i
+    if at_or_zero(b, i) == '-' { i += 1 }
+    while float.html.is_digit(at_or_zero(b, i)) { i += 1 }
+    if at_or_zero(b, i) == '.' && float.html.is_digit(at_or_zero(b, i + 1)) {
+        i += 1
+        while float.html.is_digit(at_or_zero(b, i)) { i += 1 }
+    }
+    if float.html.lower(at_or_zero(b, i)) == 'e' {
+        let sign: u64 = if at_or_zero(b, i + 1) == '-' || at_or_zero(b, i + 1) == '+' { 1 } else { 0 }
+        if float.html.is_digit(at_or_zero(b, i + 1 + sign)) {
+            i += 1 + sign
+            while float.html.is_digit(at_or_zero(b, i)) { i += 1 }
+        }
+    }
+    let text = std.text.from_utf8_lossy(b[start..i])
+    let full = if text.starts_with("-.") { "-0${text[1..]}" } else if text.starts_with(".") { "0$text" } else { text }
+    (std.num.parse_f64(full) ?? 0.0, i)
+}
+
+pub fn tokenize(src: str) -> Vec<Tok> {
+    let b: [u8] = src
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if float.html.is_space(c) {
+            while i < b.len() && float.html.is_space(b[i]) { i += 1 }
+            out.push(.Space)
+        } else if c == '/' && at_or_zero(b, i + 1) == '*' {
+            i += 2
+            while i < b.len() && !(b[i] == '*' && at_or_zero(b, i + 1) == '/') { i += 1 }
+            i += 2
+        } else if c == '"' || c == '\'' {
+            let text: Vec<u8> = []
+            i += 1
+            while i < b.len() && b[i] != c && b[i] != '\n' {
+                if b[i] == '\\' {
+                    if at_or_zero(b, i + 1) == '\n' { i += 2 } else { i = escape(b, i, mut text) }
+                } else {
+                    text.push(b[i])
+                    i += 1
+                }
+            }
+            i += 1
+            out.push(.Str(std.text.from_utf8_lossy(text)))
+        } else if starts_number(b, i) {
+            let (n, end) = read_number(b, i)
+            i = end
+            if at_or_zero(b, i) == '%' {
+                i += 1
+                out.push(.Pct(n))
+            } else if starts_ident(b, i) {
+                let (unit, stop) = read_name(b, i)
+                i = stop
+                out.push(.Dim { n, unit: std.text.ascii_lower_str(unit) })
+            } else {
+                out.push(.Num(n))
+            }
+        } else if c == '#' && name_char(at_or_zero(b, i + 1)) {
+            let (name, end) = read_name(b, i + 1)
+            i = end
+            out.push(.Hash(name))
+        } else if c == '@' && starts_ident(b, i + 1) {
+            let (name, end) = read_name(b, i + 1)
+            i = end
+            out.push(.At(std.text.ascii_lower_str(name)))
+        } else if starts_ident(b, i) {
+            let (name, end) = read_name(b, i)
+            i = end
+            if at_or_zero(b, i) != '(' {
+                out.push(.Ident(name))
+                continue
+            }
+            i += 1
+            let low = std.text.ascii_lower_str(name)
+            let at = i
+            while at < b.len() && float.html.is_space(b[at]) { at += 1 }
+            if low == "url" && at_or_zero(b, at) != '"' && at_or_zero(b, at) != '\'' {
+                let text: Vec<u8> = []
+                while at < b.len() && b[at] != ')' && !float.html.is_space(b[at]) {
+                    if b[at] == '\\' {
+                        at = escape(b, at, mut text)
+                    } else {
+                        text.push(b[at])
+                        at += 1
+                    }
+                }
+                while at < b.len() && b[at] != ')' { at += 1 }
+                i = at + 1
+                out.push(.Url(std.text.from_utf8_lossy(text)))
+            } else {
+                out.push(.Func(low))
+            }
+        } else {
+            i += 1
+            if c == '<' && float.html.matches_at(b, i, "!--") {
+                i += 3
+            } else if c == '-' && float.html.matches_at(b, i, "->") {
+                i += 2
+            } else {
+                out.push(match c {
+                    ':' => .Colon,
+                    ';' => .Semi,
+                    ',' => .Comma,
+                    '(' | '[' | '{' => .Open(c),
+                    ')' | ']' | '}' => .Close(c),
+                    _ => .Delim(c),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// The index just past the block, function or single token that begins at `i`.
+pub fn skip_value(t: [Tok], i: u64) -> u64 {
+    let depth: u64 = 0
+    let at = i
+    while at < t.len() {
+        if t[at] is .Open | .Func { depth += 1 }
+        if t[at] is .Close {
+            if depth <= 1 { return at + 1 }
+            depth -= 1
+        }
+        at += 1
+        if depth == 0 { return at }
+    }
+    at
+}
+
+pub fn skip_space(t: [Tok], i: u64) -> u64 {
+    let at = i
+    while at < t.len() && t[at] is .Space { at += 1 }
+    at
+}
+
+pub fn copy_toks(t: [Tok]) -> Vec<Tok> {
+    let out = Vec.with_capacity<Tok>(t.len())
+    for x in t { out.push(x.clone()) }
+    out
+}
+
+/// `t` without white space at either end.
+pub fn trimmed(t: [Tok]) -> Vec<Tok> {
+    let a = skip_space(t, 0)
+    let b = t.len()
+    while b > a && t[b - 1] is .Space { b -= 1 }
+    copy_toks(t[a..b])
+}
+
+/// Splits on commas that are not inside brackets.
+pub fn split_commas(t: [Tok]) -> Vec<Vec<Tok>> {
+    let out: Vec<Vec<Tok>> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] is .Comma {
+            out.push(trimmed(t[from..i]))
+            i += 1
+            from = i
+        } else {
+            i = skip_value(t, i)
+        }
+    }
+    out.push(trimmed(t[from..]))
+    out
+}
+
+/// Splits on white space, keeping each function together.
+pub fn words(t: [Tok]) -> Vec<Vec<Tok>> {
+    let out: Vec<Vec<Tok>> = []
+    let i = skip_space(t, 0)
+    while i < t.len() {
+        let end = skip_value(t, i)
+        out.push(copy_toks(t[i..end]))
+        i = skip_space(t, end)
+    }
+    out
+}
+
+/// The contents of the function or block at the start of `t`.
+pub fn inside(t: [Tok]) -> Vec<Tok> {
+    if t.len() == 0 { return [] }
+    let end = skip_value(t, 0)
+    let last = if end > 1 && t[end - 1] is .Close { end - 1 } else { end }
+    if last < 1 { return [] }
+    trimmed(t[1..last])
+}
+
+/// The lowercased identifier `t` consists of, or `""`.
+pub fn keyword(t: [Tok]) -> str {
+    if t.len() == 1 && t[0] is .Ident(s) { std.text.ascii_lower_str(s) } else { "" }
+}
+
+test "tokens" {
+    let t = tokenize("a:-1.5em .x{b:url( q.png ) 50%}/*c*/#f0f")
+    assert t[0] == .Ident("a")
+    assert t[2] == .Dim { n: -1.5, unit: "em" }
+    assert t[9] == .Url("q.png")
+    assert t[11] == .Pct(50.0)
+    assert t[13] == .Hash("f0f")
+    assert tokenize("\\31 a b\\:c") == [.Ident("1a"), .Space, .Ident("b:c")]
+    assert split_commas(tokenize("a, f(b, c), d")).len() == 3
+}

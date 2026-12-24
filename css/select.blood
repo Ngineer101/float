@@ -1,0 +1,571 @@
+/// Selectors: parsing, specificity and matching.
+namespace float.css
+
+@derive(Copy, Eq, Show)
+pub enum Join {
+    Same
+    Descendant
+    Child
+    Next
+    Later
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pseudo {
+    None
+    Before
+    After
+    /// Parsed, but nothing draws it, so its rules never apply.
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Root
+    Link
+    Hover
+    Active
+    Focus
+    Checked
+    Disabled
+    Enabled
+    Empty
+    Target
+    Required
+    Optional
+    Open
+    Placeholder
+    /// Valid but never true here, such as `:visited`.
+    Never
+}
+
+@derive(Eq, Show)
+pub enum Simple {
+    Any
+    Tag(str)
+    Id(str)
+    Class(str)
+    Attr { name: str, op: u8, value: str, fold: bool }
+    Is(Vec<Selector>)
+    Where(Vec<Selector>)
+    Not(Vec<Selector>)
+    Has(Vec<Selector>)
+    Nth { a: i64, b: i64, last: bool, typed: bool }
+    State(State)
+}
+
+/// One compound selector and how it joins the one before it.
+@derive(Eq, Show)
+pub struct Step {
+    pub join: Join
+    pub parts: Vec<Simple>
+}
+
+@derive(Eq, Show)
+pub struct Selector {
+    pub steps: Vec<Step>
+    pub pseudo: Pseudo = .None
+    pub weight: u64 = 0
+}
+
+/// What matching needs to know besides the selector and the element.
+pub struct Scene {
+    pub hover: u32 = float.dom.NIL
+    pub focus: u32 = float.dom.NIL
+    pub target: str = ""
+}
+
+struct Bad {}
+
+/// Parses a selector list. One bad selector spoils the list unless `forgiving`.
+pub fn parse_selectors(t: [Tok], parent: Vec<Selector>, forgiving: bool, relative: bool) -> Option<Vec<Selector>> {
+    let out: Vec<Selector> = []
+    for part in split_commas(t) {
+        try { out.push(parse_one(part, parent, relative)?) } catch {
+            Bad {} => { if !forgiving { return .None } },
+        }
+    }
+    .Some(out)
+}
+
+priv fn join_of(c: u8) -> Option<Join> {
+    match c {
+        '>' => .Some(.Child),
+        '+' => .Some(.Next),
+        '~' => .Some(.Later),
+        _ => .None,
+    }
+}
+
+priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector fails { Bad } {
+    let steps: Vec<Step> = []
+    let pseudo: Pseudo = .None
+    let join: Join = if relative { .Descendant } else { .Same }
+    let parts: Vec<Simple> = []
+    let i: u64 = 0
+    let nested = false
+    if t.len() == 0 { fail Bad {} }
+    while i < t.len() {
+        match t[i] {
+            .Space | .Delim => {
+                let next: Join = .Descendant
+                let explicit = false
+                if t[i] is .Space { i = skip_space(t, i) }
+                if i < t.len() && t[i] is .Delim(c) {
+                    if join_of(c) is .Some(j) {
+                        next = j
+                        explicit = true
+                        i = skip_space(t, i + 1)
+                    } else if c == '*' {
+                        if parts.len() > 0 {
+                            steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
+                            join = .Descendant
+                        }
+                        parts.push(.Any)
+                        i += 1
+                        continue
+                    } else if c == '.' && i + 1 < t.len() && t[i + 1] is .Ident(name) {
+                        if i > 0 && t[i - 1] is .Space && parts.len() > 0 {
+                            steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
+                            join = .Descendant
+                        }
+                        parts.push(.Class(name.clone()))
+                        i += 2
+                        continue
+                    } else if c == '&' {
+                        if i > 0 && t[i - 1] is .Space && parts.len() > 0 {
+                            steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
+                            join = .Descendant
+                        }
+                        nested = true
+                        parts.push(if parent.len() > 0 { .Is(parent.clone()) } else { .State(.Root) })
+                        i += 1
+                        continue
+                    } else {
+                        fail Bad {}
+                    }
+                }
+                if parts.len() == 0 {
+                    // A leading combinator, as in `:has(> a)` or a nested rule.
+                    if explicit && (relative || parent.len() > 0) && steps.len() == 0 {
+                        if !relative {
+                            steps.push(Step { join: .Same, parts: [.Is(parent.clone())] })
+                            nested = true
+                        }
+                        join = next
+                        continue
+                    }
+                    fail Bad {}
+                }
+                if i >= t.len() {
+                    if explicit { fail Bad {} }
+                    break
+                }
+                steps.push(Step { join, parts: std.mem.replace(mut parts, []) })
+                join = next
+            },
+            .Ident(name) => {
+                if parts.len() > 0 { fail Bad {} }
+                parts.push(.Tag(std.text.ascii_lower_str(name)))
+                i += 1
+            },
+            .Hash(name) => {
+                parts.push(.Id(name.clone()))
+                i += 1
+            },
+            .Open(c) => {
+                if c != '[' { fail Bad {} }
+                let end = skip_value(t, i)
+                parts.push(parse_attr(inside(t[i..end]))?)
+                i = end
+            },
+            .Colon => {
+                let double = i + 1 < t.len() && t[i + 1] is .Colon
+                i += if double { 2 } else { 1 }
+                if i >= t.len() { fail Bad {} }
+                let end = skip_value(t, i)
+                if t[i] is .Ident(raw) {
+                    let name = std.text.ascii_lower_str(raw)
+                    if name == "before" {
+                        pseudo = .Before
+                    } else if name == "after" {
+                        pseudo = .After
+                    } else if double || name == "first-line" || name == "first-letter" {
+                        pseudo = .Other
+                    } else {
+                        parts.push(plain_pseudo(name)?)
+                    }
+                } else if t[i] is .Func(name) {
+                    if double { pseudo = .Other } else { parts.push(func_pseudo(name, inside(t[i..end]), parent)?) }
+                } else {
+                    fail Bad {}
+                }
+                if parts.len() == 0 { parts.push(.Any) }
+                i = end
+            },
+            _ => fail Bad {},
+        }
+    }
+    if parts.len() == 0 { fail Bad {} }
+    steps.push(Step { join, parts: move parts })
+    if parent.len() > 0 && !nested && !relative {
+        steps[0].join = .Descendant
+        steps.insert(0, Step { join: .Same, parts: [.Is(parent.clone())] }) catch { NotFound {} => fail Bad {} }
+    }
+    let weight = weigh(steps) + (if pseudo is .None { 0 } else { 1 })
+    Selector { steps: move steps, pseudo, weight }
+}
+
+priv fn parse_attr(t: Vec<Tok>) -> Simple fails { Bad } {
+    let w = [x.clone() for x in t if !(x is .Space)]
+    if w.len() == 0 { fail Bad {} }
+    let .Ident(raw) = w[0] else { fail Bad {} }
+    let name = std.text.ascii_lower_str(raw)
+    if w.len() == 1 { return .Attr { name: move name, op: 0, value: "", fold: false } }
+    let .Delim(op) = w[1] else { fail Bad {} }
+    let at: u64 = if op == '=' { 2 } else { 3 }
+    if at >= w.len() { fail Bad {} }
+    let value = match w[at] {
+        .Str(s) => s.clone(),
+        .Ident(s) => s.clone(),
+        _ => fail Bad {},
+    }
+    let fold = name == "type" || name == "dir" || name == "lang" || (at + 1 < w.len() && w[at + 1] is .Ident(f) && (f == "i" || f == "I"))
+    .Attr { name: move name, op, value: move value, fold }
+}
+
+priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
+    match name {
+        "root" | "scope" => .State(.Root),
+        "link" | "any-link" => .State(.Link),
+        "hover" => .State(.Hover),
+        "active" => .State(.Active),
+        "focus" | "focus-visible" | "focus-within" => .State(.Focus),
+        "checked" => .State(.Checked),
+        "disabled" => .State(.Disabled),
+        "enabled" => .State(.Enabled),
+        "empty" => .State(.Empty),
+        "target" => .State(.Target),
+        "required" => .State(.Required),
+        "optional" => .State(.Optional),
+        "open" => .State(.Open),
+        "placeholder-shown" => .State(.Placeholder),
+        "first-child" => .Nth { a: 0, b: 1, last: false, typed: false },
+        "last-child" => .Nth { a: 0, b: 1, last: true, typed: false },
+        "first-of-type" => .Nth { a: 0, b: 1, last: false, typed: true },
+        "last-of-type" => .Nth { a: 0, b: 1, last: true, typed: true },
+        "only-child" => .Is([Selector { steps: [Step { join: .Same, parts: [.Nth { a: 0, b: 1, last: false, typed: false }, .Nth { a: 0, b: 1, last: true, typed: false }] }], weight: 0x100 }]),
+        "only-of-type" => .Is([Selector { steps: [Step { join: .Same, parts: [.Nth { a: 0, b: 1, last: false, typed: true }, .Nth { a: 0, b: 1, last: true, typed: true }] }], weight: 0x100 }]),
+        "visited" | "autofill" | "invalid" | "user-invalid" | "fullscreen" | "modal" | "popover-open" | "indeterminate" | "default" | "playing" | "paused" => .State(.Never),
+        "valid" | "user-valid" | "defined" | "read-write" | "read-only" => .Any,
+        _ => fail Bad {},
+    }
+}
+
+priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple fails { Bad } {
+    let none: Vec<Selector> = []
+    match name {
+        "is" | "matches" | "-webkit-any" => .Is(parse_selectors(args, none, true, false) ?? []),
+        "where" => .Where(parse_selectors(args, none, true, false) ?? []),
+        "not" => {
+            let .Some(list) = parse_selectors(args, none, false, false) else { fail Bad {} }
+            .Not(move list)
+        },
+        "has" => {
+            let .Some(list) = parse_selectors(args, none, false, true) else { fail Bad {} }
+            .Has(move list)
+        },
+        "nth-child" => parse_nth(args, false, false)?,
+        "nth-last-child" => parse_nth(args, true, false)?,
+        "nth-of-type" => parse_nth(args, false, true)?,
+        "nth-last-of-type" => parse_nth(args, true, true)?,
+        "lang" => {
+            if args.len() == 0 { fail Bad {} }
+            let .Ident(l) = args[0] else { fail Bad {} }
+            .Attr { name: "lang", op: '|', value: l.clone(), fold: true }
+        },
+        _ => fail Bad {},
+    }
+}
+
+/// Parses `odd`, `even`, `3`, `2n+1` and the like from the tokens they fall into.
+priv fn parse_nth(t: Vec<Tok>, last: bool, typed: bool) -> Simple fails { Bad } {
+    let s = ""
+    for x in t {
+        match x {
+            .Ident(v) => s.push(std.text.ascii_lower_str(v)),
+            .Num(n) => s.push(if n >= 0.0 && s.ends_with("n") { "+${n.to_i64()}" } else { "${n.to_i64()}" }),
+            .Dim { n, unit } => s.push("${n.to_i64()}$unit"),
+            .Delim(c) => { if c == '+' { s.push("+") } else if c == '-' { s.push("-") } else { fail Bad {} } },
+            .Space => {},
+            _ => fail Bad {},
+        }
+    }
+    s = s.replace("++", "+").replace("-+", "-")
+    if s == "odd" { return .Nth { a: 2, b: 1, last, typed } }
+    if s == "even" { return .Nth { a: 2, b: 0, last, typed } }
+    let at = s.find("n") catch {
+        NotFound {} => {
+            let b = std.num.parse_i64(s) catch { _ => fail Bad {} }
+            return .Nth { a: 0, b, last, typed }
+        },
+    }
+    let head = s[..at].clone()
+    let tail = s[at + 1..].clone()
+    let a: i64 = if head == "" || head == "+" { 1 } else if head == "-" { -1 } else { std.num.parse_i64(head.replace("+", "")) catch { _ => fail Bad {} } }
+    let b: i64 = if tail.is_empty() { 0 } else { std.num.parse_i64(tail.replace("+", "")) catch { _ => fail Bad {} } }
+    .Nth { a, b, last, typed }
+}
+
+/// Packs a specificity as ids, classes and tags, a byte each.
+priv fn weigh(steps: Vec<Step>) -> u64 {
+    let w: u64 = 0
+    for s in steps {
+        for p in s.parts {
+            w += match p {
+                .Any | .Where => 0,
+                .Tag => 1,
+                .Id => 0x10000,
+                .Class | .Attr | .Nth | .State => 0x100,
+                .Is(l) => heaviest(l),
+                .Not(l) => heaviest(l),
+                .Has(l) => heaviest(l),
+            }
+        }
+    }
+    w
+}
+
+priv fn heaviest(l: Vec<Selector>) -> u64 {
+    let w: u64 = 0
+    for s in l { w = std.num.max(w, s.weight) }
+    w
+}
+
+// --- Matching ---
+
+priv fn element_before(d: float.dom.Doc, id: u32) -> u32 {
+    let at = d.nodes[id].prev
+    while at != float.dom.NIL && !(d.nodes[at].kind is .Element) { at = d.nodes[at].prev }
+    at
+}
+
+priv fn element_after(d: float.dom.Doc, id: u32) -> u32 {
+    let at = d.nodes[id].next
+    while at != float.dom.NIL && !(d.nodes[at].kind is .Element) { at = d.nodes[at].next }
+    at
+}
+
+priv fn parent_element(d: float.dom.Doc, id: u32) -> u32 {
+    let p = d.nodes[id].parent
+    if p != float.dom.NIL && d.nodes[p].kind is .Element { p } else { float.dom.NIL }
+}
+
+pub fn Selector.matches(s: Selector, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
+    s.steps.len() > 0 && matches_from(s, s.steps.len() - 1, d, scene, id, float.dom.NIL)
+}
+
+/// Matches steps `0..=k` with step `k` on `id`. `anchor` is what a relative selector starts from.
+priv fn matches_from(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, id: u32, anchor: u32) -> bool {
+    for p in s.steps[k].parts {
+        if !matches_simple(p, d, scene, id) { return false }
+    }
+    if k == 0 && anchor == float.dom.NIL { return true }
+    let at = id
+    match s.steps[k].join {
+        .Same => true,
+        .Child => {
+            at = parent_element(d, id)
+            at != float.dom.NIL && reaches(s, k, d, scene, at, anchor)
+        },
+        .Next => {
+            at = element_before(d, id)
+            at != float.dom.NIL && reaches(s, k, d, scene, at, anchor)
+        },
+        .Descendant => {
+            loop {
+                at = parent_element(d, at)
+                if at == float.dom.NIL { break false }
+                if reaches(s, k, d, scene, at, anchor) { break true }
+            }
+        },
+        .Later => {
+            loop {
+                at = element_before(d, at)
+                if at == float.dom.NIL { break false }
+                if reaches(s, k, d, scene, at, anchor) { break true }
+            }
+        },
+    }
+}
+
+priv fn reaches(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, at: u32, anchor: u32) -> bool {
+    if k == 0 { at == anchor } else { matches_from(s, k - 1, d, scene, at, anchor) }
+}
+
+pub fn matches_any(l: Vec<Selector>, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
+    for s in l {
+        if s.pseudo is .None && s.matches(d, scene, id) { return true }
+    }
+    false
+}
+
+pub fn has_word(list: str, word: str) -> bool {
+    let b: [u8] = list
+    let w: [u8] = word
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && float.html.is_space(b[i]) { i += 1 }
+        let from = i
+        while i < b.len() && !float.html.is_space(b[i]) { i += 1 }
+        if i - from == w.len() && w.len() > 0 && std.bytes.eq(b[from..i], w) { return true }
+    }
+    false
+}
+
+priv fn attr_matches(have: str, op: u8, want: str) -> bool {
+    match op {
+        '=' => have == want,
+        '~' => has_word(have, want),
+        '|' => have == want || have.starts_with("$want-"),
+        '^' => !want.is_empty() && have.starts_with(want),
+        '$' => !want.is_empty() && have.ends_with(want),
+        '*' => !want.is_empty() && have.contains(want),
+        _ => false,
+    }
+}
+
+priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
+    match p {
+        .Any => true,
+        .Tag(t) => d.nodes[id].name == t || (!(d.nodes[id].ns is .Html) && std.text.ascii_lower_str(d.nodes[id].name) == t),
+        .Id(v) => if d.attr(id, "id") is .Some(have) { have == v } else { false },
+        .Class(v) => if d.attr(id, "class") is .Some(have) { has_word(have, v) } else { false },
+        .Attr { name, op, value, fold } => {
+            let .Some(have) = d.attr(id, name) else { return false }
+            if op == 0 { return true }
+            if fold {
+                let low: str = have.to_owned()
+                return attr_matches(std.text.ascii_lower_str(low), op, std.text.ascii_lower_str(value))
+            }
+            attr_matches(have, op, value)
+        },
+        .Is(l) => matches_any(l, d, scene, id),
+        .Where(l) => matches_any(l, d, scene, id),
+        .Not(l) => !matches_any(l, d, scene, id),
+        .Has(l) => {
+            for s in l {
+                if has_match(s, d, scene, id) { return true }
+            }
+            false
+        },
+        .Nth { a, b, last, typed } => {
+            if d.nodes[id].parent == float.dom.NIL { return false }
+            let n: i64 = 1
+            let at = id
+            loop {
+                at = if last { element_after(d, at) } else { element_before(d, at) }
+                if at == float.dom.NIL { break }
+                if !typed || d.nodes[at].name == d.nodes[id].name { n += 1 }
+            }
+            let diff = n - b
+            if a == 0 { diff == 0 } else { diff % a == 0 && diff / a >= 0 }
+        },
+        .State(s) => in_state(s, d, scene, id),
+    }
+}
+
+/// Whether something a relative selector describes exists around `id`.
+priv fn has_match(s: Selector, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
+    let sideways = s.steps[0].join is .Next | .Later
+    let top = if sideways { d.nodes[id].parent } else { id }
+    let at = d.next_in(top, top)
+    while at != float.dom.NIL {
+        if d.nodes[at].kind is .Element && matches_from(s, s.steps.len() - 1, d, scene, at, id) { return true }
+        at = d.next_in(at, top)
+    }
+    false
+}
+
+priv fn is_control(name: str) -> bool {
+    match name {
+        "input" | "button" | "select" | "textarea" | "option" | "optgroup" | "fieldset" => true,
+        _ => false,
+    }
+}
+
+priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
+    let name: view str = d.nodes[id].name
+    match s {
+        .Root => d.nodes[id].parent != float.dom.NIL && d.nodes[d.nodes[id].parent].kind is .Document,
+        .Link => (name == "a" || name == "area") && d.has_attr(id, "href"),
+        .Hover => d.inside(scene.hover, id),
+        .Active | .Never => false,
+        .Focus => scene.focus == id,
+        .Checked => d.has_attr(id, "checked") || (name == "option" && d.has_attr(id, "selected")),
+        .Disabled => is_control(name) && d.has_attr(id, "disabled"),
+        .Enabled => is_control(name) && !d.has_attr(id, "disabled"),
+        .Empty => {
+            let kid = d.nodes[id].first
+            while kid != float.dom.NIL {
+                if d.nodes[kid].kind is .Element || (d.nodes[kid].kind is .Text && !d.nodes[kid].data.is_empty()) { return false }
+                kid = d.nodes[kid].next
+            }
+            true
+        },
+        .Target => !scene.target.is_empty() && (if d.attr(id, "id") is .Some(v) { v == scene.target } else { false }),
+        .Required => is_control(name) && d.has_attr(id, "required"),
+        .Optional => is_control(name) && !d.has_attr(id, "required"),
+        .Open => d.has_attr(id, "open"),
+        .Placeholder => d.has_attr(id, "placeholder") && !d.has_attr(id, "value"),
+    }
+}
+
+priv fn hits(html_text: str, selector: str) -> str {
+    let d = float.html.parse(html_text, false)
+    let .Some(list) = parse_selectors(tokenize(selector), [], false, false) else { return "invalid" }
+    let out = ""
+    let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL {
+        if d.nodes[at].kind is .Element && matches_any(list, d, Scene {}, at) {
+            if d.attr(at, "id") is .Some(v) { out.push(v) } else { out.push("-") }
+        }
+        at = d.next_in(at, float.dom.ROOT)
+    }
+    out
+}
+
+test "selectors match" {
+    let page = "<div id=a class='x y'><p id=b lang=en-US>t</p><p id=c class=x></p><span id=d><b id=e></b></span></div><p id=f data-k='Hello'></p>"
+    assert hits(page, "p") == "bcf"
+    assert hits(page, "div p") == "bc"
+    assert hits(page, "div > p.x") == "c"
+    assert hits(page, ".x.y") == "a"
+    assert hits(page, ".x .x") == "c"
+    assert hits(page, "p + p") == "c"
+    assert hits(page, "p ~ span") == "d"
+    assert hits(page, "p:first-child, p:last-child") == "bf"
+    assert hits(page, "p:nth-child(2n+1)") == "b"
+    assert hits(page, "p:nth-child( even )") == "cf"
+    assert hits(page, ":not(p, div, html, head, body)") == "de"
+    assert hits(page, "div:has(b)") == "a"
+    assert hits(page, "p:has(+ span)") == "c"
+    assert hits(page, ":is(span, .y) > *") == "bcde"
+    assert hits(page, "[data-k^=He]") == "f"
+    assert hits(page, "[data-k='hello' i]") == "f"
+    assert hits(page, "p:lang(en)") == "b"
+    assert hits(page, "p:empty") == "cf"
+    assert hits(page, "b:only-child") == "e"
+    assert hits(page, "#a>*") == "bcd"
+    assert hits(page, "* b") == "e"
+    assert hits(page, "p..x") == "invalid"
+    assert hits(page, "p >") == "invalid"
+}
+
+test "specificity" {
+    let w = parse_selectors(tokenize("#a .b c, :where(#a) p, :is(#a, p) q, a::before"), [], false, false) ?? []
+    assert w[0].weight == 0x10101
+    assert w[1].weight == 1
+    assert w[2].weight == 0x10001
+    assert w[3].weight == 2 && w[3].pseudo == .Before
+}

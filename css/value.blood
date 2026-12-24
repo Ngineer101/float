@@ -1,0 +1,368 @@
+/// Typed values: lengths, `calc()` and colors.
+namespace float.css
+
+/// A length that may still depend on the size of its container.
+@derive(Copy, Eq, Show)
+pub enum Size {
+    Auto
+    Len { px: f64, pct: f64 }
+    Min
+    Max
+    Fit
+}
+
+pub const ZERO: Size = Size.Len { px: 0.0, pct: 0.0 }
+
+pub fn px(v: f64) -> Size { .Len { px: v, pct: 0.0 } }
+
+/// The length in pixels against `base`, or `.None` for a keyword.
+pub fn Size.of(s: Size, base: f64) -> Option<f64> {
+    if s is .Len { px, pct } { .Some(px + pct * base / 100.0) } else { .None }
+}
+
+pub fn Size.or_zero(s: Size, base: f64) -> f64 { s.of(base) ?? 0.0 }
+
+pub fn Size.has_pct(s: Size) -> bool { if s is .Len { pct, .. } { pct != 0.0 } else { false } }
+
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+pub const CLEAR: Rgba = Rgba { r: 0, g: 0, b: 0, a: 0 }
+pub const BLACK: Rgba = Rgba { r: 0, g: 0, b: 0, a: 255 }
+
+/// What relative units are relative to.
+@derive(Copy)
+pub struct Units {
+    pub em: f64 = 16.0
+    pub rem: f64 = 16.0
+    pub vw: f64 = 1024.0
+    pub vh: f64 = 768.0
+}
+
+priv fn unit_px(n: f64, unit: str, u: Units) -> Option<f64> {
+    let k = match unit {
+        "px" => 1.0,
+        "em" => u.em,
+        "rem" => u.rem,
+        "ex" | "ch" => u.em * 0.5,
+        "lh" | "rlh" => u.em * 1.2,
+        "vw" | "svw" | "lvw" | "dvw" | "vi" => u.vw / 100.0,
+        "vh" | "svh" | "lvh" | "dvh" | "vb" => u.vh / 100.0,
+        "vmin" => std.num.min(u.vw, u.vh) / 100.0,
+        "vmax" => std.num.max(u.vw, u.vh) / 100.0,
+        "pt" => 4.0 / 3.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 9.6 / 2.54,
+        "q" => 2.4 / 2.54,
+        _ => return .None,
+    }
+    .Some(n * k)
+}
+
+/// A calculation result: `px + pct%`, or a bare number when `plain`.
+@derive(Copy)
+priv struct Calc {
+    px: f64
+    pct: f64
+    plain: bool
+}
+
+priv fn calc_sum(t: [Tok], mut i: u64, u: Units) -> Option<Calc> {
+    let acc = calc_product(t, mut i, u)?
+    loop {
+        let at = skip_space(t, i)
+        if at >= t.len() { break }
+        let sign: f64 = 1.0
+        if t[at] is .Delim(c) {
+            if c == '-' { sign = -1.0 } else if c != '+' { break }
+            i = at + 1
+        } else {
+            break
+        }
+        let v = calc_product(t, mut i, u)?
+        acc = Calc { px: acc.px + sign * v.px, pct: acc.pct + sign * v.pct, plain: acc.plain && v.plain }
+    }
+    .Some(acc)
+}
+
+priv fn calc_product(t: [Tok], mut i: u64, u: Units) -> Option<Calc> {
+    let acc = calc_atom(t, mut i, u)?
+    loop {
+        let at = skip_space(t, i)
+        if at >= t.len() { break }
+        let .Delim(c) = t[at] else { break }
+        if c != '*' && c != '/' { break }
+        i = at + 1
+        let v = calc_atom(t, mut i, u)?
+        if c == '/' {
+            if !v.plain || v.px == 0.0 { return .None }
+            acc = Calc { px: acc.px / v.px, pct: acc.pct / v.px, plain: acc.plain }
+        } else if v.plain {
+            acc = Calc { px: acc.px * v.px, pct: acc.pct * v.px, plain: acc.plain }
+        } else if acc.plain {
+            acc = Calc { px: acc.px * v.px, pct: acc.px * v.pct, plain: false }
+        } else {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn calc_atom(t: [Tok], mut i: u64, u: Units) -> Option<Calc> {
+    i = skip_space(t, i)
+    if i >= t.len() { return .None }
+    let at = i
+    i = skip_value(t, at)
+    match t[at] {
+        .Num(n) => .Some(Calc { px: n, pct: 0.0, plain: true }),
+        .Pct(n) => .Some(Calc { px: 0.0, pct: n, plain: false }),
+        .Dim { n, unit } => .Some(Calc { px: unit_px(n, unit, u)?, pct: 0.0, plain: false }),
+        .Open => {
+            let body = inside(t[at..i])
+            let j: u64 = 0
+            calc_sum(body, mut j, u)
+        },
+        .Func(name) => calc_func(name, inside(t[at..i]), u),
+        .Ident(n) => if n == "pi" { .Some(Calc { px: 3.141592653589793, pct: 0.0, plain: true }) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn calc_func(name: str, args: Vec<Tok>, u: Units) -> Option<Calc> {
+    let vals: Vec<Calc> = []
+    for part in split_commas(args) {
+        let j: u64 = 0
+        vals.push(calc_sum(part, mut j, u)?)
+    }
+    if vals.len() == 0 { return .None }
+    match name {
+        "calc" | "-webkit-calc" => .Some(vals[0]),
+        "min" | "max" => {
+            let best = vals[0]
+            for v in vals {
+                let better = if name == "min" { rank(v, u) < rank(best, u) } else { rank(v, u) > rank(best, u) }
+                if better { best = v }
+            }
+            .Some(best)
+        },
+        "clamp" => {
+            if vals.len() != 3 { return .None }
+            if rank(vals[1], u) > rank(vals[2], u) && rank(vals[2], u) > rank(vals[0], u) { return .Some(vals[2]) }
+            if rank(vals[1], u) < rank(vals[0], u) { .Some(vals[0]) } else { .Some(vals[1]) }
+        },
+        "abs" => .Some(Calc { px: std.f64.abs(vals[0].px), pct: std.f64.abs(vals[0].pct), plain: vals[0].plain }),
+        _ => .None,
+    }
+}
+
+/// Orders results. Percentages count against the viewport, since the container isn't known yet.
+priv fn rank(c: Calc, u: Units) -> f64 { c.px + c.pct * u.vw / 100.0 }
+
+/// Parses one length, percentage or math function. A bare number is only a length when zero.
+pub fn parse_length(t: [Tok], u: Units) -> Option<Size> {
+    if t.len() == 0 { return .None }
+    match t[0] {
+        .Num(n) => if n == 0.0 { .Some(ZERO) } else { .None },
+        .Pct(n) => .Some(.Len { px: 0.0, pct: n }),
+        .Dim { n, unit } => .Some(px(unit_px(n, unit, u)?)),
+        .Func(name) => {
+            let c = calc_func(name, inside(t), u)?
+            if c.plain && c.px != 0.0 { .None } else { .Some(.Len { px: c.px, pct: c.pct }) }
+        },
+        _ => .None,
+    }
+}
+
+pub fn parse_size(t: [Tok], u: Units) -> Option<Size> {
+    match keyword(t) {
+        "auto" | "none" | "normal" => .Some(.Auto),
+        "min-content" => .Some(.Min),
+        "max-content" => .Some(.Max),
+        "fit-content" | "-moz-fit-content" => .Some(.Fit),
+        "stretch" | "-webkit-fill-available" => .Some(.Len { px: 0.0, pct: 100.0 }),
+        _ => parse_length(t, u),
+    }
+}
+
+pub fn parse_number(t: [Tok], u: Units) -> Option<f64> {
+    if t.len() == 0 { return .None }
+    match t[0] {
+        .Num(n) => .Some(n),
+        .Pct(n) => .Some(n / 100.0),
+        .Func(name) => {
+            let c = calc_func(name, inside(t), u)?
+            if c.plain { .Some(c.px) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn byte_of(v: f64) -> u8 { std.f64.round(v).to_u8() }
+
+priv fn hex_color(s: str) -> Option<Rgba> {
+    let b: [u8] = s
+    let v: Vec<u32> = []
+    for c in b { v.push(hex_value(c)?) }
+    match v.len() {
+        3 => .Some(Rgba { r: (v[0] * 17).to_u8(), g: (v[1] * 17).to_u8(), b: (v[2] * 17).to_u8() }),
+        4 => .Some(Rgba { r: (v[0] * 17).to_u8(), g: (v[1] * 17).to_u8(), b: (v[2] * 17).to_u8(), a: (v[3] * 17).to_u8() }),
+        6 => .Some(Rgba { r: (v[0] * 16 + v[1]).to_u8(), g: (v[2] * 16 + v[3]).to_u8(), b: (v[4] * 16 + v[5]).to_u8() }),
+        8 => .Some(Rgba { r: (v[0] * 16 + v[1]).to_u8(), g: (v[2] * 16 + v[3]).to_u8(), b: (v[4] * 16 + v[5]).to_u8(), a: (v[6] * 16 + v[7]).to_u8() }),
+        _ => .None,
+    }
+}
+
+priv fn hue_part(p: f64, q: f64, h: f64) -> f64 {
+    let t = if h < 0.0 { h + 1.0 } else if h > 1.0 { h - 1.0 } else { h }
+    if t * 6.0 < 1.0 { return p + (q - p) * 6.0 * t }
+    if t * 2.0 < 1.0 { return q }
+    if t * 3.0 < 2.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn from_hsl(h: f64, s: f64, l: f64, a: u8) -> Rgba {
+    let turn = h / 360.0 - std.f64.floor(h / 360.0)
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    Rgba {
+        r: byte_of(hue_part(p, q, turn + 1.0 / 3.0) * 255.0)
+        g: byte_of(hue_part(p, q, turn) * 255.0)
+        b: byte_of(hue_part(p, q, turn - 1.0 / 3.0) * 255.0)
+        a
+    }
+}
+
+priv fn encode_srgb(v: f64) -> u8 {
+    let c = std.num.clamp(v, 0.0, 1.0)
+    byte_of(255.0 * (if c <= 0.0031308 { 12.92 * c } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }))
+}
+
+priv fn from_oklab(l: f64, a: f64, b: f64, alpha: u8) -> Rgba {
+    let x = l + 0.3963377774 * a + 0.2158037573 * b
+    let y = l - 0.1055613458 * a - 0.0638541728 * b
+    let z = l - 0.0894841775 * a - 1.2914855480 * b
+    let lc = x * x * x
+    let mc = y * y * y
+    let sc = z * z * z
+    Rgba {
+        r: encode_srgb(4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc)
+        g: encode_srgb(-1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc)
+        b: encode_srgb(-0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc)
+        a: alpha
+    }
+}
+
+/// Parses a color. `current` stands in for `currentcolor`.
+pub fn parse_color(t: [Tok], current: Rgba) -> Option<Rgba> {
+    if t.len() == 0 { return .None }
+    match t[0] {
+        .Hash(h) => hex_color(h),
+        .Ident(raw) => {
+            if t.len() > 1 { return .None }
+            let name = std.text.ascii_lower_str(raw)
+            match name {
+                "transparent" => return .Some(CLEAR),
+                "currentcolor" => return .Some(current),
+                "canvas" | "field" | "window" => return .Some(Rgba { r: 255, g: 255, b: 255 }),
+                "canvastext" | "fieldtext" | "buttontext" | "windowtext" => return .Some(BLACK),
+                "buttonface" => return .Some(Rgba { r: 239, g: 239, b: 239 }),
+                "linktext" => return .Some(Rgba { r: 0, g: 0, b: 238 }),
+                "graytext" => return .Some(Rgba { r: 109, g: 109, b: 109 }),
+                _ => {},
+            }
+            let raw_name: [u8] = name
+            let bits = color.lookup_named(raw_name)?
+            .Some(named_rgba(bits))
+        },
+        .Func(name) => {
+            let args = [w.clone() for w in inside(t) if !(w is .Space | .Comma) && !(w is .Delim(c) && c == '/')]
+            if name == "color-mix" { return mix_colors(inside(t), current) }
+            if args.len() < 3 { return .None }
+            let alpha: u8 = 255
+            if args.len() > 3 {
+                let unit = parse_number(args.view_of()[3..], Units {}) ?? 1.0
+                alpha = byte_of(std.num.clamp(unit, 0.0, 1.0) * 255.0)
+            }
+            match name {
+                "rgb" | "rgba" => .Some(Rgba { r: byte_of(channel(args[0], 255.0)), g: byte_of(channel(args[1], 255.0)), b: byte_of(channel(args[2], 255.0)), a: alpha }),
+                "hsl" | "hsla" => .Some(from_hsl(channel(args[0], 360.0), percent(args[1]), percent(args[2]), alpha)),
+                "oklab" => .Some(from_oklab(channel(args[0], 1.0), channel(args[1], 0.4), channel(args[2], 0.4), alpha)),
+                "oklch" => {
+                    let c = channel(args[1], 0.4)
+                    let h = channel(args[2], 360.0) * 0.017453292519943295
+                    .Some(from_oklab(channel(args[0], 1.0), c * std.f64.cos(h), c * std.f64.sin(h), alpha))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn named_rgba(bits: u32) -> Rgba {
+    Rgba { r: (bits >> 24).to_u8(), g: (bits >> 16).to_u8(), b: (bits >> 8).to_u8(), a: bits.to_u8() }
+}
+
+/// One color component, with percentages taken of `full`.
+priv fn channel(t: Tok, full: f64) -> f64 {
+    match t {
+        .Num(n) => n,
+        .Pct(n) => n * full / 100.0,
+        .Dim { n, unit } => match unit { "turn" => n * 360.0, "rad" => n * 57.29577951308232, _ => n },
+        _ => 0.0,
+    }
+}
+
+priv fn percent(t: Tok) -> f64 {
+    std.num.clamp(match t { .Num(n) => n / 100.0, .Pct(n) => n / 100.0, _ => 0.0 }, 0.0, 1.0)
+}
+
+/// `color-mix()`, worked out in sRGB whichever space was asked for.
+priv fn mix_colors(t: Vec<Tok>, current: Rgba) -> Option<Rgba> {
+    let parts = split_commas(t)
+    if parts.len() != 3 { return .None }
+    let cols: Vec<Rgba> = []
+    let shares: Vec<Option<f64>> = []
+    for i in 1..3u64 {
+        let share: Option<f64> = .None
+        for w in words(parts[i]) {
+            if w[0] is .Pct(n) { share = .Some(n / 100.0) } else { cols.push(parse_color(w, current)?) }
+        }
+        shares.push(share)
+    }
+    if cols.len() != 2 { return .None }
+    let a = shares[0] ?? (1.0 - (shares[1] ?? 0.5))
+    let b = shares[1] ?? (1.0 - a)
+    let sum = std.num.max(a + b, 0.0001)
+    let wa = a / sum * cols[0].a.to_f64()
+    let wb = b / sum * cols[1].a.to_f64()
+    let total = wa + wb
+    if total <= 0.0 { return .Some(CLEAR) }
+    .Some(Rgba {
+        r: byte_of((cols[0].r.to_f64() * wa + cols[1].r.to_f64() * wb) / total)
+        g: byte_of((cols[0].g.to_f64() * wa + cols[1].g.to_f64() * wb) / total)
+        b: byte_of((cols[0].b.to_f64() * wa + cols[1].b.to_f64() * wb) / total)
+        a: byte_of(total * std.num.min(sum, 1.0))
+    })
+}
+
+test "values" {
+    let u = Units {}
+    assert parse_length(tokenize("2em"), u) == .Some(px(32.0))
+    assert parse_length(tokenize("calc(100% - 2 * (4px + 1em))"), u) == .Some(.Len { px: -40.0, pct: 100.0 })
+    assert parse_length(tokenize("min(10px, 1em, 3rem)"), u) == .Some(px(10.0))
+    assert parse_length(tokenize("clamp(1px, 50px, 20px)"), u) == .Some(px(20.0))
+    assert parse_length(tokenize("5"), u) is .None
+    assert parse_color(tokenize("#1a2b3c"), BLACK) == .Some(Rgba { r: 26, g: 43, b: 60 })
+    assert parse_color(tokenize("RED"), BLACK) == .Some(Rgba { r: 255 })
+    assert parse_color(tokenize("rgb(10 20 30 / 50%)"), BLACK) == .Some(Rgba { r: 10, g: 20, b: 30, a: 128 })
+    assert parse_color(tokenize("hsl(120, 100%, 25%)"), BLACK) == .Some(Rgba { g: 128 })
+    assert parse_color(tokenize("oklch(1 0 0)"), BLACK) == .Some(Rgba { r: 255, g: 255, b: 255 })
+}

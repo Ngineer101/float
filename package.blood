@@ -5,6 +5,9 @@ Package {
     entry: "float.main"
     toolchain: "0.0.22"
     deps: [
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
         Dep { name: "html", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0b5a499189e438eced1814438e5e86db7d12b752", path: "pkg/html" } }
     ]
 }

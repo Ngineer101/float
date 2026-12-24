@@ -1,0 +1,328 @@
+/// Stylesheets: rules, nesting, `@media`, `@supports` and `@layer`.
+namespace float.css
+
+@derive(Eq, Show)
+pub struct Decl {
+    pub prop: str
+    pub value: Vec<Tok>
+    pub important: bool = false
+}
+
+pub struct Rule {
+    pub selectors: Vec<Selector>
+    pub decls: Vec<Decl>
+    /// Position of the rule's `@layer`; rules outside any layer come after all of them.
+    pub layer: u64
+}
+
+/// The conditions `@media` asks about.
+@derive(Copy)
+pub struct Screen {
+    pub width: f64 = 1024.0
+    pub height: f64 = 768.0
+}
+
+pub struct Sheet {
+    pub rules: Vec<Rule> = []
+    pub imports: Vec<str> = []
+    pub layers: Vec<str> = []
+}
+
+pub const UNLAYERED: u64 = 0xfff
+
+pub fn Sheet.add(mut s: Sheet, src: str, screen: Screen) {
+    let t = tokenize(src)
+    s.block(t, [], screen, UNLAYERED)
+}
+
+/// Finds where the prelude at `i` stops: at a `{`, or at a `;` outside brackets.
+priv fn prelude_end(t: [Tok], i: u64) -> u64 {
+    let at = i
+    while at < t.len() {
+        if t[at] is .Semi { return at }
+        if t[at] is .Open(c) && c == '{' { return at }
+        if t[at] is .Close(c) && c == '}' { return at }
+        at = skip_value(t, at)
+    }
+    at
+}
+
+/// Whether what starts at `i` is a declaration and not a nested rule.
+priv fn is_decl(t: [Tok], i: u64) -> bool {
+    if !(t[i] is .Ident) { return false }
+    let colon = skip_space(t, i + 1)
+    if colon >= t.len() || !(t[colon] is .Colon) { return false }
+    let end = prelude_end(t, i)
+    if t[i] is .Ident(n) && n.starts_with("--") { return true }
+    end >= t.len() || !(t[end] is .Open)
+}
+
+priv fn read_decl(t: [Tok], i: u64, mut out: Vec<Decl>) -> u64 {
+    let .Ident(raw) = t[i] else { return i + 1 }
+    let custom = raw.starts_with("--")
+    let colon = skip_space(t, i + 1)
+    let end = colon + 1
+    while end < t.len() && !(t[end] is .Semi) {
+        if t[end] is .Close(c) && c == '}' { break }
+        end = skip_value(t, end)
+    }
+    let value = if colon + 1 <= end { trimmed(t[colon + 1..end]) } else { [] }
+    let important = false
+    let n = value.len()
+    if n >= 2 && value[n - 1] is .Ident(w) && std.text.ascii_lower_str(w) == "important" {
+        let bang = n - 2
+        while bang > 0 && value[bang] is .Space { bang -= 1 }
+        if value[bang] is .Delim(c) && c == '!' {
+            important = true
+            value = trimmed(value[..bang])
+        }
+    }
+    let prop = if custom { raw.clone() } else { std.text.ascii_lower_str(raw) }
+    if custom || value.len() > 0 { out.push(Decl { prop: move prop, value: move value, important }) }
+    end
+}
+
+/// Parses the contents of a `style` attribute.
+pub fn parse_decls(src: str) -> Vec<Decl> {
+    let t = tokenize(src)
+    let out: Vec<Decl> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if is_decl(t, i) {
+            i = read_decl(t, i, mut out)
+        } else {
+            i = if t[i] is .Semi | .Space { i + 1 } else { std.num.max(prelude_end(t, i), i + 1) }
+        }
+    }
+    out
+}
+
+/// Reads rules, and declarations too when `parent` says this is the inside of a style rule.
+priv fn Sheet.block(mut s: Sheet, t: [Tok], parent: Vec<Selector>, screen: Screen, layer: u64) {
+    let decls: Vec<Decl> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] is .Space | .Semi | .Close {
+            i += 1
+            continue
+        }
+        if parent.len() > 0 && is_decl(t, i) {
+            i = read_decl(t, i, mut decls)
+            continue
+        }
+        let end = prelude_end(t, i)
+        let has_block = end < t.len() && t[end] is .Open
+        let stop = if has_block { skip_value(t, end) } else { std.num.max(end, i + 1) }
+        let body = if has_block { inside(t[end..stop]) } else { [] }
+        if t[i] is .At(name) {
+            let prelude = trimmed(t[i + 1..end])
+            match name {
+                "media" => { if media_matches(prelude, screen) { s.block(body, parent, screen, layer) } },
+                "supports" => { if supports(prelude) { s.block(body, parent, screen, layer) } },
+                "layer" => {
+                    if has_block {
+                        s.block(body, parent, screen, s.layer_named(layer_name(prelude)))
+                    } else {
+                        for part in split_commas(prelude) { let _ = s.layer_named(layer_name(part)) }
+                    }
+                },
+                "scope" | "container" => {},
+                "import" => {
+                    if prelude.len() > 0 && media_matches(trimmed(prelude.view_of()[skip_value(prelude, 0)..]), screen) {
+                        if prelude[0] is .Str(u) { s.imports.push(u.clone()) }
+                        if prelude[0] is .Url(u) { s.imports.push(u.clone()) }
+                        if prelude[0] is .Func(f) && f == "url" {
+                            let args = inside(prelude)
+                            if args.len() > 0 && args[0] is .Str(u) { s.imports.push(u.clone()) }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        } else if has_block {
+            if parse_selectors(trimmed(t[i..end]), parent, false, false) is .Some(list) {
+                // Declarations met so far come before the nested rule.
+                if decls.len() > 0 {
+                    s.rules.push(Rule { selectors: parent.clone(), decls: std.mem.replace(mut decls, []), layer })
+                }
+                s.block(body, list, screen, layer)
+            }
+        }
+        i = stop
+    }
+    if decls.len() > 0 { s.rules.push(Rule { selectors: parent.clone(), decls: move decls, layer }) }
+}
+
+priv fn layer_name(t: Vec<Tok>) -> str {
+    let out = ""
+    for x in t {
+        if x is .Ident(n) { out.push(n) }
+        if x is .Delim(c) && c == '.' { out.push(".") }
+    }
+    out
+}
+
+priv fn Sheet.layer_named(mut s: Sheet, name: str) -> u64 {
+    if !name.is_empty() {
+        for i in 0..s.layers.len() {
+            if s.layers[i] == name { return i }
+        }
+    }
+    s.layers.push(name.clone())
+    std.num.min(s.layers.len() - 1, UNLAYERED - 1)
+}
+
+/// Assumes a tested property is supported unless it is one Float is known to lack.
+priv fn supports(t: Vec<Tok>) -> bool {
+    let i = skip_space(t, 0)
+    let result = true
+    let negate = false
+    let any = false
+    while i < t.len() {
+        let end = skip_value(t, i)
+        if t[i] is .Ident(w) {
+            if w == "not" { negate = !negate }
+            if w == "or" { any = true }
+        } else {
+            let body = inside(t.view_of()[i..end])
+            let ok = if t[i] is .Func(f) {
+                f == "selector"
+            } else if body.len() > 0 && body[0] is .Ident(p) {
+                knows(std.text.ascii_lower_str(p))
+            } else {
+                supports(body)
+            }
+            if negate { ok = !ok }
+            negate = false
+            result = if any { result || ok } else { result && ok }
+            any = false
+        }
+        i = skip_space(t, end)
+    }
+    result
+}
+
+pub fn media_matches(t: Vec<Tok>, screen: Screen) -> bool {
+    if t.len() == 0 { return true }
+    for q in split_commas(t) {
+        if media_query(q, screen) { return true }
+    }
+    false
+}
+
+priv fn media_query(t: Vec<Tok>, screen: Screen) -> bool {
+    let i = skip_space(t, 0)
+    let result = true
+    let negate = false
+    let whole = false
+    let any = false
+    while i < t.len() {
+        let end = skip_value(t, i)
+        let ok: Option<bool> = .None
+        if t[i] is .Ident(raw) {
+            match std.text.ascii_lower_str(raw) {
+                "not" => { if i == 0 { whole = true } else { negate = true } },
+                "or" => { any = true },
+                "only" | "and" => {},
+                "all" | "screen" => { ok = .Some(true) },
+                _ => { ok = .Some(false) },
+            }
+        } else {
+            let body = inside(t.view_of()[i..end])
+            ok = .Some(if body.len() > 0 && body[0] is .Open | .Func { media_query(body, screen) } else { media_feature(body, screen) })
+        }
+        if ok is .Some(v) {
+            let hit = if negate { !v } else { v }
+            negate = false
+            result = if any { result || hit } else { result && hit }
+            any = false
+        }
+        i = skip_space(t, end)
+    }
+    if whole { !result } else { result }
+}
+
+priv fn media_px(t: Tok) -> Option<f64> {
+    match t {
+        .Num(n) => .Some(n),
+        .Dim { n, unit } => match unit {
+            "px" => .Some(n),
+            "em" | "rem" => .Some(n * 16.0),
+            "pt" => .Some(n * 4.0 / 3.0),
+            "cm" => .Some(n * 96.0 / 2.54),
+            "in" => .Some(n * 96.0),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn media_feature(t: Vec<Tok>, screen: Screen) -> bool {
+    let w = [x.clone() for x in t if !(x is .Space)]
+    if w.len() == 0 { return false }
+    if w[0] is .Ident(raw) {
+        let name = std.text.ascii_lower_str(raw)
+        if w.len() == 1 {
+            return match name { "width" | "height" | "color" | "hover" | "pointer" => true, _ => false }
+        }
+        if w.len() >= 3 && w[1] is .Colon {
+            let word = keyword([w[2].clone()])
+            let px = media_px(w[2]) ?? -1.0
+            return match name {
+                "min-width" => px >= 0.0 && screen.width >= px,
+                "max-width" => px >= 0.0 && screen.width <= px,
+                "width" => screen.width == px,
+                "min-height" => px >= 0.0 && screen.height >= px,
+                "max-height" => px >= 0.0 && screen.height <= px,
+                "orientation" => (word == "landscape") == (screen.width > screen.height),
+                "prefers-color-scheme" => word == "light",
+                "prefers-reduced-motion" => word == "reduce",
+                "prefers-contrast" | "prefers-reduced-transparency" => word == "no-preference",
+                "hover" | "any-hover" => word == "hover",
+                "pointer" | "any-pointer" => word == "fine",
+                "display-mode" => word == "browser",
+                "scripting" => word == "enabled",
+                "min-resolution" | "-webkit-min-device-pixel-ratio" => px >= 0.0 && px <= 1.0,
+                _ => false,
+            }
+        }
+    }
+    // Ranges such as `width >= 600px` and `400px < width <= 900px`.
+    let ok = true
+    let compared = false
+    let i: u64 = 0
+    while i + 2 < w.len() {
+        let .Delim(op) = w[i + 1] else { return false }
+        let or_equal = w[i + 2] is .Delim(e) && e == '='
+        let j = if or_equal { i + 3 } else { i + 2 }
+        if j >= w.len() { return false }
+        let a = range_side(w[i], screen)
+        let b = range_side(w[j], screen)
+        if a is .Some(x) && b is .Some(y) {
+            compared = true
+            ok = ok && (if op == '<' { x < y || (or_equal && x == y) } else if op == '>' { x > y || (or_equal && x == y) } else { x == y })
+        } else {
+            return false
+        }
+        i = j
+    }
+    ok && compared
+}
+
+priv fn range_side(t: Tok, screen: Screen) -> Option<f64> {
+    if t is .Ident(raw) {
+        return match raw { "width" => .Some(screen.width), "height" => .Some(screen.height), _ => .None }
+    }
+    media_px(t)
+}
+
+test "sheets" {
+    let s = Sheet {}
+    s.add("a{color:red;&:hover{top:1px}.b{left:0}} @media (min-width:600px) and (max-width: 2000px){p{x:1!important}} @media print{q{x:1}} @layer base{i{x:y}} @media (400px<=width<900px){z{a:b}} b{}", Screen {})
+    assert s.rules.len() == 5
+    assert s.rules[0].decls[0] == Decl { prop: "color", value: [.Ident("red")] }
+    assert s.rules[2].selectors[0].steps.len() == 2
+    assert s.rules[3].decls[0].important
+    assert s.rules[4].layer == 0
+    assert parse_decls("a:b;;c d;e:f(;)").len() == 2
+}
