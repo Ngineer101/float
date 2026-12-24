@@ -4,37 +4,59 @@ namespace float.page
 pub struct Ask {
     pub url: str
     pub method: str = "GET"
-    pub body: str = ""
+    pub body: Vec<u8> = []
+    /// What the body is, for a form.
     pub kind: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// Whether a script asks, which limits what it may see of other sites.
+    pub script: bool = false
     /// The page asking, for `Referer` and cookies.
     pub from: str = ""
 }
 
 pub struct Answer {
-    /// Where redirects ended up.
+    /// Where the file was, after any redirects.
     pub url: str
+    /// Zero for a file that couldn't be fetched at all.
     pub status: u64 = 200
     pub kind: str = ""
+    pub headers: Vec<(str, str)> = []
     pub body: Vec<u8> = []
+    /// What went wrong, when something did.
+    pub why: str = ""
 }
 
-@derive(Show, Eq)
-pub struct Unreachable {
-    pub why: str
+pub fn Answer.ok(a: Answer) -> bool { a.status >= 200 && a.status < 400 }
+
+pub fn failed(url: str, why: str) -> Answer { Answer { url: url.clone(), status: 0, why: why.clone() } }
+
+/// The first header of a name, which has to be in lower case.
+pub fn Answer.header(a: Answer, name: str) -> str {
+    for h in a.headers { if std.text.ascii_lower_str(h.0) == name { return h.1.clone() } }
+    ""
 }
 
-/// Fetches whatever a page refers to.
+/// The world outside the browser: files, the network and the time.
 pub service Web {
-    fn fetch(ask: Ask) -> Answer fails { Unreachable }
+    /// Fetches files side by side, following no redirects.
+    fn fetch(asks: Vec<Ask>) -> Vec<Answer>
+    /// Milliseconds since 1970.
+    fn now() -> f64
+    fn pause(ms: f64)
+    /// Bytes nobody can guess, or none when there are none to be had.
+    fn secret() -> Vec<u8>
 }
 
 /// Reads local files and nothing else.
-pub layer Files: Web needs { std.sys.Fs } {
-    fn fetch(ask: Ask) -> Answer fails { Unreachable } { read_file(ask.url)? }
+pub layer Files: Web needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn fetch(asks: Vec<Ask>) -> Vec<Answer> { [read_file(a.url) for a in asks] }
+    fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
+    fn pause(ms: f64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+    fn secret() -> Vec<u8> { std.sys.Random.bytes(32) ?? [] }
 }
 
-fn read_file(url: str) -> Answer needs { std.sys.Fs } fails { Unreachable } {
-    if !url.starts_with("file://") { fail Unreachable { why: "$url isn't a local file" } }
+pub fn read_file(url: str) -> Answer needs { std.sys.Fs } {
+    if !url.starts_with("file://") { return failed(url, "$url isn't a local file") }
     let path = ""
     let end = url.len()
     for mark in ["?", "#"] {
@@ -43,7 +65,7 @@ fn read_file(url: str) -> Answer needs { std.sys.Fs } fails { Unreachable } {
     }
     let raw = url[7..end].clone()
     std.url.decode_segment(raw, mut path) catch { _ => { path = raw.clone() } }
-    let body = std.sys.Fs.read(path) catch { _ => fail Unreachable { why: "$path can't be read" } }
+    let body = std.sys.Fs.read(path) catch { _ => return failed(url, "$path can't be read") }
     Answer { url: url.clone(), kind: kind_of(path), body: move body }
 }
 
@@ -55,17 +77,76 @@ priv fn kind_of(path: str) -> str {
     ""
 }
 
+@derive(Copy, Eq)
+pub enum What {
+    Sheet
+    Picture
+}
+
+/// A file the page needs before it looks right.
+@derive(Eq)
+pub struct Want {
+    pub url: str
+    pub what: What
+}
+
+priv struct Text {
+    url: str
+    text: str
+}
+
+/// How much has to be done again.
+pub const CLEAN: u8 = 0
+pub const LAYOUT: u8 = 1
+pub const STYLE: u8 = 2
+pub const SHEETS: u8 = 3
+
 pub struct Page {
     pub url: str
     pub doc: float.dom.Doc
-    pub sheets: Vec<float.css.Sheet> = []
+    pub screen: float.css.Screen
+    pub scene: float.css.Scene = float.css.Scene {}
     pub styles: float.css.Styles = float.css.Styles.empty()
     pub pics: float.paint.Pictures = float.paint.Pictures {}
-    pub sizes: Map<u32, float.layout.Extent> = Map.new()
-    pub scene: float.css.Scene = float.css.Scene {}
+    pub engine: Option<float.layout.Engine> = .None
+    pub rects: Vec<float.paint.Rect> = []
+    pub tall: f64 = 0.0
+    pub wide: f64 = 0.0
+    pub dirty: u8 = SHEETS
+    /// Files to fetch and hand to `give`.
+    pub wanted: Vec<Want> = []
     /// Everything that couldn't be loaded.
     pub missing: Vec<str> = []
+    /// Stylesheets whose rules a script has changed.
+    pub rewritten: Map<u32, str> = Map.new()
+    /// Sheets a script added without an element.
+    pub adopted: str = ""
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    /// Elements scrolled within themselves.
+    pub scrolls: Map<u32, float.layout.Extent> = Map.new()
+    /// Where text is being typed.
+    pub caret: Option<Caret> = .None
+    priv faces: float.paint.Faces = float.paint.Faces.fixed()
+    priv stylist: float.css.Stylist
+    priv sizes: Map<u32, float.layout.Extent> = Map.new()
+    priv texts: Map<str, Text> = Map.new()
+    priv asked: Map<str, bool> = Map.new()
 }
+
+/// A place in a field's text, or a selected stretch of it, in UTF-16 units.
+@derive(Copy)
+pub struct Caret {
+    pub node: u32
+    pub from: u64
+    pub to: u64
+}
+
+pub fn Page.new(url: str, move doc: float.dom.Doc, screen: float.css.Screen, move faces: float.paint.Faces) -> Page {
+    Page { url: url.clone(), doc: move doc, screen, faces: move faces, stylist: float.css.Stylist.new([], screen) }
+}
+
+pub fn Page.touch(mut p: Page, how: u8) { p.dirty = std.num.max(p.dirty, how) }
 
 /// What a page's own addresses are relative to.
 pub fn Page.base(p: Page) -> str {
@@ -79,8 +160,7 @@ pub fn Page.base(p: Page) -> str {
 
 /// Resolves an address against another, answering `""` for one that makes no sense.
 pub fn absolute(base: str, href: str) -> str {
-    let u = std.url.resolve(base, href.trim()) catch { _ => return "" }
-    u.href()
+    if float.url.parse(href, float.url.parse(base, .None)) is .Some(u) { u.show() } else { "" }
 }
 
 /// The text of a response, decoded as UTF-8 or, failing that, Windows-1252.
@@ -101,7 +181,7 @@ priv const HIGH: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x202
 priv fn windows_1252(b: u8) -> u32 { if b >= 0x80 && b < 0xa0 { HIGH[(b - 0x80).to_u64()] } else { b.to_u32() } }
 
 /// Wraps something that isn't HTML in a page that shows it.
-priv fn as_html(a: Answer) -> str {
+pub fn as_html(a: Answer) -> str {
     let kind = std.text.ascii_lower_str(a.kind)
     if kind.starts_with("image/") { return "<body style='margin:0;background:#222'><img src=\"${a.url}\" style='display:block;margin:auto'>" }
     let text = text_of(a.body, a.kind)
@@ -111,27 +191,14 @@ priv fn as_html(a: Answer) -> str {
     text
 }
 
-pub fn open(ask: Ask, scripting: bool) -> Page needs { Web } fails { Unreachable } {
-    let a = Web.fetch(ask)?
-    let doc = float.html.parse(as_html(a), scripting)
-    Page { url: a.url.clone(), doc: move doc }
-}
-
-/// Fetches an address, decoding `data:` ones here.
-fn Page.get(p: Page, url: str) -> Answer needs { Web } fails { Unreachable } {
-    if url.starts_with("data:") { return read_data(url)? }
-    Web.fetch(Ask { url: url.clone(), from: p.url.clone() })?
-}
-
-fn read_data(url: str) -> Answer fails { Unreachable } {
-    let comma = url.find(",") catch { NotFound {} => fail Unreachable { why: "a data address without data" } }
+pub fn read_data(url: str) -> Answer {
+    let comma = url.find(",") catch { NotFound {} => return failed(url, "a data address without data") }
     let head = url[5..comma].clone()
     let rest = url[comma + 1..].clone()
-    let text = ""
-    std.url.decode_segment(rest, mut text) catch { _ => { text = rest.clone() } }
-    let raw: [u8] = text
-    if head.ends_with(";base64") { return Answer { url: url.clone(), kind: head[..head.len() - 7].clone(), body: unbase64(raw) } }
-    Answer { url: url.clone(), kind: move head, body: raw.to_vec() }
+    if (try rest.find("#")).ok() is .Some(i) { rest = rest[..i].clone() }
+    let text = float.url.decode_bytes(rest)
+    if head.ends_with(";base64") { return Answer { url: url.clone(), kind: head[..head.len() - 7].clone(), body: unbase64(text) } }
+    Answer { url: url.clone(), kind: if head.is_empty() { "text/plain;charset=US-ASCII" } else { head }, body: move text }
 }
 
 pub fn unbase64(raw: [u8]) -> Vec<u8> {
@@ -158,55 +225,148 @@ priv fn is_sheet(d: float.dom.Doc, id: u32) -> bool {
     float.css.has_word(low, "stylesheet") && !float.css.has_word(low, "alternate") && !d.has_attr(id, "disabled")
 }
 
-/// Loads every stylesheet in document order.
-pub fn Page.load_sheets(mut p: Page, screen: float.css.Screen) needs { Web } {
-    p.sheets.clear()
+/// Reads the stylesheets anew if they have changed, adding to `wanted` what isn't here yet.
+pub fn Page.gather(mut p: Page) { if p.dirty >= SHEETS { p.gather_sheets(); p.dirty = STYLE } }
+
+/// Takes the fonts out of a page that is about to go.
+pub fn Page.take_faces(mut p: Page) -> float.paint.Faces {
+    if std.mem.take(mut p.engine) is .Some(e) { p.faces = (move e).into_faces() }
+    p.dirty = SHEETS
+    std.mem.replace(mut p.faces, float.paint.Faces.fixed())
+}
+
+/// Makes the styles, the layout and `rects` current.
+pub fn Page.refresh(mut p: Page) {
+    if p.dirty == CLEAN { return }
+    if p.dirty >= SHEETS { p.gather_sheets() }
+    if p.dirty >= STYLE {
+        p.styles = p.stylist.compute(p.doc, p.scene)
+        p.find_pictures()
+    }
+    if std.mem.take(mut p.engine) is .Some(e) { p.faces = (move e).into_faces() }
+    let faces = std.mem.replace(mut p.faces, float.paint.Faces.fixed())
+    let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, p.screen.width, p.screen.height)
+    p.tall = e.run()
+    e.index(p.doc.nodes.len())
+    for node in p.scrolls.keys() {
+        let at = p.scrolls.lookup(node) ?? float.layout.Extent { w: 0.0, h: 0.0 }
+        let b = e.box_of(node)
+        if b != float.layout.NIL { let _ = e.scroll_box(b, at.w, at.h) }
+    }
+    p.rects = e.rects(p.doc.nodes.len())
+    p.engine = .Some(move e)
+    p.dirty = CLEAN
+    p.scroll_to(p.scroll_x, p.scroll_y)
+}
+
+pub fn Page.scroll_to(mut p: Page, x: f64, y: f64) {
+    p.scroll_x = std.num.clamp(x, 0.0, std.num.max(p.wide - p.screen.width, 0.0))
+    p.scroll_y = std.num.clamp(std.f64.round(y), 0.0, std.num.max(std.f64.ceil(p.tall) - p.screen.height, 0.0))
+}
+
+pub fn Page.want(mut p: Page, url: str, what: What) {
+    let key = "${if what is .Sheet { "s" } else { "p" }}$url"
+    if url.is_empty() || p.asked.contains(key) { return }
+    p.asked.insert(key, true)
+    p.wanted.push(Want { url: url.clone(), what })
+}
+
+/// Takes in a file the page wanted, answering whether it was of any use.
+pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
+    if !got.ok() {
+        p.missing.push(if got.status == 0 { "${short(w.url)}: ${got.why}" } else { "${short(w.url)} answered ${got.status}" })
+        return false
+    }
+    match w.what {
+        .Sheet => {
+            p.texts.insert(w.url.clone(), Text { url: got.url.clone(), text: text_of(got.body, got.kind) })
+            p.touch(SHEETS)
+        },
+        .Picture => {
+            let .Some(img) = picture(got) else {
+                p.missing.push("${short(w.url)} isn't a picture Float can read")
+                return false
+            }
+            p.pics.by_url.insert(w.url.clone(), move img)
+            p.touch(STYLE)
+        },
+    }
+    true
+}
+
+priv fn short(url: str) -> str { if url.len() > 80 { "${std.text.from_utf8_lossy(url[..80])}..." } else { url.clone() } }
+
+pub fn Page.sheet_text(p: Page, url: str) -> Option<str> {
+    if p.texts.get_view(url) is .Some(t) { .Some(t.text.clone()) } else { .None }
+}
+
+pub fn Page.scroll_box(mut p: Page, node: u32, x: f64, y: f64) {
+    if std.mem.take(mut p.engine) is .Some(e) {
+        let engine = move e
+        let b = engine.box_of(node)
+        if b != float.layout.NIL {
+            let (w, h) = engine.scroll_box(b, x, y)
+            p.scrolls.insert(node, float.layout.Extent { w, h })
+            p.rects = engine.rects(p.doc.nodes.len())
+        }
+        p.engine = .Some(move engine)
+    }
+}
+
+/// Collects every stylesheet in document order, asking for those that aren't here yet.
+priv fn Page.gather_sheets(mut p: Page) {
+    let sheets: Vec<float.css.Sheet> = []
     let base = p.base()
     let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
     while at != float.dom.NIL {
-        let wanted = true
-        if p.doc.attr(at, "media") is .Some(m) {
-            let text: str = m.to_owned()
-            wanted = float.css.media_matches(float.css.trimmed(float.css.tokenize(text)), screen)
-        }
-        if wanted && p.doc.is_html(at, "style") {
-            let src = p.doc.text_content(at)
-            p.add_sheet(src, base, screen, 0)
-        } else if wanted && is_sheet(p.doc, at) && p.doc.attr(at, "href") is .Some(h) {
-            let href: str = h.to_owned()
-            p.link_sheet(absolute(base, href), screen, 0)
+        let style = p.doc.is_html(at, "style") || (p.doc.nodes[at].name == "style" && p.doc.nodes[at].ns is .Svg)
+        if style || is_sheet(p.doc, at) {
+            let wanted = true
+            if p.doc.attr(at, "media") is .Some(m) {
+                let text: str = m.to_owned()
+                wanted = float.css.media_matches(float.css.trimmed(float.css.tokenize(text)), p.screen)
+            }
+            let changed = ""
+            if p.rewritten.get_view(at) is .Some(t) { changed = t.to_owned() }
+            if !wanted {
+            } else if !changed.is_empty() {
+                p.add_sheet(changed, base, 0, mut sheets)
+            } else if style {
+                let src = p.doc.text_content(at)
+                p.add_sheet(src, base, 0, mut sheets)
+            } else if p.doc.attr(at, "href") is .Some(h) {
+                let href: str = h.to_owned()
+                p.link_sheet(absolute(base, href), 0, mut sheets)
+            }
         }
         at = p.doc.next_in(at, float.dom.ROOT)
     }
+    if !p.adopted.is_empty() { let src = p.adopted.clone(); p.add_sheet(src, base, 0, mut sheets) }
+    p.stylist = float.css.Stylist.new(sheets, p.screen)
 }
 
-priv fn Page.link_sheet(mut p: Page, url: str, screen: float.css.Screen, depth: u64) needs { Web } {
-    let a = p.get(url) catch {
-        Unreachable { why } => {
-            p.missing.push(why)
-            return
-        },
-    }
-    if a.status >= 400 {
-        p.missing.push("$url answered ${a.status}")
+priv fn Page.link_sheet(mut p: Page, url: str, depth: u64, mut sheets: Vec<float.css.Sheet>) {
+    let from = ""
+    let text = ""
+    if p.texts.get_view(url) is .Some(t) {
+        from = t.url.clone()
+        text = t.text.clone()
+    } else {
+        p.want(url, .Sheet)
         return
     }
-    p.add_sheet(text_of(a.body, a.kind), a.url, screen, depth)
+    p.add_sheet(text, from, depth, mut sheets)
 }
 
-priv fn Page.add_sheet(mut p: Page, src: str, url: str, screen: float.css.Screen, depth: u64) needs { Web } {
+priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, mut sheets: Vec<float.css.Sheet>) {
     let s = float.css.Sheet {}
-    s.add(src, screen)
+    s.add(src, p.screen)
     if depth < 5 {
-        for i in s.imports.clone() { p.link_sheet(absolute(url, i), screen, depth + 1) }
+        for i in s.imports.clone() { p.link_sheet(absolute(url, i), depth + 1, mut sheets) }
     }
     // Addresses in a stylesheet are relative to it, not to the page.
     s.rebase(url)
-    p.sheets.push(move s)
-}
-
-pub fn Page.restyle(mut p: Page, screen: float.css.Screen) {
-    p.styles = float.css.compute(p.doc, p.sheets, p.scene, screen)
+    sheets.push(move s)
 }
 
 /// Decodes a picture, drawing an SVG at its own size.
@@ -223,17 +383,19 @@ priv fn draw_svg(data: [u8], w: u64, h: u64) -> Option<image.Image> {
     .Some(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: s.pixels.clone() })
 }
 
-/// Loads `<img>` pictures, inline SVGs and the backgrounds the styles use.
-pub fn Page.load_pictures(mut p: Page) needs { Web } {
+/// Finds the pictures the page shows: `<img>`, inline SVGs and backgrounds.
+priv fn Page.find_pictures(mut p: Page) {
     let base = p.base()
     let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
     while at != float.dom.NIL {
-        if !p.pics.of.contains(at) && !(p.styles.list[p.styles.of[at]].display is .None) {
-            if p.doc.is_html(at, "img") || p.doc.is_html(at, "input") {
-                let src = p.source_of(at)
-                if !src.is_empty() { p.load_picture(at, absolute(base, src)) }
-            } else if p.doc.nodes[at].name == "svg" {
-                p.inline_svg(at)
+        if p.doc.nodes[at].kind is .Element && !(p.styles.list[p.styles.of[at]].display is .None) {
+            match p.doc.nodes[at].name {
+                "img" | "input" => {
+                    let src = p.source_of(at)
+                    if !src.is_empty() { p.show_picture(at, absolute(base, src)) }
+                },
+                "svg" => { if !(p.doc.nodes[p.doc.nodes[at].parent].ns is .Svg) { p.inline_svg(at) } },
+                _ => {},
             }
         }
         at = p.doc.next_in(at, float.dom.ROOT)
@@ -241,11 +403,20 @@ pub fn Page.load_pictures(mut p: Page) needs { Web } {
     for i in 0..p.styles.extras.images.len() {
         if p.styles.extras.images[i] is .Url(u) {
             let url = absolute(base, u)
-            let key = u.clone()
-            if url.is_empty() || p.pics.by_url.contains(key) { continue }
-            let made = p.fetch_picture(url)
-            if made is .Some(img) { p.pics.by_url.insert(key, img) }
+            if u != url { p.styles.extras.images[i] = .Url(url.clone()) }
+            if !p.pics.by_url.contains(url) { p.want(url, .Picture) }
         }
+    }
+}
+
+priv fn Page.show_picture(mut p: Page, id: u32, url: str) {
+    if p.pics.by_url.get_view(url) is .Some(img) {
+        p.sizes.insert(id, float.layout.Extent { w: img.w.to_f64(), h: img.h.to_f64() })
+        p.pics.of.insert(id, url.clone())
+    } else {
+        let _ = p.sizes.remove(id)
+        let _ = p.pics.of.remove(id)
+        p.want(url, .Picture)
     }
 }
 
@@ -258,29 +429,6 @@ priv fn Page.source_of(p: Page, id: u32) -> str {
         for w in set.trim().split(" ") { return w.replace(",", "") }
     }
     ""
-}
-
-priv fn Page.fetch_picture(mut p: Page, url: str) -> Option<image.Image> needs { Web } {
-    let a = p.get(url) catch {
-        Unreachable { why } => {
-            p.missing.push(why)
-            return .None
-        },
-    }
-    let made = picture(a)
-    if made is .None { p.missing.push("${if url.len() > 80 { url[..80].clone() } else { url }} isn't a picture Float can read") }
-    made
-}
-
-priv fn Page.load_picture(mut p: Page, id: u32, url: str) needs { Web } {
-    if !p.pics.by_url.contains(url) {
-        if p.fetch_picture(url) is .Some(img) { p.pics.by_url.insert(url.clone(), img) } else { return }
-    }
-    if p.pics.by_url.get_view(url) is .Some(img) {
-        let copy = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
-        p.sizes.insert(id, float.layout.Extent { w: copy.w.to_f64(), h: copy.h.to_f64() })
-        p.pics.of.insert(id, move copy)
-    }
 }
 
 priv fn Page.inline_svg(mut p: Page, id: u32) {
@@ -306,7 +454,15 @@ priv fn Page.inline_svg(mut p: Page, id: u32) {
     if h == 0.0 { h = 150.0 }
     if w == 0.0 { w = 300.0 }
     p.sizes.insert(id, float.layout.Extent { w, h })
-    if draw_svg(markup, std.num.clamp(w, 1.0, 4096.0).to_u64(), std.num.clamp(h, 1.0, 4096.0).to_u64()) is .Some(img) { p.pics.of.insert(id, img) }
+    let key = "svg:$w,$h:$markup"
+    if p.pics.by_url.contains(key) {
+        p.pics.of.insert(id, key)
+        return
+    }
+    if draw_svg(markup, std.num.clamp(w, 1.0, 4096.0).to_u64(), std.num.clamp(h, 1.0, 4096.0).to_u64()) is .Some(img) {
+        p.pics.by_url.insert(key.clone(), img)
+        p.pics.of.insert(id, key)
+    }
 }
 
 priv fn Page.svg_side(p: Page, id: u32, name: str, set: float.css.Size) -> f64 {
@@ -320,14 +476,7 @@ priv fn Page.svg_side(p: Page, id: u32, name: str, set: float.css.Size) -> f64 {
     0.0
 }
 
-/// Lays the page out, answering the finished layout and how tall it is.
-pub fn Page.lay(p: Page, move faces: float.paint.Faces, w: f64, h: f64) -> (float.layout.Engine, f64) {
-    let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, w, h)
-    let tall = e.run()
-    (e, tall)
-}
-
 test "data addresses" {
-    assert read_data("data:text/plain;base64,aGkh")?.body == [104, 105, 33]
-    assert read_data("data:,a%20b")?.body.len() == 3
+    assert read_data("data:text/plain;base64,aGkh").body == [104, 105, 33]
+    assert read_data("data:,a%20b").body.len() == 3
 }

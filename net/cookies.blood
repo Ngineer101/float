@@ -1,0 +1,220 @@
+/// Cookies: which sites set them, and which requests carry them.
+namespace float.net
+
+@derive(Eq)
+pub enum SameSite {
+    Strict
+    Lax
+    Any
+}
+
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    /// Whether only the very host that set it gets it back.
+    pub host_only: bool = true
+    pub path: str = "/"
+    pub secure: bool = false
+    /// Hidden from scripts.
+    pub http_only: bool = false
+    pub same_site: SameSite = .Lax
+    /// Milliseconds since 1970, or zero to last until the browser closes.
+    pub expires: f64 = 0.0
+}
+
+pub struct Jar {
+    pub list: Vec<Cookie> = []
+}
+
+/// Endings under which anyone can have a name, besides plain top-level domains.
+const SHARED: [str; 58] = ["co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "com.br", "com.cn", "com.hk", "com.tw", "com.sg", "com.my", "com.mx", "com.ar", "com.tr", "com.ua", "co.kr", "co.in", "co.za", "co.il", "com.pl", "com.vn", "com.ph", "co.id", "co.th", "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "cloudfront.net", "azurewebsites.net", "fly.dev", "onrender.com", "surge.sh", "glitch.me", "repl.co", "ngrok.io", "r2.dev", "s3.amazonaws.com", "myshopify.com", "wordpress.com"]
+
+priv fn is_address(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let raw: [u8] = host
+    for c in raw { if !(c == '.' || (c >= '0' && c <= '9')) { return false } }
+    true
+}
+
+/// Whether a name is one that belongs to nobody in particular, like `com` or `co.uk`.
+pub fn is_shared(host: str) -> bool {
+    if !host.contains(".") { return true }
+    for s in SHARED { if host == s { return true } }
+    false
+}
+
+/// The part of a host that one owner holds.
+pub fn site_of(host: str) -> str {
+    if is_address(host) || is_shared(host) { return host.clone() }
+    let parts = [p.clone() for p in host.split(".")]
+    let from = parts.len() - 1
+    while from > 0 {
+        from -= 1
+        let name = std.text.join(parts[from..].to_vec(), ".")
+        if !is_shared(name) { return name }
+    }
+    host.clone()
+}
+
+/// Whether two addresses belong to one site.
+pub fn same_site(a: float.url.Url, b: float.url.Url) -> bool {
+    a.scheme == b.scheme && (a.host == b.host || (!is_address(a.host) && !is_address(b.host) && site_of(a.host) == site_of(b.host)))
+}
+
+pub fn is_safe(u: float.url.Url) -> bool { u.scheme == "https" || u.scheme == "wss" || u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]" }
+
+priv fn covers(domain: str, host: str) -> bool { host == domain || (host.ends_with(".$domain") && !is_address(host)) }
+
+priv fn path_covers(path: str, of: str) -> bool { of == path || (of.starts_with(path) && (path.ends_with("/") || of[path.len()..].starts_with("/"))) }
+
+/// Takes in a `Set-Cookie` header, or what a script gave to `document.cookie`.
+pub fn Jar.set(mut j: Jar, line: str, from: float.url.Url, now: f64, script: bool) {
+    let parts = [p.clone() for p in line.split(";")]
+    let pair = parts[0].clone()
+    let at = pair.find("=") catch { NotFound {} => pair.len() }
+    let c = Cookie { name: if at == pair.len() { "" } else { pair[..at].trim().clone() }, value: if at == pair.len() { pair.trim().clone() } else { pair[at + 1..].trim().clone() }, domain: from.host.clone() }
+    if (c.name.is_empty() && c.value.is_empty()) || line.len() > 8192 { return }
+    let slash: u64 = 0
+    let raw: [u8] = from.path
+    for i in 0..raw.len() { if raw[i] == '/' { slash = i } }
+    if slash > 0 { c.path = from.path[..slash].clone() }
+    let lasting: Option<f64> = .None
+    let any_site = false
+    for p in parts[1..] {
+        let i = p.find("=") catch { NotFound {} => p.len() }
+        let key = std.text.ascii_lower_str(p[..i].trim())
+        let v: str = if i == p.len() { "" } else { p[i + 1..].trim().clone() }
+        match key {
+            "domain" => {
+                let d = std.text.ascii_lower_str(v)
+                if d.starts_with(".") { d = d[1..].clone() }
+                if d.is_empty() { continue }
+                if !covers(d, from.host) || (is_shared(d) && d != from.host) { return }
+                c.host_only = is_shared(d)
+                c.domain = move d
+            },
+            "path" => { if v.starts_with("/") { c.path = move v } else { c.path = "/" } },
+            "secure" => { c.secure = true },
+            "httponly" => { if script { return }; c.http_only = true },
+            "samesite" => match std.text.ascii_lower_str(v) { "strict" => { c.same_site = .Strict }, "none" => { any_site = true; c.same_site = .Any }, _ => { c.same_site = .Lax } },
+            "max-age" => { if (try std.num.parse_i64(v)).ok() is .Some(n) { lasting = .Some(if n <= 0 { 1.0 } else { now + n.to_f64() * 1000.0 }) } },
+            "expires" => { if lasting is .None && read_date(v) is .Some(t) { c.expires = std.num.max(t, 1.0) } },
+            _ => {},
+        }
+    }
+    if lasting is .Some(t) { c.expires = t }
+    if c.secure && !is_safe(from) || (any_site && !c.secure) { return }
+    if c.name.starts_with("__Secure-") && !c.secure { return }
+    if c.name.starts_with("__Host-") && !(c.secure && c.host_only && c.path == "/") { return }
+    let old = c.expires > 0.0 && c.expires <= now
+    for i in 0..j.list.len() {
+        if j.list[i].name == c.name && j.list[i].domain == c.domain && j.list[i].path == c.path {
+            // Neither a script nor an unsafe page may replace what is out of its reach.
+            if (script && j.list[i].http_only) || (j.list[i].secure && !is_safe(from)) { return }
+            if old { let _ = try j.list.remove(i) } else { j.list[i] = move c }
+            return
+        }
+    }
+    if !old && j.list.len() < 3000 { j.list.push(move c) }
+}
+
+/// The cookies for an address. `cross` says that another site asks, and `top` that the user goes there.
+pub fn Jar.get(j: Jar, u: float.url.Url, now: f64, script: bool, cross: bool, top: bool) -> str {
+    let out: Vec<(u64, str)> = []
+    for c in j.list {
+        if c.expires > 0.0 && c.expires <= now { continue }
+        if !(if c.host_only { c.domain == u.host } else { covers(c.domain, u.host) }) { continue }
+        if !path_covers(c.path, u.path) || (c.secure && !is_safe(u)) || (script && c.http_only) { continue }
+        if cross && !(c.same_site is .Any) && !(top && c.same_site is .Lax) { continue }
+        out.push((c.path.len(), if c.name.is_empty() { c.value.clone() } else { "${c.name}=${c.value}" }))
+    }
+    // Longer paths come first, otherwise the older one does.
+    out.sort_by { a, b => b.0.cmp(a.0) }
+    let words = [x.1.clone() for x in out]
+    std.text.join(words, "; ")
+}
+
+/// Cookies worth keeping between runs, one to a line.
+pub fn Jar.save(j: Jar, now: f64) -> str {
+    let out = ""
+    for c in j.list {
+        if c.expires <= now { continue }
+        let how = match c.same_site { .Strict => "s", .Lax => "l", .Any => "a" }
+        out.push("${c.domain}\t${if c.host_only { "1" } else { "0" }}\t${c.path}\t${if c.secure { "1" } else { "0" }}\t${if c.http_only { "1" } else { "0" }}\t$how\t${c.expires}\t${c.name}\t${c.value}\n")
+    }
+    out
+}
+
+pub fn Jar.load(text: str) -> Jar {
+    let j = Jar {}
+    for line in text.split("\n") {
+        let p = [x.clone() for x in line.split("\t")]
+        if p.len() != 9 { continue }
+        j.list.push(Cookie { domain: p[0].clone(), host_only: p[1] == "1", path: p[2].clone(), secure: p[3] == "1", http_only: p[4] == "1", same_site: match p[5] { "s" => .Strict, "a" => .Any, _ => .Lax }, expires: std.num.parse_f64(p[6]) ?? 0.0, name: p[7].clone(), value: p[8].clone() })
+    }
+    j
+}
+
+/// Reads the dates servers write, in any of their styles, as milliseconds since 1970.
+pub fn read_date(text: str) -> Option<f64> {
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let day: i64 = -1
+    let month: i64 = -1
+    let year: i64 = -1
+    let secs: i64 = -1
+    for w in text.replace(",", " ").replace("-", " ").split(" ") {
+        if w.is_empty() { continue }
+        if w.contains(":") {
+            secs = 0
+            let n: u64 = 0
+            for p in w.split(":") { secs = secs * 60 + (std.num.parse_i64(p) ?? 0); n += 1 }
+            if n == 2 { secs = secs * 60 }
+            continue
+        }
+        if (try std.num.parse_i64(w)).ok() is .Some(n) {
+            if day < 0 && n <= 31 && w.len() <= 2 { day = n } else if year < 0 { year = if n < 70 { n + 2000 } else if n < 100 { n + 1900 } else { n } }
+            continue
+        }
+        if w.len() >= 3 && month < 0 {
+            let low = std.text.ascii_lower_str(w)
+            for m in 0..12u64 { if low[..3] == months[m * 3..m * 3 + 3] { month = m.to_i64() + 1 } }
+        }
+    }
+    if day < 1 || month < 1 || year < 1601 || secs < 0 { return .None }
+    // Days from the civil calendar, counting years from March.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    .Some((days * 86400 + secs).to_f64() * 1000.0)
+}
+
+priv fn at(s: str) -> float.url.Url { float.url.parse(s, .None) ?? float.url.Url {} }
+
+test "sites" {
+    assert site_of("www.example.co.uk") == "example.co.uk"
+    assert site_of("a.b.example.com") == "example.com"
+    assert site_of("10.0.0.1") == "10.0.0.1"
+    assert read_date("Wed, 21 Oct 2015 07:28:00 GMT") == .Some(1445412480000.0)
+    assert read_date("Wednesday, 09-Nov-99 23:12:40 GMT") == .Some(942189160000.0)
+}
+
+test "cookies" {
+    let j = Jar {}
+    let page = at("https://shop.example.com/a/b")
+    j.set("one=1; Path=/", page, 1000.0, false)
+    j.set("two=2; HttpOnly", page, 1000.0, false)
+    j.set("three=3; Domain=example.com; Path=/; SameSite=None; Secure", page, 1000.0, false)
+    j.set("bad=1; Domain=com", page, 1000.0, false)
+    j.set("bad=1; Domain=other.com", page, 1000.0, false)
+    assert j.get(page, 1000.0, false, false, true) == "two=2; one=1; three=3"
+    assert j.get(page, 1000.0, true, false, true) == "one=1; three=3"
+    assert j.get(at("https://example.com/"), 1000.0, false, true, false) == "three=3"
+    assert j.get(at("http://shop.example.com/a/"), 1000.0, false, false, true) == "two=2; one=1"
+    j.set("one=; Max-Age=0; Path=/", page, 1000.0, true)
+    j.set("two=changed", page, 1000.0, true)
+    assert j.get(page, 1000.0, false, false, true) == "two=2; three=3"
+}

@@ -1,0 +1,309 @@
+/// A tab: one page, its scripts and the loop that runs them, fetching whatever they ask for.
+namespace float.tab
+
+/// How long scripts may run at a stretch, in instructions.
+const TURN: u64 = 2_000_000_000
+
+@derive(Copy, Eq)
+pub enum Stage {
+    /// The parser still has markup to read.
+    Parsing
+    /// The markup is read; pictures and other files may be on their way.
+    Loading
+    Loaded
+}
+
+/// One stop in a tab's history.
+pub struct Stop {
+    pub url: str
+    pub y: f64 = 0.0
+}
+
+pub struct Tab {
+    pub vm: float.js.Vm
+    /// Functions of the web's own script for the browser to call.
+    hooks: float.js.Val = .Undef
+    pub stage: Stage = .Parsing
+    parser: float.html.Parser
+    /// Scripts that run once the markup is read.
+    later: Vec<u32> = []
+    pub past: Vec<Stop> = []
+    pub at: u64 = 0
+    /// How far the page's clock runs ahead of the real one, in milliseconds.
+    ahead: f64 = 0.0
+}
+
+/// What a page is made with.
+pub struct Setting {
+    pub screen: float.css.Screen
+    pub faces: float.paint.Faces
+    pub net: float.net.Net = float.net.Net {}
+    /// `localStorage`, for the origin of the page to open.
+    pub kept: Vec<str> = []
+}
+
+priv fn error_page(a: float.page.Answer) -> str {
+    let name = a.url.replace("&", "&amp;").replace("<", "&lt;")
+    "<!doctype html><title>Can't open this page</title><body style='font:16px sans-serif;margin:15vh auto;max-width:36em;padding:0 1em;color:#333'><h1 style='font-size:1.5em'>This page can't be opened</h1><p>${a.why.replace("&", "&amp;").replace("<", "&lt;")}</p><p style='color:#777;word-break:break-all'>$name</p>"
+}
+
+/// Opens an address, up to the point where its markup is about to be read.
+pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.Web } {
+    let Setting { screen, faces, net, kept } = move how
+    let first = ask.clone()
+    first.headers.push(("float-kind", "page"))
+    let a = net.load([first])[0].clone()
+    let vm = float.js.start()
+    let secret = float.page.Web.secret()
+    vm.seed = 1
+    if secret.len() >= 8 { for i in 0..8u64 { vm.seed = ((vm.seed & 0x00ff_ffff_ffff_ffff) << 8) | secret[i].to_u64() } }
+    if vm.seed == 0 { vm.seed = 1 }
+    vm.set_clock(float.page.Web.now())
+    vm.open_page(float.page.Page.new(a.url, float.dom.Doc.new(), screen, move faces))
+    vm.world[0].net = move net
+    vm.world[0].secret = move secret
+    vm.world[0].kept = move kept
+    vm.base_url = a.url.clone()
+    let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a) }
+    let hooks = vm.boot_web()
+    Tab { vm: move vm, hooks, parser: float.html.Parser.new(markup, true), past: [Stop { url: a.url.clone() }] }
+}
+
+fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val needs { float.page.Web } {
+    t.vm.set_clock(float.page.Web.now() + t.ahead)
+    t.vm.budget = t.vm.steps_run + TURN
+    t.vm.hook(t.hooks, name, args)
+}
+
+/// Lets the parser and the page take turns at holding the document.
+priv fn Tab.trade(mut t: Tab) {
+    let doc = std.mem.replace(mut t.parser.doc, float.dom.Doc.new())
+    t.parser.doc = std.mem.replace(mut t.vm.world[0].page.doc, move doc)
+}
+
+/// Reads the markup to its end, running scripts on the way.
+fn Tab.parse(mut t: Tab) needs { float.page.Web } {
+    loop {
+        t.trade()
+        let script = t.parser.advance()
+        t.trade()
+        t.vm.world[0].page.touch(float.page.SHEETS)
+        if script == float.dom.NIL { break }
+        let _ = t.call("grown", [])
+        t.need_sheets()
+        let e = t.vm.node_value(script)
+        if t.call("script", [e]) is .Num(n) {
+            if n == 1.0 { t.run_file(script) }
+            if n == 2.0 { t.later.push(script) }
+        }
+        let more = std.mem.take(mut t.vm.world[0].written)
+        if !more.is_empty() { t.parser.write(more) }
+    }
+    let _ = t.call("grown", [])
+    let _ = t.call("parsed", [])
+    let interactive = t.vm.str("interactive")
+    let _ = t.call("stage", [interactive])
+    t.need_sheets()
+    for script in std.mem.take(mut t.later) {
+        let e = t.vm.node_value(script)
+        if t.call("isModule", [e]) is .Bool(on) && on {
+            let _ = t.call("module", [e])
+            t.serve_modules()
+        } else { t.run_file(script) }
+    }
+    let _ = t.call("ready", [])
+    t.stage = .Loading
+}
+
+/// Fetches and runs a script the markup can't go on without.
+priv fn Tab.run_file(mut t: Tab, script: u32) needs { float.page.Web } {
+    let e = t.vm.node_value(script)
+    let src = ""
+    if t.call("src", [e]) is .Str(s) { src = t.vm.own(s) }
+    let from = t.vm.world[0].page.url.clone()
+    let a = t.vm.world[0].net.load([float.page.Ask { url: src, from, headers: [("float-kind", "script")] }])[0].clone()
+    let text = t.vm.str(if a.ok() { float.page.text_of(a.body, a.kind) } else { "" })
+    let url = t.vm.str(a.url.clone())
+    if !a.ok() { t.vm.console.push("${a.url} ${if a.status == 0 { a.why.clone() } else { "answered ${a.status}" }}") }
+    let _ = t.call("run", [e, .Bool(a.ok()), text, url])
+}
+
+/// Fetches the stylesheets the page has by now, since scripts may ask how it looks.
+priv fn Tab.need_sheets(mut t: Tab) needs { float.page.Web } {
+    for _ in 0..6 {
+        t.vm.world[0].page.gather()
+        let sheets: Vec<float.page.Want> = []
+        let rest: Vec<float.page.Want> = []
+        for w in std.mem.take(mut t.vm.world[0].page.wanted) { if w.what is .Sheet { sheets.push(w.clone()) } else { rest.push(w.clone()) } }
+        t.vm.world[0].page.wanted = move rest
+        if sheets.len() == 0 { return }
+        t.give(sheets)
+    }
+}
+
+/// Fetches files the page wants and hands them over.
+priv fn Tab.give(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.Web } {
+    let from = t.vm.world[0].page.url.clone()
+    let asks: Vec<float.page.Ask> = []
+    for w in list { asks.push(float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] }) }
+    let got: Vec<float.page.Answer> = []
+    for a in asks { if t.vm.world[0].blobs.get_view(a.url) is .Some(b) { got.push(b.to_owned()) } }
+    if got.len() != asks.len() { got = t.vm.world[0].net.load(asks) }
+    for i in 0..list.len() {
+        let fine = t.vm.world[0].page.give(list[i], got[i])
+        let url = t.vm.str(list[i].url.clone())
+        let _ = t.call(if list[i].what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(fine)])
+    }
+}
+
+/// Fetches modules until none is missing.
+priv fn Tab.serve_modules(mut t: Tab) needs { float.page.Web } {
+    while t.vm.wanted.len() > 0 {
+        let urls = std.mem.take(mut t.vm.wanted)
+        let from = t.vm.world[0].page.url.clone()
+        let local = from.starts_with("file:")
+        let asks: Vec<float.page.Ask> = []
+        for u in urls { asks.push(float.page.Ask { url: u.clone(), from: from.clone(), script: !local, headers: [("float-kind", "script")] }) }
+        let got = t.vm.world[0].net.load(asks)
+        for i in 0..urls.len() {
+            let m = t.vm.module_at(urls[i])
+            if got[i].ok() { t.vm.provide_module(m, .Some(float.page.text_of(got[i].body, "text/javascript;charset=utf-8"))) } else {
+                t.vm.console.push("${urls[i]} ${if got[i].status == 0 { got[i].why.clone() } else { "answered ${got[i].status}" }}")
+                t.vm.provide_module(m, .None)
+            }
+        }
+        t.vm.advance_imports()
+        let _ = t.call("jobs", [])
+    }
+}
+
+/// Fetches what scripts asked for and answers them.
+priv fn Tab.answer(mut t: Tab, list: Vec<float.js.Request>) needs { float.page.Web } {
+    let asks: Vec<float.page.Ask> = []
+    for r in list { asks.push(r.ask.clone()) }
+    let got = t.vm.world[0].net.load(asks)
+    for i in 0..list.len() {
+        let a: view float.page.Answer = got[i]
+        let heads: Vec<float.js.Val> = []
+        let typed = false
+        for h in a.headers {
+            if std.text.ascii_lower_str(h.0) == "content-type" { typed = true }
+            heads.push(t.vm.str(h.0.clone()))
+            heads.push(t.vm.str(h.1.clone()))
+        }
+        if !typed && !a.kind.is_empty() { heads.push(t.vm.str("content-type")); heads.push(t.vm.str(a.kind.clone())) }
+        if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
+        let args: Vec<float.js.Val> = [.Num(list[i].id.to_f64()), .Bool(a.status != 0), .Num(a.status.to_f64())]
+        args.push(t.vm.str(reason(a.status)))
+        args.push(t.vm.str(a.url.clone()))
+        args.push(t.vm.array(heads))
+        args.push(t.vm.bytes(a.body.clone()))
+        let _ = t.call("answer", args)
+    }
+}
+
+priv fn reason(status: u64) -> str {
+    match status { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
+}
+
+/// Does everything there is to do now. Answers in how many milliseconds the page wants another
+/// turn, or a negative number when it doesn't.
+pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
+    if t.stage is .Parsing { t.parse() }
+    for _ in 0..50 {
+        t.vm.world[0].page.refresh()
+        let busy = false
+        if t.vm.wanted.len() > 0 { busy = true; t.serve_modules() }
+        let files = std.mem.take(mut t.vm.world[0].page.wanted)
+        if files.len() > 0 { busy = true; t.give(files) }
+        let list = std.mem.take(mut t.vm.world[0].requests)
+        if list.len() > 0 { busy = true; t.answer(list) }
+        if !busy { break }
+    }
+    if t.stage is .Loading && t.vm.world[0].requests.len() == 0 {
+        t.stage = .Loaded
+        let _ = t.call("loaded", [])
+        let _ = t.call("tick", [.Bool(true)])
+        return 0.0
+    }
+    let next = if t.call("tick", [.Bool(true)]) is .Num(n) { n } else { -1.0 }
+    if t.vm.wanted.len() > 0 || t.vm.world[0].requests.len() > 0 { 0.0 } else { next }
+}
+
+/// Lets the page run until it has nothing left to do, or until `limit` milliseconds have passed
+/// for it. Waiting takes no real time: the page's clock jumps ahead.
+pub fn Tab.settle(mut t: Tab, limit: f64) needs { float.page.Web } {
+    let spent: f64 = 0.0
+    for _ in 0..100000 {
+        let wait = t.turn()
+        if t.vm.world[0].going is .Some(_) { return }
+        if wait < 0.0 && t.stage is .Loaded { break }
+        if wait > 0.0 {
+            if spent + wait > limit { break }
+            spent += wait
+            t.ahead += wait
+        } else {
+            // Something that wants every frame still lets time pass.
+            spent += 1.0
+            t.ahead += 1.0
+            if spent > limit { break }
+        }
+    }
+    t.vm.world[0].page.refresh()
+}
+
+/// Goes where the page or the user asked to go. Answers whether there was anywhere to go.
+pub fn Tab.follow(mut t: Tab) -> bool needs { float.page.Web } {
+    for m in std.mem.take(mut t.vm.world[0].moves) {
+        if m.1 { t.past[t.at].url = m.0.clone() } else {
+            t.past[t.at].y = t.vm.world[0].page.scroll_y
+            t.past.truncate(t.at + 1)
+            t.past.push(Stop { url: m.0.clone() })
+            t.at += 1
+        }
+    }
+    let steps = std.mem.replace(mut t.vm.world[0].travel, 0)
+    if steps != 0 {
+        let to = t.at.to_i64() + steps
+        if to >= 0 && to < t.past.len().to_i64() {
+            let url = t.past[to.to_u64()].url.clone()
+            t.past[t.at].y = t.vm.world[0].page.scroll_y
+            t.move_to(float.page.Ask { url, from: "" })
+            t.at = to.to_u64()
+            return true
+        }
+    }
+    let .Some(ask) = std.mem.take(mut t.vm.world[0].going) else { return false }
+    let replacing = t.vm.world[0].replacing
+    t.past[t.at].y = t.vm.world[0].page.scroll_y
+    t.move_to(ask)
+    let url = t.vm.world[0].page.url.clone()
+    if replacing { t.past[t.at].url = url } else {
+        t.past.truncate(t.at + 1)
+        t.past.push(Stop { url })
+        t.at += 1
+    }
+    true
+}
+
+pub fn Tab.go(mut t: Tab, url: str) { t.vm.world[0].going = .Some(float.page.Ask { url: url.clone() }); t.vm.world[0].replacing = false }
+
+/// Replaces the page with another one, keeping the history, the cookies and the fonts.
+priv fn Tab.move_to(mut t: Tab, ask: float.page.Ask) needs { float.page.Web } {
+    let _ = t.call("leave", [])
+    let past = std.mem.take(mut t.past)
+    let at = t.at
+    let screen = t.vm.world[0].page.screen
+    let faces = t.vm.world[0].page.take_faces()
+    let net = std.mem.replace(mut t.vm.world[0].net, float.net.Net {})
+    let same = (float.url.parse(t.vm.world[0].page.url, .None) ?? float.url.Url {}).origin() == (float.url.parse(ask.url, .None) ?? float.url.Url {}).origin()
+    let session = if same { t.vm.world[0].session.clone() } else { [] }
+    let kept = if same { t.vm.world[0].kept.clone() } else { [] }
+    t = open(ask, Setting { screen, faces: move faces, net: move net, kept })
+    t.vm.world[0].session = session
+    t.past = move past
+    t.at = at
+}
+
+/// The page this tab shows.
+pub fn Tab.page(t: Tab) -> view float.page.Page { t.vm.world[0].page }

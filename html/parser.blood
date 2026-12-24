@@ -81,6 +81,21 @@ pub fn Parser.into_doc(move p: Parser) -> float.dom.Doc {
     doc
 }
 
+/// Parses another document into the same arena, answering its document node.
+pub fn parse_beside(mut doc: float.dom.Doc, input: [u8]) -> u32 {
+    let p = Parser.new(input, false)
+    p.doc = std.mem.replace(mut doc, float.dom.Doc.new())
+    let quirks = p.doc.quirks
+    let root = p.doc.add(float.dom.Node { kind: .Document })
+    p.root = root
+    while p.advance() != float.dom.NIL {}
+    p.doc.quirks = quirks
+    let at = root
+    while at != float.dom.NIL { if at != root { p.doc.nodes[at].owner = root }; at = p.doc.next_in(at, root) }
+    doc = p.into_doc()
+    root
+}
+
 /// Parses `input` as the children of `context` and answers a fragment node that holds them.
 pub fn parse_fragment(mut doc: float.dom.Doc, context: u32, input: [u8], scripting: bool) -> u32 {
     let p = Parser.new(input, scripting)
@@ -263,6 +278,7 @@ priv fn Parser.bounds(p: Parser, id: u32, scope: Scope) -> bool {
             }
         },
         .Svg => !(scope is .Table) && (name == "foreignObject" || name == "desc" || name == "title"),
+        .Other(_) | .Null => false,
     }
 }
 
@@ -503,6 +519,7 @@ priv fn Parser.is_special_id(p: Parser, id: u32) -> bool {
         .Html => is_special(name),
         .Math => p.bounds(id, .Default),
         .Svg => p.bounds(id, .Default),
+        .Other(_) | .Null => false,
     }
 }
 
@@ -623,6 +640,7 @@ priv fn Parser.is_html_point(p: Parser, id: u32) -> bool {
             let enc = std.text.ascii_lower_str(raw.to_owned())
             enc == "text/html" || enc == "application/xhtml+xml"
         },
+        .Other(_) | .Null => false,
     }
 }
 

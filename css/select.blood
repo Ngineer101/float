@@ -35,6 +35,8 @@ pub enum State {
     Optional
     Open
     Placeholder
+    Scope
+    FocusWithin
     /// Valid but never true here, such as `:visited`.
     Never
 }
@@ -73,6 +75,9 @@ pub struct Scene {
     pub hover: u32 = float.dom.NIL
     pub focus: u32 = float.dom.NIL
     pub target: str = ""
+    pub active: u32 = float.dom.NIL
+    /// What `:scope` means, or `NIL` for the root element.
+    pub scope: u32 = float.dom.NIL
 }
 
 struct Bad {}
@@ -236,11 +241,13 @@ priv fn parse_attr(t: Vec<Tok>) -> Simple fails { Bad } {
 
 priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
     match name {
-        "root" | "scope" => .State(.Root),
+        "root" => .State(.Root),
+        "scope" => .State(.Scope),
         "link" | "any-link" => .State(.Link),
         "hover" => .State(.Hover),
         "active" => .State(.Active),
-        "focus" | "focus-visible" | "focus-within" => .State(.Focus),
+        "focus" | "focus-visible" => .State(.Focus),
+        "focus-within" => .State(.FocusWithin),
         "checked" => .State(.Checked),
         "disabled" => .State(.Disabled),
         "enabled" => .State(.Enabled),
@@ -500,9 +507,12 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
         .Root => d.nodes[id].parent != float.dom.NIL && d.nodes[d.nodes[id].parent].kind is .Document,
         .Link => (name == "a" || name == "area") && d.has_attr(id, "href"),
         .Hover => d.inside(scene.hover, id),
-        .Active | .Never => false,
+        .Active => d.inside(scene.active, id),
+        .Never => false,
+        .Scope => if scene.scope == float.dom.NIL { in_state(.Root, d, scene, id) } else { scene.scope == id },
+        .FocusWithin => d.inside(scene.focus, id),
         .Focus => scene.focus == id,
-        .Checked => d.has_attr(id, "checked") || (name == "option" && d.has_attr(id, "selected")),
+        .Checked => (name == "input" || name == "option") && d.is_checked(id),
         .Disabled => is_control(name) && d.has_attr(id, "disabled"),
         .Enabled => is_control(name) && !d.has_attr(id, "disabled"),
         .Empty => {
@@ -517,7 +527,7 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
         .Required => is_control(name) && d.has_attr(id, "required"),
         .Optional => is_control(name) && !d.has_attr(id, "required"),
         .Open => d.has_attr(id, "open"),
-        .Placeholder => d.has_attr(id, "placeholder") && !d.has_attr(id, "value"),
+        .Placeholder => d.has_attr(id, "placeholder") && d.value_of(id).is_empty(),
     }
 }
 

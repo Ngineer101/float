@@ -49,7 +49,10 @@ pub fn encode(s: str, also: str) -> str {
 
 priv fn hex(c: u8) -> u32 { if c >= '0' && c <= '9' { (c - '0').to_u32() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { 99 } }
 
-pub fn decode(s: str) -> str {
+pub fn decode(s: str) -> str { std.text.from_utf8_lossy(decode_bytes(s)) }
+
+/// The bytes that percent-encoded text stands for.
+pub fn decode_bytes(s: str) -> Vec<u8> {
     let b: [u8] = s
     let out: Vec<u8> = []
     let i: u64 = 0
@@ -62,7 +65,7 @@ pub fn decode(s: str) -> str {
             i += 1
         }
     }
-    std.text.from_utf8_lossy(out)
+    out
 }
 
 pub fn Url.host_port(u: Url) -> str { if u.port.is_empty() { u.host.clone() } else { "${u.host}:${u.port}" } }
@@ -88,6 +91,11 @@ pub fn Url.show(u: Url) -> str {
     out.push(u.query)
     out.push(u.hash)
     out
+}
+
+/// Everything `URL` tells: address, scheme, user, password, host with port, host, port, path, query, fragment, origin.
+pub fn Url.parts(u: Url) -> Vec<str> {
+    [u.show(), "${u.scheme}:", u.user.clone(), u.password.clone(), u.host_port(), u.host.clone(), u.port.clone(), u.path.clone(), if u.query.len() < 2 { "" } else { u.query.clone() }, if u.hash.len() < 2 { "" } else { u.hash.clone() }, u.origin()]
 }
 
 /// Drops the spaces around an address and the line breaks within.

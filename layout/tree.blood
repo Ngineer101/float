@@ -87,6 +87,9 @@ pub struct Box {
     pub marker: str = ""
     /// A button or field, which centers its content and sits on its text's baseline.
     pub control: bool = false
+    /// How far its contents are scrolled, and how large they are.
+    pub scrolled: Extent = Extent { w: 0.0, h: 0.0 }
+    pub full: Extent = Extent { w: 0.0, h: 0.0 }
     pub colspan: u64 = 1
     pub rowspan: u64 = 1
     narrow: f64 = -1.0
@@ -172,7 +175,7 @@ priv fn chosen(d: float.dom.Doc, select: u32) -> str {
     while at != float.dom.NIL {
         if d.is_html(at, "option") {
             if first == NIL { first = at }
-            if d.has_attr(at, "selected") { return d.text_content(at) }
+            if d.is_checked(at) { return d.text_content(at) }
         }
         at = d.next_in(at, select)
     }
@@ -288,7 +291,7 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
         "textarea" => {
             if s.width is .Auto { t.styles[style].width = float.css.px(whole(attr_or(d, node, "cols", "20"), 20).to_f64() * 8.04 + 15.2) }
             if s.height is .Auto { t.styles[style].height = float.css.px(whole(attr_or(d, node, "rows", "2"), 2).to_f64() * 15.0) }
-            t.add_text(id, d.text_content(node), node)
+            t.add_text(id, d.value_of(node), node)
         },
         "select" => {
             t.add_text(id, chosen(d, node).trim(), node)
@@ -303,7 +306,7 @@ fn Tree.input(mut t: Tree, d: float.dom.Doc, node: u32, id: u32) {
     let kind = std.text.ascii_lower_str(attr_or(d, node, "type", "text"))
     let style = t.boxes[id].style
     match kind {
-        "checkbox" | "radio" => { t.boxes[id].lines = false; if d.has_attr(node, "checked") { t.boxes[id].marker = if kind == "radio" { "\u{2022}" } else { "\u{2713}" } } },
+        "checkbox" | "radio" => { t.boxes[id].lines = false; if d.is_checked(node) { t.boxes[id].marker = if kind == "radio" { "\u{2022}" } else { "\u{2713}" } } },
         "submit" | "reset" | "button" => {
             let label = match kind { "submit" => "Submit", "reset" => "Reset", _ => "" }
             t.add_text(id, attr_or(d, node, "value", label), node)
@@ -312,7 +315,7 @@ fn Tree.input(mut t: Tree, d: float.dom.Doc, node: u32, id: u32) {
             if t.styles[style].width is .Auto {
                 t.styles[style].width = float.css.px(whole(attr_or(d, node, "size", "20"), 20).to_f64() * 8.0 + 17.0 + (if t.styles[style].border_box { 8.0 } else { 0.0 }))
             }
-            let value = attr_or(d, node, "value", "")
+            let value = d.value_of(node)
             if kind == "password" { value = "\u{2022}".repeat(value.len()) }
             let hint = value.is_empty()
             if hint { value = attr_or(d, node, "placeholder", "") }

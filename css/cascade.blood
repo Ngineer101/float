@@ -174,7 +174,7 @@ priv fn uses_var(t: Vec<Tok>) -> bool {
 }
 
 /// Replaces each `var()`, or answers `.None` when one has neither a value nor a fallback.
-priv fn Styles.substitute(s: Styles, t: Vec<Tok>, vars: u32, depth: u64) -> Option<Vec<Tok>> {
+fn Styles.substitute(s: Styles, t: Vec<Tok>, vars: u32, depth: u64) -> Option<Vec<Tok>> {
     if depth > 16 { return .None }
     let out: Vec<Tok> = []
     let i: u64 = 0
@@ -221,7 +221,10 @@ priv fn Styles.define(mut s: Styles, from: u32, names: Vec<str>, values: Vec<Vec
     (s.vars.len() - 1).to_u32()
 }
 
-pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Screen) -> Styles {
+pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Screen) -> Styles { Stylist.new(sheets, screen).compute(d, scene) }
+
+/// Collects and indexes rules, ready to style a document again and again.
+pub fn Stylist.new(sheets: Vec<Sheet>, screen: Screen) -> Stylist {
     let ua = Sheet {}
     ua.add(DEFAULTS, screen)
     let rules: Vec<Rule> = []
@@ -229,7 +232,10 @@ pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Scree
     for sheet in sheets {
         for r in sheet.rules { rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: r.layer }) }
     }
-    let c = Computer { doc_index: Index.of(rules), ua_index: Index.of(ua.rules), rules: move rules, ua: move ua.rules, screen }
+    Stylist { doc_index: Index.of(rules), ua_index: Index.of(ua.rules), rules: move rules, ua: move ua.rules, screen }
+}
+
+pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene) -> Styles {
     let s = Styles {}
     s.of = Vec.filled<u32>(d.nodes.len(), 0)
     s.list.push(Style { display: .Block })
@@ -241,7 +247,7 @@ pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Scree
     s
 }
 
-priv struct Computer {
+pub struct Stylist {
     rules: Vec<Rule>
     ua: Vec<Rule>
     doc_index: Index
@@ -258,7 +264,7 @@ priv fn gather(rules: Vec<Rule>, hits: Vec<Hit>, important: bool, mut out: Vec<D
     }
 }
 
-priv fn Computer.resolve(c: Computer, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style) -> Style {
+priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style) -> Style {
     let names: Vec<str> = []
     let values: Vec<Vec<Tok>> = []
     for x in decls {
@@ -299,7 +305,7 @@ priv fn blockify(d: Display) -> Display {
     }
 }
 
-priv fn Computer.element(c: Computer, d: float.dom.Doc, scene: Scene, id: u32, parent: Style, rem: f64, mut s: Styles) {
+priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, parent: Style, rem: f64, mut s: Styles) {
     let decls: Vec<Decl> = []
     gather(c.ua, c.ua_index.find(c.ua, d, scene, id, .None), false, mut decls)
     if d.nodes[id].ns is .Html { hints(d, id, mut decls) }

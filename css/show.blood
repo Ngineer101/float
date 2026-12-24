@@ -1,0 +1,226 @@
+/// Writing styles back out as text, for scripts that ask.
+namespace float.css
+
+/// A number as CSS writes it, without a needless fraction.
+pub fn show_number(n: f64) -> str {
+    let r = std.f64.round(n * 10000.0) / 10000.0
+    if r == std.f64.trunc(r) && std.f64.abs(r) < 1.0e15 { "${r.to_i64()}" } else { "$r" }
+}
+
+pub fn show_px(n: f64) -> str { "${show_number(n)}px" }
+
+pub fn show_color(c: Rgba) -> str {
+    if c.a == 255 { return "rgb(${c.r}, ${c.g}, ${c.b})" }
+    let two = std.f64.round(c.a.to_f64() / 2.55) / 100.0
+    let same = std.f64.round(two * 255.0) == c.a.to_f64()
+    let a = if same { two } else { std.f64.round(c.a.to_f64() / 0.255) / 1000.0 }
+    "rgba(${c.r}, ${c.g}, ${c.b}, ${show_number(a)})"
+}
+
+pub fn show_size(s: Size, other: str) -> str {
+    match s {
+        .Len { px, pct } => if pct == 0.0 { show_px(px) } else if px == 0.0 { "${show_number(pct)}%" } else { "calc(${show_number(pct)}% ${if px < 0.0 { "-" } else { "+" }} ${show_px(std.f64.abs(px))})" },
+        .Auto => other.clone(),
+        .Min => "min-content",
+        .Max => "max-content",
+        _ => "fit-content",
+    }
+}
+
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\a ")}\"" }
+
+/// Tokens as text, with the spacing browsers settle on.
+pub fn show_toks(t: Vec<Tok>) -> str {
+    let out = ""
+    for x in t {
+        match x {
+            .Ident(s) => out.push(s),
+            .Func(s) => { out.push(s); out.push("(") },
+            .At(s) => { out.push("@"); out.push(s) },
+            .Hash(s) => { out.push("#"); out.push(s) },
+            .Str(s) => out.push(quoted(s)),
+            .Url(s) => { out.push("url("); out.push(quoted(s)); out.push(")") },
+            .Num(n) => out.push(show_number(n)),
+            .Pct(n) => { out.push(show_number(n)); out.push("%") },
+            .Dim { n, unit } => { out.push(show_number(n)); out.push(unit) },
+            .Delim(c) | .Open(c) | .Close(c) => std.text.push_char(mut out, std.text.Char(c.to_u32())),
+            .Colon => out.push(":"),
+            .Semi => out.push(";"),
+            .Comma => out.push(", "),
+            .Space => { if !out.ends_with(" ") && !out.ends_with("(") { out.push(" ") } },
+        }
+    }
+    out.replace(" )", ")").trim().clone()
+}
+
+/// Whether a value could be this property's. Only the plain cases are ever refused.
+pub fn accepts(prop: str, value: str) -> bool {
+    let t = trimmed(tokenize(value))
+    if t.len() == 0 { return false }
+    let depth: i64 = 0
+    for x in t {
+        if x is .Func(f) && (f == "var" || f == "env") { return true }
+        if x is .Open(_) | .Func(_) { depth += 1 }
+        if x is .Close(_) { depth -= 1 }
+        if x is .Semi { return false }
+    }
+    if depth != 0 { return false }
+    let word = keyword(t)
+    match word { "inherit" | "initial" | "unset" | "revert" | "revert-layer" => return true, _ => {} }
+    let u = Units { em: 16.0, rem: 16.0, vw: 1000.0, vh: 1000.0 }
+    let size = parse_size(t, u) is .Some
+    match prop {
+        "width" | "height" | "min-width" | "min-height" | "flex-basis" => size || word == "content" || word == "stretch",
+        "max-width" | "max-height" => (size && word != "auto") || word == "none" || word == "stretch",
+        "top" | "right" | "bottom" | "left" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => size && !(t[0] is .Ident && word != "auto"),
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => size && word != "auto",
+        "color" | "background-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" | "outline-color" => parse_color(t, BLACK) is .Some,
+        "opacity" | "flex-grow" | "flex-shrink" => parse_number(t, u) is .Some || (t.len() == 1 && t[0] is .Pct),
+        "z-index" => word == "auto" || (t.len() == 1 && t[0] is .Num),
+        "display" => match word {
+            "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid" | "inline-grid" | "list-item" | "table" | "inline-table" | "table-row" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-cell" | "table-column" | "table-column-group" | "table-caption" | "contents" | "flow-root" | "-webkit-box" | "-webkit-flex" | "-webkit-inline-box" => true,
+            _ => t.len() > 1,
+        },
+        "position" => match word { "static" | "relative" | "absolute" | "fixed" | "sticky" | "-webkit-sticky" => true, _ => false },
+        "float" => match word { "none" | "left" | "right" | "inline-start" | "inline-end" => true, _ => false },
+        "clear" => match word { "none" | "left" | "right" | "both" | "inline-start" | "inline-end" => true, _ => false },
+        "visibility" => match word { "visible" | "hidden" | "collapse" => true, _ => false },
+        _ => true,
+    }
+}
+
+/// Cuts a stylesheet into its top-level rules.
+pub fn split_rules(src: str) -> Vec<str> {
+    let t = tokenize(src)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] is .Space | .Semi | .Close { i += 1; continue }
+        let end = prelude_end(t, i)
+        if end < t.len() && t[end] is .Open(_) { end = skip_value(t, end) } else { end = std.num.min(end + 1, t.len()) }
+        out.push(show_toks(copy_toks(t.view_of()[i..end])))
+        i = std.num.max(end, i + 1)
+    }
+    out
+}
+
+priv fn line_name(l: Line) -> str { match l { .None => "none", .Dashed => "dashed", .Dotted => "dotted", .Double => "double", .Native => "inset", _ => "solid" } }
+
+priv fn align_name(a: Align) -> str {
+    match a {
+        .Start => "flex-start", .End => "flex-end", .Center => "center", .Justify => "justify", .Stretch => "stretch", .Baseline => "baseline",
+        .Between => "space-between", .Around => "space-around", .Evenly => "space-evenly", .Auto => "auto", .Normal => "normal", .Left => "start", .Right => "end",
+    }
+}
+
+priv fn sides(v: [str; 4]) -> str {
+    if v[0] == v[1] && v[1] == v[2] && v[2] == v[3] { return v[0].clone() }
+    if v[0] == v[2] && v[1] == v[3] { return "${v[0]} ${v[1]}" }
+    if v[1] == v[3] { return "${v[0]} ${v[1]} ${v[2]}" }
+    "${v[0]} ${v[1]} ${v[2]} ${v[3]}"
+}
+
+priv fn side_number(name: str) -> u64 { match name { "top" => TOP, "right" => RIGHT, "bottom" => BOTTOM, _ => LEFT } }
+
+/// The computed value of a property. `used` holds the laid-out width, height, margins and paddings
+/// of an element that has a box.
+pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> str {
+    if prop.starts_with("--") {
+        if st.vars == NONE { return "" }
+        let env: view Vars = s.vars[st.vars]
+        for i in 0..env.names.len() {
+            if env.names[i] == prop {
+                if s.substitute(env.values[i], st.vars, 0) is .Some(v) { return show_toks(trimmed(v)) }
+                return ""
+            }
+        }
+        return ""
+    }
+    for side in ["top", "right", "bottom", "left"] {
+        let k = side_number(side)
+        if prop == "margin-$side" { return if used is .Some(u) { show_px(u[2 + k]) } else { show_size(st.margin[k], "auto") } }
+        if prop == "padding-$side" { return if used is .Some(u) { show_px(u[6 + k]) } else { show_size(st.padding[k], "auto") } }
+        if prop == "border-$side-width" { return show_px(st.edge(k)) }
+        if prop == "border-$side-style" { return line_name(st.border_line[k]) }
+        if prop == "border-$side-color" { return show_color(st.border_color[k] ?? st.color) }
+        if prop == "border-$side" { return "${show_px(st.edge(k))} ${line_name(st.border_line[k])} ${show_color(st.border_color[k] ?? st.color)}" }
+        if prop == side { return show_size(st.inset[k], "auto") }
+    }
+    match prop {
+        "display" => match st.display {
+            .None => "none", .Block => "block", .Inline => "inline", .InlineBlock => "inline-block", .Flex => "flex", .InlineFlex => "inline-flex", .Grid => "grid", .InlineGrid => "inline-grid",
+            .ListItem => "list-item", .Table => "table", .InlineTable => "inline-table", .TableRow => "table-row", .TableGroup => "table-row-group", .TableCell => "table-cell", .TableCaption => "table-caption", .Contents => "contents", _ => "table-column",
+        },
+        "position" => match st.position { .Static => "static", .Relative => "relative", .Absolute => "absolute", .Fixed => "fixed", .Sticky => "sticky" },
+        "float" | "css-float" => match st.float { .Left => "left", .Right => "right", _ => "none" },
+        "clear" => match st.clear { .Left => "left", .Right => "right", .Both => "both", _ => "none" },
+        "visibility" => if st.visible { "visible" } else { "hidden" },
+        "width" => if used is .Some(u) && !(st.display is .Inline) { show_px(u[0]) } else { show_size(st.width, "auto") },
+        "height" => if used is .Some(u) && !(st.display is .Inline) { show_px(u[1]) } else { show_size(st.height, "auto") },
+        "min-width" => show_size(st.min_width, "auto"),
+        "min-height" => show_size(st.min_height, "auto"),
+        "max-width" => show_size(st.max_width, "none"),
+        "max-height" => show_size(st.max_height, "none"),
+        "box-sizing" => if st.border_box { "border-box" } else { "content-box" },
+        "margin" => sides([s.show(st, "margin-top", used), s.show(st, "margin-right", used), s.show(st, "margin-bottom", used), s.show(st, "margin-left", used)]),
+        "padding" => sides([s.show(st, "padding-top", used), s.show(st, "padding-right", used), s.show(st, "padding-bottom", used), s.show(st, "padding-left", used)]),
+        "border-width" => sides([show_px(st.edge(0)), show_px(st.edge(1)), show_px(st.edge(2)), show_px(st.edge(3))]),
+        "border-style" => sides([line_name(st.border_line[0]), line_name(st.border_line[1]), line_name(st.border_line[2]), line_name(st.border_line[3])]),
+        "border-color" => sides([s.show(st, "border-top-color", used), s.show(st, "border-right-color", used), s.show(st, "border-bottom-color", used), s.show(st, "border-left-color", used)]),
+        "border" => s.show(st, "border-top", used),
+        "border-top-left-radius" => show_size(st.radius[0], "0px"),
+        "border-top-right-radius" => show_size(st.radius[1], "0px"),
+        "border-bottom-right-radius" => show_size(st.radius[2], "0px"),
+        "border-bottom-left-radius" => show_size(st.radius[3], "0px"),
+        "border-radius" => sides([show_size(st.radius[0], "0px"), show_size(st.radius[1], "0px"), show_size(st.radius[2], "0px"), show_size(st.radius[3], "0px")]),
+        "color" => show_color(st.color),
+        "background-color" => show_color(st.background),
+        "background-image" => if st.image == NONE { "none" } else if s.extras.images[st.image] is .Url(u) { "url(\"$u\")" } else { "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))" },
+        "opacity" => show_number(st.opacity),
+        "z-index" => if st.z is .Some(z) { "$z" } else { "auto" },
+        "overflow" | "overflow-x" | "overflow-y" => if st.scrolls { "auto" } else if st.overflow_hidden { "hidden" } else { "visible" },
+        "font-size" => show_px(st.font_size),
+        "font-weight" => show_number(st.weight),
+        "font-style" => if st.italic { "italic" } else { "normal" },
+        "font-family" => match st.family { .Serif => "serif", .Sans => "sans-serif", .Mono => "monospace" },
+        "line-height" => if st.line_px { show_px(st.line_height) } else if st.line_height < 0.0 { "normal" } else { show_px(st.line_height * st.font_size) },
+        "text-align" => match st.align { .Center => "center", .End => "end", .Right => "right", .Left => "left", .Justify => "justify", _ => "start" },
+        "white-space" => match st.space { .Normal => "normal", .Nowrap => "nowrap", .Pre => "pre", .PreWrap => "pre-wrap", .PreLine => "pre-line" },
+        "text-transform" => match st.transform { .None => "none", .Upper => "uppercase", .Lower => "lowercase", .Capital => "capitalize" },
+        "text-decoration" | "text-decoration-line" => if st.underline { "underline" } else if st.strike { "line-through" } else if st.overline { "overline" } else { "none" },
+        "letter-spacing" => if st.letter_spacing == 0.0 { "normal" } else { show_px(st.letter_spacing) },
+        "word-spacing" => show_px(st.word_spacing),
+        "text-indent" => show_size(st.indent, "0px"),
+        "vertical-align" => match st.vertical { .Baseline => "baseline", .Sub => "sub", .Super => "super", .Top => "top", .Middle => "middle", .Bottom => "bottom", .Shift(n) => show_px(n) },
+        "list-style-type" => match st.marker { .None => "none", .Disc => "disc", .Circle => "circle", .Square => "square", .Decimal => "decimal", .LowerAlpha => "lower-alpha", .UpperAlpha => "upper-alpha", .LowerRoman => "lower-roman", .UpperRoman => "upper-roman" },
+        "list-style-position" => if st.marker_inside { "inside" } else { "outside" },
+        "flex-direction" => "${if st.column { "column" } else { "row" }}${if st.reverse { "-reverse" } else { "" }}",
+        "flex-wrap" => if st.wrap_back { "wrap-reverse" } else if st.wrap { "wrap" } else { "nowrap" },
+        "flex-grow" => show_number(st.grow),
+        "flex-shrink" => show_number(st.shrink),
+        "flex-basis" => show_size(st.basis, "auto"),
+        "justify-content" => align_name(st.justify),
+        "align-items" => align_name(st.items),
+        "align-content" => align_name(st.content),
+        "align-self" => align_name(st.self_align),
+        "justify-items" => align_name(st.justify_items),
+        "justify-self" => align_name(st.justify_self),
+        "order" => "${st.order}",
+        "row-gap" => show_size(st.row_gap, "normal"),
+        "column-gap" => show_size(st.column_gap, "normal"),
+        "border-collapse" => if st.collapse { "collapse" } else { "separate" },
+        "border-spacing" => show_px(st.spacing),
+        "table-layout" => if st.fixed_table { "fixed" } else { "auto" },
+        "outline-width" => show_px(st.outline),
+        "transform" => if st.shift_x == ZERO && st.shift_y == ZERO { "none" } else { "matrix(1, 0, 0, 1, ${show_number(st.shift_x.or_zero(0.0))}, ${show_number(st.shift_y.or_zero(0.0))})" },
+        "cursor" => if st.hand { "pointer" } else { "auto" },
+        "pointer-events" => if st.no_pointer { "none" } else { "auto" },
+        "user-select" => "auto",
+        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => "0s",
+        "transition-property" => "all",
+        "animation-name" | "filter" | "box-shadow" | "clip-path" | "float-none" => "none",
+        "direction" => "ltr",
+        "content" => if st.generated == NONE { "normal" } else { "\"${s.extras.texts[st.generated]}\"" },
+        _ => "",
+    }
+}

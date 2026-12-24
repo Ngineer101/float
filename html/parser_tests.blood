@@ -17,11 +17,11 @@ priv fn dump(d: float.dom.Doc, id: u32, depth: u64, mut out: str) {
             .Comment => out.push("$pad<!-- ${n.data} -->\n"),
             .Pi => out.push("$pad<?${n.name} ${n.data}?>\n"),
             .Element => {
-                let ns = match n.ns { .Html => "", .Svg => "svg ", .Math => "math " }
+                let ns = match n.ns { .Html => "", .Svg => "svg ", .Math => "math ", _ => "?" }
                 out.push("$pad<$ns${n.name}>\n")
                 let rows: Vec<str> = []
                 for a in n.attrs {
-                    let an = match a.ns { .None => "", .Xlink => "xlink ", .Xml => "xml ", .Xmlns => "xmlns " }
+                    let an = match a.ns { .None => "", .Xlink => "xlink ", .Xml => "xml ", .Xmlns => "xmlns ", _ => "?" }
                     rows.push("$pad  $an${a.name}=\"${a.value}\"\n")
                 }
                 rows.sort()

@@ -1,0 +1,157 @@
+/// Questions about a laid-out page: what is where, and what it looks like.
+namespace float.page
+
+/// The deepest element at a point of the page, or `NIL`.
+pub fn Page.at(p: Page, x: f64, y: f64) -> u32 {
+    let .Some(e) = p.engine else { return float.dom.NIL }
+    let best = e.hit(x, y, p.scroll_x, p.scroll_y)
+    let at = best
+    while at != float.dom.NIL && !(p.doc.nodes[at].kind is .Element) { at = p.doc.nodes[at].parent }
+    if at == float.dom.NIL { p.doc.find("html") } else { at }
+}
+
+/// Border widths top and left, the padding box's size, the content's full size, whether it has a
+/// box at all, and the element its `offsetLeft` counts from.
+pub fn Page.metrics(p: Page, id: u32) -> ([f64; 7], u32) {
+    let none: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let .Some(e) = p.engine else { return (none, float.dom.NIL) }
+    let b = e.box_of(id)
+    if b == float.layout.NIL { return (none, float.dom.NIL) }
+    let box: view float.layout.Box = e.t.boxes[b]
+    let up = p.doc.nodes[id].parent
+    while up != float.dom.NIL && p.doc.nodes[up].kind is .Element {
+        let s = p.styles.list[p.styles.of[up]]
+        let name: view str = p.doc.nodes[up].name
+        if !(s.position is .Static) || name == "body" || ((name == "td" || name == "th" || name == "table") && p.styles.list[p.styles.of[id]].position is .Static) { break }
+        up = p.doc.nodes[up].parent
+    }
+    if up != float.dom.NIL && !(p.doc.nodes[up].kind is .Element) { up = float.dom.NIL }
+    if box.kind is .Inline { return ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], up) }
+    let w = box.w - box.border[1] - box.border[3]
+    let h = box.h - box.border[0] - box.border[2]
+    let (cw, ch) = e.content_size(b)
+    ([box.border[0], box.border[3], w, h, std.num.max(cw, w), std.num.max(ch, h), 1.0], up)
+}
+
+/// The computed value of a property, of the element or one of its generated parts.
+pub fn Page.computed(p: Page, id: u32, prop: str, part: str) -> str {
+    if !(p.doc.nodes[id].kind is .Element) || p.styles.of[id] == 0 { return "" }
+    if part.contains("before") || part.contains("after") {
+        let list: view Map<u32, u32> = if part.contains("before") { p.styles.before } else { p.styles.after }
+        let .Some(at) = list.lookup(id) else { return if prop == "content" { "none" } else { "" } }
+        return p.styles.show(p.styles.list[at], prop, .None)
+    }
+    let st = p.styles.list[p.styles.of[id]]
+    let used: Option<[f64; 10]> = .None
+    if p.engine is .Some(e) {
+        let k = e.box_of(id)
+        if k != float.layout.NIL && !(e.t.boxes[k].kind is .Inline) {
+            let b: view float.layout.Box = e.t.boxes[k]
+            let edge_w = b.border[1] + b.border[3] + b.pad[1] + b.pad[3]
+            let edge_h = b.border[0] + b.border[2] + b.pad[0] + b.pad[2]
+            used = .Some([if st.border_box { b.w } else { b.w - edge_w }, if st.border_box { b.h } else { b.h - edge_h }, b.margin[0], b.margin[1], b.margin[2], b.margin[3], b.pad[0], b.pad[1], b.pad[2], b.pad[3]])
+        }
+    }
+    p.styles.show(st, prop, used)
+}
+
+/// The box that holds a field's text, or `NIL`.
+priv fn field_text(e: float.layout.Engine, node: u32) -> u32 {
+    let b = e.box_of(node)
+    if b == float.layout.NIL { return b }
+    for k in e.t.kids(b) { if e.t.boxes[k].kind is .Text { return k } }
+    float.layout.NIL
+}
+
+/// Turns a place counted in UTF-16 units into one counted in bytes.
+priv fn byte_place(text: str, units: u64) -> u64 {
+    let raw: [u8] = text
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < raw.len() && n < units {
+        let (c, size) = float.paint.decode(raw, i)
+        n += if c > 0xffff { 2 } else { 1 }
+        i += size
+    }
+    i
+}
+
+/// Where the text of a field was hit, in UTF-16 units.
+pub fn Page.caret_at(p: Page, node: u32, x: f64, y: f64) -> u64 {
+    let .Some(e) = p.engine else { return 0 }
+    let id = field_text(e, node)
+    if id == float.layout.NIL { return 0 }
+    let own = e.box_of(node)
+    let (nx, ny) = e.t.nudge(id, own)
+    let left = p.rects[node].x + nx
+    let top = p.rects[node].y + ny
+    let raw: [u8] = e.t.boxes[id].text
+    let s = e.t.style(id)
+    let place: u64 = 0
+    for f in e.t.boxes[own].frags {
+        if !(f.part is .Text) || f.box != id { continue }
+        if top + f.y > y && place > 0 { break }
+        let i = f.from
+        let pen = left + f.x
+        while i < f.to {
+            let (c, size) = float.paint.decode(raw, i)
+            let wide = e.faces.look(float.paint.face_of(s), c).advance * s.font_size + s.letter_spacing
+            if pen + wide / 2.0 > x { break }
+            pen += wide
+            i += size
+        }
+        place = i
+    }
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < place {
+        let (c, size) = float.paint.decode(raw, i)
+        n += if c > 0xffff { 2 } else { 1 }
+        i += size
+    }
+    n
+}
+
+/// Where a place in a field's text is drawn.
+priv fn Page.place_of(p: Page, e: float.layout.Engine, node: u32, units: u64) -> float.paint.Rect {
+    let id = field_text(e, node)
+    let own = e.box_of(node)
+    if id == float.layout.NIL { return float.paint.Rect {} }
+    let (nx, ny) = e.t.nudge(id, own)
+    let left = p.rects[node].x + nx
+    let top = p.rects[node].y + ny
+    let text: view str = e.t.boxes[id].text
+    let at = byte_place(text, units)
+    let s = e.t.style(id)
+    let out = float.paint.Rect {}
+    for f in e.t.boxes[own].frags {
+        if !(f.part is .Text) || f.box != id || (f.from > at && out.h > 0.0) { continue }
+        let to = std.num.clamp(at, f.from, f.to)
+        out = float.paint.Rect { x: left + f.x + e.faces.measure(s, text[f.from..to]), y: top + f.y, w: 1.0, h: f.h }
+        // Past a line break that ends the text there is an empty line without a piece.
+        if at > f.to && text[f.to..at].contains("\n") { out = float.paint.Rect { x: left + f.x, y: top + f.y + f.h, w: 1.0, h: f.h } }
+    }
+    out
+}
+
+/// Paints the part of the page that starts at `x`, `y`.
+pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
+    p.refresh()
+    let .Some(e) = p.engine else { return }
+    float.paint.draw(mut c, e, p.styles.extras, p.pics, x, y)
+    let .Some(at) = p.caret else { return }
+    if p.scene.focus != at.node || at.node == float.dom.NIL || p.rects[at.node].is_empty() { return }
+    let r = p.rects[at.node]
+    let clip = float.paint.Rect { x: r.x - x, y: r.y - y, w: r.w, h: r.h }
+    let a = p.place_of(e, at.node, at.from)
+    let b = p.place_of(e, at.node, at.to)
+    if at.from == at.to {
+        c.fill(float.paint.Rect { x: std.f64.round(a.x - x), y: a.y - y, w: 1.0, h: a.h }, clip, float.css.Rgba { r: 0, g: 0, b: 0 })
+        return
+    }
+    let ink = float.css.Rgba { r: 60, g: 130, b: 240, a: 90 }
+    if a.y == b.y { c.fill(float.paint.Rect { x: a.x - x, y: a.y - y, w: b.x - a.x, h: a.h }, clip, ink); return }
+    c.fill(float.paint.Rect { x: a.x - x, y: a.y - y, w: r.w, h: a.h }, clip, ink)
+    if b.y - a.y > a.h { c.fill(float.paint.Rect { x: 0.0, y: a.y + a.h - y, w: 1.0e6, h: b.y - a.y - a.h }, clip, ink) }
+    c.fill(float.paint.Rect { x: r.x - x, y: b.y - y, w: b.x - r.x, h: b.h }, clip, ink)
+}

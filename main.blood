@@ -67,33 +67,26 @@ pub fn main() fails { std.sys.IoError } {
         let url = address(o.target)
         let screen = float.css.Screen { width: o.w.to_f64(), height: o.h.to_f64() }
         provide { float.page.Files } {
-            let p = float.page.open(float.page.Ask { url }, false) catch {
-                float.page.Unreachable { why } => {
-                    std.sys.Stdio.eprintln("float: $why")
-                    std.sys.Process.exit(1)
-                    return
-                },
-            }
-            p.load_sheets(screen)
-            p.restyle(screen)
-            p.load_pictures()
-            for why in p.missing { std.sys.Stdio.eprintln("float: $why") }
-            let (e, tall) = p.lay(float.paint.Faces.load(), screen.width, screen.height)
+            let tab = float.tab.open(float.page.Ask { url }, float.tab.Setting { screen, faces: float.paint.Faces.load() })
+            tab.settle(5000.0)
+            for _ in 0..20 { if tab.follow() { tab.settle(5000.0) } else { break } }
+            for line in tab.vm.console { std.sys.Stdio.eprintln(line) }
             if o.rects {
-                let rects = e.rects(p.doc.nodes.len())
+                let p = tab.page()
                 let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
                 while at != float.dom.NIL {
                     if p.doc.nodes[at].kind is .Element {
-                        let r = rects[at]
+                        let r = p.rects[at]
                         std.sys.Stdio.write_out("${p.doc.nodes[at].name} ${r.x} ${r.y} ${r.w} ${r.h}\n")?
                     }
                     at = p.doc.next_in(at, float.dom.ROOT)
                 }
                 return
             }
-            let h = if o.full { std.num.clamp(std.f64.ceil(tall), 1.0, 20000.0).to_u64() } else { o.h }
+            let h = if o.full { std.num.clamp(std.f64.ceil(tab.page().tall), 1.0, 20000.0).to_u64() } else { o.h }
             let c = float.paint.Canvas.new(o.w, h)
-            float.paint.draw(mut c, e, p.styles.extras, p.pics, 0.0, 0.0)
+            let y = if o.full { 0.0 } else { tab.page().scroll_y }
+            tab.vm.world[0].page.draw(mut c, 0.0, y)
             let png = image.png_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: c.px.clone() }) catch {
                 _ => {
                     std.sys.Stdio.eprintln("float: the page can't be written as a PNG")

@@ -12,6 +12,10 @@ pub enum Ns {
     Html
     Svg
     Math
+    /// Any other, by its place in `Doc.spaces`.
+    Other(u32)
+    /// No namespace at all.
+    Null
 }
 
 @derive(Copy, Eq, Show)
@@ -20,6 +24,8 @@ pub enum AttrNs {
     Xlink
     Xml
     Xmlns
+    /// By its place in `Doc.spaces`.
+    Other(u32)
 }
 
 @derive(Copy, Eq, Show)
@@ -45,6 +51,18 @@ pub struct Attr {
     pub name: str
     pub value: str
     pub ns: AttrNs = .None
+    pub prefix: str = ""
+}
+
+/// The name with its prefix, as markup writes it.
+pub fn Attr.full(a: Attr) -> str {
+    if !a.prefix.is_empty() { return "${a.prefix}:${a.name}" }
+    match a.ns {
+        .Xlink => "xlink:${a.name}",
+        .Xml => "xml:${a.name}",
+        .Xmlns => if a.name == "xmlns" { a.name.clone() } else { "xmlns:${a.name}" },
+        _ => a.name.clone(),
+    }
 }
 
 /// One node. `name` is a tag name, doctype name or instruction target; `data` is character data.
@@ -52,6 +70,7 @@ pub struct Node {
     pub kind: Kind
     pub ns: Ns = .Html
     pub name: str = ""
+    pub prefix: str = ""
     pub data: str = ""
     pub public_id: str = ""
     pub system_id: str = ""
@@ -63,11 +82,33 @@ pub struct Node {
     pub next: u32 = NIL
     /// The content fragment of a `<template>`.
     pub content: u32 = NIL
+    /// The document it belongs to.
+    pub owner: u32 = ROOT
 }
 
 pub struct Doc {
     pub nodes: Vec<Node>
     pub quirks: Quirks = .No
+    /// Namespaces beyond the usual ones.
+    pub spaces: Vec<str> = []
+    /// What people or scripts typed into fields, and which boxes they checked.
+    pub values: Map<u32, str> = Map.new()
+    pub checks: Map<u32, bool> = Map.new()
+    /// Shadow roots by their element, and the other way round.
+    pub shadows: Map<u32, u32> = Map.new()
+    pub hosts: Map<u32, u32> = Map.new()
+}
+
+/// What a field holds now.
+pub fn Doc.value_of(d: Doc, id: u32) -> str {
+    if d.values.get_view(id) is .Some(v) { return v.to_owned() }
+    if d.nodes[id].name == "textarea" { return d.text_content(id) }
+    if d.attr(id, "value") is .Some(v) { v.to_owned() } else { "" }
+}
+
+pub fn Doc.is_checked(d: Doc, id: u32) -> bool {
+    if d.checks.lookup(id) is .Some(on) { return on }
+    d.has_attr(id, if d.nodes[id].name == "option" { "selected" } else { "checked" })
 }
 
 pub fn Doc.new() -> Doc {
@@ -196,11 +237,15 @@ pub fn Doc.clone_node(mut d: Doc, id: u32, deep: bool) -> u32 {
         kind: d.nodes[id].kind
         ns: d.nodes[id].ns
         name: d.nodes[id].name.clone()
+        prefix: d.nodes[id].prefix.clone()
+        owner: d.nodes[id].owner
         data: d.nodes[id].data.clone()
         public_id: d.nodes[id].public_id.clone()
         system_id: d.nodes[id].system_id.clone()
         attrs: d.nodes[id].attrs.clone()
     })
+    if d.values.get_view(id) is .Some(v) { let own: str = v.to_owned(); d.values.insert(copy, own) }
+    if d.checks.lookup(id) is .Some(on) { d.checks.insert(copy, on) }
     let content = d.nodes[id].content
     if content != NIL {
         let inner = d.clone_node(content, deep)

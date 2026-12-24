@@ -8,10 +8,18 @@ pub struct Engine {
     pub vh: f64
     /// Out-of-flow boxes whose containing block isn't finished yet.
     abs: Vec<u32> = []
+    /// The main box of each node.
+    boxes_of: Vec<u32> = []
 }
 
 pub fn Engine.new(move t: Tree, move faces: float.paint.Faces, vw: f64, vh: f64) -> Engine {
     Engine { t: move t, faces: move faces, vw, vh }
+}
+
+/// Gives the fonts back.
+pub fn Engine.into_faces(move e: Engine) -> float.paint.Faces {
+    let Engine { faces, .. } = move e
+    faces
 }
 
 /// Lays out the whole tree and answers how tall the page is.

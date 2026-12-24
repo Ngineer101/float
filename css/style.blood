@@ -60,6 +60,8 @@ pub struct Style {
     pub image_cover: u8 = 0
     pub image_center: bool = false
     pub overflow_hidden: bool = false
+    /// Whether people can scroll it.
+    pub scrolls: bool = false
     pub opacity: f64 = 1.0
     pub z: Option<i64> = .None
     pub shadow: Option<Shadow> = .None
@@ -89,6 +91,9 @@ pub struct Style {
     pub overline: bool = false
     pub strike: bool = false
     pub visible: bool = true
+    /// Lets the mouse through.
+    pub no_pointer: bool = false
+    pub hand: bool = false
     pub marker: Marker = .Disc
     pub marker_inside: bool = false
     pub ellipsis: bool = false
@@ -199,6 +204,8 @@ pub fn Style.inherit(p: Style) -> Style {
         collapse: p.collapse
         spacing: p.spacing
         vars: p.vars
+        no_pointer: p.no_pointer
+        hand: p.hand
     }
 }
 
@@ -709,7 +716,7 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style) {
         "visibility" => { s.visible = f.visible },
         "list-style" | "list-style-type" => { s.marker = f.marker },
         "text-transform" => { s.transform = f.transform },
-        "overflow" => { s.overflow_hidden = f.overflow_hidden },
+        "overflow" => { s.overflow_hidden = f.overflow_hidden; s.scrolls = f.scrolls },
         "box-shadow" => { s.shadow = f.shadow },
         _ => {},
     }
@@ -820,7 +827,13 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "background-repeat" => { s.image_repeat = k != "no-repeat" },
         "background-size" => { s.image_cover = match k { "cover" => 1, "contain" => 2, _ => 0 } },
         "background-position" => { s.image_center = t.len() > 0 && t[0] is .Ident(w) && w == "center" },
-        "overflow" | "overflow-x" | "overflow-y" => { s.overflow_hidden = !(t.len() > 0 && t[0] is .Ident(w) && w == "visible") },
+        "overflow" | "overflow-x" | "overflow-y" => {
+            s.overflow_hidden = !(t.len() > 0 && t[0] is .Ident(w) && w == "visible")
+            s.scrolls = false
+            for w in words(t) { if keyword(w) == "auto" || keyword(w) == "scroll" { s.scrolls = true } }
+        },
+        "pointer-events" => { s.no_pointer = k == "none" },
+        "cursor" => { s.hand = k == "pointer" },
         "opacity" => { if parse_number(t, u) is .Some(n) { s.opacity = std.num.clamp(n, 0.0, 1.0) } },
         "z-index" => { s.z = if t.len() > 0 && t[0] is .Num(n) { .Some(n.to_i64()) } else { .None } },
         "box-shadow" => { s.shadow = parse_shadow(t, s.color, u) },

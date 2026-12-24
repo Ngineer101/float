@@ -138,6 +138,8 @@ pub struct Vm {
     /// The string patterns were last run on, and its units.
     matched: u32 = NIL
     subject: Vec<u16> = []
+    /// The page scripts belong to, when there is one.
+    pub world: Vec<World> = []
 }
 
 /// Prototypes and constructors the language itself reaches for.
@@ -1820,6 +1822,12 @@ pub fn Vm.array_step(mut vm: Vm, it: u32) -> Option<Val> fails { Thrown } {
     if w is .Values { return .Some(v) }
     .Some(vm.array([.Num(i.to_f64()), v]))
 }
+
+/// Milliseconds since 1970, moving with the instructions run between two settings of the clock.
+pub fn Vm.clock(vm: Vm) -> f64 { vm.now + vm.steps_run.to_f64() / 50000.0 }
+
+/// Sets the clock, never back.
+pub fn Vm.set_clock(mut vm: Vm, ms: f64) { let at = vm.clock(); if ms > at { vm.now += ms - at } }
 
 // Promises
 

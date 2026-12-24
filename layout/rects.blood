@@ -57,3 +57,103 @@ priv fn Engine.kid_rects(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.
         }
     }
 }
+
+/// Notes which box belongs to each node. Call it after `run`.
+pub fn Engine.index(mut e: Engine, nodes: u64) {
+    e.boxes_of = Vec.filled<u32>(nodes, NIL)
+    for i in 0..e.t.boxes.len() {
+        let n = e.t.boxes[i].node
+        if n != NIL && n.to_u64() < nodes && e.boxes_of[n] == NIL && !(e.t.boxes[i].kind is .Text) { e.boxes_of[n] = i.to_u32() }
+    }
+}
+
+/// Moves what is inside a box, answering how far that went once kept within its contents.
+pub fn Engine.scroll_box(mut e: Engine, id: u32, x: f64, y: f64) -> (f64, f64) {
+    let b = e.t.boxes[id].scrolled
+    if e.t.boxes[id].full.w == 0.0 { let (w, h) = e.content_size(id); e.t.boxes[id].full = Extent { w, h } }
+    let Extent { w, h } = e.t.boxes[id].full
+    let tx = std.num.clamp(x, 0.0, std.num.max(w - (e.t.boxes[id].w - e.t.boxes[id].border[1] - e.t.boxes[id].border[3]), 0.0))
+    let ty = std.num.clamp(y, 0.0, std.num.max(h - (e.t.boxes[id].h - e.t.boxes[id].border[0] - e.t.boxes[id].border[2]), 0.0))
+    for k in e.t.kids(id) {
+        e.t.boxes[k].dx += b.w - tx
+        e.t.boxes[k].dy += b.h - ty
+    }
+    e.t.boxes[id].scrolled = Extent { w: tx, h: ty }
+    (tx, ty)
+}
+
+/// The box made for a node, or `NIL`.
+pub fn Engine.box_of(e: Engine, node: u32) -> u32 {
+    if node.to_u64() < e.boxes_of.len() { e.boxes_of[node] } else { NIL }
+}
+
+/// How far a box's contents reach, from its padding edge.
+pub fn Engine.content_size(e: Engine, id: u32) -> (f64, f64) {
+    let b: view Box = e.t.boxes[id]
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    for f in b.frags {
+        w = std.num.max(w, f.x + f.w)
+        h = std.num.max(h, f.y + f.h)
+    }
+    for k in e.t.kids(id) {
+        let c: view Box = e.t.boxes[k]
+        if c.kind is .Text | .Break | .Inline || e.t.style(k).position is .Fixed { continue }
+        let (cw, ch) = if e.t.style(k).overflow_hidden { (c.w, c.h) } else { e.content_size(k) }
+        w = std.num.max(w, c.x + c.dx + std.num.max(c.w, cw + c.border[3]))
+        h = std.num.max(h, c.y + c.dy + std.num.max(c.h, ch + c.border[0]) + (if b.lines { 0.0 } else { std.num.max(c.margin[2], 0.0) }))
+    }
+    (w - b.border[3] + (if w > 0.0 { b.pad[1] } else { 0.0 }), h - b.border[0] + (if h > 0.0 { b.pad[2] } else { 0.0 }))
+}
+
+/// The node whose box or text is on top at a point of the page.
+pub fn Engine.hit(e: Engine, x: f64, y: f64, sx: f64, sy: f64) -> u32 {
+    let best = Found {}
+    e.hit_in(0, x, y, sx, sy, 0, mut best)
+    best.node
+}
+
+priv struct Found {
+    node: u32 = NIL
+    z: i64 = -1000000
+}
+
+priv fn Found.offer(mut f: Found, node: u32, z: i64) {
+    if node != NIL && z >= f.z {
+        f.node = node
+        f.z = z
+    }
+}
+
+/// Later and higher boxes win. `x` and `y` are relative to the box.
+priv fn Engine.hit_in(e: Engine, id: u32, x: f64, y: f64, sx: f64, sy: f64, z: i64, mut best: Found) {
+    let b: view Box = e.t.boxes[id]
+    let s = e.t.style(id)
+    let inside = x >= 0.0 && y >= 0.0 && x < b.w && y < b.h
+    if s.overflow_hidden && !inside && id != 0 { return }
+    if inside && s.visible && !s.no_pointer { best.offer(b.node, z) }
+    for f in b.frags {
+        if f.part is .Atom | .Ellipsis { continue }
+        let (nx, ny) = e.t.nudge(f.box, id)
+        let fs = e.t.style(f.box)
+        if x >= f.x + nx && y >= f.y + ny && x < f.x + nx + f.w && y < f.y + ny + f.h && fs.visible && !fs.no_pointer { best.offer(e.t.boxes[f.box].node, z) }
+    }
+    e.hit_kids(id, x, y, sx, sy, z, mut best)
+}
+
+priv fn Engine.hit_kids(e: Engine, id: u32, x: f64, y: f64, sx: f64, sy: f64, z: i64, mut best: Found) {
+    for k in e.t.kids(id) {
+        let b: view Box = e.t.boxes[k]
+        let st = e.t.style(k)
+        let depth = z
+        if !(b.kind is .Text) && !(st.position is .Static) { depth = z + 1 + (st.z ?? 0) * 100 }
+        match b.kind {
+            .Text | .Break => {},
+            .Inline => e.hit_kids(k, x - b.dx, y - b.dy, sx, sy, depth, mut best),
+            _ => {
+                let (fx, fy): (f64, f64) = if st.position is .Fixed { (sx, sy) } else { (0.0, 0.0) }
+                e.hit_in(k, x - b.x - b.dx - fx, y - b.y - b.dy - fy, sx, sy, depth, mut best)
+            },
+        }
+    }
+}

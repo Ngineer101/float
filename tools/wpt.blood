@@ -1,0 +1,88 @@
+/// Runs Web Platform Tests that use testharness.js: `wpt <root> <list> <shard> <shards> <first>`.
+/// Each test prints what failed, and then how many of its subtests passed.
+namespace float.tools.wpt
+
+const REPORT: str = r##"add_completion_callback((tests, status) => { console.log("\u0001" + JSON.stringify([status.status, status.message ?? "", tests.map((t) => [t.status, t.name, t.message ?? ""])])); });"##
+const SITE: str = "http://web-platform.test:8000"
+
+/// Serves the tests' folder the way their own server does, as far as that takes no code.
+layer Served: float.page.Web needs { std.sys.Fs, std.sys.Env } {
+    fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { [serve(a.url) for a in asks] }
+    fn now() -> f64 { 1700000000000.0 }
+    fn pause(ms: f64) {}
+    fn secret() -> Vec<u8> { [7u8; 32].to_vec() }
+}
+
+fn serve(url: str) -> float.page.Answer needs { std.sys.Fs, std.sys.Env } {
+    let u = float.url.parse(url, .None) ?? float.url.Url {}
+    let root = std.sys.Env.var("WPT_ROOT") ?? "."
+    let path = float.url.decode(u.path)
+    if path == "/resources/testharnessreport.js" { return float.page.Answer { url: url.clone(), kind: "text/javascript", body: bytes(REPORT) } }
+    if path.contains("/../") { return missing(url) }
+    for end in [".any.html", ".window.html"] {
+        if !path.ends_with(end) { continue }
+        let file = "${path[..path.len() - 5]}.js"
+        let src = std.sys.Fs.read_text("$root$file") ?? ""
+        if src.is_empty() { return missing(url) }
+        let out = "<!doctype html><meta charset=utf-8><script>self.GLOBAL={isWindow(){return true},isWorker(){return false},isShadowRealm(){return false}};</script><script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>"
+        for line in src.split("\n") {
+            if line.starts_with("// META: script=") { out.push("<script src=\"${line[16..].trim()}\"></script>") }
+            if line.starts_with("// META: title=") { out.push("<title>${line[15..].trim()}</title>") }
+        }
+        out.push("<div id=log></div><script src=\"$file\"></script>")
+        return float.page.Answer { url: url.clone(), kind: "text/html", body: bytes(out) }
+    }
+    let file = float.page.read_file("file://$root${u.path}")
+    if file.status == 0 { return missing(url) }
+    file.url = url.clone()
+    let heads = std.sys.Fs.read_text("$root$path.headers") ?? ""
+    for line in heads.split("\n") {
+        if (try line.find(":")).ok() is .Some(i) {
+            let name: str = line[..i].clone()
+            let v: str = line[i + 1..].trim().clone()
+            if std.text.ascii_lower_str(name) == "content-type" { file.kind = v.clone() }
+            file.headers.push((name, v))
+        }
+    }
+    if path.contains(".sub.") {
+        let text = std.text.from_utf8_lossy(file.body)
+        for (from, to) in [("{{host}}", "web-platform.test"), ("{{domains[]}}", "web-platform.test"), ("{{domains[www]}}", "www.web-platform.test"), ("{{ports[http][0]}}", "8000"), ("{{ports[http][1]}}", "8001"), ("{{ports[https][0]}}", "8443"), ("{{location[server]}}", SITE), ("{{location[host]}}", "web-platform.test:8000")] { text = text.replace(from, to) }
+        file.body = bytes(text)
+    }
+    if file.kind.is_empty() && path.ends_with(".xhtml") || path.ends_with(".xht") { file.kind = "application/xhtml+xml" }
+    file
+}
+
+fn bytes(s: str) -> Vec<u8> { let raw: [u8] = s; raw.to_vec() }
+
+fn missing(url: str) -> float.page.Answer { float.page.Answer { url: url.clone(), status: 404, kind: "text/html", body: bytes("not found") } }
+
+fn print(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") catch { _ => {} } }
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let list = std.sys.Fs.read_text(args[0]) ?? ""
+    let shard = std.num.parse_u64(args[1]) ?? 0
+    let shards = std.num.parse_u64(args[2]) ?? 1
+    let first = std.num.parse_u64(args[3]) ?? 0
+    let loud = args.len() > 4
+    let i: u64 = 0
+    provide { Served } {
+        for path in list.split("\n") {
+            if path.is_empty() { continue }
+            i += 1
+            if i % shards != shard || i < first { continue }
+            print("> $i $path")
+            let tab = float.tab.open(float.page.Ask { url: "$SITE/$path" }, float.tab.Setting { screen: float.css.Screen { width: 800.0, height: 600.0 }, faces: float.paint.Faces.fixed() })
+            tab.settle(12000.0)
+            let told = false
+            for line in tab.vm.console {
+                if line.starts_with("\u{1}") { print("= ${line[1..]}"); told = true } else if loud { print("| $line") }
+            }
+            if !told {
+                print("= [9, \"nothing reported\", []]")
+                for line in tab.vm.console { if !loud { print("| $line"); break } }
+            }
+        }
+    }
+}

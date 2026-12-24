@@ -27,21 +27,22 @@ priv fn write(d: float.dom.Doc, id: u32, mut out: str) {
     let n: view float.dom.Node = d.nodes[id]
     match n.kind {
         .Element => {
-            out.push("<${n.name}")
+            let name = if n.prefix.is_empty() { n.name.clone() } else { "${n.prefix}:${n.name}" }
+            out.push("<$name")
             for a in n.attrs {
-                let prefix = match a.ns { .Xlink => "xlink:", .Xml => "xml:", _ => "" }
-                out.push(" $prefix${a.name}=\"${escaped(a.value, true)}\"")
+                out.push(" ${a.full()}=\"${escaped(a.value, true)}\"")
             }
             out.push(">")
             if n.ns is .Html && is_void(n.name) { return }
             out.push(inner_html(d, id))
-            out.push("</${n.name}>")
+            out.push("</$name>")
         },
         .Text => {
             let raw = n.parent != float.dom.NIL && (match d.nodes[n.parent].name { "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true, _ => false })
             out.push(if raw { n.data.clone() } else { escaped(n.data, false) })
         },
         .Comment => out.push("<!--${n.data}-->"),
+        .Pi => out.push("<?${n.name} ${n.data}>"),
         .Doctype => out.push("<!DOCTYPE ${n.name}>"),
         _ => out.push(inner_html(d, id)),
     }

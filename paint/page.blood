@@ -3,8 +3,14 @@ namespace float.paint
 
 /// The pictures a page has loaded, by element and by address.
 pub struct Pictures {
-    pub of: Map<u32, image.Image> = Map.new()
+    /// Keys into `by_url`.
+    pub of: Map<u32, str> = Map.new()
     pub by_url: Map<str, image.Image> = Map.new()
+}
+
+pub fn Pictures.at(p: Pictures, node: u32) -> Option<view image.Image> {
+    let .Some(key) = p.of.get_view(node) else { return .None }
+    p.by_url.get_view(key)
 }
 
 /// A box waiting to be painted above or below the normal flow.
@@ -159,7 +165,7 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
     let b: view float.layout.Box = e.t.boxes[id]
     let s = e.t.style(id)
     if b.kind is .Replaced && s.visible {
-        if pics.of.get_view(b.node) is .Some(img) {
+        if pics.at(b.node) is .Some(img) {
             let box = Rect { x: at.x + b.border[3] + b.pad[3], y: at.y + b.border[0] + b.pad[0], w: b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3], h: b.h - b.border[0] - b.border[2] - b.pad[0] - b.pad[2] }
             c.picture(img, box, at.clip, at.alpha)
         }

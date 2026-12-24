@@ -1,0 +1,927 @@
+/// What scripts can do to a page: functions over its tree of nodes. The web's own interfaces are
+/// written in JavaScript on top of these, in `web.js`.
+namespace float.js
+
+/// The kind of host object that stands for a node.
+pub const NODE: u32 = 1
+
+@derive(Copy)
+pub enum Dom {
+    IsNode
+    Protos
+    Id
+    Type
+    Name
+    Local
+    Prefix
+    Space
+    Data
+    SetData
+    PublicId
+    SystemId
+    Parent
+    First
+    Last
+    Prev
+    Next
+    ParentElement
+    FirstElement
+    LastElement
+    PrevElement
+    NextElement
+    Root
+    Owner
+    SetOwner
+    Insert
+    Detach
+    Contains
+    Order
+    Text
+    Kids
+    Make
+    AttrGet
+    AttrSet
+    AttrDel
+    AttrList
+    AttrPut
+    CloneNode
+    Content
+    Inner
+    Outer
+    Parse
+    ParseDoc
+    Query
+    QueryAll
+    Matches
+    Closest
+    ById
+    ByTag
+    ByClass
+    Version
+    Rect
+    Rects
+    Metrics
+    Style
+    Pseudo
+    Knows
+    Decls
+    Rules
+    SetRules
+    Adopt
+    Scroll
+    ScrollTo
+    Value
+    SetValue
+    Checked
+    SetChecked
+    Focus
+    Hover
+    At
+    Screen
+    Media
+    Url
+    Ask
+    Go
+    Run
+    Module
+    ImportMap
+    Write
+    Bytes
+    RandomBytes
+    Cookie
+    Title
+    Clock
+    Jobs
+    Document
+    Base64
+    Unbase64
+    Digest
+    Supports
+    Quirks
+    Moved
+    Travel
+    Target
+    Press
+    Copy
+    Store
+    Stored
+    KeepBlob
+    PictureSize
+    Want
+    WantSheet
+    SheetText
+    Scrolled
+    ScrollBox
+    Caret
+    CaretAt
+    SetShadow
+    Reslot
+}
+
+/// Something a script wants from the network. The answer goes back to its `answer` hook.
+pub struct Request {
+    pub id: u32
+    pub ask: float.page.Ask
+}
+
+/// What the page has asked of the browser around it.
+pub struct World {
+    pub page: float.page.Page
+    /// Node objects by node.
+    wrappers: Vec<u32> = []
+    protos: Map<str, u32> = Map.new()
+    /// Moves on whenever the tree changes.
+    pub version: u32 = 0
+    pub requests: Vec<Request> = []
+    /// Where to go next, and whether that replaces this page in the history.
+    pub going: Option<float.page.Ask> = .None
+    pub replacing: bool = false
+    /// Text from `document.write` that the parser should read next.
+    pub written: str = ""
+    /// Changes to the address that need no loading, and whether each replaces the last.
+    pub moves: Vec<(str, bool)> = []
+    /// How many steps to go through the history.
+    pub travel: i64 = 0
+    /// Text put on the clipboard.
+    pub copied: Option<str> = .None
+    /// `localStorage` and `sessionStorage`, names and values in turn, and whether the first changed.
+    pub kept: Vec<str> = []
+    pub session: Vec<str> = []
+    pub kept_changed: bool = false
+    /// Files behind `blob:` addresses.
+    pub blobs: Map<str, float.page.Answer> = Map.new()
+    /// Real randomness, and how much was made of it.
+    pub secret: Vec<u8> = []
+    drawn: u64 = 0
+    /// What fetches files, which also keeps the cookies.
+    pub net: float.net.Net = float.net.Net {}
+}
+
+fn dom_natives() -> Vec<(str, u8, Dom)> {
+    [
+        ("isNode", 1, .IsNode), ("protos", 1, .Protos), ("nId", 0, .Id), ("nType", 0, .Type), ("nName", 0, .Name), ("nLocal", 0, .Local), ("nPrefix", 0, .Prefix), ("nSpace", 0, .Space),
+        ("nData", 0, .Data), ("nSetData", 1, .SetData), ("nPublic", 0, .PublicId), ("nSystem", 0, .SystemId),
+        ("nParent", 0, .Parent), ("nFirst", 0, .First), ("nLast", 0, .Last), ("nPrev", 0, .Prev), ("nNext", 0, .Next),
+        ("eParent", 0, .ParentElement), ("eFirst", 0, .FirstElement), ("eLast", 0, .LastElement), ("ePrev", 0, .PrevElement), ("eNext", 0, .NextElement),
+        ("nRoot", 0, .Root), ("nOwner", 0, .Owner), ("nSetOwner", 1, .SetOwner), ("nInsert", 2, .Insert), ("nDetach", 0, .Detach), ("nContains", 1, .Contains), ("nOrder", 1, .Order),
+        ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
+        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 1, .Parse), ("parseDoc", 1, .ParseDoc),
+        ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
+        ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
+        ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 1, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
+        ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("ask", 6, .Ask), ("go", 5, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("write", 1, .Write),
+        ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
+        ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
+        ("moved", 2, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
+        ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
+        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 1, .SetShadow), ("reslot", 1, .Reslot),
+    ]
+}
+
+/// Lets scripts reach a page, answering the table of functions that do.
+pub fn Vm.open_page(mut vm: Vm, move page: float.page.Page) {
+    vm.world.push(World { page: move page })
+    let .Obj(table) = vm.natives else { return }
+    for n in dom_natives() {
+        let f = vm.make(vm.p.function, .Native(.Dom(n.2)))
+        vm.add_slot(f, A_LENGTH, .Num(n.1.to_f64()), CONFIGURABLE)
+        let key = vm.atoms.of(n.0)
+        vm.add_slot(f, A_NAME, .Str(key), CONFIGURABLE)
+        vm.add_slot(table, key, .Obj(f), PLAIN)
+    }
+}
+
+/// The interface a node's object belongs to.
+priv fn interface_of(n: float.dom.Node) -> str {
+    match n.kind {
+        .Document => "#document",
+        .Fragment => "#fragment",
+        .Doctype => "#doctype",
+        .Text => "#text",
+        .Comment => "#comment",
+        .Pi => "#pi",
+        .Element => match n.ns {
+            .Html => n.name.clone(),
+            .Svg => "svg:${n.name}",
+            .Math => "#math",
+            _ => "#element",
+        },
+    }
+}
+
+/// The object that stands for a node, always the same one.
+pub fn Vm.wrap(mut vm: Vm, mut w: World, id: u32) -> Val {
+    if id == float.dom.NIL { return .Null }
+    while w.wrappers.len() <= id.to_u64() { w.wrappers.push(NIL) }
+    if w.wrappers[id] != NIL { return .Obj(w.wrappers[id]) }
+    let name = interface_of(w.page.doc.nodes[id])
+    let proto = if w.protos.lookup(name) is .Some(p) { p } else if name.starts_with("svg:") { w.protos.lookup("#svg") ?? vm.p.object } else if w.page.doc.nodes[id].ns is .Html { w.protos.lookup(if name.contains("-") { "#htmlelement" } else { "#html" }) ?? vm.p.object } else { w.protos.lookup("#element") ?? vm.p.object }
+    let o = vm.make(proto, .Host { what: NODE, a: id, b: 0 })
+    w.wrappers[id] = o
+    .Obj(o)
+}
+
+/// Which node an object stands for, or `NIL`.
+pub fn Vm.node_of(vm: Vm, v: Val) -> u32 {
+    if v is .Obj(o) && vm.objs[o].kind is .Host { what, a, .. } && what == NODE { a } else { float.dom.NIL }
+}
+
+fn Vm.dom(mut vm: Vm, f: Dom, this: Val, a: Args) -> Val fails { Thrown } {
+    if f is .Clock { return .Num(vm.clock()) }
+    if f is .Jobs { vm.run_jobs(); return .Undef }
+    // The world leaves the engine while it is worked on, so that both can change.
+    let worlds = std.mem.take(mut vm.world)
+    if worlds.len() == 0 { fail vm.wrong("there is no page") }
+    let made = try vm.dom_step(mut worlds[0], f, this, a)
+    vm.world = move worlds
+    match f {
+        .Run => {
+            let src = vm.str_arg(a, 0)
+            let name = vm.str_arg(a, 1)
+            return vm.evaluate(src, name)?
+        },
+        .Module => {
+            // With a source, a module written in the page; without, one to fetch.
+            let url = vm.str_arg(a, 0)
+            if vm.arg(a, 1) is .Str(_) {
+                let src = vm.str_arg(a, 1)
+                let m = vm.module_at(url)
+                vm.wanted.retain(|w| w != url)
+                vm.provide_module(m, .Some(src))
+            }
+            return .Obj(vm.import(url))
+        },
+        _ => made?,
+    }
+}
+
+priv fn step_to(d: float.dom.Doc, from: u32, ahead: bool) -> u32 {
+    let at = from
+    while at != float.dom.NIL && !(d.nodes[at].kind is .Element) { at = if ahead { d.nodes[at].next } else { d.nodes[at].prev } }
+    at
+}
+
+priv const SVG_NS: str = "http://www.w3.org/2000/svg"
+priv const HTML_NS: str = "http://www.w3.org/1999/xhtml"
+priv const MATH_NS: str = "http://www.w3.org/1998/Math/MathML"
+priv const XLINK_NS: str = "http://www.w3.org/1999/xlink"
+priv const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
+
+priv fn space_at(mut d: float.dom.Doc, uri: str) -> u32 {
+    for i in 0..d.spaces.len() { if d.spaces[i] == uri { return i.to_u32() } }
+    d.spaces.push(uri.clone())
+    d.spaces.len().to_u32() - 1
+}
+
+priv fn ns_of(mut d: float.dom.Doc, uri: str) -> float.dom.Ns {
+    if uri.is_empty() { .Null } else if uri == HTML_NS { .Html } else if uri == SVG_NS { .Svg } else if uri == MATH_NS { .Math } else { .Other(space_at(mut d, uri)) }
+}
+
+/// How two nodes lie to each other, as `compareDocumentPosition` answers it.
+priv fn order(d: float.dom.Doc, a: u32, b: u32) -> u32 {
+    if a == b { return 0 }
+    let up: Vec<u32> = []
+    let at = a
+    while at != float.dom.NIL { up.push(at); at = d.nodes[at].parent }
+    let down: Vec<u32> = []
+    at = b
+    while at != float.dom.NIL { down.push(at); at = d.nodes[at].parent }
+    let i = up.len()
+    let j = down.len()
+    if up[i - 1] != down[j - 1] { return 1 + 32 + (if a < b { 4 } else { 2 }) }
+    while i > 0 && j > 0 && up[i - 1] == down[j - 1] { i -= 1; j -= 1 }
+    if i == 0 { return 16 + 4 }
+    if j == 0 { return 8 + 2 }
+    at = up[i - 1]
+    while at != float.dom.NIL { if at == down[j - 1] { return 4 }; at = d.nodes[at].next }
+    2
+}
+
+priv fn whole_of(v: f64) -> u32 { if v >= 0.0 && v < 4294967295.0 { v.to_u32() } else { float.dom.NIL } }
+
+/// Whether a tree holds elements that do something once they are in a document.
+priv fn is_live(d: float.dom.Doc, top: u32) -> bool {
+    let at = top
+    while at != float.dom.NIL {
+        if d.nodes[at].kind is .Element {
+            match d.nodes[at].name { "script" | "link" | "style" | "img" | "iframe" | "slot" | "option" | "source" => return true, _ => {} }
+            if d.nodes[at].name.contains("-") || d.has_attr(at, "is") { return true }
+        }
+        at = d.next_in(at, top)
+    }
+    false
+}
+
+fn World.changed(mut w: World) {
+    w.version = (w.version + 1) & 0x7fff_ffff
+    w.page.touch(float.page.STYLE)
+}
+
+/// Notes a change that may lie inside a stylesheet.
+fn World.changed_in(mut w: World, id: u32) {
+    w.changed()
+    let at = id
+    while at != float.dom.NIL {
+        match w.page.doc.nodes[at].name { "style" | "link" | "base" => { w.page.touch(float.page.SHEETS); let _ = w.page.rewritten.remove(at) }, _ => {} }
+        at = w.page.doc.nodes[at].parent
+    }
+}
+
+fn holds_sheet(d: float.dom.Doc, top: u32) -> bool {
+    let at = top
+    while at != float.dom.NIL {
+        match d.nodes[at].name { "style" | "link" | "base" => return true, _ => {} }
+        at = d.next_in(at, top)
+    }
+    false
+}
+
+fn Vm.rect_value(mut vm: Vm, r: float.paint.Rect) -> Val { vm.array([.Num(r.x), .Num(r.y), .Num(r.w), .Num(r.h)]) }
+
+fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fails { Thrown } {
+    let id = vm.node_of(this)
+    let v = vm.arg(a, 0)
+    // These need no node.
+    match f {
+        .IsNode => return .Bool(vm.node_of(v) != float.dom.NIL),
+        .Protos => {
+            let o = vm.obj(v)?
+            for k in vm.own_keys(o)? {
+                if vm.get_from(o, k, v)? is .Obj(p) {
+                    let name = vm.key_value(k)
+                    let text = vm.to_text(name)?
+                    w.protos.insert(text, p)
+                }
+            }
+            return .Undef
+        },
+        .Make => {
+            let kind = vm.num_arg(a, 0).to_u32()
+            let name = vm.str_arg(a, 1)
+            let owner = vm.node_of(vm.arg(a, 4))
+            let n = match kind {
+                1 => {
+                    let space = vm.str_arg(a, 2)
+                    let ns = ns_of(mut w.page.doc, space)
+                    let prefix = ""
+                    if (try name.find(":")).ok() is .Some(i) && vm.arg(a, 3) is .Bool(on) && on {
+                        prefix = name[..i].clone()
+                        name = name[i + 1..].clone()
+                    }
+                    let made = w.page.doc.element(name, ns, [])
+                    w.page.doc.nodes[made].prefix = move prefix
+                    made
+                },
+                3 => w.page.doc.text(vm.str_arg(a, 1)),
+                8 => w.page.doc.add(float.dom.Node { kind: .Comment, data: move name }),
+                7 => w.page.doc.add(float.dom.Node { kind: .Pi, name: move name, data: vm.str_arg(a, 2) }),
+                9 => w.page.doc.add(float.dom.Node { kind: .Document }),
+                10 => w.page.doc.add(float.dom.Node { kind: .Doctype, name: move name, public_id: vm.str_arg(a, 2), system_id: vm.str_arg(a, 3) }),
+                _ => w.page.doc.add(float.dom.Node { kind: .Fragment }),
+            }
+            if owner != float.dom.NIL { w.page.doc.nodes[n].owner = owner }
+            // The styles have to cover every node there is.
+            w.page.touch(float.page.STYLE)
+            return vm.wrap(mut w, n)
+        },
+        .ParseDoc => {
+            let text = vm.str_arg(a, 0)
+            let n = float.html.parse_beside(mut w.page.doc, text)
+            w.page.touch(float.page.STYLE)
+            return vm.wrap(mut w, n)
+        },
+        .Version => return .Num(w.version.to_f64()),
+        .Knows => {
+            let prop = vm.str_arg(a, 0)
+            let value = vm.str_arg(a, 1)
+            return .Bool(prop.starts_with("--") || float.css.accepts(prop, value))
+        },
+        .Decls => {
+            let text = vm.str_arg(a, 0)
+            let out: Vec<Val> = []
+            for d in float.css.parse_decls(text) {
+                out.push(vm.str(d.prop.clone()))
+                out.push(vm.str(float.css.show_toks(d.value)))
+                out.push(.Bool(d.important))
+            }
+            return vm.array(out)
+        },
+        .Rules => {
+            let text = vm.str_arg(a, 0)
+            let out: Vec<Val> = []
+            for r in float.css.split_rules(text) { out.push(vm.str(r.clone())) }
+            return vm.array(out)
+        },
+        .Adopt => { w.page.adopted = vm.str_arg(a, 0); w.page.touch(float.page.SHEETS); return .Undef },
+        .Scroll => return vm.array([.Num(w.page.scroll_x), .Num(w.page.scroll_y)]),
+        .ScrollTo => { w.page.refresh(); let y = vm.num_arg(a, 1); let x = vm.num_arg(a, 0); w.page.scroll_to(x, y); return .Undef },
+        .Focus => { w.page.scene.focus = vm.node_of(v); w.page.touch(float.page.STYLE); return .Undef },
+        .Hover => { w.page.scene.hover = vm.node_of(v); w.page.touch(float.page.STYLE); return .Undef },
+        .At => {
+            w.page.refresh()
+            let n = w.page.at(vm.num_arg(a, 0) + w.page.scroll_x, vm.num_arg(a, 1) + w.page.scroll_y)
+            return vm.wrap(mut w, n)
+        },
+        .Screen => return vm.array([.Num(w.page.screen.width), .Num(w.page.screen.height)]),
+        .Media => { let q = vm.str_arg(a, 0); return .Bool(float.css.media_matches(float.css.trimmed(float.css.tokenize(q)), w.page.screen)) },
+        .Url => {
+            let text = vm.str_arg(a, 0)
+            let base: Option<float.url.Url> = .None
+            if vm.arg(a, 1) is .Str(_) {
+                let from = vm.str_arg(a, 1)
+                base = float.url.parse(from, .None)
+                if base is .None { return .Null }
+            }
+            let .Some(u) = float.url.parse(text, base) else { return .Null }
+            let out: Vec<Val> = []
+            for s in u.parts() { out.push(vm.str(s.clone())) }
+            return vm.array(out)
+        },
+        .Ask => {
+            let body = vm.bytes_arg(a, 4)
+            let heads: Vec<(str, str)> = []
+            if vm.arg(a, 3) is .Obj(o) {
+                let list = vm.list_of(.Obj(o))?
+                for i in 0..list.len() / 2 { heads.push((vm.to_text(list[i * 2])?, vm.to_text(list[i * 2 + 1])?)) }
+            }
+            w.requests.push(Request { id: vm.num_arg(a, 0).to_u32(), ask: float.page.Ask { method: vm.str_arg(a, 1), url: vm.str_arg(a, 2), headers: move heads, body: move body, from: w.page.url.clone(), script: vm.arg(a, 5) is .Bool(on) && on } })
+            return .Undef
+        },
+        .Go => {
+            w.going = .Some(float.page.Ask { url: vm.str_arg(a, 0), method: if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { "GET" }, body: vm.bytes_arg(a, 2), kind: vm.str_arg(a, 3), from: w.page.url.clone() })
+            w.replacing = vm.arg(a, 4) is .Bool(on) && on
+            return .Undef
+        },
+        .ImportMap => {
+            let list = vm.list_of(v)?
+            for i in 0..list.len() / 2 {
+                let from = vm.to_text(list[i * 2])?
+                let to = vm.to_text(list[i * 2 + 1])?
+                vm.import_map.push((from, to))
+            }
+            return .Undef
+        },
+        .Write => { let s = vm.str_arg(a, 0); w.written.push(s); return .Undef },
+        .Bytes => {
+            // Text as UTF-8 bytes, or a buffer's bytes as text.
+            if v is .Str(_) { let s = vm.str_arg(a, 0); return vm.bytes_value(bytes_of(s)) }
+            if v is .Obj(o) && vm.objs[o].kind is .Buffer(b) {
+                let raw = vm.buffers[b].clone()
+                let from = std.num.min(vm.num_arg(a, 1).to_u64(), raw.len())
+                let to = std.num.clamp(if vm.arg(a, 2) is .Num(n) { n.to_u64() } else { raw.len() }, from, raw.len())
+                return vm.str(std.text.from_utf8_lossy(raw.view_of()[from..to]))
+            }
+            return .Undef
+        },
+        .Cookie => {
+            let from = float.url.parse(w.page.url, .None) ?? float.url.Url {}
+            if !(from.scheme is "http" | "https") { return vm.str("") }
+            let now = vm.clock()
+            if v is .Str(_) { let s = vm.str_arg(a, 0); w.net.jar.set(s, from, now, true); return .Undef }
+            return vm.str(w.net.jar.get(from, now, true, false, true))
+        },
+        .Title => { if v is .Str(_) { w.page.url = vm.str_arg(a, 0) }; return vm.str(w.page.url.clone()) },
+        .RandomBytes => {
+            let n = std.num.min(vm.num_arg(a, 0).to_u64(), 65536)
+            if w.secret.len() == 0 { fail vm.wrong("there is no randomness to be had") }
+            let out = w.random(n)
+            return vm.bytes_value(move out)
+        },
+        .Document => return vm.wrap(mut w, float.dom.ROOT),
+        .Base64 => return vm.str(base64(vm.bytes_arg(a, 0))),
+        .Unbase64 => { let s = vm.str_arg(a, 0); let raw = float.page.unbase64(s); return vm.bytes_value(move raw) },
+        .Digest => {
+            let data = vm.bytes_arg(a, 1)
+            let out: Vec<u8> = []
+            match vm.str_arg(a, 0) {
+                "SHA-1" => { for b in std.crypto.sha1(data) { out.push(b) } },
+                "SHA-256" => { for b in std.crypto.sha256(data) { out.push(b) } },
+                "SHA-384" => { for b in std.crypto.sha384(data) { out.push(b) } },
+                "SHA-512" => { for b in std.crypto.sha512(data) { out.push(b) } },
+                _ => return .Null,
+            }
+            return vm.bytes_value(move out)
+        },
+        .Supports => return .Bool(float.css.accepts(vm.str_arg(a, 0), vm.str_arg(a, 1))),
+        .Quirks => return .Bool(w.page.doc.quirks is .Yes),
+        .Moved => { let to = vm.str_arg(a, 0); w.moves.push((to, vm.arg(a, 1) is .Bool(on) && on)); return .Undef },
+        .Travel => { w.travel = vm.num_arg(a, 0).to_i64(); return .Undef },
+        .Target => { w.page.scene.target = vm.str_arg(a, 0); w.page.touch(float.page.STYLE); return .Undef },
+        .Press => { w.page.scene.active = vm.node_of(v); w.page.touch(float.page.STYLE); return .Undef },
+        .Copy => { w.copied = .Some(vm.str_arg(a, 0)); return .Undef },
+        .Store => {
+            let list = vm.list_of(vm.arg(a, 1))?
+            let out: Vec<str> = []
+            for x in list { out.push(vm.to_text(x)?) }
+            if v is .Bool(on) && on { w.kept = move out; w.kept_changed = true } else { w.session = move out }
+            return .Undef
+        },
+        .Stored => {
+            let from = if v is .Bool(on) && on { w.kept.clone() } else { w.session.clone() }
+            let out: Vec<Val> = []
+            for i in 0..from.len() / 2 {
+                let k = vm.str(from[i * 2].clone())
+                let x = vm.str(from[i * 2 + 1].clone())
+                out.push(vm.array([k, x]))
+            }
+            return vm.array(out)
+        },
+        .KeepBlob => {
+            let url = vm.str_arg(a, 0)
+            w.blobs.insert(url.clone(), float.page.Answer { url: url.clone(), kind: vm.str_arg(a, 2), body: vm.bytes_arg(a, 1) })
+            return .Undef
+        },
+        .PictureSize => {
+            let url = vm.str_arg(a, 0)
+            let size: Option<(u32, u32)> = .None
+            if w.page.pics.by_url.get_view(url) is .Some(img) { size = .Some((img.w, img.h)) }
+            return if size is .Some(x) { vm.array([.Num(x.0.to_f64()), .Num(x.1.to_f64())]) } else { .Null }
+        },
+        .Want => { let url = vm.str_arg(a, 0); w.page.want(url, .Picture); return .Undef },
+        .WantSheet => { let url = vm.str_arg(a, 0); w.page.want(url, .Sheet); return .Undef },
+        .SheetText => { let url = vm.str_arg(a, 0); return if w.page.sheet_text(url) is .Some(t) { vm.str(t) } else { .Null } },
+        .Caret => {
+            w.page.caret = .Some(float.page.Caret { node: vm.node_of(v), from: vm.num_arg(a, 1).to_u64(), to: vm.num_arg(a, 2).to_u64() })
+            return .Undef
+        },
+        .CaretAt => {
+            w.page.refresh()
+            let n = vm.node_of(v)
+            return .Num(w.page.caret_at(n, vm.num_arg(a, 1) + w.page.scroll_x, vm.num_arg(a, 2) + w.page.scroll_y).to_f64())
+        },
+        .Reslot => { w.changed(); return .Undef },
+        _ => {},
+    }
+    if id == float.dom.NIL { fail vm.wrong("Illegal invocation") }
+    match f {
+        .Id => .Num(id.to_f64()),
+        .Type => .Num(match w.page.doc.nodes[id].kind { .Element => 1.0, .Text => 3.0, .Pi => 7.0, .Comment => 8.0, .Document => 9.0, .Doctype => 10.0, .Fragment => 11.0 }),
+        .Name => {
+            let n: view float.dom.Node = w.page.doc.nodes[id]
+            let full = if n.prefix.is_empty() { n.name.clone() } else { "${n.prefix}:${n.name}" }
+            .Str(vm.atoms.of(full))
+        },
+        .Local => { let name = w.page.doc.nodes[id].name.clone(); .Str(vm.atoms.of(name)) },
+        .Prefix => { let p = w.page.doc.nodes[id].prefix.clone(); if p.is_empty() { .Null } else { .Str(vm.atoms.of(p)) } },
+        .Space => {
+            let name = match w.page.doc.nodes[id].ns { .Html => HTML_NS.clone(), .Svg => SVG_NS.clone(), .Math => MATH_NS.clone(), .Other(i) => w.page.doc.spaces[i].clone(), .Null => "" }
+            if name.is_empty() { .Null } else { .Str(vm.atoms.of(name)) }
+        },
+        .Data => vm.str(w.page.doc.nodes[id].data.clone()),
+        .SetData => { w.page.doc.nodes[id].data = vm.str_arg(a, 0); w.changed_in(id); .Undef },
+        .PublicId => vm.str(w.page.doc.nodes[id].public_id.clone()),
+        .SystemId => vm.str(w.page.doc.nodes[id].system_id.clone()),
+        .Parent => { let n = w.page.doc.nodes[id].parent; vm.wrap(mut w, n) },
+        .First => { let n = w.page.doc.nodes[id].first; vm.wrap(mut w, n) },
+        .Last => { let n = w.page.doc.nodes[id].last; vm.wrap(mut w, n) },
+        .Prev => { let n = w.page.doc.nodes[id].prev; vm.wrap(mut w, n) },
+        .Next => { let n = w.page.doc.nodes[id].next; vm.wrap(mut w, n) },
+        .ParentElement => { let n = w.page.doc.nodes[id].parent; if n != float.dom.NIL && !(w.page.doc.nodes[n].kind is .Element) { .Null } else { vm.wrap(mut w, n) } },
+        .FirstElement => { let n = step_to(w.page.doc, w.page.doc.nodes[id].first, true); vm.wrap(mut w, n) },
+        .LastElement => { let n = step_to(w.page.doc, w.page.doc.nodes[id].last, false); vm.wrap(mut w, n) },
+        .PrevElement => { let n = step_to(w.page.doc, w.page.doc.nodes[id].prev, false); vm.wrap(mut w, n) },
+        .NextElement => { let n = step_to(w.page.doc, w.page.doc.nodes[id].next, true); vm.wrap(mut w, n) },
+        .Root => {
+            let n = id
+            while w.page.doc.nodes[n].parent != float.dom.NIL { n = w.page.doc.nodes[n].parent }
+            vm.wrap(mut w, n)
+        },
+        .Owner => { let n = w.page.doc.nodes[id].owner; vm.wrap(mut w, n) },
+        .SetOwner => {
+            let to = vm.node_of(v)
+            let at = id
+            while at != float.dom.NIL { w.page.doc.nodes[at].owner = to; at = w.page.doc.next_in(at, id) }
+            .Undef
+        },
+        .Insert => {
+            // The caller has made sure that this is allowed. Answers whether anything in it is live.
+            let kid = vm.node_of(v)
+            let before = vm.node_of(vm.arg(a, 1))
+            let sheets = holds_sheet(w.page.doc, kid)
+            w.page.doc.insert(id, kid, before)
+            w.changed_in(id)
+            if sheets { w.page.touch(float.page.SHEETS) }
+            .Bool(is_live(w.page.doc, kid))
+        },
+        .Detach => {
+            if holds_sheet(w.page.doc, id) { w.page.touch(float.page.SHEETS) }
+            let parent = w.page.doc.nodes[id].parent
+            w.page.doc.detach(id)
+            w.changed_in(parent)
+            .Undef
+        },
+        .Contains => { let n = vm.node_of(v); .Bool(n != float.dom.NIL && w.page.doc.inside(n, id)) },
+        .Order => .Num(order(w.page.doc, id, vm.node_of(v)).to_f64()),
+        .Text => vm.str(w.page.doc.text_content(id)),
+        .Kids => {
+            let only = v is .Bool(on) && on
+            let out: Vec<Val> = []
+            let at = w.page.doc.nodes[id].first
+            while at != float.dom.NIL {
+                if !only || w.page.doc.nodes[at].kind is .Element { out.push(vm.wrap(mut w, at)) }
+                at = w.page.doc.nodes[at].next
+            }
+            vm.array(out)
+        },
+        .AttrGet => {
+            let name = vm.str_arg(a, 0)
+            for x in w.page.doc.nodes[id].attrs {
+                if x.name == name && x.prefix.is_empty() && x.ns is .None | .Xmlns | .Other(_) { return vm.str(x.value.clone()) }
+            }
+            for x in w.page.doc.nodes[id].attrs { if x.full() == name { return vm.str(x.value.clone()) } }
+            .Null
+        },
+        .AttrSet => {
+            let name = vm.str_arg(a, 0)
+            let value = vm.str_arg(a, 1)
+            let found = false
+            for i in 0..w.page.doc.nodes[id].attrs.len() {
+                if w.page.doc.nodes[id].attrs[i].full() == name { w.page.doc.nodes[id].attrs[i].value = value.clone(); found = true; break }
+            }
+            if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: move name, value: move value }) }
+            w.attr_changed(id)
+            .Undef
+        },
+        .AttrDel => {
+            let name = vm.str_arg(a, 0)
+            for i in 0..w.page.doc.nodes[id].attrs.len() {
+                if w.page.doc.nodes[id].attrs[i].full() == name { let _ = try w.page.doc.nodes[id].attrs.remove(i); break }
+            }
+            w.attr_changed(id)
+            .Undef
+        },
+        .AttrPut => {
+            // Local name, value, namespace, prefix.
+            let name = vm.str_arg(a, 0)
+            let space = vm.str_arg(a, 2)
+            let ns: float.dom.AttrNs = if space.is_empty() { .None } else if space == XLINK_NS { .Xlink } else if space == XML_NS { .Xml } else if space == XMLNS_NS { .Xmlns } else { .Other(space_at(mut w.page.doc, space)) }
+            let value = vm.str_arg(a, 1)
+            let prefix = vm.str_arg(a, 3)
+            let found = false
+            for i in 0..w.page.doc.nodes[id].attrs.len() {
+                if w.page.doc.nodes[id].attrs[i].name == name && w.page.doc.nodes[id].attrs[i].ns == ns { w.page.doc.nodes[id].attrs[i].value = value.clone(); found = true; break }
+            }
+            if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: move name, value: move value, ns, prefix: move prefix }) }
+            w.attr_changed(id)
+            .Undef
+        },
+        .AttrList => {
+            let out: Vec<Val> = []
+            for i in 0..w.page.doc.nodes[id].attrs.len() {
+                let x: view float.dom.Attr = w.page.doc.nodes[id].attrs[i]
+                let full = x.full()
+                let name = x.name.clone()
+                let value = x.value.clone()
+                let space = match x.ns { .None => "", .Xlink => XLINK_NS.clone(), .Xml => XML_NS.clone(), .Xmlns => XMLNS_NS.clone(), .Other(k) => w.page.doc.spaces[k].clone() }
+                out.push(.Str(vm.atoms.of(full)))
+                out.push(vm.str(move value))
+                out.push(.Str(vm.atoms.of(name)))
+                out.push(if space.is_empty() { .Null } else { .Str(vm.atoms.of(space)) })
+            }
+            vm.array(out)
+        },
+        .CloneNode => {
+            let n = w.page.doc.clone_node(id, v is .Bool(on) && on)
+            w.page.touch(float.page.STYLE)
+            vm.wrap(mut w, n)
+        },
+        .Content => { let n = w.page.doc.nodes[id].content; vm.wrap(mut w, n) },
+        .Inner => vm.str(float.html.inner_html(w.page.doc, id)),
+        .Outer => vm.str(float.html.outer_html(w.page.doc, id)),
+        .Parse => {
+            let text = vm.str_arg(a, 0)
+            let owner = w.page.doc.nodes[id].owner
+            let n = float.html.parse_fragment(mut w.page.doc, id, text, true)
+            if owner != float.dom.ROOT { let at = n; while at != float.dom.NIL { w.page.doc.nodes[at].owner = owner; at = w.page.doc.next_in(at, n) } }
+            w.page.touch(float.page.STYLE)
+            vm.wrap(mut w, n)
+        },
+        .Query | .QueryAll | .Matches | .Closest => {
+            let text = vm.str_arg(a, 0)
+            let .Some(list) = float.css.parse_selectors(float.css.trimmed(float.css.tokenize(text)), [], false, false) else { return .Undef }
+            let scene = float.css.Scene { hover: w.page.scene.hover, focus: w.page.scene.focus, target: w.page.scene.target.clone(), active: w.page.scene.active, scope: if w.page.doc.nodes[id].kind is .Document { float.dom.NIL } else { id } }
+            match f {
+                .Matches => return .Bool(w.page.doc.nodes[id].kind is .Element && float.css.matches_any(list, w.page.doc, scene, id)),
+                .Closest => {
+                    let at = id
+                    while at != float.dom.NIL && w.page.doc.nodes[at].kind is .Element {
+                        if float.css.matches_any(list, w.page.doc, scene, at) { return vm.wrap(mut w, at) }
+                        at = w.page.doc.nodes[at].parent
+                    }
+                    return .Null
+                },
+                _ => {},
+            }
+            let all = f is .QueryAll
+            let out: Vec<Val> = []
+            let at = w.page.doc.next_in(id, id)
+            while at != float.dom.NIL {
+                if w.page.doc.nodes[at].kind is .Element && float.css.matches_any(list, w.page.doc, scene, at) {
+                    let n = vm.wrap(mut w, at)
+                    if !all { return n }
+                    out.push(n)
+                }
+                at = w.page.doc.next_in(at, id)
+            }
+            if all { vm.array(out) } else { .Null }
+        },
+        .ById => {
+            let name = vm.str_arg(a, 0)
+            if name.is_empty() { return .Null }
+            let at = w.page.doc.next_in(id, id)
+            while at != float.dom.NIL {
+                if w.page.doc.attr(at, "id") is .Some(x) && x == name { return vm.wrap(mut w, at) }
+                at = w.page.doc.next_in(at, id)
+            }
+            .Null
+        },
+        .ByTag => {
+            // A qualified name, or with a second argument a local name in that namespace.
+            let name = vm.str_arg(a, 0)
+            let low = std.text.ascii_lower_str(name)
+            let spaced = !(vm.arg(a, 1) is .Undef)
+            let space = vm.str_arg(a, 1)
+            let ns: Option<float.dom.Ns> = if space == "*" { .None } else { .Some(ns_of(mut w.page.doc, space)) }
+            let out: Vec<Val> = []
+            let at = w.page.doc.next_in(id, id)
+            while at != float.dom.NIL {
+                let n: view float.dom.Node = w.page.doc.nodes[at]
+                let fits = n.kind is .Element && (name == "*" || (if spaced { n.name == name } else if n.prefix.is_empty() { n.name == (if n.ns is .Html { low } else { name }) } else { "${n.prefix}:${n.name}" == (if n.ns is .Html { low } else { name }) })) && (!spaced || (match ns { .None => true, .Some(want) => n.ns == want }))
+                if fits { out.push(vm.wrap(mut w, at)) }
+                at = w.page.doc.next_in(at, id)
+            }
+            vm.array(out)
+        },
+        .ByClass => {
+            let names: Vec<str> = []
+            for x in vm.str_arg(a, 0).replace("\n", " ").replace("\t", " ").replace("\r", " ").replace("\u{c}", " ").split(" ") { if !x.is_empty() { names.push(x.clone()) } }
+            let out: Vec<Val> = []
+            if names.len() == 0 { return vm.array(out) }
+            let at = w.page.doc.next_in(id, id)
+            while at != float.dom.NIL {
+                let fits = false
+                if w.page.doc.attr(at, "class") is .Some(have) {
+                    fits = true
+                    for x in names { if !float.css.has_word(have, x) { fits = false; break } }
+                }
+                if fits { out.push(vm.wrap(mut w, at)) }
+                at = w.page.doc.next_in(at, id)
+            }
+            vm.array(out)
+        },
+        .Rect => {
+            w.page.refresh()
+            let r = w.page.rects[id]
+            vm.rect_value(float.paint.Rect { x: r.x - w.page.scroll_x, y: r.y - w.page.scroll_y, w: r.w, h: r.h })
+        },
+        .Rects => {
+            w.page.refresh()
+            let r = w.page.rects[id]
+            vm.rect_value(r)
+        },
+        .Metrics => {
+            // Borders top and left, inner size, content size, and the positioned ancestor.
+            w.page.refresh()
+            let m = w.page.metrics(id)
+            let out: Vec<Val> = []
+            for i in 0..m.0.len() { out.push(.Num(m.0[i])) }
+            out.push(vm.wrap(mut w, m.1))
+            vm.array(out)
+        },
+        .Style | .Pseudo => {
+            w.page.refresh()
+            let prop = vm.str_arg(a, 0)
+            let part = vm.str_arg(a, 1)
+            vm.str(w.page.computed(id, prop, part))
+        },
+        .Scrolled => {
+            w.page.refresh()
+            let at = w.page.scrolls.lookup(id) ?? float.layout.Extent { w: 0.0, h: 0.0 }
+            vm.array([.Num(at.w), .Num(at.h)])
+        },
+        .ScrollBox => {
+            w.page.refresh()
+            w.page.scroll_box(id, vm.num_arg(a, 0), vm.num_arg(a, 1))
+            .Undef
+        },
+        .SetShadow => {
+            let root = vm.node_of(v)
+            w.page.doc.shadows.insert(id, root)
+            w.page.doc.hosts.insert(root, id)
+            w.changed()
+            .Undef
+        },
+        .SetRules => { let t = vm.str_arg(a, 0); w.page.rewritten.insert(id, move t); w.page.touch(float.page.SHEETS); .Undef },
+        .Value => vm.str(w.page.doc.value_of(id)),
+        .SetValue => {
+            if v is .Str(_) { let s = vm.str_arg(a, 0); w.page.doc.values.insert(id, s) } else { let _ = w.page.doc.values.remove(id) }
+            w.page.touch(float.page.STYLE)
+            .Undef
+        },
+        .Checked => .Bool(w.page.doc.is_checked(id)),
+        .SetChecked => {
+            if v is .Bool(on) { w.page.doc.checks.insert(id, on) } else { let _ = w.page.doc.checks.remove(id) }
+            w.page.touch(float.page.STYLE)
+            .Undef
+        },
+        _ => .Undef,
+    }
+}
+
+fn World.attr_changed(mut w: World, id: u32) {
+    match w.page.doc.nodes[id].name { "link" | "style" | "base" => w.page.touch(float.page.SHEETS), _ => {} }
+    w.changed()
+}
+
+/// The object of a node, for the browser's own calls.
+pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
+    let worlds = std.mem.take(mut vm.world)
+    let v = vm.wrap(mut worlds[0], id)
+    vm.world = move worlds
+    v
+}
+
+/// Starts the web's own scripts, answering the functions they have for the browser.
+pub fn Vm.boot_web(mut vm: Vm) -> Val {
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), canvas_text(), window_text()], "\n"), "web")
+    vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
+        let why = vm.explain(v)
+        vm.console.push("the web's scripts failed: $why")
+        .Undef
+    } }
+}
+
+/// Calls one of the web's functions, and then runs whatever promises that settled.
+pub fn Vm.hook(mut vm: Vm, hooks: Val, name: str, args: Vec<Val>) -> Val {
+    let key = vm.atoms.of(name)
+    let f = vm.get(hooks, .Name(key)) catch { Thrown { .. } => return .Undef }
+    let out = vm.call(f, hooks, args) catch { Thrown { v } => {
+        let why = vm.explain(v)
+        vm.console.push("$name: $why")
+        .Undef
+    } }
+    vm.run_jobs()
+    while vm.unhandled.len() > 0 {
+        for p in std.mem.take(mut vm.unhandled) {
+            let v: Option<Val> = .None
+            if vm.objs[p].kind is .Promise(q) && !vm.promises[q].handled { v = .Some(vm.promises[q].value) }
+            let .Some(why) = v else { continue }
+            let tell = vm.atoms.of("unhandled")
+            let f = vm.get(hooks, .Name(tell)) catch { Thrown { .. } => .Undef }
+            let _ = vm.call(f, hooks, [.Obj(p), why]) catch { Thrown { v } => v }
+        }
+        vm.run_jobs()
+    }
+    out
+}
+
+/// A buffer object holding these bytes.
+pub fn Vm.bytes(mut vm: Vm, move b: Vec<u8>) -> Val { vm.bytes_value(move b) }
+
+priv fn bytes_of(s: str) -> Vec<u8> { let raw: [u8] = s; raw.to_vec() }
+
+fn Vm.bytes_value(mut vm: Vm, move b: Vec<u8>) -> Val { let k = vm.new_buffer(move b); .Obj(vm.make(vm.p.buffer, k)) }
+
+/// The bytes of a buffer, or of a string as UTF-8.
+fn Vm.bytes_arg(mut vm: Vm, a: Args, i: u64) -> Vec<u8> {
+    if vm.arg(a, i) is .Obj(o) && vm.objs[o].kind is .Buffer(b) { return vm.buffers[b].clone() }
+    bytes_of(vm.str_arg(a, i))
+}
+
+priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn base64(b: Vec<u8>) -> str {
+    let digits: [u8] = DIGITS
+    let out = Vec.with_capacity<u8>(b.len() / 3 * 4 + 4)
+    let i: u64 = 0
+    while i < b.len() {
+        let n = std.num.min(b.len() - i, 3)
+        let x = (b[i].to_u32() << 16) | (if n > 1 { b[i + 1].to_u32() << 8 } else { 0 }) | (if n > 2 { b[i + 2].to_u32() } else { 0 })
+        out.push(digits[(x >> 18).to_u64()])
+        out.push(digits[((x >> 12) & 63).to_u64()])
+        out.push(if n > 1 { digits[((x >> 6) & 63).to_u64()] } else { '=' })
+        out.push(if n > 2 { digits[(x & 63).to_u64()] } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Bytes nobody can guess: a hash of the secret and a counter.
+fn World.random(mut w: World, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n {
+        w.drawn += 1
+        let seed: Vec<u8> = []
+        seed.append_copy(w.secret)
+        for i in 0..8 { seed.push(((w.drawn >> (i * 8)) & 255).to_u8()) }
+        for b in std.crypto.sha256(seed) { if out.len() < n { out.push(b) } }
+    }
+    out
+}
+
+test "bytes as base64" {
+    assert base64(bytes_of("hi!")) == "aGkh"
+    assert base64(bytes_of("a")) == "YQ=="
+}

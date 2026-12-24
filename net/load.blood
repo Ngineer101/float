@@ -1,0 +1,335 @@
+/// Fetching with everything around it: redirects, cookies, the cache, and what one site may do to another.
+namespace float.net
+
+priv struct Kept {
+    answer: float.page.Answer
+    /// Until when it can be used without asking.
+    until: f64
+    tag: str
+    changed: str
+    /// Request headers the answer depends on, with their values then.
+    vary: Vec<(str, str)>
+}
+
+pub struct Net {
+    pub jar: Jar = Jar {}
+    cache: Map<str, Kept> = Map.new()
+    held: u64 = 0
+    /// Hosts that must only be reached over TLS, and until when.
+    pub strict: Map<str, f64> = Map.new()
+    /// Whether to turn addresses typed as `http:` into `https:` first.
+    pub quiet: bool = true
+}
+
+pub const AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"
+
+const MOST_HOPS: u64 = 20
+const MOST_KEPT: u64 = 128 * 1024 * 1024
+
+/// One request on its way through redirects.
+priv struct Trip {
+    ask: float.page.Ask
+    /// What a script asked for, before it was sent anywhere.
+    hops: u64 = 0
+    /// Whether it has left the site of the page.
+    crossed: bool = false
+    /// Whether the server still has to agree to it.
+    probing: bool = false
+    probed: bool = false
+    done: Option<float.page.Answer> = .None
+    /// Set when the cached copy only needs confirming.
+    stale: bool = false
+}
+
+priv fn read(s: str) -> float.url.Url { float.url.parse(s, .None) ?? float.url.Url {} }
+
+/// Takes the browser's own marks out of the headers, answering one of them.
+priv fn mark(mut a: float.page.Ask, name: str) -> str {
+    for i in 0..a.headers.len() {
+        if a.headers[i].0 == name { let v = a.headers[i].1.clone(); let _ = try a.headers.remove(i); return v }
+    }
+    ""
+}
+
+/// Headers scripts can't set.
+priv fn forbidden(name: str) -> bool {
+    match name {
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method" | "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "via" | "user-agent" => true,
+        _ => name.starts_with("proxy-") || name.starts_with("sec-"),
+    }
+}
+
+/// Whether a page may use a file of this address at all.
+priv fn why_not(from: float.url.Url, to: float.url.Url, kind: str, script: bool) -> str {
+    if from.scheme.is_empty() { return "" }
+    if to.scheme == "file" && from.scheme != "file" { return "a page from the web can't reach local files" }
+    if to.scheme == "file" && script { return "scripts can't read local files" }
+    if from.scheme == "https" && to.scheme == "http" && !is_safe(to) && kind != "page" { return "a safe page can't use files sent without protection" }
+    if !(to.scheme is "http" | "https" | "file" | "data" | "blob" | "about") { return "Float doesn't know '${to.scheme}:' addresses" }
+    if (to.scheme == "http" || to.scheme == "https") && blocked_port(to.port) { return "port ${to.port} is not for the web" }
+    ""
+}
+
+priv fn blocked_port(p: str) -> bool {
+    match p { "1" | "7" | "9" | "11" | "13" | "15" | "17" | "19" | "20" | "21" | "22" | "23" | "25" | "37" | "42" | "43" | "53" | "69" | "77" | "79" | "87" | "95" | "101" | "102" | "103" | "104" | "109" | "110" | "111" | "113" | "115" | "117" | "119" | "123" | "135" | "137" | "139" | "143" | "161" | "179" | "389" | "427" | "465" | "512" | "513" | "514" | "515" | "526" | "530" | "531" | "532" | "540" | "548" | "554" | "556" | "563" | "587" | "601" | "636" | "989" | "990" | "993" | "995" | "1719" | "1720" | "1723" | "2049" | "3659" | "4045" | "5060" | "5061" | "6000" | "6566" | "6665" | "6666" | "6667" | "6668" | "6669" | "6697" | "10080" => true, _ => false }
+}
+
+/// Whether a script's request is one a plain form could have made.
+priv fn simple(a: float.page.Ask) -> bool {
+    if !(a.method is "GET" | "HEAD" | "POST") { return false }
+    for h in a.headers {
+        match h.0 {
+            "accept" | "accept-language" | "content-language" => {},
+            "content-type" => {
+                let v = std.text.ascii_lower_str(h.1)
+                if !(v.starts_with("application/x-www-form-urlencoded") || v.starts_with("multipart/form-data") || v.starts_with("text/plain")) { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Fetches files side by side, following redirects and keeping every rule of the web on the way.
+pub fn Net.load(mut n: Net, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { float.page.Web } {
+    let trips: Vec<Trip> = []
+    for a in asks { trips.push(n.start(a)) }
+    loop {
+        let now = float.page.Web.now()
+        let batch: Vec<float.page.Ask> = []
+        let of: Vec<u64> = []
+        for i in 0..trips.len() {
+            if trips[i].done is .Some(_) { continue }
+            if n.ready(mut trips[i], now) is .Some(a) { batch.push(a); of.push(i) }
+        }
+        if batch.len() == 0 { if !waiting(trips) { break } else { continue } }
+        let got = float.page.Web.fetch(batch)
+        for k in 0..of.len() { n.arrived(mut trips[of[k]], batch[k], got[k].clone(), now) }
+    }
+    let out: Vec<float.page.Answer> = []
+    for t in trips { if t.done is .Some(a) { out.push(a.clone()) } else { out.push(float.page.failed(t.ask.url, "nothing came")) } }
+    out
+}
+
+priv fn waiting(trips: Vec<Trip>) -> bool { for t in trips { if t.done is .None { return true } }; false }
+
+priv fn Net.start(mut n: Net, a: float.page.Ask) -> Trip {
+    let t = Trip { ask: a.clone() }
+    if a.script {
+        let kept: Vec<(str, str)> = []
+        for h in a.headers { if !forbidden(h.0) { kept.push(h.clone()) } }
+        t.ask.headers = move kept
+    }
+    t
+}
+
+/// What to send next for a trip, or nothing when it needs no network.
+priv fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
+    let url = read(t.ask.url)
+    let page = read(t.ask.from)
+    let what: str = ""
+    for h in t.ask.headers { if h.0 == "float-kind" { what = h.1.clone() } }
+    if url.scheme.is_empty() { t.done = .Some(float.page.failed(t.ask.url, "this is not an address")); return .None }
+    // Pictures and the like move over to TLS quietly.
+    let upgrade = url.scheme == "http" && ((page.scheme == "https" && !is_safe(url) && what != "page" && !t.ask.script) || (n.strict.lookup(url.host) ?? 0.0) > now)
+    if upgrade { url.scheme = "https"; t.ask.url = url.show() }
+    let why = why_not(page, url, what, t.ask.script)
+    if !why.is_empty() { t.done = .Some(float.page.failed(t.ask.url, why)); return .None }
+    if url.scheme == "data" { t.done = .Some(float.page.read_data(t.ask.url)); return .None }
+    if url.scheme == "about" { t.done = .Some(float.page.Answer { url: t.ask.url.clone(), kind: "text/html" }); return .None }
+    let a = t.ask.clone()
+    if url.scheme == "file" { return .Some(a) }
+    let creds = mark(mut a, "float-credentials")
+    let _ = mark(mut a, "float-kind")
+    url.hash = ""
+    a.url = url.show()
+    let cross_origin = page.scheme.len() > 0 && page.origin() != url.origin()
+    if t.ask.script && cross_origin { t.crossed = true }
+    let share = if t.ask.script { if t.crossed { creds == "include" } else { creds != "omit" } } else { true }
+    if t.ask.script && t.crossed && !t.probed && !simple(a) {
+        // Ask first whether the other site wants this.
+        t.probing = true
+        let names: Vec<str> = []
+        for h in a.headers { names.push(h.0.clone()) }
+        names.sort_by { x, y => x.cmp(y) }
+        return .Some(float.page.Ask { url: a.url.clone(), method: "OPTIONS", headers: [("Origin", page.origin()), ("Access-Control-Request-Method", a.method.clone()), ("Access-Control-Request-Headers", std.text.join(names, ",")), ("User-Agent", AGENT.clone()), ("Accept", "*/*")] })
+    }
+    t.probing = false
+    let out: Vec<(str, str)> = []
+    let accept = match what { "page" | "frame" => "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8", "picture" => "image/webp,image/svg+xml,image/*,*/*;q=0.8", "sheet" => "text/css,*/*;q=0.1", _ => "*/*" }
+    let has_accept = false
+    for h in a.headers { if h.0 == "accept" { has_accept = true } }
+    if !has_accept { out.push(("Accept", accept.clone())) }
+    out.push(("User-Agent", AGENT.clone()))
+    out.push(("Accept-Language", "en-US,en;q=0.9"))
+    if !a.kind.is_empty() { out.push(("Content-Type", a.kind.clone())) }
+    if (t.ask.script && t.crossed) || (!(a.method is "GET" | "HEAD") && page.scheme.len() > 0) { out.push(("Origin", page.origin())) }
+    // Another site only learns which site it was, and nothing when that would leave protection.
+    if (page.scheme == "http" || page.scheme == "https") && !(page.scheme == "https" && url.scheme == "http") {
+        page.hash = ""
+        page.user = ""
+        page.password = ""
+        out.push(("Referer", if cross_origin { "${page.origin()}/" } else { page.show() }))
+    }
+    if share {
+        let cross = page.scheme.len() > 0 && !same_site(page, url)
+        let jar = n.jar.get(url, now, false, cross, what == "page" && (a.method == "GET" || a.method == "HEAD"))
+        if !jar.is_empty() { out.push(("Cookie", move jar)) }
+    }
+    for h in a.headers { out.push(h.clone()) }
+    a.headers = move out
+    t.stale = false
+    if a.method == "GET" && n.cache.get_view(a.url) is .Some(k) {
+        let fits = true
+        for v in k.vary { if sent(a, v.0) != v.1 { fits = false } }
+        if fits {
+            if k.until > now && what != "reload" {
+                let copy = k.answer.clone()
+                n.finish(mut t, a, move copy)
+                return .None
+            }
+            if !k.tag.is_empty() { a.headers.push(("If-None-Match", k.tag.clone())); t.stale = true }
+            if !k.changed.is_empty() { a.headers.push(("If-Modified-Since", k.changed.clone())); t.stale = true }
+        }
+    }
+    .Some(a)
+}
+
+priv fn sent(a: float.page.Ask, name: str) -> str {
+    for h in a.headers { if std.text.ascii_lower_str(h.0) == name { return h.1.clone() } }
+    ""
+}
+
+/// Whether the other site lets a script see the answer.
+priv fn agreed(got: float.page.Answer, origin: str, creds: bool) -> bool {
+    let to = got.header("access-control-allow-origin")
+    if to == "*" { return !creds }
+    to == origin && (!creds || got.header("access-control-allow-credentials") == "true")
+}
+
+priv fn listed(list: str, word: str) -> bool {
+    for w in list.split(",") { if std.text.ascii_lower_str(w.trim()) == word { return true } }
+    false
+}
+
+priv fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer, now: f64) {
+    let url = read(a.url)
+    let page = read(t.ask.from)
+    let creds = false
+    for h in t.ask.headers { if h.0 == "float-credentials" { creds = h.1 == "include" } }
+    if got.status == 0 { t.done = .Some(move got); return }
+    if t.probing {
+        let fine = got.status >= 200 && got.status < 300 && agreed(got, page.origin(), creds)
+        let methods = got.header("access-control-allow-methods")
+        let heads = got.header("access-control-allow-headers")
+        if !(t.ask.method is "GET" | "HEAD" | "POST") && !listed(methods, std.text.ascii_lower_str(t.ask.method)) && (creds || !listed(methods, "*")) { fine = false }
+        for h in t.ask.headers {
+            if h.0.starts_with("float-") || h.0 is "accept" | "accept-language" | "content-language" { continue }
+            if !listed(heads, h.0) && (creds || h.0 == "authorization" || !listed(heads, "*")) && !(h.0 == "content-type" && simple(float.page.Ask { url: "", method: "POST", headers: [h.clone()] })) { fine = false }
+        }
+        if !fine { t.done = .Some(float.page.failed(a.url, "${url.host} doesn't allow this to other sites")); return }
+        t.probed = true
+        return
+    }
+    let share = if t.ask.script { !t.crossed || creds } else { true }
+    if share && url.scheme != "file" {
+        for h in got.headers { if std.text.ascii_lower_str(h.0) == "set-cookie" { n.jar.set(h.1, url, now, false) } }
+    }
+    if url.scheme == "https" && !got.header("strict-transport-security").is_empty() { n.strict.insert(url.host.clone(), now + max_age(got.header("strict-transport-security")) * 1000.0) }
+    if got.status == 304 && t.stale {
+        if n.cache.get_view(a.url) is .Some(k) {
+            let copy = k.answer.clone()
+            let until = lasts(got, now)
+            let again = Kept { answer: copy.clone(), until, tag: k.tag.clone(), changed: k.changed.clone(), vary: k.vary.clone() }
+            n.cache.insert(a.url.clone(), move again)
+            n.finish(mut t, a, move copy)
+            return
+        }
+    }
+    let to = got.header("location")
+    if got.status is 301 | 302 | 303 | 307 | 308 && !to.is_empty() {
+        t.hops += 1
+        if t.hops > MOST_HOPS { t.done = .Some(float.page.failed(a.url, "this address leads round in circles")); return }
+        if t.ask.script && t.crossed && !agreed(got, page.origin(), creds) { t.done = .Some(float.page.failed(a.url, "${url.host} doesn't allow this to other sites")); return }
+        let .Some(next) = float.url.parse(to, .Some(url.clone())) else { t.done = .Some(float.page.failed(a.url, "it leads to an address that makes no sense")); return }
+        if next.hash.is_empty() { next.hash = read(t.ask.url).hash }
+        if !(next.scheme is "http" | "https") { t.done = .Some(float.page.failed(a.url, "it leads out of the web")); return }
+        if got.status == 303 && t.ask.method != "HEAD" || (got.status is 301 | 302 && t.ask.method == "POST") {
+            t.ask.method = "GET"
+            t.ask.body = []
+            t.ask.kind = ""
+            let kept: Vec<(str, str)> = []
+            for h in t.ask.headers { if !h.0.starts_with("content-") { kept.push(h.clone()) } }
+            t.ask.headers = move kept
+        }
+        if next.origin() != url.origin() {
+            let kept: Vec<(str, str)> = []
+            for h in t.ask.headers { if h.0 != "authorization" { kept.push(h.clone()) } }
+            t.ask.headers = move kept
+        }
+        t.probed = false
+        t.ask.url = next.show()
+        return
+    }
+    if a.method == "GET" && got.status == 200 && url.scheme != "file" { n.keep(a, got, now) }
+    n.finish(mut t, a, move got)
+}
+
+/// Hands the answer over, hiding from scripts what isn't theirs to see.
+priv fn Net.finish(n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer) {
+    let page = read(t.ask.from)
+    let end = read(t.ask.url)
+    got.url = end.show()
+    if t.ask.script {
+        let creds = false
+        for h in t.ask.headers { if h.0 == "float-credentials" { creds = h.1 == "include" } }
+        if t.crossed && !agreed(got, page.origin(), creds) {
+            t.done = .Some(float.page.failed(a.url, "${end.host} doesn't share this with other sites"))
+            return
+        }
+        let shown = got.header("access-control-expose-headers")
+        let kept: Vec<(str, str)> = []
+        for h in got.headers {
+            let name = std.text.ascii_lower_str(h.0)
+            if name is "set-cookie" | "set-cookie2" { continue }
+            if t.crossed && !(name is "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma") && !listed(shown, name) && (creds || !listed(shown, "*")) { continue }
+            kept.push((name, h.1.clone()))
+        }
+        got.headers = move kept
+    }
+    t.done = .Some(move got)
+}
+
+priv fn max_age(v: str) -> f64 {
+    for w in v.replace(";", ",").split(",") {
+        let p = std.text.ascii_lower_str(w.trim())
+        if p.starts_with("max-age=") { let digits: str = p[8..].clone(); digits = digits.replace("\"", ""); let n: f64 = std.num.parse_f64(digits) ?? 0.0; return std.num.max(n, 0.0) }
+    }
+    0.0
+}
+
+/// Until when an answer stays fresh.
+priv fn lasts(got: float.page.Answer, now: f64) -> f64 {
+    let c = std.text.ascii_lower_str(got.header("cache-control"))
+    if c.contains("no-cache") || c.contains("no-store") { return 0.0 }
+    if c.contains("max-age=") { return now + (max_age(c) - (std.num.parse_f64(got.header("age")) ?? 0.0)) * 1000.0 }
+    if read_date(got.header("expires")) is .Some(t) { return t }
+    // Without a word on it, a file that has been left alone for long is taken to stay so a while.
+    if read_date(got.header("last-modified")) is .Some(t) && t < now { return now + std.num.min((now - t) * 0.1, 86400000.0) }
+    0.0
+}
+
+priv fn Net.keep(mut n: Net, a: float.page.Ask, got: float.page.Answer, now: f64) {
+    if std.text.ascii_lower_str(got.header("cache-control")).contains("no-store") { return }
+    let vary: Vec<(str, str)> = []
+    let on = got.header("vary")
+    if on.contains("*") { return }
+    if !on.is_empty() { for w in on.split(",") { let name = std.text.ascii_lower_str(w.trim()); if name != "accept-encoding" { vary.push((name.clone(), sent(a, name))) } } }
+    let until = lasts(got, now)
+    let tag = got.header("etag")
+    let changed = got.header("last-modified")
+    if until <= now && tag.is_empty() && changed.is_empty() { return }
+    if n.held + got.body.len() > MOST_KEPT { n.cache = Map.new(); n.held = 0 }
+    n.held += got.body.len()
+    n.cache.insert(a.url.clone(), Kept { answer: got.clone(), until, tag: move tag, changed: move changed, vary: move vary })
+}
