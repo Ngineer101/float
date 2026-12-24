@@ -1,0 +1,532 @@
+/// The text encodings of the web: what a label means, bytes to text and text to bytes.
+namespace float.charset
+
+/// The name of the encoding a label stands for, if there is one.
+pub fn named(label: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(label.trim())
+    if want == "" || want.contains(" ") { return .None }
+    for line in LABELS.split("\n") {
+        if (try line.find(" ")).ok() is .Some(i) && line[..i] == want { return .Some("${line[i + 1..]}") }
+    }
+    .None
+}
+
+/// Text that is being put together, and what went wrong on the way.
+struct Out { text: Vec<u8> = [], bad: bool = false }
+
+fn Out.put(mut o: Out, c: u32) {
+    if c < 0x80 { o.text.push(c.to_u8()) } else if c < 0x800 {
+        o.text.push((0xc0 | c >> 6).to_u8())
+        o.text.push((0x80 | c & 63).to_u8())
+    } else if c < 0x10000 {
+        o.text.push((0xe0 | c >> 12).to_u8())
+        o.text.push((0x80 | c >> 6 & 63).to_u8())
+        o.text.push((0x80 | c & 63).to_u8())
+    } else {
+        o.text.push((0xf0 | c >> 18).to_u8())
+        o.text.push((0x80 | c >> 12 & 63).to_u8())
+        o.text.push((0x80 | c >> 6 & 63).to_u8())
+        o.text.push((0x80 | c & 63).to_u8())
+    }
+}
+
+fn Out.wrong(mut o: Out) { o.bad = true; o.put(HOLE) }
+
+priv const HOLE: u32 = 0xfffd
+
+/// What decoding came to.
+pub struct Decoded {
+    pub text: str
+    /// Whether some bytes meant nothing.
+    pub bad: bool
+    /// How many bytes were used; the rest are the start of a character.
+    pub used: u64
+}
+
+fn cells(table: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in table.chars() { out.push(c) }
+    out
+}
+
+fn table_of(name: str) -> str {
+    for t in SINGLE { if t.0 == name { return t.1.clone() } }
+    ""
+}
+
+fn at(table: Vec<u32>, i: u64) -> u32 { if i < table.len() { table[i] } else { HOLE } }
+
+/// Turns bytes into text. With `more`, a character that isn't complete at the end is left for later.
+pub fn decode(name: str, b: [u8], more: bool) -> Decoded {
+    let o = Out {}
+    let used = b.len()
+    match name {
+        "UTF-8" => used = o.utf8(b, more),
+        "UTF-16LE" => used = o.utf16(b, 0, more),
+        "UTF-16BE" => used = o.utf16(b, 1, more),
+        "GBK" | "gb18030" => used = o.gb(b, more),
+        "Big5" => used = o.big5(b, more),
+        "EUC-JP" => used = o.euc_jp(b, more),
+        "Shift_JIS" => used = o.shift_jis(b, more),
+        "EUC-KR" => used = o.euc_kr(b, more),
+        "ISO-2022-JP" => o.iso_2022_jp(b),
+        "replacement" => if b.len() > 0 { o.wrong() },
+        "x-user-defined" => for x in b { o.put(if x < 0x80 { x.to_u32() } else { 0xf700 + x.to_u32() }) },
+        _ => {
+            let table = cells(table_of(if name == "ISO-8859-8-I" { "ISO-8859-8" } else { name }))
+            for x in b {
+                if x < 0x80 { o.put(x.to_u32()) } else {
+                    let c = at(table, x.to_u64() - 0x80)
+                    if c == HOLE { o.wrong() } else { o.put(c) }
+                }
+            }
+        },
+    }
+    Decoded { bad: o.bad, used, text: std.text.from_utf8_lossy(o.text) }
+}
+
+fn Out.utf8(mut o: Out, b: [u8], more: bool) -> u64 {
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x < 0x80 { o.text.push(x); i += 1; continue }
+        let need: u64 = if x >= 0xc2 && x < 0xe0 { 1 } else if x >= 0xe0 && x < 0xf0 { 2 } else if x >= 0xf0 && x < 0xf5 { 3 } else { 0 }
+        if need == 0 { o.wrong(); i += 1; continue }
+        let low: u8 = if x == 0xe0 { 0xa0 } else if x == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if x == 0xed { 0x9f } else if x == 0xf4 { 0x8f } else { 0xbf }
+        let n: u64 = 1
+        while n <= need && i + n < b.len() && b[i + n] >= low && b[i + n] <= high { n += 1; low = 0x80; high = 0xbf }
+        if n > need { for k in 0..n { o.text.push(b[i + k]) } } else {
+            if i + n >= b.len() && more { return i }
+            o.wrong()
+        }
+        i += n
+    }
+    i
+}
+
+fn Out.utf16(mut o: Out, b: [u8], big: u64, more: bool) -> u64 {
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let u = b[i + 1 - big].to_u32() << 8 | b[i + big].to_u32()
+        if u >= 0xd800 && u < 0xdc00 {
+            if i + 3 >= b.len() {
+                if more { return i }
+                o.wrong()
+                return b.len()
+            }
+            let v = b[i + 3 - big].to_u32() << 8 | b[i + 2 + big].to_u32()
+            if v >= 0xdc00 && v < 0xe000 { o.put(0x10000 + ((u - 0xd800) << 10) + (v - 0xdc00)); i += 4 } else { o.wrong(); i += 2 }
+        } else {
+            if u >= 0xdc00 && u < 0xe000 { o.wrong() } else { o.put(u) }
+            i += 2
+        }
+    }
+    if i < b.len() && !more { o.wrong(); return b.len() }
+    i
+}
+
+/// After a pair that means nothing: an ASCII second byte stands for itself.
+fn Out.spoiled(mut o: Out, second: u8) -> u64 { o.wrong(); if second < 0x80 { 1 } else { 2 } }
+
+fn Out.gb(mut o: Out, b: [u8], more: bool) -> u64 {
+    let table = cells(GBK)
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x < 0x80 { o.put(x.to_u32()); i += 1; continue }
+        if x == 0x80 { o.put(0x20ac); i += 1; continue }
+        if x == 0xff { o.wrong(); i += 1; continue }
+        if i + 1 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+        let y = b[i + 1]
+        if y >= 0x30 && y < 0x3a {
+            if i + 2 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+            let z = b[i + 2]
+            if z < 0x81 || z == 0xff { o.wrong(); i += 1; continue }
+            if i + 3 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+            let w = b[i + 3]
+            if w < 0x30 || w > 0x39 { o.wrong(); i += 1; continue }
+            let p = (((x.to_u32() - 0x81) * 10 + y.to_u32() - 0x30) * 126 + z.to_u32() - 0x81) * 10 + w.to_u32() - 0x30
+            let c = gb_run(p)
+            if c == HOLE { o.wrong() } else { o.put(c) }
+            i += 4
+            continue
+        }
+        let c = HOLE
+        if (y >= 0x40 && y < 0x7f) || (y >= 0x80 && y < 0xff) { c = at(table, (x.to_u64() - 0x81) * 190 + y.to_u64() - (if y < 0x7f { 0x40 } else { 0x41 })) }
+        if c == HOLE { i += o.spoiled(y) } else { o.put(c); i += 2 }
+    }
+    i
+}
+
+fn gb_run(p: u32) -> u32 {
+    if (p > 39419 && p < 189000) || p > 1237575 { return HOLE }
+    if p == 7457 { return 0xe7c7 }
+    if p >= 189000 { return 0x10000 + p - 189000 }
+    let k: u64 = 0
+    while k + 1 < GB_RUNS.len() && GB_RUNS[k + 1].0 <= p { k += 1 }
+    GB_RUNS[k].1 + p - GB_RUNS[k].0
+}
+
+fn Out.big5(mut o: Out, b: [u8], more: bool) -> u64 {
+    let table = cells(BIG5)
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x < 0x80 { o.put(x.to_u32()); i += 1; continue }
+        if x == 0x80 || x == 0xff { o.wrong(); i += 1; continue }
+        if i + 1 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+        let y = b[i + 1]
+        let c = HOLE
+        if (y >= 0x40 && y < 0x7f) || (y >= 0xa1 && y < 0xff) {
+            let p = (x.to_u64() - 0x81) * 157 + y.to_u64() - (if y < 0x7f { 0x40 } else { 0x62 })
+            // Four of them are a letter with an accent of its own.
+            if p == 1133 || p == 1135 || p == 1164 || p == 1166 {
+                o.put(if p < 1150 { 0xca } else { 0xea })
+                o.put(if p == 1133 || p == 1164 { 0x304 } else { 0x30c })
+                i += 2
+                continue
+            }
+            c = at(table, p)
+        }
+        if c == HOLE { i += o.spoiled(y) } else { o.put(c); i += 2 }
+    }
+    i
+}
+
+fn Out.euc_kr(mut o: Out, b: [u8], more: bool) -> u64 {
+    let table = cells(EUC_KR)
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x < 0x80 { o.put(x.to_u32()); i += 1; continue }
+        if x == 0x80 || x == 0xff { o.wrong(); i += 1; continue }
+        if i + 1 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+        let y = b[i + 1]
+        let c = if y >= 0x41 && y < 0xff { at(table, (x.to_u64() - 0x81) * 190 + y.to_u64() - 0x41) } else { HOLE }
+        if c == HOLE { i += o.spoiled(y) } else { o.put(c); i += 2 }
+    }
+    i
+}
+
+fn Out.shift_jis(mut o: Out, b: [u8], more: bool) -> u64 {
+    let table = cells(JIS0208)
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x <= 0x80 { o.put(x.to_u32()); i += 1; continue }
+        if x >= 0xa1 && x < 0xe0 { o.put(0xff61 + x.to_u32() - 0xa1); i += 1; continue }
+        if x == 0xa0 || x > 0xfc { o.wrong(); i += 1; continue }
+        if i + 1 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+        let y = b[i + 1]
+        let c = HOLE
+        if (y >= 0x40 && y < 0x7f) || (y >= 0x80 && y < 0xfd) {
+            let p = (x.to_u64() - (if x < 0xa0 { 0x81 } else { 0xc1 })) * 188 + y.to_u64() - (if y < 0x7f { 0x40 } else { 0x41 })
+            c = if p >= 8836 && p < 10716 { 0xe000 + p.to_u32() - 8836 } else { at(table, p) }
+        }
+        if c == HOLE { i += o.spoiled(y) } else { o.put(c); i += 2 }
+    }
+    i
+}
+
+fn Out.euc_jp(mut o: Out, b: [u8], more: bool) -> u64 {
+    let main = cells(JIS0208)
+    let extra: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x < 0x80 { o.put(x.to_u32()); i += 1; continue }
+        if x != 0x8e && x != 0x8f && (x < 0xa1 || x == 0xff) { o.wrong(); i += 1; continue }
+        if i + 1 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+        let y = b[i + 1]
+        if x == 0x8e && y >= 0xa1 && y < 0xe0 { o.put(0xff61 + y.to_u32() - 0xa1); i += 2; continue }
+        if x == 0x8f && y >= 0xa1 && y < 0xff {
+            if i + 2 >= b.len() { if more { return i }; o.wrong(); return b.len() }
+            if extra.is_empty() { extra = cells(JIS0212) }
+            let z = b[i + 2]
+            let c = if z >= 0xa1 && z < 0xff { at(extra, (y.to_u64() - 0xa1) * 94 + z.to_u64() - 0xa1) } else { HOLE }
+            if c == HOLE { i += 1 + o.spoiled(z) } else { o.put(c); i += 3 }
+            continue
+        }
+        let c = if x >= 0xa1 && y >= 0xa1 && y < 0xff { at(main, (x.to_u64() - 0xa1) * 94 + y.to_u64() - 0xa1) } else { HOLE }
+        if c == HOLE { i += o.spoiled(y) } else { o.put(c); i += 2 }
+    }
+    i
+}
+
+/// Shifted with escapes: 0 ASCII, 1 Roman, 2 half-width katakana, 3 two bytes per character.
+fn Out.iso_2022_jp(mut o: Out, b: [u8]) {
+    let table = cells(JIS0208)
+    let mode: u8 = 0
+    let shown = true
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x == 0x1b {
+            let y: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+            let z: u8 = if i + 2 < b.len() { b[i + 2] } else { 0 }
+            let next: u8 = if y == '(' && z == 'B' { 0 } else if y == '(' && z == 'J' { 1 } else if y == '(' && z == 'I' { 2 } else if y == '$' && (z == '@' || z == 'B') { 3 } else { 9 }
+            if next == 9 { o.wrong(); shown = true; i += 1; continue }
+            // Two escapes with nothing between them hide something.
+            if !shown { o.wrong() }
+            mode = next
+            shown = false
+            i += 3
+            continue
+        }
+        shown = true
+        if mode == 3 {
+            if x < 0x21 || x > 0x7e { o.wrong(); i += 1; continue }
+            if i + 1 >= b.len() { o.wrong(); return }
+            let y = b[i + 1]
+            if y == 0x1b { o.wrong(); i += 1; continue }
+            let c = if y >= 0x21 && y <= 0x7e { at(table, (x.to_u64() - 0x21) * 94 + y.to_u64() - 0x21) } else { HOLE }
+            if c == HOLE { o.wrong() } else { o.put(c) }
+            i += 2
+            continue
+        }
+        if mode == 2 { if x >= 0x21 && x < 0x60 { o.put(0xff61 + x.to_u32() - 0x21) } else { o.wrong() } }
+        else if x >= 0x80 || x == 0x0e || x == 0x0f { o.wrong() }
+        else { o.put(if mode == 1 && x == 0x5c { 0xa5 } else if mode == 1 && x == 0x7e { 0x203e } else { x.to_u32() }) }
+        i += 1
+    }
+}
+
+// Text to bytes
+
+/// Turns text into bytes for a form or a query; what the encoding lacks becomes `&#…;`.
+pub fn encode(name: str, text: str) -> Vec<u8> { encode_with(name, text, false) }
+
+/// With `query`, what the encoding lacks is written the way an address needs it.
+fn encode_with(name: str, text: str, query: bool) -> Vec<u8> {
+    if name == "UTF-8" || name.starts_with("UTF-16") || name == "replacement" { return std.bytes.of_str(text) }
+    let out: Vec<u8> = []
+    let back: Map<u32, u32> = Map.new()
+    let single = false
+    match name {
+        "GBK" | "gb18030" => fill(mut back, GBK, 0, false),
+        "Big5" => fill(mut back, BIG5, 5024, true),
+        "EUC-JP" | "ISO-2022-JP" => fill(mut back, JIS0208, 0, false),
+        "Shift_JIS" => fill(mut back, JIS0208, 0, false),
+        "EUC-KR" => fill(mut back, EUC_KR, 0, false),
+        _ => { fill(mut back, table_of(if name == "ISO-8859-8-I" { "ISO-8859-8" } else { name }), 0, false); single = true },
+    }
+    if name == "Shift_JIS" { let n: u32 = 0; for c: u32 in JIS0208.chars() { let v = c; if v != HOLE && (n < 8272 || n > 8835) && !(back.lookup(v) is .Some(p) && (p < 8272 || p > 8835)) { back.insert(v, n) }; n += 1 } }
+    let mode: u8 = 0
+    for ch: u32 in text.chars() {
+        let c = ch
+        if name == "x-user-defined" && c >= 0xf780 && c < 0xf800 { out.push((c - 0xf700).to_u8()); continue }
+        if name == "ISO-2022-JP" {
+            // The bytes that shift would change what follows.
+            let c = if c == 0x0e || c == 0x0f || c == 0x1b { HOLE } else if c == 0x2212 { 0xff0d } else if c >= 0xff61 && c < 0xffa0 { wide_kana(c) } else { c }
+            if c < 0x80 || c == 0xa5 || c == 0x203e {
+                let want: u8 = if c == 0xa5 || c == 0x203e { 1 } else if mode == 1 && c != 0x5c && c != 0x7e { 1 } else { 0 }
+                shift(mut out, mut mode, want)
+                out.push(if c == 0xa5 { 0x5c } else if c == 0x203e { 0x7e } else { c.to_u8() })
+                continue
+            }
+            if back.lookup(c) is .Some(n) && n < 8836 {
+                shift(mut out, mut mode, 2)
+                out.push((n / 94 + 0x21).to_u8())
+                out.push((n % 94 + 0x21).to_u8())
+                continue
+            }
+            if mode == 2 { shift(mut out, mut mode, 0) }
+            lacking(mut out, c, query)
+            continue
+        }
+        if c < 0x80 { out.push(c.to_u8()); continue }
+        if single {
+            if back.lookup(c) is .Some(p) { out.push((p + 0x80).to_u8()) } else { lacking(mut out, c, query) }
+            continue
+        }
+        if name == "EUC-JP" || name == "Shift_JIS" {
+            let v = if c == 0x2212 { 0xff0d } else { c }
+            if v == 0xa5 { out.push(0x5c); continue }
+            if v == 0x203e { out.push(0x7e); continue }
+            if v >= 0xff61 && v < 0xffa0 {
+                if name == "EUC-JP" { out.push(0x8e) }
+                out.push((v - 0xff61 + 0xa1).to_u8())
+                continue
+            }
+            if back.lookup(v) is .Some(p) {
+                if name == "EUC-JP" && p < 8836 { out.push((p / 94 + 0xa1).to_u8()); out.push((p % 94 + 0xa1).to_u8()); continue }
+                if name == "Shift_JIS" {
+                    let lead = p / 188
+                    let trail = p % 188
+                    out.push((lead + (if lead < 0x1f { 0x81 } else { 0xc1 })).to_u8())
+                    out.push((trail + (if trail < 0x3f { 0x40 } else { 0x41 })).to_u8())
+                    continue
+                }
+            }
+            lacking(mut out, c, query)
+            continue
+        }
+        if name == "GBK" && c == 0x20ac { out.push(0x80); continue }
+        if back.lookup(c) is .Some(p) {
+            if name == "Big5" {
+                let trail = p % 157
+                out.push((p / 157 + 0x81).to_u8())
+                out.push((trail + (if trail < 0x3f { 0x40 } else { 0x62 })).to_u8())
+            } else if name == "EUC-KR" {
+                out.push((p / 190 + 0x81).to_u8())
+                out.push((p % 190 + 0x41).to_u8())
+            } else {
+                let trail = p % 190
+                out.push((p / 190 + 0x81).to_u8())
+                out.push((trail + (if trail < 0x3f { 0x40 } else { 0x41 })).to_u8())
+            }
+            continue
+        }
+        if name == "gb18030" && c != 0xe5e5 {
+            let p = if c == 0xe7c7 { 7457 } else if c >= 0x10000 { 189000 + c - 0x10000 } else {
+                let k: u64 = 0
+                while k + 1 < GB_RUNS.len() && GB_RUNS[k + 1].1 <= c { k += 1 }
+                GB_RUNS[k].0 + c - GB_RUNS[k].1
+            }
+            out.push((p / 12600 + 0x81).to_u8())
+            out.push((p / 1260 % 10 + 0x30).to_u8())
+            out.push((p / 10 % 126 + 0x81).to_u8())
+            out.push((p % 10 + 0x30).to_u8())
+            continue
+        }
+        lacking(mut out, c, query)
+    }
+    shift(mut out, mut mode, 0)
+    out
+}
+
+/// Switches ISO-2022-JP to ASCII, Roman or two bytes per character.
+fn shift(mut out: Vec<u8>, mut mode: u8, want: u8) {
+    if mode == want { return }
+    mode = want
+    out.push(0x1b)
+    out.push(if want == 2 { '$' } else { '(' })
+    out.push(if want == 1 { 'J' } else { 'B' })
+}
+
+priv const KANA: str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜"
+
+/// The full-width form of a half-width katakana.
+fn wide_kana(c: u32) -> u32 {
+    let n = 0xff61
+    for k: u32 in KANA.chars() { if n == c { return k }; n += 1 }
+    c
+}
+
+fn lacking(mut out: Vec<u8>, c: u32, query: bool) { for x in std.bytes.of_str(if query { "%26%23$c%3B" } else { "&#$c;" }) { out.push(x) } }
+
+fn fill(mut back: Map<u32, u32>, table: str, from: u32, last: bool) {
+    let n: u32 = 0
+    for c: u32 in table.chars() {
+        let v = c
+        if v != HOLE && n >= from && (!back.contains(v) || (last && (v == 0x2550 || v == 0x255e || v == 0x2561 || v == 0x256a || v == 0x5341 || v == 0x5345))) { back.insert(v, n) }
+        n += 1
+    }
+}
+
+/// Writes the query of an address the way a page in another encoding asks for it.
+pub fn query_in(name: str, address: str) -> str {
+    if name == "UTF-8" || name.starts_with("UTF-16") { return address.clone() }
+    let .Some(i) = (try address.find("?")).ok() else { return address.clone() }
+    let end = i
+    let raw: [u8] = address
+    while end < raw.len() && raw[end] != '#' { end += 1 }
+    let out = address[..i].clone()
+    for b in encode_with(name, address[i..end], true) {
+        if b < 0x80 && b != 0x23 { std.text.push_char(mut out, std.text.Char(b.to_u32())) } else { out.push(percent(b)) }
+    }
+    out.push(address[end..])
+    out
+}
+
+fn percent(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    "%${digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]}${digits[(b & 15).to_u64()..(b & 15).to_u64() + 1]}"
+}
+
+// Finding out
+
+/// The encoding of a page or a style sheet: from a mark at its start, its header, or what it says itself.
+pub fn sniff(b: [u8], kind: str, fallback: str) -> str {
+    if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return "UTF-8" }
+    if b.len() >= 2 && b[0] == 0xfe && b[1] == 0xff { return "UTF-16BE" }
+    if b.len() >= 2 && b[0] == 0xff && b[1] == 0xfe { return "UTF-16LE" }
+    if charset_in(kind) is .Some(l) && named(l) is .Some(n) { return n }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 1024)]))
+    let found: Option<str> = .None
+    if head.starts_with("@charset \"") { let rest = head[10..]; if (try rest.find("\"")).ok() is .Some(j) { found = named(rest[..j]) } }
+    else if head.starts_with("<?xml") { if (try head.find("encoding=")).ok() is .Some(i) { found = named(label_at(head[i + 9..])) } }
+    let from: u64 = 0
+    while found is .None {
+        let rest = head[from..]
+        let .Some(next) = (try rest.find("<")).ok() else { break }
+        if rest[next..].starts_with("<!--") { if (try rest[next..].find("-->")).ok() is .Some(e) { from += next + e + 3; continue } else { break } }
+        if rest[next..].starts_with("<meta") {
+            let tag = rest[next..]
+            let end = (try tag.find(">")).ok() ?? tag.len()
+            if charset_in(tag[..end]) is .Some(l) { found = named(l) }
+        }
+        from += next + 1
+    }
+    // A page that could be read this far wasn't really in UTF-16.
+    if found is .Some(n) { if n.starts_with("UTF-16") { "UTF-8" } else if n == "x-user-defined" { "windows-1252" } else { n } } else { fallback }
+}
+
+/// The value of `charset=` in a header or a tag.
+fn charset_in(s: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(s)
+    let .Some(i) = (try low.find("charset")).ok() else { return .None }
+    let rest = low[i + 7..].trim()
+    if !rest.starts_with("=") { return .None }
+    .Some(label_at(rest[1..].trim()))
+}
+
+/// A label up to its closing quote, or to where it obviously ends.
+fn label_at(s: str) -> str {
+    let quote = s.starts_with("\"") || s.starts_with("'")
+    let b: [u8] = s
+    let i: u64 = if quote { 1 } else { 0 }
+    let from = i
+    while i < b.len() && b[i] != '"' && b[i] != '\'' && b[i] != '>' && b[i] != ';' && (quote || (b[i] != ' ' && b[i] != '/' && b[i] != '?')) { i += 1 }
+    s[from..i].trim()
+}
+
+/// The text of something fetched, without the mark at its start.
+pub fn text_of(b: [u8], name: str) -> str {
+    let skip: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else if name.starts_with("UTF-16") && b.len() >= 2 && ((b[0] == 0xfe && b[1] == 0xff) || (b[0] == 0xff && b[1] == 0xfe)) { 2 } else { 0 }
+    decode(name, b[skip..], false).text
+}
+
+test "labels" {
+    assert (named(" Latin1 ") ?? "") == "windows-1252"
+    assert (named("sjis") ?? "") == "Shift_JIS"
+    assert named("nope") is .None
+}
+
+test "decodes" {
+    assert decode("Shift_JIS", b"\x93\xfa\x96\x7b", false).text == "日本"
+    assert decode("EUC-JP", b"\xc6\xfc\xcb\xdc", false).text == "日本"
+    assert decode("ISO-2022-JP", b"\x1b$BF|K\\\x1b(B!", false).text == "日本!"
+    assert decode("EUC-KR", b"\xc7\xd1\xb1\xdb", false).text == "한글"
+    assert decode("GBK", b"\xd6\xd0\xce\xc4", false).text == "中文"
+    assert decode("Big5", b"\xa4\xa4\xa4\xe5", false).text == "中文"
+    assert decode("KOI8-R", b"\xed\xc9\xd2", false).text == "Мир"
+    let d = decode("UTF-8", b"a\xe2\x82", true)
+    assert d.used == 1 && d.text == "a"
+    assert decode("UTF-8", b"a\xe2\x82", false).bad
+}
+
+test "encodes" {
+    for name in ["Shift_JIS", "EUC-JP", "ISO-2022-JP", "GBK", "gb18030", "Big5"] {
+        assert decode(name, encode(name, "日本 a"), false).text == "日本 a"
+    }
+    assert std.text.from_utf8_lossy(encode("windows-1251", "Мир ☃")).ends_with("&#9731;")
+}
+
+test "sniffs" {
+    assert sniff(b"<!doctype html><meta charset=euc-jp>", "text/html", "windows-1252") == "EUC-JP"
+    assert sniff(b"<!-- <meta charset=euc-jp> --><p>", "text/html", "windows-1252") == "windows-1252"
+    assert sniff(b"<meta http-equiv=content-type content='text/html; charset=koi8-r'>", "text/html", "windows-1252") == "KOI8-R"
+    assert sniff(b"x", "text/html; charset=\"gbk\"", "UTF-8") == "GBK"
+}

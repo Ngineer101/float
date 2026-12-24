@@ -103,6 +103,8 @@ pub const SHEETS: u8 = 3
 
 pub struct Page {
     pub url: str
+    /// The name of the encoding the page came in.
+    pub charset: str = "UTF-8"
     pub doc: float.dom.Doc
     pub screen: float.css.Screen
     pub scene: float.css.Scene = float.css.Scene {}
@@ -163,28 +165,30 @@ pub fn absolute(base: str, href: str) -> str {
     if float.url.parse(href, float.url.parse(base, .None)) is .Some(u) { u.show() } else { "" }
 }
 
-/// The text of a response, decoded as UTF-8 or, failing that, Windows-1252.
-pub fn text_of(body: Vec<u8>, kind: str) -> str {
-    let raw: [u8] = body
-    let from: u64 = if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { 3 } else { 0 }
-    let low = std.text.ascii_lower_str(kind)
-    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 1024)]))
-    let latin = low.contains("8859-1") || low.contains("windows-1252") || (!low.contains("charset") && (head.contains("charset=iso-8859-1") || head.contains("charset=\"iso-8859-1") || head.contains("charset=windows-1252") || head.contains("charset=\"windows-1252")))
-    if !latin { return std.text.from_utf8_lossy(raw[from..]) }
-    let out = ""
-    for b in raw { std.text.push_char(mut out, std.text.Char(windows_1252(b))) }
-    out
+/// The encoding of a response. Pages that don't say are Windows-1252, unless they turn out to be UTF-8.
+pub fn charset_of(body: Vec<u8>, kind: str, fallback: str) -> str {
+    let k = plain_kind(kind)
+    if k == "text/html" || k == "" || k == "text/plain" {
+        return float.charset.sniff(body, kind, if is_utf8(body) { "UTF-8" } else { fallback })
+    }
+    float.charset.sniff(body, kind, fallback)
 }
 
-priv const HIGH: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+/// Whether bytes hold something beyond ASCII that makes sense as UTF-8.
+fn is_utf8(body: Vec<u8>) -> bool {
+    let wide = false
+    for b in body { if b >= 0x80 { wide = true; break } }
+    wide && !float.charset.decode("UTF-8", body, false).bad
+}
 
-priv fn windows_1252(b: u8) -> u32 { if b >= 0x80 && b < 0xa0 { HIGH[(b - 0x80).to_u64()] } else { b.to_u32() } }
+/// The text of a response that isn't a page.
+pub fn text_of(body: Vec<u8>, kind: str, fallback: str) -> str { float.charset.text_of(body, float.charset.sniff(body, kind, fallback)) }
 
 /// Wraps something that isn't HTML in a page that shows it.
-pub fn as_html(a: Answer) -> str {
+pub fn as_html(a: Answer, charset: str) -> str {
     let kind = std.text.ascii_lower_str(a.kind)
     if kind.starts_with("image/") { return "<body style='margin:0;background:#222'><img src=\"${a.url}\" style='display:block;margin:auto'>" }
-    let text = text_of(a.body, a.kind)
+    let text = float.charset.text_of(a.body, charset)
     if kind.starts_with("text/plain") || kind.starts_with("application/json") || kind.starts_with("text/css") || kind.starts_with("text/javascript") {
         return "<pre style='white-space:pre-wrap'>${text.replace("&", "&amp;").replace("<", "&lt;")}</pre>"
     }
@@ -285,7 +289,7 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
     }
     match w.what {
         .Sheet => {
-            p.texts.insert(w.url.clone(), Text { url: got.url.clone(), text: text_of(got.body, got.kind) })
+            p.texts.insert(w.url.clone(), Text { url: got.url.clone(), text: text_of(got.body, got.kind, p.charset) })
             p.touch(SHEETS)
         },
         .Picture => {

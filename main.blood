@@ -58,7 +58,7 @@ priv fn address(target: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(float.net.wires()) } {
         let .Some(o) = read_options(std.os.args()) else {
             std.sys.Stdio.eprintln(USAGE)
             std.sys.Process.exit(2)
@@ -66,7 +66,7 @@ pub fn main() fails { std.sys.IoError } {
         }
         let url = address(o.target)
         let screen = float.css.Screen { width: o.w.to_f64(), height: o.h.to_f64() }
-        provide { float.page.Files } {
+        provide { http.Client.Decompress(256 * 1024 * 1024), float.net.Live } {
             let tab = float.tab.open(float.page.Ask { url }, float.tab.Setting { screen, faces: float.paint.Faces.load() })
             tab.settle(5000.0)
             for _ in 0..20 { if tab.follow() { tab.settle(5000.0) } else { break } }

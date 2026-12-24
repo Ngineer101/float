@@ -259,7 +259,7 @@ const reflect = (c, kinds) => {
   const each = (list, make) => { for (const w of (list ?? "").split(" ")) if (w) { const [k, a = lower(k), other] = w.split("="); Object.defineProperty(c.prototype, k, { ...make(a, other), enumerable: true, configurable: true }); } };
   each(kinds.text, (a) => ({ get() { return $.call($.aGet, this, a) ?? ""; }, set(v) { this.setAttribute(a, v); } }));
   each(kinds.flag, (a) => ({ get() { return $.call($.aGet, this, a) !== null; }, set(v) { if (v) this.setAttribute(a, ""); else this.removeAttribute(a); } }));
-  each(kinds.link, (a) => ({ get() { const v = $.call($.aGet, this, a); return v === null ? "" : $.url(v, baseOf(this.ownerDocument))?.[0] ?? v; }, set(v) { this.setAttribute(a, v); } }));
+  each(kinds.link, (a) => ({ get() { const v = $.call($.aGet, this, a); return v === null ? "" : $.url(v, baseOf(this.ownerDocument), this.ownerDocument.characterSet)?.[0] ?? v; }, set(v) { this.setAttribute(a, v); } }));
   each(kinds.number, (a, other = "0") => ({ get() { const m = /^\s*([-+]?\d+)/.exec($.call($.aGet, this, a) ?? ""); const n = m ? +m[1] : NaN; return Number.isNaN(n) || n > 2147483647 || n < -2147483648 || +other > 0 && n < 1 ? +other : n; }, set(v) { this.setAttribute(a, v | 0); } }));
   each(kinds.tokens, (a) => ({ get() { return tokens(this, a); }, set(v) { this.setAttribute(a, v); } }));
 };
@@ -271,11 +271,11 @@ for (const k of ["role", "ariaLabel=aria-label", "ariaHidden=aria-hidden", "aria
 
 /** `href` taken apart, for links. */
 const linkParts = {
-  get href() { const v = $.call($.aGet, this, "href"); return v === null ? "" : $.url(v, baseOf(this.ownerDocument))?.[0] ?? v; }, set href(v) { this.setAttribute("href", v); },
+  get href() { const v = $.call($.aGet, this, "href"); return v === null ? "" : $.url(v, baseOf(this.ownerDocument), this.ownerDocument.characterSet)?.[0] ?? v; }, set href(v) { this.setAttribute("href", v); },
   get origin() { return partsOf(this)?.[10] ?? ""; },
   toString() { return this.href; },
 };
-const partsOf = (e) => { const v = $.call($.aGet, e, "href"); return v === null ? null : $.url(v, baseOf(e.ownerDocument)); };
+const partsOf = (e) => { const v = $.call($.aGet, e, "href"); return v === null ? null : $.url(v, baseOf(e.ownerDocument), e.ownerDocument.characterSet); };
 for (const k of ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"]) Object.defineProperty(linkParts, k, { get() { const p = partsOf(this); return p ? new URL(p[0])[k] : k === "protocol" ? ":" : ""; }, set(v) { const p = partsOf(this); if (!p) return; const u = new URL(p[0]); u[k] = v; this.setAttribute("href", u.href); }, enumerable: true, configurable: true });
 
 const tags = {};
@@ -340,7 +340,7 @@ element("img", class HTMLImageElement extends HTMLElement {
   get naturalWidth() { return $.pictureSize(this.currentSrc)?.[0] ?? 0; }
   get naturalHeight() { return $.pictureSize(this.currentSrc)?.[1] ?? 0; }
   get complete() { return !pictures.has(this) || !this.currentSrc; }
-  get currentSrc() { const v = this.getAttribute("src") ?? /^\s*(\S+)/.exec(this.getAttribute("srcset") ?? "")?.[1]; return v ? $.url(v, baseOf(this.ownerDocument))?.[0] ?? "" : ""; }
+  get currentSrc() { const v = this.getAttribute("src") ?? /^\s*(\S+)/.exec(this.getAttribute("srcset") ?? "")?.[1]; return v ? $.url(v, baseOf(this.ownerDocument), this.ownerDocument.characterSet)?.[0] ?? "" : ""; }
   get x() { return Math.round($.call($.rects, this)[0]); } get y() { return Math.round($.call($.rects, this)[1]); }
   decode() { return this.complete ? (this.naturalWidth ? Promise.resolve() : Promise.reject(new DOMException("The picture can't be decoded.", "EncodingError"))) : new Promise((ok, no) => { this.addEventListener("load", () => ok()); this.addEventListener("error", () => no(new DOMException("The picture can't be decoded.", "EncodingError"))); }); }
 }, { link: "src lowsrc longDesc", text: "alt srcset sizes crossOrigin useMap referrerPolicy decoding loading fetchPriority name align border", flag: "isMap", number: "hspace vspace" });
@@ -429,7 +429,7 @@ expose(HTMLFormControlsCollection);
 element("form", class HTMLFormElement extends HTMLElement {
   get elements() { return of(this).controls ??= collection(() => controlsOf(this).filter((e) => e.type !== "image"), HTMLFormControlsCollection.prototype); }
   get length() { return this.elements.length; }
-  get action() { const v = this.getAttribute("action"); return v ? $.url(v, baseOf(this.ownerDocument))?.[0] ?? v : document.URL; } set action(v) { this.setAttribute("action", v); }
+  get action() { const v = this.getAttribute("action"); return v ? $.url(v, baseOf(this.ownerDocument), this.ownerDocument.characterSet)?.[0] ?? v : document.URL; } set action(v) { this.setAttribute("action", v); }
   get method() { const v = lower(this.getAttribute("method") ?? ""); return v === "post" || v === "dialog" ? v : "get"; } set method(v) { this.setAttribute("method", v); }
   get enctype() { const v = lower(this.getAttribute("enctype") ?? ""); return v === "multipart/form-data" || v === "text/plain" ? v : "application/x-www-form-urlencoded"; } set enctype(v) { this.setAttribute("enctype", v); }
   get encoding() { return this.enctype; } set encoding(v) { this.enctype = v; }
@@ -571,17 +571,19 @@ const submitForm = (form, by) => {
   if (!free) { const bad = controlsOf(form).filter((e) => e.checkValidity && !e.checkValidity()); if (bad.length) { setFocus(bad[0]); return; } }
   if (fire(form, "submit", { bubbles: true, cancelable: true, submitter: by }, SubmitEvent)) sendForm(form, by);
 };
+const formPart = (charset, v) => { let out = ""; for (const b of new Uint8Array($.charset("encode", charset, v.replace(/\r\n?|\n/g, "\r\n")))) { const c = String.fromCharCode(b); out += c === " " ? "+" : b < 128 && /[\w*.\-]/.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0"); } return out; };
 const sendForm = (form, by) => {
   const pick = (a, own_) => by?.hasAttribute("form" + a) ? by.getAttribute("form" + a) : own_;
   const method = lower(pick("method", form.getAttribute("method") ?? "get"));
   if (method === "dialog") { form.closest("dialog")?.close(by?.getAttribute("value") ?? undefined); return; }
   const data = new FormData(form, by ?? undefined), list = [...data].map(([k, v]) => [k, typeof v === "string" ? v : v.name]);
-  const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document));
+  const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document), document.characterSet);
   if (!action) return;
-  const text = new URLSearchParams(list).toString(), type = lower(pick("enctype", form.enctype));
-  if (method === "post") {
-    if (type === "multipart/form-data") { const [body, mark] = multipart(data); $.go(action[0], "POST", body, `multipart/form-data; boundary=${mark}`, false); } else $.go(action[0], "POST", type === "text/plain" ? list.map(([k, v]) => `${k}=${v}\r\n`).join("") : text, type === "text/plain" ? type : "application/x-www-form-urlencoded", false);
-  } else { const u = new URL(action[0]); u.search = text; $.go(u.href, "GET", "", "", false); }
+  const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? docOf(form).characterSet, text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&"), type = lower(pick("enctype", form.enctype));
+  const target = pick("target", form.getAttribute("target")) ?? $.call($.query, docOf(form), "base[target]")?.getAttribute("target") ?? "";
+  if (method !== "post") { const u = new URL(action[0]); u.search = text; navigate(form, target, u.href); return; }
+  if (type === "multipart/form-data") { const [body, mark] = multipart(data); navigate(form, target, action[0], "POST", body, `multipart/form-data; boundary=${mark}`); return; }
+  navigate(form, target, action[0], "POST", type === "text/plain" ? list.map(([k, v]) => `${k}=${v}\r\n`).join("") : text, type === "text/plain" ? type : "application/x-www-form-urlencoded");
 };
 const resetForm = (form) => {
   if (!fire(form, "reset", { bubbles: true, cancelable: true })) return;
@@ -618,7 +620,7 @@ const follow = (a, ev) => {
   if (!p) return;
   if (p[1] === "javascript:") { try { const r = (0, eval)(decodeURIComponent(p[0].slice(11))); if (typeof r === "string") document.body.innerHTML = r; } catch (x) { report(x); } return; }
   if (a.hasAttribute("download")) return;
-  goTo(p[0], false);
+  navigate(e, e.getAttribute("target") ?? $.call($.query, docOf(e), "base[target]")?.getAttribute("target") ?? "", p[0]);
 };
 
 // Focus
@@ -812,12 +814,12 @@ expose(AbstractRange, StaticRange, Range, Selection, NodeFilter, TreeWalker, Nod
 
 // Documents
 
-const baseOf = (doc) => { const b = $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
+const baseOf = (doc) => { const b = $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
 class Document extends Node {
   constructor() { const d = Object.setPrototypeOf($.nMake(9, "", "", false, null), new.target.prototype); of(d).xml = true; $.call($.flag, d, "xml", true); return d; }
   get implementation() { return of(this).implementation ??= (() => { const i = Object.create(DOMImplementation.prototype); of(i).doc = this; return i; })(); }
   get URL() { return this === document ? $.pageUrl() : of(this).url ?? "about:blank"; } get documentURI() { return this.URL; }
-  get compatMode() { return (this === document ? $.quirks() : $.call($.nData, this) === "BackCompat") ? "BackCompat" : "CSS1Compat"; } get characterSet() { return of(this).charset ?? "UTF-8"; } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return of(this).kind ?? (isXml(this) ? $.call($.nData, this) || "application/xml" : "text/html"); }
+  get compatMode() { return (this === document ? $.quirks() : $.call($.nData, this) === "BackCompat") ? "BackCompat" : "CSS1Compat"; } get characterSet() { return of(this).charset ??= this === document ? $.charset("page") : "UTF-8"; } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return of(this).kind ?? (isXml(this) ? $.call($.nData, this) || "application/xml" : "text/html"); }
   get doctype() { return $.call($.nKids, this, false).find((n) => n.nodeType === 10) ?? null; } get documentElement() { return $.call($.eFirst, this); }
   get head() { const h = this.documentElement; return h?.localName === "html" ? firstOf(h, "head") : null; }
   get body() { const h = this.documentElement; return h?.localName === "html" ? $.call($.nKids, h, true).find((e) => e.localName === "body" || e.localName === "frameset") ?? null : null; }
@@ -890,7 +892,7 @@ class DOMImplementation {
   createDocumentType(n, a, b) { need(arguments, 3, "createDocumentType"); n = str(n); if (/[\s>\0]/.test(n)) oops("InvalidCharacterError", "This is not a valid name."); return $.nMake(10, n, str(a), str(b), of(this).doc ?? document); }
   hasFeature() { return true; }
 }
-class DOMParser { parseFromString(text, type) { type = str(type); if (type === "text/html") return $.parseDoc(str(text)); if (!/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) throw new TypeError(`'${type}' is not a type this can parse`); return $.parseDoc(str(text), type); } }
+class DOMParser { parseFromString(text, type) { type = str(type); const as = (d) => { of(d).url = document.URL; return d; }; if (type === "text/html") return as($.parseDoc(str(text))); if (!/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) throw new TypeError(`'${type}' is not a type this can parse`); return as(Object.setPrototypeOf($.parseDoc(str(text), type), Document.prototype)); } }
 class XMLSerializer { serializeToString(n) { need(arguments, 1, "serializeToString"); return toXml(nodeArg(n)); } }
 expose(Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer);
 $.protos({ "#document": HTMLDocument.prototype, "#xmldocument": XMLDocument.prototype, "#cdata": CDATASection.prototype });

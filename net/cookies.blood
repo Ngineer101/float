@@ -37,6 +37,17 @@ priv fn is_address(host: str) -> bool {
     true
 }
 
+/// Whether a host is this computer or one in the same building.
+pub fn is_near(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") { return true }
+    if host.starts_with("[") { return host == "[::1]" || host == "[::]" || host.starts_with("[fe8") || host.starts_with("[fc") || host.starts_with("[fd") || host.starts_with("[::ffff:") }
+    if !is_address(host) { return false }
+    let n: Vec<u64> = []
+    for p in host.split(".") { n.push(std.num.parse_u64(p) ?? 0) }
+    if n.len() != 4 { return true }
+    n[0] == 0 || n[0] == 10 || n[0] == 127 || (n[0] == 172 && n[1] >= 16 && n[1] < 32) || (n[0] == 192 && n[1] == 168) || (n[0] == 169 && n[1] == 254) || (n[0] == 100 && n[1] >= 64 && n[1] < 128)
+}
+
 /// Whether a name is one that belongs to nobody in particular, like `com` or `co.uk`.
 pub fn is_shared(host: str) -> bool {
     if !host.contains(".") { return true }
@@ -217,4 +228,9 @@ test "cookies" {
     j.set("one=; Max-Age=0; Path=/", page, 1000.0, true)
     j.set("two=changed", page, 1000.0, true)
     assert j.get(page, 1000.0, false, false, true) == "two=2; three=3"
+}
+
+test "near and far" {
+    for h in ["localhost", "127.0.0.1", "192.168.1.1", "172.20.0.3", "[::1]", "printer.local"] { assert is_near(h) }
+    for h in ["example.com", "8.8.8.8", "172.32.0.1", "[2606:4700::1]"] { assert !is_near(h) }
 }

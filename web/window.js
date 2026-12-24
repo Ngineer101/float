@@ -117,7 +117,7 @@ const location = Object.create(Location.prototype), here = () => new URL($.pageU
   });
 }
 const goTo = (to, replacing) => {
-  const p = $.url(str(to), baseOf(document));
+  const p = $.url(str(to), baseOf(document), document.characterSet);
   if (!p) oops("SyntaxError", `'${to}' is not a valid address.`);
   if (p[1] === "javascript:") { try { (0, eval)(decodeURIComponent(p[0].slice(11))); } catch (x) { report(x); } return; }
   const now = $.pageUrl(), strip = (u) => u.replace(/#.*$/, "");
@@ -154,7 +154,7 @@ class History {
 const enter = (state, url, replacing) => {
   state = structuredClone(state);
   let to = $.pageUrl();
-  if (url !== null && url !== undefined) { const p = $.url(str(url), baseOf(document)); if (!p || p[10] !== here().origin || p[10] === "null" && p[0].replace(/[?#].*/, "") !== to.replace(/[?#].*/, "")) oops("SecurityError", `'${url}' is on another site.`); to = p[0]; }
+  if (url !== null && url !== undefined) { const p = $.url(str(url), baseOf(document), document.characterSet); if (!p || p[10] !== here().origin || p[10] === "null" && p[0].replace(/[?#].*/, "") !== to.replace(/[?#].*/, "")) oops("SecurityError", `'${url}' is on another site.`); to = p[0]; }
   if (replacing) entries[place_] = { state, url: to }; else { entries.splice(place_ + 1, Infinity, { state, url: to }); place_++; }
   $.pageUrl(to);
   $.moved(to, replacing);
@@ -168,22 +168,35 @@ const base64Bytes = (s) => { const b = $.unbase64(s); return new Uint8Array(b); 
 const bytesOf = (v) => { if (v instanceof ArrayBuffer) return new Uint8Array(v); if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength); return new Uint8Array($.bytes(str(v).toWellFormed())); };
 const joinBytes = (list) => { let n = 0; for (const b of list) n += b.length; const out = new Uint8Array(n); n = 0; for (const b of list) { out.set(b, n); n += b.length; } return out; };
 const whole_ = (u) => u.byteOffset === 0 && u.byteLength === u.buffer.byteLength ? u.buffer : u.slice().buffer;
-class TextEncoder { get encoding() { return "utf-8"; } encode(s = "") { return new Uint8Array($.bytes(str(s).toWellFormed())); } encodeInto(s, to) { let read = 0, written = 0; for (const c of str(s).toWellFormed()) { const b = this.encode(c); if (written + b.length > to.length) break; to.set(b, written); written += b.length; read += c.length; } return { read, written }; } }
+class TextEncoder { get encoding() { return "utf-8"; } encode(s = "") { return new Uint8Array($.bytes(str(s).toWellFormed())); } encodeInto(s, to) {
+    if (!(to instanceof Uint8Array)) throw new TypeError("The destination is not a Uint8Array");
+    s = str(s).toWellFormed();
+    // No more than three bytes come from one unit, and no fewer than one.
+    const b = this.encode(s.length > to.length ? s.slice(0, to.length + 1).toWellFormed() : s);
+    let n = Math.min(b.length, to.length), read = 0;
+    if (n < b.length) while (n > 0 && (b[n] & 0xc0) === 0x80) n--;
+    to.set(n < b.length ? b.subarray(0, n) : b);
+    for (let i = 0; i < n; i++) if ((b[i] & 0xc0) !== 0x80) read += b[i] >= 0xf0 ? 2 : 1;
+    return { read, written: n };
+  } }
 class TextDecoder {
-  constructor(label = "utf-8", o = {}) { const l = lower(str(label).trim()); const e = /^(utf-?8|unicode-1-1-utf-8)$/.test(l) ? "utf-8" : /^(utf-16(le)?|ucs-2|unicode)$/.test(l) ? "utf-16le" : l === "utf-16be" ? l : /^(ascii|us-ascii|latin1|iso-?8859-1|windows-1252|l1|cp1252)$/.test(l) ? "windows-1252" : null; if (!e) throw new RangeError(`The encoding '${label}' is not supported`); Object.assign(of(this), { e, fatal: !!o.fatal, bom: !!o.ignoreBOM, rest: null }); }
-  get encoding() { return of(this).e; } get fatal() { return of(this).fatal; } get ignoreBOM() { return of(this).bom; }
+  constructor(label = "utf-8", o = {}) { const e = $.charset("named", str(label)); if (!e || e === "replacement") throw new RangeError(`The encoding '${label}' is not supported`); Object.assign(of(this), { e, fatal: !!o?.fatal, bom: !!o?.ignoreBOM, rest: null, begun: false }); }
+  get encoding() { need_(this, TextDecoder); return lower(of(this).e); } get fatal() { return of(this).fatal; } get ignoreBOM() { return of(this).bom; }
   decode(v = undefined, o = {}) {
-    const s = of(this);
+    const s = of(this), more = !!o?.stream;
     let b = v === undefined ? new Uint8Array(0) : bytesOf(v);
     if (s.rest) { b = joinBytes([s.rest, b]); s.rest = null; }
-    if (s.e === "windows-1252") { let t = ""; for (const x of b) t += String.fromCharCode(x); return t; }
-    if (s.e !== "utf-8") { let t = ""; for (let i = 0; i + 1 < b.length; i += 2) t += String.fromCharCode(s.e === "utf-16le" ? b[i] | b[i + 1] << 8 : b[i] << 8 | b[i + 1]); if (o.stream && b.length & 1) s.rest = b.slice(b.length - 1); return !s.bom && t[0] === "\ufeff" ? t.slice(1) : t; }
-    if (o.stream) { let i = b.length, n = 0; while (i > 0 && n < 3 && (b[i - 1] & 0xc0) === 0x80) { i--; n++; } if (i > 0) { const c = b[i - 1], want = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0; if (want > n) { s.rest = b.slice(i - 1); b = b.subarray(0, i - 1); } } }
-    const t = $.bytes(whole_(b));
-    if (s.fatal && t.includes("\ufffd") && !b.some((x, i) => x === 0xef && b[i + 1] === 0xbf && b[i + 2] === 0xbd)) throw new TypeError("The bytes are not valid text");
-    return !s.bom && t[0] === "\ufeff" ? t.slice(1) : t;
+    let [t, bad, used] = $.charset("decode", s.e, whole_(b), more);
+    if (bad && s.fatal) { s.begun = false; throw new TypeError("The bytes are not valid text"); }
+    if (used < b.length) s.rest = b.slice(used);
+    if (!s.begun && t !== "") { s.begun = true; if (!s.bom && t[0] === "\ufeff" && s.e.startsWith("UTF")) t = t.slice(1); }
+    if (!more) { s.begun = false; s.rest = null; }
+    return t;
   }
 }
+const need_ = (o, C) => { if (!(o instanceof C)) throw new TypeError("Illegal invocation"); };
+/** The text of something fetched: a mark at its start wins, then its header, then `other`. */
+const textIn = (bytes, kind, other = "UTF-8") => { const b = whole_(bytesOf(bytes)); return $.charset("decode", $.charset("sniff", b, /charset/i.test(kind) ? kind : "x/x", other), b, false)[0].replace(/^\ufeff/, ""); };
 class Blob {
   constructor(parts = [], o = {}) { if (!isObj(parts) || !parts[Symbol.iterator]) throw new TypeError("The parts are not a list"); of(this).bytes = whole_(joinBytes(Array.from(parts, (p) => p instanceof Blob ? new Uint8Array(of(p).bytes) : bytesOf(p)))); const t = o?.type === undefined ? "" : str(o.type); of(this).type = /[^\x20-\x7e]/.test(t) ? "" : lower(t); }
   get size() { return of(this).bytes.byteLength; } get type() { return of(this).type; }
@@ -265,7 +278,7 @@ const body = {
 class Request {
   constructor(to, init = {}) {
     need(arguments, 1, "Request");
-    const s = of(this), from = to instanceof Request ? of(to) : null, p = from ? null : $.url(str(isObj(to) ? to.href ?? to : to), baseOf(document));
+    const s = of(this), from = to instanceof Request ? of(to) : null, p = from ? null : $.url(str(isObj(to) ? to.href ?? to : to), baseOf(document), document.characterSet);
     if (!from && !p) throw new TypeError(`Failed to parse URL from ${to}`);
     if (p && (p[2] || p[3])) throw new TypeError("The address holds a password");
     s.url = from ? from.url : p[0]; const m = init.method === undefined ? from?.method ?? "GET" : str(init.method);
@@ -283,7 +296,7 @@ class Response {
   constructor(b = null, init = {}) { const s = of(this), n = init?.status ?? 200; if (n < 200 || n > 599) throw new RangeError("The status is out of range"); const [x, type] = bodyOf(b); if (x !== null && [101, 204, 205, 304].includes(n)) throw new TypeError("This status can't have a body"); Object.assign(s, { status: n, statusText: str(init?.statusText ?? ""), headers: new Headers(init?.headers), body: x, type: "default", url: "", redirected: false }); if (type && !s.headers.has("content-type")) s.headers.append("content-type", type); }
   get ok() { const n = of(this).status; return n >= 200 && n < 300; }
   clone() { if (this.bodyUsed) throw new TypeError("The body has already been read"); const s = of(this), r = new Response(); Object.assign(of(r), s, { headers: new Headers(s.headers), stream: undefined }); if (s.body instanceof ReadableStream) { const [a, b] = s.body.tee(); s.body = a; s.stream = undefined; of(r).body = b; } return r; }
-  static error() { const r = new Response(); Object.assign(of(r), { status: 0, type: "error" }); return r; } static json(v, init = {}) { const h = new Headers(init.headers); if (!h.has("content-type")) h.set("content-type", "application/json"); return new Response(JSON.stringify(v), { ...init, headers: h }); } static redirect(u, n = 302) { return new Response(null, { status: 200, headers: { location: $.url(str(u), baseOf(document))[0] } }); }
+  static error() { const r = new Response(); Object.assign(of(r), { status: 0, type: "error" }); return r; } static json(v, init = {}) { const h = new Headers(init.headers); if (!h.has("content-type")) h.set("content-type", "application/json"); return new Response(JSON.stringify(v), { ...init, headers: h }); } static redirect(u, n = 302) { return new Response(null, { status: 200, headers: { location: $.url(str(u), baseOf(document), document.characterSet)[0] } }); }
 }
 for (const k of ["status", "statusText", "headers", "type", "url", "redirected"]) Object.defineProperty(Response.prototype, k, { get() { return of(this)[k]; }, enumerable: true, configurable: true });
 mix(Response, body);
@@ -315,10 +328,10 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() { super(); Object.assign(of(this), { state: 0, headers: [], got: null, kind: "", ms: 0, creds: false }); }
   get readyState() { return of(this).state; } get status() { return of(this).got?.status ?? 0; } get statusText() { return of(this).got?.text ?? ""; } get responseURL() { return of(this).got?.url.replace(/#.*/, "") ?? ""; } get upload() { return of(this).up ??= new XMLHttpRequestUpload(); }
   get responseType() { return of(this).kind; } set responseType(v) { if (["", "text", "json", "blob", "arraybuffer", "document"].includes(v)) of(this).kind = v; } get timeout() { return of(this).ms; } set timeout(v) { of(this).ms = +v || 0; } get withCredentials() { return of(this).creds; } set withCredentials(v) { of(this).creds = !!v; }
-  get responseText() { const s = of(this); if (s.kind !== "" && s.kind !== "text") oops("InvalidStateError", "The response is not text."); return s.got && s.state > 2 ? s.words ??= new TextDecoder(/charset=["']?([\w-]+)/i.exec(this.getResponseHeader("content-type") ?? "")?.[1] ?? "utf-8").decode(s.got.bytes) : ""; }
+  get responseText() { const s = of(this); if (s.kind !== "" && s.kind !== "text") oops("InvalidStateError", "The response is not text."); return s.got && s.state > 2 ? s.words ??= textIn(s.got.bytes, this.getResponseHeader("content-type") ?? "") : ""; }
   get responseXML() { return this.responseText ? new DOMParser().parseFromString(this.responseText, /html/.test(this.getResponseHeader("content-type") ?? "") ? "text/html" : "text/xml") : null; }
   get response() { const s = of(this); if (s.kind === "" || s.kind === "text") return this.responseText; if (s.state !== 4 || !s.got) return null; if (s.value !== undefined) return s.value; try { return s.value = s.kind === "json" ? JSON.parse($.bytes(s.got.bytes)) : s.kind === "blob" ? new Blob([s.got.bytes], { type: this.getResponseHeader("content-type") ?? "" }) : s.kind === "arraybuffer" ? s.got.bytes : new DOMParser().parseFromString($.bytes(s.got.bytes), "text/html"); } catch { return null; } }
-  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document)); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); asks.delete(s.id); Object.assign(s, { method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
+  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); asks.delete(s.id); Object.assign(s, { method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
   setRequestHeader(k, v) { const s = of(this); if (s.state !== 1 || s.sent) oops("InvalidStateError", "The request is not open."); k = header(k); const x = s.headers.find((h) => h[0] === k); if (x) x[1] += ", " + v; else s.headers.push([k, str(v).trim()]); }
   overrideMimeType(v) { of(this).mime = v; }
   getResponseHeader(k) { const h = of(this).got?.headers ?? []; k = lower(str(k)); const out = []; for (let i = 0; i < h.length; i += 2) if (lower(h[i]) === k) out.push(h[i + 1]); return out.length ? out.join(", ") : null; }
@@ -356,7 +369,7 @@ const loadLink = (e) => {
 const sheets = new Map();
 const scriptKind = (e) => { const t = lower((e.getAttribute("type") ?? (e.getAttribute("language") ? "text/" + e.getAttribute("language") : "")).trim()); return t === "" || /^(text|application)\/(x-)?(java|ecma|j|live)script(1\.\d)?$/.test(t) ? "classic" : t === "module" ? "module" : t === "importmap" ? "importmap" : ""; };
 const execute = (e, text, url) => { const saved = running, w = viewOf(e); running = e; try { $.run(text, url, w); } catch (x) { report(x, w); } running = saved; $.jobs(); };
-const importMap = (text) => { try { const m = JSON.parse(text), out = []; for (const [k, v] of Object.entries(m.imports ?? {})) out.push(/^(\.{0,2}\/|[a-z]+:)/i.test(k) ? $.url(k, baseOf(document))?.[0] ?? k : k, $.url(v, baseOf(document))?.[0] ?? v); $.importMap(out); } catch (x) { report(x); } };
+const importMap = (text) => { try { const m = JSON.parse(text), out = []; for (const [k, v] of Object.entries(m.imports ?? {})) out.push(/^(\.{0,2}\/|[a-z]+:)/i.test(k) ? $.url(k, baseOf(document), document.characterSet)?.[0] ?? k : k, $.url(v, baseOf(document), document.characterSet)?.[0] ?? v); $.importMap(out); } catch (x) { report(x); } };
 let moduleId = 0;
 const runModule = (e, text) => { const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
 /** Runs a script a page has put in, once its text is here. */
@@ -383,7 +396,7 @@ const loadScript = (e, inOrder) => {
     while (ordered.length && ordered[0].got) finishScript(ordered.shift());
   }, false);
 };
-const finishScript = ({ e, got }) => { if (!got.ok || got.status >= 400) { fire(e, "error"); return; } execute(e, new TextDecoder(/charset=["']?([\w-]+)/i.exec(headerIn(got, "content-type"))?.[1] ?? "utf-8").decode(got.bytes), got.url); fire(e, "load"); };
+const finishScript = ({ e, got }) => { if (!got.ok || got.status >= 400) { fire(e, "error"); return; } execute(e, textIn(got.bytes, headerIn(got, "content-type"), e.getAttribute("charset") && $.charset("named", e.getAttribute("charset")) || docOf(e).characterSet), got.url); fire(e, "load"); };
 const headerIn = (a, k) => { for (let i = 0; i < a.headers.length; i += 2) if (lower(a.headers[i]) === k) return a.headers[i + 1]; return ""; };
 /** Frames hold a document of their own, whose scripts don't run yet. */
 const frameDoc = (text, kind, url, view) => {
@@ -391,6 +404,8 @@ const frameDoc = (text, kind, url, view) => {
   Object.assign(of(d), { url, view, kind: kind || "text/html" });
   return d;
 };
+/** What a window has before any page script runs. */
+let builtins = [];
 const frameOf = (e) => {
   if (!e.isConnected) return null;
   const s = of(e);
@@ -399,11 +414,11 @@ const frameOf = (e) => {
   const place = { get href() { return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
   ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
-    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return window; }, get top() { return window; }, get frameElement() { return e; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
+    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
     get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
     getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return dispatchPublic(w, ev); }, postMessage(data) { const copied = structuredClone(data); queueTask(() => dispatch(w, new MessageEvent("message", { data: copied, origin: location.origin, source: window }))); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo() { }, scroll() { }, scrollBy() { },
   }));
-  for (const k of Object.getOwnPropertyNames(window)) if (!(k in w) && !/^\d+$/.test(k)) { const v = Object.getOwnPropertyDescriptor(window, k).value; if (v !== undefined) $.hide(w, k, v, 5); }
+  for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
   of(w).frameOf = e;
   f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
@@ -411,13 +426,13 @@ const frameOf = (e) => {
   return f;
 };
 /** Puts a document into a frame, runs its scripts one after another and then tells that it is there. */
-const fillFrame = (e, text, kind, url, done) => {
+const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   const f = frameOf(e);
   if (!f) return;
   of(f.document).view = null;
   f.url = url;
   const d = f.document = frameDoc(text, kind, url, f.window), w = f.window, list = [...$.call($.queryAll, d, "script")];
-  of(d).stage = "loading";
+  of(d).stage = "loading"; of(d).charset = charset;
   $.touch();
   if (e.sandbox?.length && !e.sandbox.contains("allow-scripts")) list.length = 0;
   const late = [];
@@ -441,18 +456,29 @@ const fillFrame = (e, text, kind, url, done) => {
   };
   next();
 };
-const goFrame = (e, url) => {
+const goFrame = (e, url, method = "GET", body = "", type = "") => {
   const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn === turn && e.isConnected) fire(e, "load"); };
   url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
   if (/^javascript:/.test(url)) return;
   if (/^about:/.test(url)) { const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
-  ask("GET", url, ["float-kind", "frame"], "", (a) => {
+  ask(method, url, ["float-kind", "frame", ...(type ? ["content-type", type] : [])], body, (a) => {
     if (s.turn !== turn || !e.isConnected) return;
     const to = a.ok ? $.url(a.url) : null;
-    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); fillFrame(e, new TextDecoder(/charset=["']?([\w-]+)/i.exec(headerIn(a, "content-type"))?.[1] ?? "utf-8").decode(a.bytes), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done); return; }
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), headerIn(a, "content-type") || "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
     done();
   }, false);
+};
+/** Takes the page, or the frame that a target names, to an address. */
+const navigate = (from, target, url, method = "GET", body = "", type = "") => {
+  const view = viewOf(from), own_ = of(view).frameOf, name = lower(target ?? "");
+  let frame = own_;
+  if (name === "_top") frame = undefined; else if (name === "_parent") frame = own_ && of(viewOf(own_)).frameOf;
+  else if (target && name !== "_self" && name !== "_blank") frame = [...$.call($.queryAll, document, "iframe")].find((e) => e.name === target) ?? null;
+  if (frame) { goFrame(frame, url, method, body, type); return; }
+  if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
+  if (method === "GET" && name !== "_blank" && frame !== null) { goTo(url, false); return; }
+  $.go(url, method, body, type, false);
 };
 const loadFrame = (e) => {
   const s = of(e);
@@ -524,7 +550,7 @@ const storage = (kept, save) => { const s = new Storage(own); of(s).map = new Ma
 class Navigator {
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
-  javaEnabled() { return false; } sendBeacon(u, b = null) { const p = $.url(str(u), baseOf(document)); if (!p) return false; const [x, t] = bodyOf(b); request("POST", p[0], t ? ["content-type", t] : [], x ?? "", () => { }); return true; } vibrate() { return false; }
+  javaEnabled() { return false; } sendBeacon(u, b = null) { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) return false; const [x, t] = bodyOf(b); request("POST", p[0], t ? ["content-type", t] : [], x ?? "", () => { }); return true; } vibrate() { return false; }
   get clipboard() { return { writeText: (t) => { $.copy?.(str(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException("Reading the clipboard is not allowed.", "NotAllowedError")) }; } get permissions() { return { query: (d) => Promise.resolve({ name: d?.name, state: "denied", onchange: null, addEventListener() { }, removeEventListener() { } }) }; }
 }
 class Performance extends EventTarget {
@@ -549,7 +575,7 @@ class MessageChannel { constructor() { const a = Object.create(MessagePort.proto
 const channels = new Set();
 class BroadcastChannel extends EventTarget { constructor(n) { super(); of(this).name = str(n); channels.add(this); } get name() { return of(this).name; } postMessage(v) { v = structuredClone(v); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => fire(c, "message", { data: v }, MessageEvent)); } close() { channels.delete(this); } }
 handlers(BroadcastChannel.prototype, ["message", "messageerror"]);
-class WebSocket extends EventTarget { constructor(u) { super(); const p = $.url(str(u), baseOf(document)); if (!p) oops("SyntaxError", "This is not a valid address."); Object.assign(of(this), { url: p[0], state: 0 }); queueTask(() => { of(this).state = 3; fire(this, "error"); fire(this, "close", { code: 1006 }, window.CloseEvent); }); } get url() { return of(this).url; } get readyState() { return of(this).state; } get bufferedAmount() { return 0; } get protocol() { return ""; } get extensions() { return ""; } get binaryType() { return of(this).kind ?? "blob"; } set binaryType(v) { of(this).kind = v; } send() { if (of(this).state === 0) oops("InvalidStateError", "The connection isn't open yet."); } close() { of(this).state = 3; } }
+class WebSocket extends EventTarget { constructor(u) { super(); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", "This is not a valid address."); Object.assign(of(this), { url: p[0], state: 0 }); queueTask(() => { of(this).state = 3; fire(this, "error"); fire(this, "close", { code: 1006 }, window.CloseEvent); }); } get url() { return of(this).url; } get readyState() { return of(this).state; } get bufferedAmount() { return 0; } get protocol() { return ""; } get extensions() { return ""; } get binaryType() { return of(this).kind ?? "blob"; } set binaryType(v) { of(this).kind = v; } send() { if (of(this).state === 0) oops("InvalidStateError", "The connection isn't open yet."); } close() { of(this).state = 3; } }
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); handlers(WebSocket.prototype, ["open", "message", "error", "close"]);
 expose(MediaQueryList, Storage, Navigator, Performance, PerformanceObserver, Crypto, Screen, Location, History, MessagePort, MessageChannel, BroadcastChannel, WebSocket);
 
@@ -761,4 +787,5 @@ const hooks = {
   choices(e) { return e?.localName === "select" ? optionsOf(e).map((o) => o.label) : null; }, choose(e, i) { e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
+builtins = Object.entries(Object.getOwnPropertyDescriptors(window));
 return hooks;

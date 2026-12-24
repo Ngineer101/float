@@ -69,7 +69,9 @@ pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.We
     vm.world[0].secret = move secret
     vm.world[0].kept = move kept
     vm.base_url = a.url.clone()
-    let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a) }
+    let charset = if a.status == 0 { "UTF-8" } else { float.page.charset_of(a.body, a.kind, if float.page.plain_kind(a.kind).ends_with("html") { "windows-1252" } else { "UTF-8" }) }
+    let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a, charset) }
+    vm.world[0].page.charset = move charset
     let hooks = vm.boot_web()
     vm.hold(hooks)
     let xml = ""
@@ -158,7 +160,7 @@ priv fn Tab.run_file(mut t: Tab, script: u32) needs { float.page.Web } {
     if t.call("src", [e]) is .Str(s) { src = t.vm.own(s) }
     let from = t.vm.world[0].page.url.clone()
     let a = t.vm.world[0].net.load([float.page.Ask { url: src, from, headers: [("float-kind", "script")] }])[0].clone()
-    let text = t.vm.str(if a.ok() { float.page.text_of(a.body, a.kind) } else { "" })
+    let text = t.vm.str(if a.ok() { float.page.text_of(a.body, a.kind, t.vm.world[0].page.charset) } else { "" })
     let url = t.vm.str(a.url.clone())
     if !a.ok() { t.vm.console.push("${a.url} ${if a.status == 0 { a.why.clone() } else { "answered ${a.status}" }}") }
     let _ = t.call("run", [e, .Bool(a.ok()), text, url])
@@ -203,7 +205,7 @@ priv fn Tab.serve_modules(mut t: Tab) needs { float.page.Web } {
         let got = t.vm.world[0].net.load(asks)
         for i in 0..urls.len() {
             let m = t.vm.module_at(urls[i])
-            if got[i].ok() { t.vm.provide_module(m, .Some(float.page.text_of(got[i].body, "text/javascript;charset=utf-8"))) } else {
+            if got[i].ok() { t.vm.provide_module(m, .Some(float.charset.text_of(got[i].body, "UTF-8"))) } else {
                 t.vm.console.push("${urls[i]} ${if got[i].status == 0 { got[i].why.clone() } else { "answered ${got[i].status}" }}")
                 t.vm.provide_module(m, .None)
             }

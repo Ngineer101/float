@@ -65,6 +65,7 @@ priv fn why_not(from: float.url.Url, to: float.url.Url, kind: str, script: bool)
     if to.scheme == "file" && from.scheme != "file" { return "a page from the web can't reach local files" }
     if to.scheme == "file" && script { return "scripts can't read local files" }
     if from.scheme == "https" && to.scheme == "http" && !is_safe(to) && kind != "page" { return "a safe page can't use files sent without protection" }
+    if kind != "page" && (from.scheme == "http" || from.scheme == "https") && !is_near(from.host) && is_near(to.host) { return "a page from the web can't reach into your own network" }
     if !(to.scheme is "http" | "https" | "file" | "data" | "blob" | "about") { return "Float doesn't know '${to.scheme}:' addresses" }
     if (to.scheme == "http" || to.scheme == "https") && blocked_port(to.port) { return "port ${to.port} is not for the web" }
     ""

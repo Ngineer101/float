@@ -50,6 +50,7 @@ pub enum Dom {
     Outer
     Parse
     ParseDoc
+    Charset
     Query
     QueryAll
     Matches
@@ -167,7 +168,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("eParent", 0, .ParentElement), ("eFirst", 0, .FirstElement), ("eLast", 0, .LastElement), ("ePrev", 0, .PrevElement), ("eNext", 0, .NextElement),
         ("nRoot", 0, .Root), ("nOwner", 0, .Owner), ("nSetOwner", 1, .SetOwner), ("nInsert", 2, .Insert), ("nDetach", 0, .Detach), ("nContains", 1, .Contains), ("nOrder", 1, .Order),
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
-        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 1, .Parse), ("parseDoc", 1, .ParseDoc),
+        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 1, .Parse), ("parseDoc", 1, .ParseDoc), ("charset", 2, .Charset),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 1, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
@@ -444,10 +445,27 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                 base = float.url.parse(from, .None)
                 if base is .None { return .Null }
             }
+            if vm.arg(a, 2) is .Str(_) { text = float.charset.query_in(vm.str_arg(a, 2), text) }
             let .Some(u) = float.url.parse(text, base) else { return .Null }
             let out: Vec<Val> = []
             for s in u.parts() { out.push(vm.str(s.clone())) }
             return vm.array(out)
+        },
+        .Charset => {
+            let name = vm.str_arg(a, 1)
+            match vm.str_arg(a, 0) {
+                "named" => if float.charset.named(name) is .Some(s) { return vm.str(s) },
+                "encode" => { let s = vm.str_arg(a, 2); return vm.bytes_value(float.charset.encode(name, s)) },
+                "sniff" => { let b = vm.bytes_arg(a, 1); let kind = vm.str_arg(a, 2); let other = vm.str_arg(a, 3); return vm.str(float.page.charset_of(b, kind, other)) },
+                "decode" => {
+                    let b = vm.bytes_arg(a, 2)
+                    let d = float.charset.decode(name, b, vm.arg(a, 3) is .Bool(true))
+                    let out: Vec<Val> = [vm.str(d.text), .Bool(d.bad), .Num(d.used.to_f64())]
+                    return vm.array(move out)
+                },
+                _ => return vm.str(w.page.charset.clone()),
+            }
+            return .Undef
         },
         .Ask => {
             let body = vm.bytes_arg(a, 4)

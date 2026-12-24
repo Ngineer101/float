@@ -38,12 +38,12 @@ pub fn encode(s: str, also: str) -> str {
         if plain { for x in set { if x == c { plain = false } } }
         if c == 32 { plain = false; for x in set { if x == 32 { plain = true } } }
         if plain { continue }
-        out.push(s[from..i])
+        if from < i { out.push(s[from..i]) }
         let v = c.to_u64()
         out.push("%${hex[v >> 4..(v >> 4) + 1]}${hex[v & 15..(v & 15) + 1]}")
         from = i + 1
     }
-    out.push(s[from..])
+    if from < b.len() { out.push(s[from..]) }
     out
 }
 
