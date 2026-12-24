@@ -1,0 +1,165 @@
+/// Runs tests from https://github.com/tc39/test262 and prints the ones that fail.
+///
+///     test262 <checkout> <file with test paths> <shard> <shards> [--parse|<first test>]
+namespace float.tools.test262
+
+priv struct Meta {
+    negative: str = ""
+    phase: str = ""
+    flags: str = ""
+    includes: Vec<str> = []
+}
+
+priv fn read_meta(src: str) -> Meta {
+    let m = Meta {}
+    let from = src.find("/*---") catch { NotFound {} => return m }
+    let to = src.find("---*/") catch { NotFound {} => return m }
+    let mode = ""
+    for line in src[from + 5..to].clone().replace("\r", "\n").split("\n") {
+        let t = line.trim()
+        if t.starts_with("negative:") { mode = "negative" }
+        else if t.starts_with("flags:") { m.flags = t[6..].clone(); mode = "flags" }
+        else if t.starts_with("includes:") {
+            mode = "includes"
+            for w in t[9..].clone().replace("[", "").replace("]", "").split(",") { if w.trim().len() > 0 { m.includes.push(w.trim()) } }
+        }
+        else if mode == "negative" && t.starts_with("type:") { m.negative = t[5..].clone().trim() }
+        else if mode == "negative" && t.starts_with("phase:") { m.phase = t[6..].clone().trim() }
+        else if mode == "includes" && t.starts_with("- ") { m.includes.push(t[2..].clone().trim()) }
+        else if mode == "flags" && t.starts_with("- ") { m.flags.push(t) }
+        else if t.contains(":") { mode = "" }
+    }
+    m
+}
+
+const HOST: str = r##"
+globalThis.print = $.log;
+$.methods(globalThis, { $262: { global: globalThis, gc() {}, evalScript(s) { return $["evalScript"](s); }, detachArrayBuffer(b) { b.transfer(); }, agent: {}, createRealm() { throw $.type("no other realms"); } } });
+"##
+
+/// Harness files that have been read, by name.
+priv struct Files {
+    root: str
+    known: Map<str, str> = Map.new()
+}
+
+priv fn Files.get(mut f: Files, name: str) -> str needs { std.sys.Fs } {
+    if f.known.get_cloned(name) is .Some(s) { return s }
+    let s = std.sys.Fs.read_text("${f.root}/harness/$name") ?? ""
+    f.known.insert(name.clone(), s.clone())
+    s
+}
+
+/// Loads modules until none are missing.
+priv fn load(mut vm: float.js.Vm, dir: str) needs { std.sys.Fs } {
+    let guard: u64 = 0
+    while guard < 200 {
+        guard += 1
+        vm.run_jobs()
+        if vm.wanted.is_empty() { vm.advance_imports(); vm.run_jobs(); if vm.wanted.is_empty() { return } }
+        for url in std.mem.take(mut vm.wanted) {
+            let id = vm.module_at(url)
+            let path = url.replace("file://", "")
+            let text: Option<str> = (try std.sys.Fs.read_text(path)).ok()
+            vm.provide_module(id, text)
+        }
+        vm.advance_imports()
+    }
+}
+
+/// Why a test fails, or nothing if it passes.
+priv fn run(fresh: float.js.Vm, mut files: Files, path: str, src: str, m: Meta, strict: bool) -> str needs { std.sys.Fs } {
+    let vm = fresh.clone()
+    vm.budget = 60_000_000
+    let raw = m.flags.contains("raw")
+    let wait = m.flags.contains("async")
+    if !raw {
+        let names: Vec<str> = ["assert.js", "sta.js"]
+        if wait { names.push("doneprintHandle.js") }
+        for n in m.includes { names.push(n.clone()) }
+        for n in names {
+            let _ = vm.evaluate(files.get(n), n) catch { float.js.Thrown { v } => { return "harness $n: ${vm.explain(v)}" } }
+        }
+    }
+    vm.console.clear()
+    let threw = ""
+    let bad = false
+    let name = "file://${files.root}/$path"
+    if m.flags.contains("module") {
+        let id = vm.module_at(name)
+        vm.wanted.clear()
+        vm.provide_module(id, .Some(src.clone()))
+        let p = vm.import(name)
+        load(mut vm, "")
+        if vm.objs[p].kind is .Promise(q) && vm.promises[q].state == 2 {
+            bad = true
+            threw = vm.explain(vm.promises[q].value)
+        }
+    } else {
+        let _ = vm.evaluate(if strict { "\"use strict\";\n$src" } else { src.clone() }, name) catch { float.js.Thrown { v } => {
+            bad = true
+            threw = vm.explain(v)
+            v
+        } }
+        load(mut vm, "")
+    }
+    let first = threw.split("\n")[0].clone()
+    if !m.negative.is_empty() {
+        if !bad { return "should fail with ${m.negative}" }
+        return if first.starts_with(m.negative) { "" } else { "should fail with ${m.negative}, not $first" }
+    }
+    if bad { return if threw.is_empty() { "threw nothing" } else { threw.replace("\n", " | ") } }
+    if wait {
+        for line in vm.console {
+            if line.starts_with("Test262:AsyncTestComplete") { return "" }
+            if line.starts_with("Test262:AsyncTestFailure") { return line.replace("\n", " | ") }
+        }
+        return "never finished"
+    }
+    ""
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let list = std.sys.Fs.read_text(args[1]) ?? ""
+    let shard = std.num.parse_u64(args[2]) ?? 0
+    let shards = std.num.parse_u64(args[3]) ?? 1
+    let parse_only = args.len() > 4 && args[4] == "--parse"
+    // With a place to start from, each test is announced, so that a crash can be skipped.
+    let resume: u64 = if args.len() > 4 && !parse_only { std.num.parse_u64(args[4]) ?? 0 } else { 0 }
+    let files = Files { root: args[0].clone() }
+    let fresh = float.js.start()
+    let host = fresh.library(["$$"], HOST, "host")
+    let table = fresh.natives
+    let _ = fresh.call(host, .Undef, [table]) catch { float.js.Thrown { v } => v }
+    for line in fresh.console { say(line) }
+    let n: u64 = 0
+    let good: u64 = 0
+    let total: u64 = 0
+    for path in list.split("\n") {
+        if path.is_empty() { continue }
+        n += 1
+        if n % shards != shard || n < resume { continue }
+        let src = std.sys.Fs.read_text("${files.root}/$path") ?? ""
+        let m = read_meta(src)
+        total += 1
+        if parse_only {
+            let text = if m.flags.contains("onlyStrict") { "\"use strict\";\n$src" } else { src.clone() }
+            let (_, _, _, bad) = float.js.parse_program(text, float.js.Atoms.new(), m.flags.contains("module"))
+            let expect = m.phase == "parse"
+            if (bad is .Some(_)) == expect { good += 1 } else if bad is .Some(e) { say("$path: ${e.why} at ${e.at}") } else { say("$path: should not parse") }
+            continue
+        }
+        if resume > 0 { say("> $n $path") }
+        let once = m.flags.contains("module") || m.flags.contains("raw") || m.flags.contains("noStrict")
+        let why = if m.flags.contains("onlyStrict") { "" } else { run(fresh, mut files, path, src, m, false) }
+        if why.is_empty() && !once {
+            let strict = run(fresh, mut files, path, src, m, true)
+            if !strict.is_empty() { why = "(strict) $strict" }
+        }
+        if why.is_empty() { good += 1 } else { say("$path: $why") }
+    }
+    say("== $good of $total")
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }

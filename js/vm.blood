@@ -1,0 +1,2016 @@
+/// The interpreter: frames, calls, failures, and functions that pause.
+namespace float.js
+
+@derive(Copy)
+pub struct Frame {
+    code: u32
+    pc: u64 = 0
+    /// Where its slots start on the stack. The function and `this` lie right below.
+    base: u64
+    func: u32 = NIL
+    this: Val = .Undef
+    target: Val = .Undef
+    args: Val = .Undef
+    /// The generator or async call this runs for.
+    co: u32 = NIL
+    ctor: bool = false
+    /// Whether it was woken, so that nobody waits below it for a value.
+    resumed: bool = false
+}
+
+@derive(Copy)
+pub struct Handler {
+    frame: u64
+    pc: u64
+    height: u64
+}
+
+/// A native function's arguments, which lie on the stack.
+@derive(Copy)
+pub struct Args {
+    at: u64
+    pub n: u64
+}
+
+pub struct Sym {
+    /// `NIL` when it has none.
+    pub text: u32
+    pub private: bool = false
+    pub registered: bool = false
+}
+
+@derive(Copy)
+pub struct Job {
+    pub wake: Wake
+    pub reject: bool
+    pub v: Val
+}
+
+/// Why `new` or a call failed, by the error it makes.
+@derive(Copy, Eq)
+pub enum Wrong {
+    Plain
+    Type
+    Range
+    Reference
+    Syntax
+    Uri
+    Eval
+    Aggregate
+}
+
+pub struct Vm {
+    pub atoms: Atoms = Atoms.new()
+    pub objs: Vec<Obj> = []
+    texts: Vec<Text> = []
+    shapes: Vec<Shape> = []
+    pub cells: Vec<Val> = []
+    free: Vec<u32> = []
+    free_texts: Vec<u32> = []
+    free_cells: Vec<u32> = []
+    roots: Map<u32, u32> = Map.new()
+    /// Moves on whenever an object that others inherit from changes shape.
+    epoch: u32 = 1
+    caches: Vec<Cache> = []
+    /// Made since the last collection.
+    made: u64 = 0
+    made_bytes: u64 = 0
+    plain_shape: u32 = 0
+    array_shape: u32 = 0
+    stack: Vec<Val> = []
+    frames: Vec<Frame> = []
+    handlers: Vec<Handler> = []
+    codes: Vec<Code> = []
+    sources: Vec<str> = []
+    pub source_names: Vec<str> = []
+    templates: Vec<(Vec<u32>, Vec<u32>)> = []
+    template_objs: Vec<u32> = []
+    syms: Vec<Sym> = []
+    registry: Map<u32, u32> = Map.new()
+    bigs: Vec<std.bigint.BigInt> = []
+    /// What objects of these kinds hold, by the number in their kind.
+    cos: Vec<Coroutine> = []
+    promises: Vec<Promise> = []
+    tables: Vec<Table> = []
+    regexes: Vec<Regex> = []
+    buffers: Vec<Vec<u8>> = []
+    brands: Vec<Vec<Val>> = []
+    free_cos: Vec<u32> = []
+    free_promises: Vec<u32> = []
+    free_tables: Vec<u32> = []
+    free_buffers: Vec<u32> = []
+    /// `let`, `const` and `class` at the top of scripts: cell, and whether constant.
+    lex: Map<u32, (u32, bool)> = Map.new()
+    pub global: u32 = 0
+    pub p: Protos = Protos {}
+    pub jobs: Vec<Job> = []
+    job: u64 = 0
+    /// Rejected promises nobody has looked at.
+    pub unhandled: Vec<u32> = []
+    /// How many native functions are running, one inside another.
+    depth: u32 = 0
+    /// Where the running instruction comes from.
+    pc: u64 = 0
+    /// What a failure turned out to give back after all.
+    early: Val = .Undef
+    pub modules: Vec<Module> = []
+    /// Addresses of modules whose files somebody has to fetch.
+    pub wanted: Vec<str> = []
+    pending: Vec<Pending> = []
+    pub import_map: Vec<(str, str)> = []
+    pub base_url: str = ""
+    /// Functions of the library that run modules in turn, and that make a constant function.
+    run_modules: Val = .Undef
+    make_constant: Val = .Undef
+    /// Instructions run, which also moves the clock along between ticks.
+    pub steps_run: u64 = 0
+    /// Instructions a script may run before it is stopped.
+    pub budget: u64 = 0xffff_ffff_ffff
+    pub now: f64 = 0.0
+    pub seed: u64 = 0x9e37_79b9_7f4a_7c15
+    pub console: Vec<str> = []
+    /// The object whose members are the native functions.
+    pub natives: Val = .Undef
+    /// Whether errors also tell where in the library they come from.
+    pub booting: bool = false
+    /// Arrays being joined, to notice one inside itself.
+    joining: Vec<u32> = []
+    /// The string patterns were last run on, and its units.
+    matched: u32 = NIL
+    subject: Vec<u16> = []
+}
+
+/// Prototypes and constructors the language itself reaches for.
+pub struct Protos {
+    pub object: u32 = NIL
+    pub function: u32 = NIL
+    pub array: u32 = NIL
+    pub string: u32 = NIL
+    pub number: u32 = NIL
+    pub boolean: u32 = NIL
+    pub symbol: u32 = NIL
+    pub bigint: u32 = NIL
+    pub iterator: u32 = NIL
+    pub async_iterator: u32 = NIL
+    pub array_iter: u32 = NIL
+    pub array_next: u32 = NIL
+    pub array_values: u32 = NIL
+    pub table_iter: u32 = NIL
+    pub text_iter: u32 = NIL
+    pub async_from_sync: u32 = NIL
+    pub generator: u32 = NIL
+    pub async_generator: u32 = NIL
+    pub gen_function: u32 = NIL
+    pub async_function: u32 = NIL
+    pub async_gen_function: u32 = NIL
+    pub promise: u32 = NIL
+    pub promise_ctor: u32 = NIL
+    pub regex: u32 = NIL
+    pub date: u32 = NIL
+    pub map: u32 = NIL
+    pub set: u32 = NIL
+    pub weak_map: u32 = NIL
+    pub weak_set: u32 = NIL
+    pub weak_ref: u32 = NIL
+    pub buffer: u32 = NIL
+    pub view: u32 = NIL
+    pub typed: Vec<u32> = []
+    pub errors: Vec<u32> = []
+    pub thrower: u32 = NIL
+    pub array_ctor: u32 = NIL
+}
+
+pub const SYM_ITERATOR: u32 = 0
+pub const SYM_ASYNC_ITERATOR: u32 = 1
+pub const SYM_HAS_INSTANCE: u32 = 2
+pub const SYM_TO_PRIMITIVE: u32 = 3
+pub const SYM_TAG: u32 = 4
+pub const SYM_SPECIES: u32 = 5
+pub const SYM_SPREADABLE: u32 = 6
+pub const SYM_UNSCOPABLES: u32 = 7
+pub const SYM_MATCH: u32 = 8
+pub const SYM_MATCH_ALL: u32 = 9
+pub const SYM_REPLACE: u32 = 10
+pub const SYM_SEARCH: u32 = 11
+pub const SYM_SPLIT: u32 = 12
+
+/// The property key of a well-known symbol.
+pub fn sym(id: u32) -> Key { .Name(HEAP + id) }
+
+// Failing
+
+pub fn Vm.fault(mut vm: Vm, kind: Wrong, why: str) -> Thrown {
+    let at: u64 = match kind { .Plain => 0, .Type => 1, .Range => 2, .Reference => 3, .Syntax => 4, .Uri => 5, .Eval => 6, .Aggregate => 7 }
+    let proto = vm.p.errors[at]
+    let e = vm.make(proto, .Error)
+    let text = vm.str(why.clone())
+    vm.add_slot(e, A_MESSAGE, text, HIDDEN)
+    vm.add_stack(e)
+    Thrown { v: .Obj(e) }
+}
+
+pub fn Vm.wrong(mut vm: Vm, why: str) -> Thrown { vm.fault(.Type, why) }
+
+/// Gives an error the text of the calls that led to it.
+pub fn Vm.add_stack(mut vm: Vm, e: u32) {
+    let trace = ""
+    let i = vm.frames.len()
+    if i > 0 { vm.frames[i - 1].pc = vm.pc }
+    let shown: u64 = 0
+    while i > 0 && shown < 10 {
+        i -= 1
+        shown += 1
+        let f = vm.frames[i]
+        let k = f.code.to_u64()
+        if vm.codes[k].source == LIBRARY && !vm.booting { continue }
+        let pc = if f.pc > 0 { f.pc - 1 } else { 0 }
+        let at = if pc < vm.codes[k].at.len() { vm.codes[k].at[pc] } else { 0 }
+        let (line, column) = vm.line_of(vm.codes[k].source, at)
+        let name = vm.atoms.names[vm.codes[k].name]
+        let file = vm.source_names[vm.codes[k].source]
+        trace.push(if name.is_empty() { "\n    at $file:$line:$column" } else { "\n    at $name ($file:$line:$column)" })
+    }
+    let head = vm.error_text(e)
+    let text = vm.str("$head$trace")
+    vm.add_slot(e, A_STACK, text, HIDDEN)
+}
+
+/// "TypeError: why", without running anything.
+pub fn Vm.error_text(mut vm: Vm, e: u32) -> str {
+    let name = "Error"
+    let why = ""
+    if vm.peek(e, A_NAME) is .Str(s) { name = vm.own(s) }
+    if vm.peek(e, A_MESSAGE) is .Str(s) { why = vm.own(s) }
+    if why.is_empty() { name } else { "$name: $why" }
+}
+
+/// A plain property's value on an object or what it inherits from, ignoring getters.
+pub fn Vm.peek(mut vm: Vm, o: u32, name: u32) -> Val {
+    let at = o
+    while at != NIL {
+        let s = vm.objs[at].shape
+        let i = vm.shapes[s].find(name)
+        if i != NIL { return if vm.shapes[s].flags[i.to_u64()] & ACCESSOR == 0 { vm.objs[at].slots[i.to_u64()] } else { .Undef } }
+        at = vm.shapes[s].proto
+    }
+    .Undef
+}
+
+pub fn Vm.line_of(vm: Vm, source: u32, at: u32) -> (u64, u64) {
+    let b: [u8] = vm.sources[source]
+    let line: u64 = 1
+    let start: u64 = 0
+    let end = std.num.min(at.to_u64(), b.len())
+    for i in 0..end { if b[i] == '\n' { line += 1; start = i + 1 } }
+    (line, end - start + 1)
+}
+
+// What some kinds hold
+
+fn Vm.new_co(mut vm: Vm, move c: Coroutine) -> Kind {
+    if (try vm.free_cos.pop()).ok() is .Some(id) { vm.cos[id] = move c; return .Co(id) }
+    vm.cos.push(move c)
+    .Co(vm.cos.len().to_u32() - 1)
+}
+
+fn Vm.promise_state(mut vm: Vm) -> Kind {
+    if (try vm.free_promises.pop()).ok() is .Some(id) { vm.promises[id] = Promise {}; return .Promise(id) }
+    vm.promises.push(Promise {})
+    .Promise(vm.promises.len().to_u32() - 1)
+}
+
+fn Vm.new_table(mut vm: Vm) -> u32 {
+    if (try vm.free_tables.pop()).ok() is .Some(id) { vm.tables[id] = Table {}; return id }
+    vm.tables.push(Table {})
+    vm.tables.len().to_u32() - 1
+}
+
+pub fn Vm.new_buffer(mut vm: Vm, move b: Vec<u8>) -> Kind {
+    vm.made_bytes += b.len()
+    if (try vm.free_buffers.pop()).ok() is .Some(id) { vm.buffers[id] = move b; return .Buffer(id) }
+    vm.buffers.push(move b)
+    .Buffer(vm.buffers.len().to_u32() - 1)
+}
+
+// The stack
+
+fn Vm.pop(mut vm: Vm) -> Val {
+    let n = vm.stack.len() - 1
+    let v = vm.stack[n]
+    vm.stack.truncate(n)
+    v
+}
+
+fn Vm.top(vm: Vm) -> Val { vm.stack[vm.stack.len() - 1] }
+
+fn Vm.set_top(mut vm: Vm, v: Val) { let n = vm.stack.len() - 1; vm.stack[n] = v }
+
+pub fn Vm.arg(vm: Vm, a: Args, i: u64) -> Val { if i < a.n { vm.stack[a.at + i] } else { .Undef } }
+
+// Calling
+
+/// Whether something can be called.
+pub fn Vm.callable(vm: Vm, v: Val) -> bool {
+    let .Obj(o) = v else { return false }
+    match vm.objs[o].kind {
+        .Func { .. } | .Native(_) | .Bound { .. } | .Settle { .. } | .Revoke(_) => true,
+        .Proxy { callable, .. } => callable,
+        _ => false,
+    }
+}
+
+/// Whether `new` works on it.
+pub fn Vm.constructs(vm: Vm, v: Val) -> bool {
+    let .Obj(o) = v else { return false }
+    match vm.objs[o].kind {
+        .Func { code, .. } => vm.codes[code].role is .Plain | .Ctor | .Derived && !vm.codes[code].is_async && !vm.codes[code].is_gen,
+        .Bound { f, .. } => vm.constructs(.Obj(f)),
+        .Proxy { target, callable, .. } => callable && vm.constructs(.Obj(target)),
+        _ => false,
+    }
+}
+
+/// Calls a function with these arguments.
+pub fn Vm.call(mut vm: Vm, f: Val, this: Val, args: [Val]) -> Val fails { Thrown } {
+    vm.stack.push(f)
+    vm.stack.push(this)
+    for v in args { vm.stack.push(v) }
+    vm.call_top(args.len())?
+}
+
+/// Calls what lies on the stack, and takes the result off it.
+fn Vm.call_top(mut vm: Vm, n: u64) -> Val fails { Thrown } {
+    let floor = vm.frames.len()
+    let pc = vm.pc
+    if floor > 0 { vm.frames[floor - 1].pc = pc }
+    if vm.invoke(n)? {
+        let v = vm.run(floor)?
+        vm.pc = pc
+        return v
+    }
+    vm.pc = pc
+    vm.pop()
+}
+
+pub fn Vm.construct(mut vm: Vm, f: Val, args: [Val], target: Val) -> Val fails { Thrown } {
+    vm.stack.push(f)
+    vm.stack.push(.Undef)
+    for v in args { vm.stack.push(v) }
+    let floor = vm.frames.len()
+    let pc = vm.pc
+    if floor > 0 { vm.frames[floor - 1].pc = pc }
+    if vm.invoke_new(args.len(), target)? {
+        let v = vm.run(floor)?
+        vm.pc = pc
+        return v
+    }
+    vm.pc = pc
+    vm.pop()
+}
+
+/// Describes a value that turned out not to be a function.
+fn Vm.describe(mut vm: Vm, v: Val) -> str {
+    match v {
+        .Undef => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => number_text(n),
+        .Str(s) => "\"${vm.own(s)}\"",
+        .Sym(_) => "a symbol",
+        .Big(_) => "a bigint",
+        _ => "an object",
+    }
+}
+
+/// Starts the call of `f this args..` on the stack. Answers true when a frame was pushed that must
+/// still run, and false when the result is already on the stack.
+fn Vm.invoke(mut vm: Vm, count: u64) -> bool fails { Thrown } {
+    let n = count
+    loop {
+        let at = vm.stack.len() - n - 2
+        let f = vm.stack[at]
+        let this = vm.stack[at + 1]
+        let .Obj(o) = f else {
+            let what = vm.describe(f)
+            let name = vm.callee_name()
+            vm.stack.truncate(at)
+            fail vm.wrong(if name.is_empty() { "$what is not a function" } else { "$name is not a function" })
+        }
+        let code = NIL
+        if vm.objs[o].kind is .Func { code: k, .. } { code = k }
+        if code != NIL {
+            if vm.codes[code].role is .Ctor | .Derived {
+                let name = vm.atoms.names[vm.codes[code].name].clone()
+                vm.stack.truncate(at)
+                fail vm.wrong("Class constructor $name cannot be invoked without 'new'")
+            }
+            vm.enter(o, code, n, this, .Undef, false)?
+            return true
+        }
+        if vm.objs[o].kind is .Bound { f: inner, this: bound } {
+            let more = vm.objs[o].items.clone()
+            let rest = vm.stack.len()
+            let given: Vec<Val> = []
+            for i in at + 2..rest { given.push(vm.stack[i]) }
+            let to = inner
+            let with = bound
+            vm.stack.truncate(at)
+            vm.stack.push(.Obj(to))
+            vm.stack.push(with)
+            for v in more { vm.stack.push(v) }
+            for v in given { vm.stack.push(v) }
+            n = more.len() + given.len()
+            continue
+        }
+        let v = vm.call_native(o, this, Args { at: at + 2, n }, .Undef) catch { Thrown { v } => {
+            vm.stack.truncate(at)
+            fail Thrown { v }
+        } }
+        vm.stack.truncate(at)
+        vm.stack.push(v)
+        return false
+    }
+}
+
+/// What the source calls the function that is being called.
+fn Vm.callee_name(vm: Vm) -> str {
+    if vm.frames.len() == 0 { return "" }
+    let k = vm.frames[vm.frames.len() - 1].code.to_u64()
+    if vm.pc == 0 || vm.pc > vm.codes[k].at.len() || !(vm.codes[k].ops[vm.pc - 1] is .Call(_) | .CallSpread | .New(_) | .NewSpread) { return "" }
+    let b: [u8] = vm.sources[vm.codes[k].source]
+    let from = vm.codes[k].at[vm.pc - 1].to_u64()
+    let i = from
+    let keyword = float.html.matches_at(b, i, "new ")
+    if keyword { from += 4; i = from }
+    while i < b.len() && i - from < 60 && (float.html.is_digit(b[i]) || (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || b[i] == '.' || b[i] == '_' || b[i] == '$' || b[i] == '#') { i += 1 }
+    std.text.from_utf8_lossy(b[from..i])
+}
+
+/// Pushes a frame for a function whose arguments end the stack.
+fn Vm.enter(mut vm: Vm, o: u32, code: u32, n: u64, given_this: Val, target: Val, ctor: bool) fails { Thrown } {
+    let k = code.to_u64()
+    if vm.frames.len() > 9000 || vm.stack.len() > 4_000_000 {
+        vm.stack.truncate(vm.stack.len() - n - 2)
+        fail vm.fault(.Range, "Maximum call stack size exceeded")
+    }
+    let base = vm.stack.len() - n
+    let args: Val = .Undef
+    if vm.codes[k].wants_args {
+        let list: Vec<Val> = []
+        for i in base..vm.stack.len() { list.push(vm.stack[i]) }
+        args = vm.array(move list)
+    }
+    let want = vm.codes[k].params.to_u64()
+    if n > want { vm.stack.truncate(base + want) }
+    let end = base + vm.codes[k].slots.to_u64()
+    while vm.stack.len() < end { vm.stack.push(.Undef) }
+    let this = given_this
+    if !vm.codes[k].strict && !(vm.codes[k].role is .Arrow) && !(this is .Obj(_)) {
+        this = if this is .Undef | .Null { .Obj(vm.global) } else { .Obj(vm.to_object(this)?) }
+    }
+    if vm.frames.len() > 0 {
+        let top = vm.frames.len() - 1
+        vm.frames[top].pc = vm.pc
+    }
+    vm.frames.push(Frame { code, base, func: o, this, target, args, ctor })
+}
+
+/// Starts `new f(args)`, with `f _ args..` on the stack.
+fn Vm.invoke_new(mut vm: Vm, count: u64, given: Val) -> bool fails { Thrown } {
+    let n = count
+    let target = given
+    loop {
+        let at = vm.stack.len() - n - 2
+        let f = vm.stack[at]
+        if !vm.constructs(f) {
+            let what = vm.callee_name()
+            if what.is_empty() { what = vm.describe(f) }
+            vm.stack.truncate(at)
+            fail vm.wrong("$what is not a constructor")
+        }
+        let .Obj(o) = f else { return false }
+        let code = NIL
+        if vm.objs[o].kind is .Func { code: k, .. } { code = k }
+        if code != NIL {
+            let this: Val = .Tdz
+            if !(vm.codes[code].role is .Derived) {
+                let proto = vm.proto_for(target, vm.p.object)?
+                let made = vm.make(proto, .Plain)
+                this = .Obj(made)
+                vm.stack[at + 1] = this
+                if vm.codes[code].role is .Ctor { vm.init_fields(made, o)? }
+            }
+            vm.enter(o, code, n, this, target, true)?
+            return true
+        }
+        if vm.objs[o].kind is .Bound { f: inner, .. } {
+            let more = vm.objs[o].items.clone()
+            let given_args: Vec<Val> = []
+            for i in at + 2..vm.stack.len() { given_args.push(vm.stack[i]) }
+            let to = inner
+            if target is .Obj(t) && t == o { target = .Obj(to) }
+            vm.stack.truncate(at)
+            vm.stack.push(.Obj(to))
+            vm.stack.push(.Undef)
+            for v in more { vm.stack.push(v) }
+            for v in given_args { vm.stack.push(v) }
+            n = more.len() + given_args.len()
+            continue
+        }
+        let v = vm.call_native(o, .Undef, Args { at: at + 2, n }, target) catch { Thrown { v } => {
+            vm.stack.truncate(at)
+            fail Thrown { v }
+        } }
+        vm.stack.truncate(at)
+        vm.stack.push(v)
+        return false
+    }
+}
+
+/// The prototype for what a constructor makes.
+pub fn Vm.proto_for(mut vm: Vm, target: Val, other: u32) -> u32 fails { Thrown } {
+    if target is .Obj(_) && vm.get(target, .Name(A_PROTOTYPE))? is .Obj(p) { return p }
+    other
+}
+
+/// Gives a new object the fields and private methods its class declares.
+fn Vm.init_fields(mut vm: Vm, o: u32, class: u32) fails { Thrown } {
+    let i: u64 = 0
+    // Private methods come first, whatever the order.
+    let list: Vec<Val> = []
+    if vm.objs[class].kind is .Func { brand, .. } { if brand == NIL { return } else { list = vm.brands[brand].clone() } }
+    while i < list.len() {
+        if list[i] is .Num(how) && how >= 2.0 { vm.add_private(o, list[i + 1], list[i + 2], how.to_u8() - 2)? }
+        i += 3
+    }
+    i = 0
+    while i < list.len() {
+        if list[i] is .Num(how) && how == 0.0 {
+            let v: Val = if list[i + 2] is .Undef { .Undef } else { vm.call(list[i + 2], .Obj(o), [])? }
+            vm.define_field(o, list[i + 1], v)?
+        }
+        i += 3
+    }
+}
+
+/// `how` is 0 for a method, 1 for a getter and 2 for a setter.
+fn Vm.add_private(mut vm: Vm, o: u32, name: Val, f: Val, how: u8) fails { Thrown } {
+    let .Sym(s) = name else { return }
+    let key = HEAP + s
+    let at = vm.shapes[vm.objs[o].shape].find(key)
+    if how == 0 {
+        if at != NIL { fail vm.wrong("Cannot initialize a private method twice on the same object") }
+        vm.add_slot(o, key, f, 0)
+        return
+    }
+    if at != NIL {
+        if vm.objs[o].slots[at.to_u64()] is .Obj(pair) {
+            let clash = false
+            if vm.objs[pair].kind is .Accessor { get, set } {
+                clash = !((if how == 1 { get } else { set }) is .Undef)
+                vm.objs[pair].kind = if how == 1 { .Accessor { get: f, set } } else { .Accessor { get, set: f } }
+            }
+            if clash { fail vm.wrong("Cannot initialize a private method twice on the same object") }
+        }
+        return
+    }
+    let pair = vm.make(NIL, .Accessor { get: if how == 1 { f } else { .Undef }, set: if how == 2 { f } else { .Undef } })
+    vm.add_slot(o, key, .Obj(pair), ACCESSOR)
+}
+
+fn Vm.define_field(mut vm: Vm, o: u32, name: Val, v: Val) fails { Thrown } {
+    if name is .Sym(s) && vm.syms[s].private {
+        if vm.shapes[vm.objs[o].shape].find(HEAP + s) != NIL { fail vm.wrong("Cannot initialize a private field twice on the same object") }
+        vm.add_slot(o, HEAP + s, v, WRITABLE)
+        return
+    }
+    let key = vm.to_key(name)?
+    vm.create(o, key, v)?
+}
+
+/// Runs frames until only `floor` are left, and answers what the last one returned.
+fn Vm.run(mut vm: Vm, floor: u64) -> Val fails { Thrown } {
+    if vm.depth > MAX_DEPTH {
+        vm.drop_frames(floor)
+        fail vm.fault(.Range, "Maximum call stack size exceeded")
+    }
+    vm.depth += 1
+    loop {
+        let bad: Option<Val> = .None
+        let out = vm.steps(floor) catch { Thrown { v } => {
+            bad = .Some(v)
+            .Undef
+        } }
+        let .Some(v) = bad else {
+            vm.depth -= 1
+            return out
+        }
+        match vm.unwind(v, floor) {
+            0 => {},
+            1 => {
+                vm.depth -= 1
+                return vm.early
+            },
+            _ => {
+                vm.depth -= 1
+                fail Thrown { v }
+            },
+        }
+    }
+}
+
+/// The source of what is built in but written in JavaScript.
+pub const LIBRARY: u32 = 0
+
+const MAX_DEPTH: u32 = 380
+
+fn Vm.drop_frames(mut vm: Vm, floor: u64) {
+    if vm.frames.len() > floor { vm.stack.truncate(vm.frames[floor].base - 2) }
+    vm.frames.truncate(floor)
+    while vm.handlers.len() > 0 && vm.handlers[vm.handlers.len() - 1].frame >= floor { vm.handlers.truncate(vm.handlers.len() - 1) }
+}
+
+/// Finds who catches a failure. Answers 0 when some frame goes on, 1 when the run is over with
+/// `early` as its value, and 2 when nobody does.
+fn Vm.unwind(mut vm: Vm, v: Val, floor: u64) -> u8 {
+    while vm.frames.len() > floor {
+        let i = vm.frames.len() - 1
+        let h = vm.handlers.len()
+        if h > 0 && vm.handlers[h - 1].frame == i {
+            let handler = vm.handlers[h - 1]
+            vm.handlers.truncate(h - 1)
+            vm.stack.truncate(handler.height)
+            vm.stack.push(v)
+            vm.frames[i].pc = handler.pc
+            return 0
+        }
+        let f = vm.frames[i]
+        vm.stack.truncate(f.base - 2)
+        vm.frames.truncate(i)
+        if f.co == NIL { continue }
+        let (is_async, is_gen, promise) = vm.co_facts(f.co)
+        if vm.objs[f.co].kind is .Co(c) { vm.cos[c].state = .Done }
+        if !is_async { continue }
+        if is_gen {
+            vm.gen_settle(f.co, v, true, true)
+            vm.early = .Undef
+        } else {
+            vm.settle(promise, true, v)
+            vm.early = if f.resumed { .Undef } else { .Obj(promise) }
+        }
+        if vm.frames.len() == floor { return 1 }
+        vm.stack.push(vm.early)
+        return 0
+    }
+    2
+}
+
+fn Vm.co_facts(vm: Vm, co: u32) -> (bool, bool, u32) {
+    if vm.objs[co].kind is .Co(c) { (vm.cos[c].is_async, vm.cos[c].is_gen, vm.cos[c].promise) } else { (false, false, NIL) }
+}
+
+/// Takes the top frame off the stack and keeps it for later.
+fn Vm.suspend(mut vm: Vm, co: u32) {
+    let i = vm.frames.len() - 1
+    let f = vm.frames[i]
+    let from = f.base - 2
+    let kept: Vec<Val> = Vec.with_capacity(vm.stack.len() - from)
+    for j in from..vm.stack.len() { kept.push(vm.stack[j]) }
+    vm.stack.truncate(from)
+    let handlers: Vec<Handler> = []
+    let first = vm.handlers.len()
+    while first > 0 && vm.handlers[first - 1].frame == i { first -= 1 }
+    for j in first..vm.handlers.len() { let h = vm.handlers[j]; handlers.push(Handler { frame: 0, pc: h.pc, height: h.height - from }) }
+    vm.handlers.truncate(first)
+    vm.frames.truncate(i)
+    if vm.objs[co].kind is .Co(c) {
+        vm.cos[c].frame = Frame { co, resumed: true, ..f }
+        vm.cos[c].stack = move kept
+        vm.cos[c].handlers = move handlers
+        vm.cos[c].state = .Ready
+    }
+}
+
+/// Puts a paused frame back on the stack.
+fn Vm.wake(mut vm: Vm, co: u32) {
+    let from = vm.stack.len()
+    let i = vm.frames.len()
+    let kept: Vec<Val> = []
+    let handlers: Vec<Handler> = []
+    let f = Frame { code: 0, base: 0 }
+    if vm.objs[co].kind is .Co(c) {
+        kept = std.mem.take(mut vm.cos[c].stack)
+        handlers = std.mem.take(mut vm.cos[c].handlers)
+        f = vm.cos[c].frame
+        vm.cos[c].state = .Running
+    }
+    for v in kept { vm.stack.push(v) }
+    for h in handlers { vm.handlers.push(Handler { frame: i, pc: h.pc, height: h.height + from }) }
+    if i > 0 { vm.frames[i - 1].pc = vm.pc }
+    vm.frames.push(Frame { base: from + 2, ..f })
+}
+
+/// Goes on with a paused async function after what it awaited settled.
+fn Vm.resume_async(mut vm: Vm, co: u32, reject: bool, v: Val) {
+    let floor = vm.frames.len()
+    vm.wake(co)
+    if reject {
+        match vm.unwind(v, floor) { 0 => {}, _ => return }
+    } else {
+        vm.stack.push(v)
+    }
+    let _ = vm.run(floor) catch { Thrown { v } => v }
+}
+
+/// Runs a generator until it yields or ends. `how` is 0 to go on, 1 to throw and 2 to return.
+/// Answers the value and whether it ended.
+pub fn Vm.gen_resume(mut vm: Vm, co: u32, how: u32, v: Val) -> (Val, bool) fails { Thrown } {
+    let floor = vm.frames.len()
+    let pc = vm.pc
+    let started = false
+    let raw = false
+    if vm.objs[co].kind is .Co(c) { started = vm.cos[c].started }
+    if vm.objs[co].kind is .Co(c) { vm.cos[c].started = true }
+    vm.wake(co)
+    if started && vm.at_raw_yield() { raw = true }
+    if how == 1 && !raw {
+        if vm.unwind(v, floor) == 2 { fail Thrown { v } }
+    } else if started {
+        vm.stack.push(v)
+        vm.stack.push(.Num(how.to_f64()))
+    }
+    let out = vm.run(floor)?
+    vm.pc = pc
+    let done = if vm.objs[co].kind is .Co(c) { vm.cos[c].state is .Done } else { true }
+    (out, done)
+}
+
+/// Whether the frame just woken paused inside `yield*`.
+fn Vm.at_raw_yield(vm: Vm) -> bool {
+    let f = vm.frames[vm.frames.len() - 1]
+    f.pc > 0 && vm.codes[f.code].ops[f.pc - 1] is .YieldRaw
+}
+
+/// Leaves the running frame with a value. Answers whether that ends the run, in which case the
+/// value is on the stack no more but in `early`.
+fn Vm.leave(mut vm: Vm, floor: u64, given: Val) -> bool {
+    let i = vm.frames.len() - 1
+    let f = vm.frames[i]
+    let v = given
+    vm.stack.truncate(f.base - 2)
+    vm.frames.truncate(i)
+    if f.ctor && !(v is .Obj(_)) { v = f.this }
+    if f.co != NIL {
+        let (is_async, is_gen, promise) = vm.co_facts(f.co)
+        if vm.objs[f.co].kind is .Co(c) { vm.cos[c].state = .Done }
+        if is_async && is_gen {
+            vm.gen_settle(f.co, v, false, true)
+            v = .Undef
+        } else if is_async {
+            vm.resolve(promise, v)
+            v = if f.resumed { .Undef } else { .Obj(promise) }
+        }
+    }
+    if i == floor { vm.early = v; return true }
+    vm.stack.push(v)
+    false
+}
+
+/// The loop that runs instructions.
+fn Vm.steps(mut vm: Vm, floor: u64) -> Val fails { Thrown } {
+    let top = vm.frames.len() - 1
+    let k = vm.frames[top].code.to_u64()
+    let pc = vm.frames[top].pc
+    let base = vm.frames[top].base
+    let count: u64 = 0
+    loop {
+        let op = vm.codes[k].ops[pc]
+        pc += 1
+        vm.pc = pc
+        count += 1
+        if count & 0xffff == 0 {
+            vm.steps_run += 0x10000
+            if vm.steps_run > vm.budget { fail vm.fault(.Range, "This script ran for too long") }
+        }
+        match op {
+            .Nop => {},
+            .Undef => vm.stack.push(.Undef),
+            .Null => vm.stack.push(.Null),
+            .True => vm.stack.push(.Bool(true)),
+            .False => vm.stack.push(.Bool(false)),
+            .Num(n) => vm.stack.push(.Num(n)),
+            .Str(s) => vm.stack.push(.Str(s)),
+            .Big(s) => { let v = vm.big_literal(s); vm.stack.push(v) },
+            .This => { let v = vm.frames[top].this; vm.stack.push(v) },
+            .Pop => vm.stack.truncate(vm.stack.len() - 1),
+            .Dup => { let v = vm.top(); vm.stack.push(v) },
+            .Dup2 => {
+                let n = vm.stack.len()
+                let a = vm.stack[n - 2]
+                let b = vm.stack[n - 1]
+                vm.stack.push(a)
+                vm.stack.push(b)
+            },
+            .Swap => {
+                let n = vm.stack.len()
+                let a = vm.stack[n - 2]
+                vm.stack[n - 2] = vm.stack[n - 1]
+                vm.stack[n - 1] = a
+            },
+            .Get(s) => { let v = vm.stack[base + s.to_u64()]; vm.stack.push(v) },
+            .Put(s) => { let v = vm.pop(); vm.stack[base + s.to_u64()] = v },
+            .GetCheck(s) => {
+                let v = vm.stack[base + s.to_u64()]
+                if v is .Tdz { fail vm.unset(k, pc) }
+                vm.stack.push(v)
+            },
+            .PutCheck(s) => {
+                let v = vm.pop()
+                if vm.stack[base + s.to_u64()] is .Tdz { fail vm.unset(k, pc) }
+                vm.stack[base + s.to_u64()] = v
+            },
+            .Tdz(s) => { vm.stack[base + s.to_u64()] = .Tdz },
+            .Copy(_) => {},
+            .GetBox(s) => { if vm.stack[base + s.to_u64()] is .Cell(c) { let v = vm.cells[c]; vm.stack.push(v) } },
+            .PutBox(s) => { let v = vm.pop(); if vm.stack[base + s.to_u64()] is .Cell(c) { vm.cells[c] = v } },
+            .GetBoxCheck(s) => {
+                if vm.stack[base + s.to_u64()] is .Cell(c) {
+                    let v = vm.cells[c]
+                    if v is .Tdz { fail vm.unset(k, pc) }
+                    vm.stack.push(v)
+                }
+            },
+            .PutBoxCheck(s) => {
+                let v = vm.pop()
+                if vm.stack[base + s.to_u64()] is .Cell(c) {
+                    if vm.cells[c] is .Tdz { fail vm.unset(k, pc) }
+                    vm.cells[c] = v
+                }
+            },
+            .NewBox(s) => { let c = vm.cell(.Tdz); vm.stack[base + s.to_u64()] = .Cell(c) },
+            .CopyBox(s) => {
+                if vm.stack[base + s.to_u64()] is .Cell(c) {
+                    let v = vm.cells[c]
+                    let made = vm.cell(v)
+                    vm.stack[base + s.to_u64()] = .Cell(made)
+                }
+            },
+            .Box(s) => {
+                let v = vm.stack[base + s.to_u64()]
+                let c = vm.cell(v)
+                vm.stack[base + s.to_u64()] = .Cell(c)
+            },
+            .GetUp(i) => { let v = vm.cells[vm.up(top, i)]; vm.stack.push(v) },
+            .PutUp(i) => { let v = vm.pop(); let c = vm.up(top, i); vm.cells[c] = v },
+            .GetUpCheck(i) => {
+                let v = vm.cells[vm.up(top, i)]
+                if v is .Tdz { fail vm.unset(k, pc) }
+                vm.stack.push(v)
+            },
+            .PutUpCheck(i) => {
+                let v = vm.pop()
+                let c = vm.up(top, i)
+                if vm.cells[c] is .Tdz { fail vm.unset(k, pc) }
+                vm.cells[c] = v
+            },
+            .SaveThis(s) => { vm.stack[base + s.to_u64()] = vm.frames[top].this },
+            .SaveTarget(s) => { vm.stack[base + s.to_u64()] = vm.frames[top].target },
+            .SaveFunc(s) => { vm.stack[base + s.to_u64()] = .Obj(vm.frames[top].func) },
+            .SaveArgs(s) => { let v = vm.make_arguments(top); vm.stack[base + s.to_u64()] = v },
+            .Rest(i) => {
+                let items: Vec<Val> = []
+                if vm.frames[top].args is .Obj(o) { for j in i.to_u64()..vm.objs[o].items.len() { items.push(vm.objs[o].items[j]) } }
+                let v = vm.array(move items)
+                vm.stack.push(v)
+            },
+            .Jump(d) => { pc = (pc.to_i64() + d.to_i64()).to_u64() },
+            .JumpTrue(d) => {
+                let v = vm.pop()
+                if vm.truthy(v) { pc = (pc.to_i64() + d.to_i64()).to_u64() }
+            },
+            .JumpFalse(d) => {
+                let v = vm.pop()
+                if !vm.truthy(v) { pc = (pc.to_i64() + d.to_i64()).to_u64() }
+            },
+            .KeepTrue(d) => { if vm.truthy(vm.top()) { pc = (pc.to_i64() + d.to_i64()).to_u64() } else { vm.stack.truncate(vm.stack.len() - 1) } },
+            .KeepFalse(d) => { if !vm.truthy(vm.top()) { pc = (pc.to_i64() + d.to_i64()).to_u64() } else { vm.stack.truncate(vm.stack.len() - 1) } },
+            .KeepSome(d) => { if vm.top() is .Undef | .Null { vm.stack.truncate(vm.stack.len() - 1) } else { pc = (pc.to_i64() + d.to_i64()).to_u64() } },
+            .Default(d) => { if vm.top() is .Undef { vm.stack.truncate(vm.stack.len() - 1) } else { pc = (pc.to_i64() + d.to_i64()).to_u64() } },
+            .Chain(d) => {
+                if vm.top() is .Undef | .Null {
+                    vm.set_top(.Undef)
+                    pc = (pc.to_i64() + d.to_i64()).to_u64()
+                }
+            },
+            .ChainCall(d) => {
+                let n = vm.stack.len()
+                if vm.stack[n - 2] is .Undef | .Null {
+                    vm.stack.truncate(n - 1)
+                    vm.set_top(.Undef)
+                    pc = (pc.to_i64() + d.to_i64()).to_u64()
+                }
+            },
+            .Bin(b) => {
+                let n = vm.stack.len()
+                let x = vm.stack[n - 2]
+                let y = vm.stack[n - 1]
+                let out: Val = .Hole
+                if x is .Num(l) && y is .Num(r) {
+                    out = match b {
+                        .Add => .Num(l + r),
+                        .Sub => .Num(l - r),
+                        .Mul => .Num(l * r),
+                        .Div => .Num(l / r),
+                        .Lt => .Bool(l < r),
+                        .Gt => .Bool(l > r),
+                        .Le => .Bool(l <= r),
+                        .Ge => .Bool(l >= r),
+                        .Same | .Eq => .Bool(l == r),
+                        .NotSame | .Ne => .Bool(l != r),
+                        .And => .Num((to_int32(l) & to_int32(r)).to_f64()),
+                        .Or => .Num((to_int32(l) | to_int32(r)).to_f64()),
+                        .Xor => .Num((to_int32(l) ^ to_int32(r)).to_f64()),
+                        .Shl => .Num((to_int32(l) << (to_uint32(r) & 31).to_i32()).to_f64()),
+                        .Shr => .Num((to_int32(l) >> (to_uint32(r) & 31).to_i32()).to_f64()),
+                        .Ushr => .Num((to_uint32(l) >> (to_uint32(r) & 31)).to_f64()),
+                        .Mod => .Num(remainder(l, r)),
+                        _ => .Hole,
+                    }
+                }
+                if out is .Hole { out = vm.binary(b, x, y)? }
+                vm.stack.truncate(n - 1)
+                vm.stack[n - 2] = out
+            },
+            .Inc => {
+                if vm.top() is .Num(v) { vm.set_top(.Num(v + 1.0)) } else {
+                    let v = vm.to_numeric(vm.top())?
+                    let out: Val = if v is .Num(x) { .Num(x + 1.0) } else { vm.big_step(v, 1) }
+                    vm.set_top(out)
+                }
+            },
+            .Dec => {
+                if vm.top() is .Num(v) { vm.set_top(.Num(v - 1.0)) } else {
+                    let v = vm.to_numeric(vm.top())?
+                    let out: Val = if v is .Num(x) { .Num(x - 1.0) } else { vm.big_step(v, -1) }
+                    vm.set_top(out)
+                }
+            },
+            .GetGlobal { name, cache } => {
+                let c = vm.caches[cache]
+                if c.shape == 1 && c.epoch == 0 {
+                    let v = vm.cells[c.slot]
+                    if v is .Tdz { fail vm.unset(k, pc) }
+                    vm.stack.push(v)
+                } else {
+                    let v = vm.global_value(name, cache, true)?
+                    vm.stack.push(v)
+                }
+            },
+            .TryGlobal { name, cache } => { let v = vm.global_value(name, cache, false)?; vm.stack.push(v) },
+            .PutGlobal { name, strict } => {
+                let v = vm.pop()
+                vm.put_global(name, v, strict)?
+            },
+            .Field { name, cache } => {
+                let v = vm.top()
+                let out: Val = .Hole
+                if v is .Obj(o) {
+                    let c = vm.caches[cache]
+                    if c.shape == vm.objs[o].shape && c.epoch == vm.epoch {
+                        out = vm.objs[if c.holder == NIL { o } else { c.holder }].slots[c.slot.to_u64()]
+                    }
+                }
+                if out is .Hole { out = vm.field(v, name, cache)? }
+                vm.set_top(out)
+            },
+            .FieldKeep { name, cache } => {
+                let v = vm.top()
+                let out: Val = .Hole
+                if v is .Obj(o) {
+                    let c = vm.caches[cache]
+                    if c.shape == vm.objs[o].shape && c.epoch == vm.epoch {
+                        out = vm.objs[if c.holder == NIL { o } else { c.holder }].slots[c.slot.to_u64()]
+                    }
+                }
+                if out is .Hole { out = vm.field(v, name, cache)? }
+                vm.set_top(out)
+                vm.stack.push(v)
+            },
+            .PutField { name, cache, strict } => {
+                let v = vm.pop()
+                let to = vm.top()
+                let done = false
+                if to is .Obj(o) {
+                    let c = vm.caches[cache]
+                    if c.shape == vm.objs[o].shape && c.holder == NIL && c.epoch == vm.epoch {
+                        vm.objs[o].slots[c.slot.to_u64()] = v
+                        done = true
+                    }
+                }
+                if !done { vm.put_field(to, name, cache, v, strict)? }
+                vm.set_top(v)
+            },
+            .Index => {
+                let key = vm.pop()
+                let from = vm.top()
+                let out = vm.index(from, key)?
+                vm.set_top(out)
+            },
+            .IndexKeep => {
+                let key = vm.pop()
+                let from = vm.top()
+                let out = vm.index(from, key)?
+                vm.set_top(out)
+                vm.stack.push(from)
+            },
+            .PutIndex(strict) => {
+                let n = vm.stack.len()
+                let to = vm.stack[n - 3]
+                let key = vm.stack[n - 2]
+                let v = vm.stack[n - 1]
+                let done = false
+                if to is .Obj(o) && key is .Num(at) && at >= 0.0 && vm.objs[o].kind is .Array {
+                    let i = at.to_u64()
+                    if i.to_f64() == at && i < vm.objs[o].items.len() && !vm.objs[o].fixed && !(vm.objs[o].items[i] is .Hole) {
+                        vm.objs[o].items[i] = v
+                        done = true
+                    }
+                }
+                if !done {
+                    if to is .Undef | .Null { let what = vm.describe(to); let name = vm.show_key(key); fail vm.wrong("Cannot set properties of $what (setting '$name')") }
+                    let name = vm.to_key(key)?
+                    vm.set(to, name, v, strict)?
+                }
+                vm.stack.truncate(n - 2)
+                vm.set_top(v)
+            },
+            .Call(n) => {
+                vm.frames[top].pc = pc
+                if vm.invoke(n.to_u64())? {
+                    top = vm.frames.len() - 1
+                    k = vm.frames[top].code.to_u64()
+                    pc = vm.frames[top].pc
+                    base = vm.frames[top].base
+                }
+            },
+            .Return => {
+                let v = vm.pop()
+                if vm.leave(floor, v) {
+                    vm.steps_run += count & 0xffff
+                    return vm.early
+                }
+                top = vm.frames.len() - 1
+                k = vm.frames[top].code.to_u64()
+                pc = vm.frames[top].pc
+                base = vm.frames[top].base
+            },
+            _ => {
+                // What is rarer lives in functions of its own, so that this one stays small.
+                vm.frames[top].pc = pc
+                if vm.rare(op, floor)? {
+                    vm.steps_run += count & 0xffff
+                    return vm.early
+                }
+                top = vm.frames.len() - 1
+                k = vm.frames[top].code.to_u64()
+                pc = vm.frames[top].pc
+                base = vm.frames[top].base
+            },
+        }
+    }
+}
+
+fn Vm.up(vm: Vm, top: u64, i: u32) -> u32 { vm.objs[vm.frames[top].func].cells[i] }
+
+/// The complaint about a variable read or set before its declaration.
+fn Vm.unset(mut vm: Vm, k: u64, pc: u64) -> Thrown {
+    let name = vm.name_at(k, pc)
+    if name.starts_with("super") || name.is_empty() || name.starts_with("this") { return vm.fault(.Reference, "Must call super constructor before using 'this' or returning from a derived constructor") }
+    vm.fault(.Reference, "Cannot access '$name' before initialization")
+}
+
+/// The name in the source where an instruction comes from.
+fn Vm.name_at(vm: Vm, k: u64, pc: u64) -> str {
+    let b: [u8] = vm.sources[vm.codes[k].source]
+    let from = vm.codes[k].at[pc - 1].to_u64()
+    let i = from
+    while i < b.len() && (float.html.is_digit(b[i]) || (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || b[i] == '_' || b[i] == '$' || b[i] >= 0x80) { i += 1 }
+    std.text.from_utf8_lossy(b[from..i])
+}
+
+/// Instructions that don't need to be quick. Answers whether the run is over.
+fn Vm.rare(mut vm: Vm, op: Op, floor: u64) -> bool fails { Thrown } {
+    let top = vm.frames.len() - 1
+    let base = vm.frames[top].base
+    match op {
+        .Tuck => {
+            let c = vm.pop()
+            let b = vm.pop()
+            let a = vm.pop()
+            vm.stack.push(c)
+            vm.stack.push(a)
+            vm.stack.push(b)
+        },
+        .DeclareVar(name) => {
+            if vm.lex.contains(name) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
+            let g = vm.global
+            if vm.own_slot(g, .Name(name))? is .None { vm.create(g, .Name(name), .Undef)? }
+        },
+        .DeclareFunc(name) => {
+            if vm.lex.contains(name) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
+            let v = vm.pop()
+            let g = vm.global
+            vm.create(g, .Name(name), v)?
+        },
+        .DeclareLex { name, konst } => {
+            if vm.lex.contains(name) { fail vm.fault(.Syntax, "Identifier '${vm.atoms.names[name]}' has already been declared") }
+            let c = vm.cell(.Tdz)
+            vm.lex.insert(name, (c, konst))
+        },
+        .InitLex(name) => {
+            let v = vm.pop()
+            if vm.lex.lookup(name) is .Some(x) { let c = x.0; vm.cells[c] = v }
+        },
+        .DeleteGlobal(name) => {
+            let g = vm.global
+            let v = if vm.lex.contains(name) { false } else { vm.remove(g, .Name(name))? }
+            vm.stack.push(.Bool(v))
+        },
+        .ThrowConst(_) => fail vm.wrong("Assignment to constant variable."),
+        .Delete(strict) => {
+            let key = vm.pop()
+            let from = vm.pop()
+            if from is .Undef | .Null { let what = vm.describe(from); fail vm.wrong("Cannot convert $what to object") }
+            let name = vm.to_key(key)?
+            let o = vm.to_object(from)?
+            let done = vm.remove(o, name)?
+            if !done && strict { fail vm.wrong("Cannot delete property '${vm.show_key(key)}'") }
+            vm.stack.push(.Bool(done))
+        },
+        .Super => {
+            let f = vm.pop()
+            let key = vm.pop()
+            let this = vm.pop()
+            let home = vm.home_proto(f)
+            let name = vm.to_key(key)?
+            let v: Val = if home == NIL { .Undef } else { vm.get_from(home, name, this)? }
+            vm.stack.push(v)
+        },
+        .PutSuper => {
+            let f = vm.pop()
+            let v = vm.pop()
+            let key = vm.pop()
+            let this = vm.pop()
+            let home = vm.home_proto(f)
+            let name = vm.to_key(key)?
+            if home != NIL && !vm.set_on(home, name, v, this)? { fail vm.wrong("Cannot assign to read only property '${vm.show_key(key)}'") }
+            vm.stack.push(v)
+        },
+        .KeyFor => {
+            let n = vm.stack.len()
+            let from = vm.stack[n - 2]
+            if from is .Undef | .Null { let what = vm.describe(from); let name = vm.show_key(vm.top()); fail vm.wrong("Cannot read properties of $what (reading '$name')") }
+            if !(vm.top() is .Num(_) | .Str(_)) { let key = vm.to_key(vm.top())?; let v = vm.key_value(key); vm.set_top(v) }
+        },
+        .Private => {
+            let s = vm.pop()
+            let o = vm.pop()
+            let v = vm.get_private(o, s)?
+            vm.stack.push(v)
+        },
+        .PrivateKeep => {
+            let s = vm.pop()
+            let o = vm.pop()
+            let v = vm.get_private(o, s)?
+            vm.stack.push(v)
+            vm.stack.push(o)
+        },
+        .PutPrivate => {
+            let v = vm.pop()
+            let s = vm.pop()
+            let o = vm.pop()
+            vm.put_private(o, s, v)?
+            vm.stack.push(v)
+        },
+        .HasPrivate => {
+            let s = vm.pop()
+            let o = vm.pop()
+            let .Obj(id) = o else { fail vm.wrong("Cannot use 'in' operator to search for a private field in a value that isn't an object") }
+            let found = if s is .Sym(x) { vm.shapes[vm.objs[id].shape].find(HEAP + x) != NIL } else { false }
+            vm.stack.push(.Bool(found))
+        },
+        .NewPrivate(name) => {
+            vm.syms.push(Sym { text: name, private: true })
+            vm.stack.push(.Sym(vm.syms.len().to_u32() - 1))
+        },
+        .ToKey => { if !(vm.top() is .Str(_)) { let key = vm.to_key(vm.top())?; let v = vm.key_value(key); vm.set_top(v) } },
+        .ToNumeric => { let v = vm.to_numeric(vm.top())?; vm.set_top(v) },
+        .ToText => {
+            if !(vm.top() is .Str(_)) {
+                if vm.top() is .Sym(_) { fail vm.wrong("Cannot convert a Symbol value to a string") }
+                let s = vm.to_str(vm.top())?
+                vm.set_top(.Str(s))
+            }
+        },
+        .Neg => {
+            let v = vm.to_numeric(vm.top())?
+            let out: Val = if v is .Num(n) { .Num(-n) } else if v is .Big(b) { vm.big(vm.bigs[b].neg()) } else { v }
+            vm.set_top(out)
+        },
+        .Plus => { let n = vm.to_number(vm.top())?; vm.set_top(.Num(n)) },
+        .Not => { let v = !vm.truthy(vm.top()); vm.set_top(.Bool(v)) },
+        .BitNot => {
+            let v = vm.to_numeric(vm.top())?
+            let out: Val = if v is .Num(n) { .Num((~to_int32(n)).to_f64()) } else if v is .Big(b) { vm.big(vm.bigs[b].bit_not()) } else { v }
+            vm.set_top(out)
+        },
+        .Typeof => { let v = vm.type_name(vm.top()); vm.set_top(.Str(v)) },
+        .CallSpread => {
+            let list = vm.pop()
+            let n = vm.spread(list)
+            let _ = vm.invoke(n)?
+        },
+        .New(n) => {
+            let f = vm.stack[vm.stack.len() - n.to_u64() - 2]
+            let _ = vm.invoke_new(n.to_u64(), f)?
+        },
+        .NewSpread => {
+            let list = vm.pop()
+            let f = vm.stack[vm.stack.len() - 2]
+            let n = vm.spread(list)
+            let _ = vm.invoke_new(n, f)?
+        },
+        .Parent => {
+            let target = vm.pop()
+            let f = vm.pop()
+            let parent: Val = if f is .Obj(o) && vm.proto_of(o) != NIL { .Obj(vm.proto_of(o)) } else { .Undef }
+            vm.stack.push(parent)
+            vm.stack.push(target)
+        },
+        .SuperCall(n) => {
+            let target = vm.stack[vm.stack.len() - n.to_u64() - 1]
+            if !vm.constructs(vm.stack[vm.stack.len() - n.to_u64() - 2]) { fail vm.wrong("Super constructor is not a constructor") }
+            let _ = vm.invoke_new(n.to_u64(), target)?
+        },
+        .SuperSpread => {
+            let list = vm.pop()
+            let target = vm.top()
+            if !vm.constructs(vm.stack[vm.stack.len() - 2]) { fail vm.wrong("Super constructor is not a constructor") }
+            let n = vm.spread(list)
+            let _ = vm.invoke_new(n, target)?
+        },
+        .FirstThis { slot, up } => {
+            let c = NIL
+            if up { c = vm.up(top, slot) } else if vm.stack[base + slot.to_u64()] is .Cell(x) { c = x }
+            let old = if c == NIL { vm.stack[base + slot.to_u64()] } else { vm.cells[c] }
+            if !(old is .Tdz) { fail vm.fault(.Reference, "Super constructor may only be called once") }
+            if c == NIL { vm.stack[base + slot.to_u64()] = vm.top() } else { vm.cells[c] = vm.top() }
+        },
+        .InitFields => {
+            let f = vm.pop()
+            if f is .Obj(class) && vm.top() is .Obj(o) { vm.init_fields(o, class)? }
+        },
+        .Closure(code) => { let v = vm.closure(code, top); vm.stack.push(v) },
+        .CtorReturn => {
+            let this = vm.pop()
+            let v = vm.top()
+            if !(v is .Obj(_)) {
+                if !(v is .Undef) { fail vm.wrong("Derived constructors may only return object or undefined") }
+                if this is .Tdz { fail vm.fault(.Reference, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+                vm.set_top(this)
+            }
+        },
+        .Throw => { let v = vm.pop(); fail Thrown { v } },
+        .Array(n) => {
+            let from = vm.stack.len() - n.to_u64()
+            let items: Vec<Val> = Vec.with_capacity(n.to_u64())
+            for i in from..vm.stack.len() { items.push(vm.stack[i]) }
+            vm.stack.truncate(from)
+            let v = vm.array(move items)
+            vm.stack.push(v)
+        },
+        .Push => { let v = vm.pop(); vm.push_item(v) },
+        .PushHole => vm.push_item(.Hole),
+        .PushAll => {
+            let from = vm.pop()
+            let items = vm.list_of(from)?
+            for v in items { vm.push_item(v) }
+        },
+        .Object => { let o = vm.object(); vm.stack.push(.Obj(o)) },
+        .Define(name) => {
+            let v = vm.pop()
+            if vm.top() is .Obj(o) { if vm.shapes[vm.objs[o].shape].find(name) == NIL { vm.add_slot(o, name, v, PLAIN) } else { vm.create(o, .Name(name), v)? } }
+        },
+        .DefineKey | .DefineField => {
+            let v = vm.pop()
+            let key = vm.pop()
+            if vm.top() is .Obj(o) { vm.define_field(o, key, v)? }
+        },
+        .Method { how, shown } => {
+            let f = vm.pop()
+            let key = vm.pop()
+            let .Obj(o) = vm.top() else { return false }
+            vm.set_home(f, o)
+            let name = vm.to_key(key)?
+            let flags = if shown { PLAIN } else { HIDDEN }
+            if how == 0 { let _ = vm.define_own(o, name, Desc { v: .Some(f), flags, mask: PLAIN })? } else {
+                let d = Desc { flags: flags & ~WRITABLE, mask: ENUMERABLE | CONFIGURABLE }
+                if how == 1 { d.get = .Some(f) } else { d.set = .Some(f) }
+                let _ = vm.define_own(o, name, d)?
+            }
+        },
+        .SetProto => {
+            let v = vm.pop()
+            if vm.top() is .Obj(o) { if v is .Obj(p) { vm.set_proto(o, p) } else if v is .Null { vm.set_proto(o, NIL) } }
+        },
+        .CopyAll => {
+            let from = vm.pop()
+            if vm.top() is .Obj(o) { vm.copy_all(o, from, [])? }
+        },
+        .RestOf(n) => {
+            let from = vm.stack.len() - n.to_u64()
+            let skip: Vec<Key> = []
+            for i in from..vm.stack.len() { let key = vm.to_key(vm.stack[i])?; skip.push(key) }
+            vm.stack.truncate(from)
+            let source = vm.pop()
+            let o = vm.object()
+            vm.copy_all(o, source, skip)?
+            vm.stack.push(.Obj(o))
+        },
+        .NeedObject => { if vm.top() is .Undef | .Null { let what = vm.describe(vm.top()); fail vm.wrong("Cannot destructure '$what' as it is $what.") } },
+        .Class { code, derived } => vm.make_class(code, derived, top)?,
+        .AddField(how) => {
+            let home = vm.pop()
+            let f = vm.pop()
+            if home is .Obj(h) { vm.set_home(f, h) }
+            if how == 20 { vm.stack.push(f); return false }
+            let key = vm.pop()
+            let .Obj(ctor) = vm.top() else { return false }
+            if how >= 12 { vm.add_private(ctor, key, f, how - 12)?; return false }
+            if vm.objs[ctor].kind is .Func { code, home: from, brand } {
+                let b = brand
+                if b == NIL {
+                    vm.brands.push([])
+                    b = vm.brands.len().to_u32() - 1
+                    vm.objs[ctor].kind = .Func { code, home: from, brand: b }
+                }
+                vm.brands[b].push(.Num(how.to_f64()))
+                vm.brands[b].push(key)
+                vm.brands[b].push(f)
+            }
+        },
+        .SetName(how) => {
+            let n = vm.stack.len()
+            let key = vm.stack[n - 2]
+            if vm.stack[n - 1] is .Obj(f) {
+                let text = if key is .Sym(s) { if vm.syms[s].text == NIL { "" } else if vm.syms[s].private { vm.atoms.names[vm.syms[s].text].clone() } else { "[${vm.atoms.names[vm.syms[s].text]}]" } } else { let s = vm.to_str(key)?; vm.own(s) }
+                let v = vm.str(match how { 1 => "get $text", 2 => "set $text", _ => text })
+                vm.thaw(f)
+                // A class with a static `name` keeps it.
+                let at = vm.shapes[vm.objs[f].shape].find(A_NAME)
+                if at == NIL { vm.add_slot(f, A_NAME, v, CONFIGURABLE) } else if vm.shapes[vm.objs[f].shape].flags[at.to_u64()] == CONFIGURABLE { vm.objs[f].slots[at.to_u64()] = v }
+            }
+        },
+        .Template(id) => { let v = vm.template_object(id); vm.stack.push(v) },
+        .Regex { body, flags } => { let v = vm.make_regex(body, flags)?; vm.stack.push(v) },
+        .IterOpen(s) => {
+            let from = vm.pop()
+            vm.iter_open(base + s.to_u64(), from, false)?
+        },
+        .IterOpenAsync(s) => {
+            let from = vm.pop()
+            vm.iter_open(base + s.to_u64(), from, true)?
+        },
+        .IterStep(s) => {
+            if vm.iter_step(base + s.to_u64())? is .Some(v) {
+                vm.stack.push(v)
+                vm.stack.push(.Bool(true))
+            } else {
+                vm.stack.push(.Bool(false))
+            }
+        },
+        .IterTake(s) => {
+            let at = base + s.to_u64()
+            let v: Val = if vm.stack[at] is .Undef { .Undef } else { vm.iter_step(at)? ?? .Undef }
+            vm.stack.push(v)
+        },
+        .IterRest(s) => {
+            let at = base + s.to_u64()
+            let items: Vec<Val> = []
+            if !(vm.stack[at] is .Undef) { while vm.iter_step(at)? is .Some(v) { items.push(v) } }
+            let v = vm.array(move items)
+            vm.stack.push(v)
+        },
+        .IterClose(s) => {
+            let at = base + s.to_u64()
+            let it = vm.stack[at]
+            vm.stack[at] = .Undef
+            if !(it is .Undef) { vm.iter_close(it)? }
+        },
+        .IterQuiet(s) => {
+            let at = base + s.to_u64()
+            let it = vm.stack[at]
+            vm.stack[at] = .Undef
+            if !(it is .Undef) { vm.iter_close(it) catch { Thrown { .. } => {} } }
+        },
+        .IterCall(s) => {
+            let at = base + s.to_u64()
+            let v = vm.call(vm.stack[at + 1], vm.stack[at], [])?
+            vm.stack.push(v)
+        },
+        .IterDone(s) => {
+            let r = vm.pop()
+            if !(r is .Obj(_)) { fail vm.wrong("Iterator result is not an object") }
+            let done = vm.get(r, .Name(A_DONE))?
+            if vm.truthy(done) {
+                vm.stack[base + s.to_u64()] = .Undef
+                vm.stack.push(.Bool(false))
+            } else {
+                let v = vm.get(r, .Name(A_VALUE))?
+                vm.stack.push(v)
+                vm.stack.push(.Bool(true))
+            }
+        },
+        .IterReturn(s) => {
+            let at = base + s.to_u64()
+            let it = vm.stack[at]
+            let out: Val = .Undef
+            vm.stack[at + 1] = .Undef
+            if !(it is .Undef) {
+                let f = vm.get(it, .Name(K_RETURN))?
+                if !(f is .Undef | .Null) {
+                    out = vm.call(f, it, [])?
+                    vm.stack[at + 1] = .Bool(true)
+                }
+            }
+            vm.stack.push(out)
+        },
+        .IterCheck(s) => {
+            let v = vm.pop()
+            if vm.stack[base + s.to_u64() + 1] is .Bool(_) && !(v is .Obj(_)) { fail vm.wrong("Iterator result is not an object") }
+        },
+        .NameOpen(s) => {
+            let from = vm.pop()
+            let v: Val = .Undef
+            if !(from is .Undef | .Null) {
+                let o = vm.to_object(from)?
+                let names = vm.names_in(o)?
+                let it = vm.make(NIL, .NameIter { of: o, at: 0 })
+                vm.objs[it].cells = move names
+                v = .Obj(it)
+            }
+            vm.stack[base + s.to_u64()] = v
+        },
+        .NameStep(s) => {
+            if vm.stack[base + s.to_u64()] is .Obj(it) {
+                loop {
+                    let next = NIL
+                    let of: u32 = 0
+                    if vm.objs[it].kind is .NameIter { of: o, at } {
+                        of = o
+                        if at.to_u64() < vm.objs[it].cells.len() {
+                            next = vm.objs[it].cells[at]
+                            vm.objs[it].kind = .NameIter { of: o, at: at + 1 }
+                        }
+                    }
+                    if next == NIL { break }
+                    // Skip what was removed since.
+                    let key = vm.key_of_atom(next)
+                    if !vm.has(of, key)? { continue }
+                    vm.stack.push(.Str(next))
+                    vm.stack.push(.Bool(true))
+                    return false
+                }
+            }
+            vm.stack.push(.Bool(false))
+        },
+        .Try(d) => {
+            let pc = vm.frames[top].pc.to_i64() + d.to_i64()
+            vm.handlers.push(Handler { frame: top, pc: pc.to_u64(), height: vm.stack.len() })
+        },
+        .PopTry => vm.handlers.truncate(vm.handlers.len() - 1),
+        .GenStart => {
+            let code = vm.frames[top].code.to_u64()
+            let is_async = vm.codes[code].is_async
+            let proto = vm.proto_for(.Obj(vm.frames[top].func), if is_async { vm.p.async_generator } else { vm.p.generator })?
+            let co = vm.make(proto, vm.new_co(Coroutine { frame: vm.frames[top], is_async, is_gen: true }))
+            vm.suspend(co)
+            vm.early = .Obj(co)
+            if vm.frames.len() == floor { return true }
+            vm.stack.push(.Obj(co))
+        },
+        .AsyncStart => {
+            let promise = vm.new_promise()
+            let co = vm.make(NIL, vm.new_co(Coroutine { frame: vm.frames[top], is_async: true, promise, state: .Running }))
+            vm.frames[top].co = co
+        },
+        .Await => {
+            let v = vm.pop()
+            let co = vm.frames[top].co
+            let resumed = vm.frames[top].resumed
+            let p = vm.promise_of(v)?
+            vm.suspend(co)
+            vm.subscribe(p, .Resume(co))
+            let (_, is_gen, promise) = vm.co_facts(co)
+            vm.early = if resumed || is_gen { .Undef } else { .Obj(promise) }
+            if vm.frames.len() == floor { return true }
+            vm.stack.push(vm.early)
+        },
+        .Yield | .YieldRaw => {
+            let v = vm.pop()
+            let co = vm.frames[top].co
+            let (is_async, _, _) = vm.co_facts(co)
+            vm.suspend(co)
+            vm.early = v
+            if is_async {
+                vm.early = .Undef
+                vm.gen_settle(co, v, false, false)
+            }
+            return true
+        },
+        .OnReturn(d) => {
+            let how = vm.pop()
+            if how is .Num(n) && n != 2.0 { let pc = vm.frames[top].pc.to_i64() + d.to_i64(); vm.frames[top].pc = pc.to_u64() }
+        },
+        .Delegate(s) => vm.delegate(base + s.to_u64(), false)?,
+        .DelegateCall(s) => vm.delegate(base + s.to_u64(), true)?,
+        .DelegateDone => {
+            let state = vm.pop()
+            let r = vm.pop()
+            vm.delegate_result(r, state)?
+        },
+        .Import => {
+            let from = vm.pop()
+            let v = vm.import_call(from)?
+            vm.stack.push(v)
+        },
+        .ImportMeta => { let v = vm.import_meta(); vm.stack.push(v) },
+        .Fail(_) => fail vm.fault(.Reference, "Unsupported reference to 'super'"),
+        _ => fail vm.fault(.Plain, "The interpreter met an instruction it doesn't know"),
+    }
+    false
+}
+
+/// One step of the iterator `yield*` hands over to: `sent mode -> value state`, or for an async
+/// generator `sent mode -> result state` with the rest left for `DelegateDone`.
+fn Vm.delegate(mut vm: Vm, at: u64, wait: bool) fails { Thrown } {
+    let mode = if vm.pop() is .Num(n) { n } else { 0.0 }
+    let v = vm.pop()
+    let it = vm.stack[at]
+    let r: Val = .Undef
+    if mode == 0.0 {
+        r = vm.call(vm.stack[at + 1], it, [v])?
+    } else {
+        let f = vm.get(it, .Name(if mode == 1.0 { K_THROW } else { K_RETURN }))?
+        if f is .Undef | .Null {
+            if mode == 2.0 {
+                // Nobody to tell: just return.
+                vm.stack.push(v)
+                vm.stack.push(.Num(if wait { 12.0 } else { 2.0 }))
+                return
+            }
+            vm.iter_close(it)?
+            fail vm.wrong("The iterator does not provide a 'throw' method")
+        }
+        r = vm.call(f, it, [v])?
+    }
+    if wait {
+        vm.stack.push(r)
+        vm.stack.push(.Num(mode))
+        return
+    }
+    vm.delegate_result(r, .Num(mode))?
+}
+
+fn Vm.delegate_result(mut vm: Vm, r: Val, mode: Val) fails { Thrown } {
+    let m = if mode is .Num(n) { n } else { 0.0 }
+    if m == 12.0 {
+        vm.stack.push(r)
+        vm.stack.push(.Num(2.0))
+        return
+    }
+    if !(r is .Obj(_)) { fail vm.wrong("Iterator result is not an object") }
+    let done = vm.get(r, .Name(A_DONE))?
+    let v = vm.get(r, .Name(A_VALUE))?
+    vm.stack.push(v)
+    vm.stack.push(.Num(if !vm.truthy(done) { 0.0 } else if m == 2.0 { 2.0 } else { 1.0 }))
+}
+
+/// Pushes an array's elements, answering how many.
+fn Vm.spread(mut vm: Vm, list: Val) -> u64 {
+    let .Obj(o) = list else { return 0 }
+    let n = vm.objs[o].items.len()
+    for i in 0..n { let v = vm.objs[o].items[i]; vm.stack.push(if v is .Hole { .Undef } else { v }) }
+    n
+}
+
+fn Vm.push_item(mut vm: Vm, v: Val) {
+    if vm.top() is .Obj(o) {
+        vm.objs[o].items.push(v)
+        vm.objs[o].len += 1
+    }
+}
+
+/// The object that `super` in a function starts from.
+fn Vm.home_proto(vm: Vm, f: Val) -> u32 {
+    if f is .Obj(o) && vm.objs[o].kind is .Func { home, .. } && home != NIL { vm.proto_of(home) } else { NIL }
+}
+
+fn Vm.set_home(mut vm: Vm, f: Val, o: u32) { if f is .Obj(id) && vm.objs[id].kind is .Func { code, brand, .. } { vm.objs[id].kind = .Func { code, home: o, brand } } }
+
+fn Vm.closure(mut vm: Vm, code: u32, top: u64) -> Val {
+    let k = code.to_u64()
+    let base = vm.frames[top].base
+    let cells: Vec<u32> = Vec.with_capacity(vm.codes[k].ups.len())
+    for i in 0..vm.codes[k].ups.len() {
+        let index = vm.codes[k].ups[i].index
+        if vm.codes[k].ups[i].local {
+            cells.push(if vm.stack[base + index.to_u64()] is .Cell(c) { c } else { 0 })
+        } else {
+            cells.push(vm.up(top, index))
+        }
+    }
+    let proto = if vm.codes[k].is_gen { if vm.codes[k].is_async { vm.p.async_gen_function } else { vm.p.gen_function } } else if vm.codes[k].is_async { vm.p.async_function } else { vm.p.function }
+    let shape = vm.root(proto)
+    .Obj(vm.alloc(Obj { shape, cells, kind: .Func { code, home: NIL, brand: NIL }, lazy: true }))
+}
+
+/// Adds the properties every function has, put off until someone looks.
+pub fn Vm.thaw(mut vm: Vm, o: u32) {
+    if !vm.objs[o].lazy { return }
+    vm.objs[o].lazy = false
+    let code = NIL
+    if vm.objs[o].kind is .Func { code: k, .. } { code = k }
+    if code != NIL {
+        let k = code.to_u64()
+        vm.add_slot(o, A_LENGTH, .Num(vm.codes[k].length.to_f64()), CONFIGURABLE)
+        vm.add_slot(o, A_NAME, .Str(vm.codes[k].name), CONFIGURABLE)
+        if vm.codes[k].is_gen {
+            let made = vm.make(if vm.codes[k].is_async { vm.p.async_generator } else { vm.p.generator }, .Plain)
+            vm.add_slot(o, A_PROTOTYPE, .Obj(made), WRITABLE)
+        } else if vm.codes[k].role is .Plain && !vm.codes[k].is_async {
+            let made = vm.object()
+            vm.add_slot(made, A_CONSTRUCTOR, .Obj(o), HIDDEN)
+            vm.add_slot(o, A_PROTOTYPE, .Obj(made), WRITABLE)
+        }
+    }
+}
+
+/// `[base] -> ctor proto`
+fn Vm.make_class(mut vm: Vm, code: u32, derived: bool, top: u64) fails { Thrown } {
+    let above = vm.p.object
+    let parent = vm.p.function
+    if derived {
+        let base = vm.pop()
+        if base is .Null { above = NIL } else {
+            if !vm.constructs(base) { let what = vm.describe(base); fail vm.wrong("Class extends value $what is not a constructor or null") }
+            let v = vm.get(base, .Name(A_PROTOTYPE))?
+            if v is .Obj(p) { above = p } else if v is .Null { above = NIL } else { fail vm.wrong("Class extends value does not have valid prototype property") }
+            if base is .Obj(o) { parent = o }
+        }
+    }
+    let proto = vm.make(above, .Plain)
+    let ctor = vm.closure(code, top)
+    let .Obj(c) = ctor else { return }
+    if parent != vm.p.function { vm.set_proto(c, parent) }
+    vm.thaw(c)
+    vm.set_home(ctor, proto)
+    vm.add_slot(c, A_PROTOTYPE, .Obj(proto), 0)
+    vm.add_slot(proto, A_CONSTRUCTOR, ctor, HIDDEN)
+    vm.stack.push(ctor)
+    vm.stack.push(.Obj(proto))
+}
+
+fn Vm.make_arguments(mut vm: Vm, top: u64) -> Val {
+    let items: Vec<Val> = []
+    if vm.frames[top].args is .Obj(o) { items = vm.objs[o].items.clone() }
+    let n = items.len()
+    let o = vm.make(vm.p.object, .Arguments)
+    vm.objs[o].items = move items
+    vm.add_slot(o, A_LENGTH, .Num(n.to_f64()), HIDDEN)
+    let values: Val = .Obj(vm.p.array_values)
+    vm.add_slot(o, HEAP + SYM_ITERATOR, values, HIDDEN)
+    if vm.codes[vm.frames[top].code].strict {
+        let thrower = vm.p.thrower
+        let pair = vm.make(NIL, .Accessor { get: .Obj(thrower), set: .Obj(thrower) })
+        vm.add_slot(o, A_CALLEE, .Obj(pair), ACCESSOR)
+    } else {
+        vm.add_slot(o, A_CALLEE, .Obj(vm.frames[top].func), HIDDEN)
+    }
+    .Obj(o)
+}
+
+fn Vm.template_object(mut vm: Vm, id: u32) -> Val {
+    let known = vm.template_objs[id]
+    if known != NIL { return .Obj(known) }
+    let cooked: Vec<Val> = []
+    let raw: Vec<Val> = []
+    for a in vm.templates[id].0 { cooked.push(if a == NIL { .Undef } else { .Str(a) }) }
+    for a in vm.templates[id].1 { raw.push(.Str(a)) }
+    let r = vm.array(move raw)
+    let v = vm.array(move cooked)
+    if r is .Obj(o) { vm.freeze(o) }
+    if v is .Obj(o) {
+        vm.add_slot(o, A_RAW, r, 0)
+        vm.freeze(o)
+        vm.template_objs[id] = o
+    }
+    v
+}
+
+// Iterating
+
+/// Starts iterating, keeping the iterator and its `next` at `at` on the stack.
+fn Vm.iter_open(mut vm: Vm, at: u64, from: Val, wait: bool) fails { Thrown } {
+    if wait {
+        let f = vm.get(from, sym(SYM_ASYNC_ITERATOR))?
+        if !(f is .Undef | .Null) {
+            let it = vm.call(f, from, [])?
+            if !(it is .Obj(_)) { fail vm.wrong("Result of the Symbol.asyncIterator method is not an object") }
+            let next = vm.get(it, .Name(A_NEXT))?
+            vm.stack[at] = it
+            vm.stack[at + 1] = next
+            return
+        }
+    }
+    let it = vm.iterator(from)?
+    let next = vm.get(it, .Name(A_NEXT))?
+    if wait {
+        it = .Obj(vm.make(vm.p.async_from_sync, .AsyncIter { of: it, next }))
+        next = vm.get(it, .Name(A_NEXT))?
+    }
+    vm.stack[at] = it
+    vm.stack[at + 1] = next
+}
+
+pub fn Vm.iterator(mut vm: Vm, from: Val) -> Val fails { Thrown } {
+    if from is .Undef | .Null { let what = vm.describe(from); fail vm.wrong("$what is not iterable") }
+    let f = vm.get(from, sym(SYM_ITERATOR))?
+    if !vm.callable(f) {
+        let what = vm.describe(from)
+        fail vm.wrong("$what is not iterable")
+    }
+    let it = vm.call(f, from, [])?
+    if !(it is .Obj(_)) { fail vm.wrong("Result of the Symbol.iterator method is not an object") }
+    it
+}
+
+/// The next value of the iterator at `at` on the stack. Clears it once it ends or fails.
+fn Vm.iter_step(mut vm: Vm, at: u64) -> Option<Val> fails { Thrown } {
+    let it = vm.stack[at]
+    let next = vm.stack[at + 1]
+    vm.stack[at] = .Undef
+    let v = vm.iter_next(it, next)?
+    if v is .Some(_) { vm.stack[at] = it }
+    v
+}
+
+pub fn Vm.iter_next(mut vm: Vm, it: Val, next: Val) -> Option<Val> fails { Thrown } {
+    // The iterators of arrays, untouched, need no result objects.
+    if it is .Obj(o) && next is .Obj(f) && f == vm.p.array_next && vm.objs[o].kind is .ArrayIter { .. } { return vm.array_step(o)? }
+    let r = vm.call(next, it, [])?
+    if !(r is .Obj(_)) { let what = vm.describe(r); fail vm.wrong("Iterator result $what is not an object") }
+    let done = vm.get(r, .Name(A_DONE))?
+    if vm.truthy(done) { return .None }
+    .Some(vm.get(r, .Name(A_VALUE))?)
+}
+
+pub fn Vm.iter_close(mut vm: Vm, it: Val) fails { Thrown } {
+    if it is .Obj(o) && vm.objs[o].kind is .ArrayIter { .. } && vm.objs[o].slots.is_empty() { return }
+    let f = vm.get(it, .Name(K_RETURN))?
+    if f is .Undef | .Null { return }
+    let r = vm.call(f, it, [])?
+    if !(r is .Obj(_)) { fail vm.wrong("Iterator result is not an object") }
+}
+
+/// Closes an iterator because of a failure, which is what counts.
+pub fn Vm.iter_abandon(mut vm: Vm, it: Val) { vm.iter_close(it) catch { Thrown { .. } => {} } }
+
+/// Everything an iterable gives.
+pub fn Vm.list_of(mut vm: Vm, from: Val) -> Vec<Val> fails { Thrown } {
+    let it = vm.iterator(from)?
+    let next = vm.get(it, .Name(A_NEXT))?
+    let out: Vec<Val> = []
+    while vm.iter_next(it, next)? is .Some(v) { out.push(v) }
+    out
+}
+
+pub fn Vm.iter_result(mut vm: Vm, v: Val, done: bool) -> Val {
+    let o = vm.object()
+    vm.add_slot(o, A_VALUE, v, PLAIN)
+    vm.add_slot(o, A_DONE, .Bool(done), PLAIN)
+    .Obj(o)
+}
+
+/// The next element of an array iterator.
+pub fn Vm.array_step(mut vm: Vm, it: u32) -> Option<Val> fails { Thrown } {
+    let .ArrayIter { of, at, how } = vm.objs[it].kind else { return .None }
+    let (o, i, w) = (of, at, how)
+    if o == NIL { return .None }
+    let n = vm.length_of(o)?
+    if i.to_f64() >= n {
+        vm.objs[it].kind = .ArrayIter { of: NIL, at, how }
+        return .None
+    }
+    vm.objs[it].kind = .ArrayIter { of, at: at + 1, how }
+    if w is .Keys { return .Some(.Num(i.to_f64())) }
+    let v: Val = if vm.objs[o].kind is .Array && i.to_u64() < vm.objs[o].items.len() && !(vm.objs[o].items[i.to_u64()] is .Hole) { vm.objs[o].items[i.to_u64()] } else { vm.get(.Obj(o), .At(i))? }
+    if w is .Values { return .Some(v) }
+    .Some(vm.array([.Num(i.to_f64()), v]))
+}
+
+// Promises
+
+pub fn Vm.new_promise(mut vm: Vm) -> u32 { vm.make(vm.p.promise, vm.promise_state()) }
+
+/// Turns any value into a promise, as `await` does.
+pub fn Vm.promise_of(mut vm: Vm, v: Val) -> u32 fails { Thrown } {
+    if v is .Obj(o) && vm.objs[o].kind is .Promise(_) {
+        let c = vm.get(v, .Name(A_CONSTRUCTOR))?
+        if c is .Obj(k) && k == vm.p.promise_ctor { return o }
+    }
+    let p = vm.new_promise()
+    vm.resolve(p, v)
+    p
+}
+
+/// Settles a promise with a value, following it if it is itself a promise.
+pub fn Vm.resolve(mut vm: Vm, p: u32, v: Val) {
+    let .Obj(o) = v else { vm.settle(p, false, v); return }
+    if o == p {
+        let bad = vm.wrong("Chaining cycle detected for promise #<Promise>")
+        vm.settle(p, true, bad.v)
+        return
+    }
+    let then = vm.get(v, .Name(A_THEN)) catch { Thrown { v } => {
+        vm.settle(p, true, v)
+        return
+    } }
+    if !vm.callable(then) { vm.settle(p, false, v); return }
+    vm.jobs.push(Job { wake: .Then { ok: then, bad: v, to: p }, reject: false, v: .Hole })
+}
+
+/// Settles a promise for good, and queues whoever waits for it.
+pub fn Vm.settle(mut vm: Vm, p: u32, reject: bool, v: Val) {
+    if p == NIL { return }
+    let waiting: Vec<Reaction> = []
+    let handled = true
+    if vm.objs[p].kind is .Promise(q) {
+        if vm.promises[q].state != 0 { return }
+        vm.promises[q].state = if reject { 2 } else { 1 }
+        vm.promises[q].value = v
+        waiting = std.mem.take(mut vm.promises[q].then)
+        handled = vm.promises[q].handled
+    }
+    for r in waiting { vm.jobs.push(Job { wake: r.wake, reject, v }) }
+    if reject && !handled { vm.unhandled.push(p) }
+}
+
+pub fn Vm.subscribe(mut vm: Vm, p: u32, wake: Wake) {
+    let state: u8 = 0
+    let v: Val = .Undef
+    if vm.objs[p].kind is .Promise(q) {
+        vm.promises[q].handled = true
+        state = vm.promises[q].state
+        v = vm.promises[q].value
+        if state == 0 { vm.promises[q].then.push(Reaction { wake }) }
+    }
+    if state != 0 { vm.jobs.push(Job { wake, reject: state == 2, v }) }
+}
+
+/// Runs queued promise work until there is none.
+pub fn Vm.run_jobs(mut vm: Vm) {
+    while vm.job < vm.jobs.len() {
+        let j = vm.jobs[vm.job]
+        vm.job += 1
+        if vm.job > 4096 {
+            let rest: Vec<Job> = []
+            for i in vm.job..vm.jobs.len() { rest.push(vm.jobs[i]) }
+            vm.jobs = move rest
+            vm.job = 0
+        }
+        match j.wake {
+            .Resume(co) => {
+                let (_, is_gen, _) = vm.co_facts(co)
+                if is_gen && vm.gen_is_returning(co) { vm.gen_finish_return(co, j.reject, j.v) } else { vm.resume_async(co, j.reject, j.v) }
+            },
+            .Follow(p) => vm.settle(p, j.reject, j.v),
+            .Then { ok, bad, to } => {
+                if j.v is .Hole {
+                    // A thenable: call its `then` with functions that settle `to`.
+                    let (yes, no) = vm.settlers(to)
+                    let _ = vm.call(ok, bad, [yes, no]) catch { Thrown { v } => vm.call(no, .Undef, [v]) catch { Thrown { v } => v } }
+                    continue
+                }
+                let f = if j.reject { bad } else { ok }
+                if !vm.callable(f) {
+                    vm.settle(to, j.reject, j.v)
+                    continue
+                }
+                let failed = false
+                let v = vm.call(f, .Undef, [j.v]) catch { Thrown { v } => {
+                    failed = true
+                    v
+                } }
+                if to == NIL { continue }
+                if failed { vm.settle_with(to, true, v) } else { vm.settle_with(to, false, v) }
+            },
+        }
+    }
+    vm.jobs.clear()
+    vm.job = 0
+}
+
+/// Settles what `then` answered: a promise, or the functions a subclass gave.
+fn Vm.settle_with(mut vm: Vm, to: u32, reject: bool, v: Val) {
+    let f: Val = .Hole
+    if vm.objs[to].kind is .Capability { resolve, reject: no } { f = if reject { no } else { resolve } }
+    if f is .Hole { if reject { vm.settle(to, true, v) } else { vm.resolve(to, v) } } else { let _ = vm.call(f, .Undef, [v]) catch { Thrown { v } => v } }
+}
+
+/// The pair of functions that settle a promise once.
+pub fn Vm.settlers(mut vm: Vm, p: u32) -> (Val, Val) {
+    let yes = vm.make(vm.p.function, .Settle { promise: p, reject: false, twin: NIL, used: false })
+    let no = vm.make(vm.p.function, .Settle { promise: p, reject: true, twin: yes, used: false })
+    vm.objs[yes].kind = .Settle { promise: p, reject: false, twin: no, used: false }
+    for f in [yes, no] {
+        vm.add_slot(f, A_LENGTH, .Num(1.0), CONFIGURABLE)
+        vm.add_slot(f, A_NAME, .Str(EMPTY), CONFIGURABLE)
+    }
+    (.Obj(yes), .Obj(no))
+}
+
+// Async generators
+
+/// Answers the first request to an async generator, and starts on the next.
+fn Vm.gen_settle(mut vm: Vm, co: u32, v: Val, reject: bool, done: bool) {
+    let p = NIL
+    if vm.objs[co].kind is .Co(c) {
+        if vm.cos[c].queue.len() > 0 {
+            p = vm.cos[c].queue[0].2
+            let _ = (try vm.cos[c].queue.remove(0)).ok()
+        }
+        if done { vm.cos[c].state = .Done }
+    }
+    if p != NIL {
+        if reject { vm.settle(p, true, v) } else {
+            let r = vm.iter_result(v, done)
+            vm.settle(p, false, r)
+        }
+    }
+    vm.gen_drain(co)
+}
+
+/// Works on an async generator's requests while it is free.
+fn Vm.gen_drain(mut vm: Vm, co: u32) {
+    loop {
+        let (how, v) = (0u32, Val.Undef)
+        let state: State = .Done
+        let started = false
+        if vm.objs[co].kind is .Co(c) {
+            if vm.cos[c].queue.len() == 0 { return }
+            how = vm.cos[c].queue[0].0
+            v = vm.cos[c].queue[0].1
+            state = vm.cos[c].state
+            started = vm.cos[c].started
+        }
+        if state is .Running { return }
+        if state is .Ready && !started && how != 0 {
+            if vm.objs[co].kind is .Co(c) { vm.cos[c].state = .Done }
+            state = .Done
+        }
+        if state is .Done {
+            if how == 0 { vm.gen_settle_one(co, .Undef, false); continue }
+            if how == 1 { vm.gen_settle_one(co, v, true); continue }
+            // Wait for what is being returned.
+            if vm.objs[co].kind is .Co(c) { vm.cos[c].state = .Running; vm.cos[c].promise = 0 }
+            let p = vm.promise_of(v) catch { Thrown { v } => {
+                if vm.objs[co].kind is .Co(c) { vm.cos[c].state = .Done; vm.cos[c].promise = NIL }
+                vm.gen_settle_one(co, v, true)
+                continue
+            } }
+            vm.subscribe(p, .Resume(co))
+            return
+        }
+        let _ = vm.gen_resume(co, how, v) catch { Thrown { v } => (v, true) }
+        return
+    }
+}
+
+fn Vm.gen_settle_one(mut vm: Vm, co: u32, v: Val, reject: bool) {
+    let p = NIL
+    if vm.objs[co].kind is .Co(c) {
+        p = vm.cos[c].queue[0].2
+        let _ = (try vm.cos[c].queue.remove(0)).ok()
+    }
+    if reject { vm.settle(p, true, v) } else { let r = vm.iter_result(v, true); vm.settle(p, false, r) }
+}
+
+/// Whether an ended async generator waits for the value it was told to return.
+fn Vm.gen_is_returning(vm: Vm, co: u32) -> bool { if vm.objs[co].kind is .Co(c) { vm.cos[c].promise == 0 } else { false } }
+
+fn Vm.gen_finish_return(mut vm: Vm, co: u32, reject: bool, v: Val) {
+    if vm.objs[co].kind is .Co(c) { vm.cos[c].state = .Done; vm.cos[c].promise = NIL }
+    vm.gen_settle_one(co, v, reject)
+    vm.gen_drain(co)
+}

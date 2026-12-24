@@ -1,0 +1,22 @@
+/// Runs JavaScript files and prints what they log, with `print` for `console.log`.
+namespace float.tools.run
+
+const HOST: str = r##"globalThis.print = (...list) => $.log(list.map((v) => typeof v === "symbol" ? v.toString() : $.toStr(v)).join(" ")); if (arguments[1]) globalThis.$$ = $;"##
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vm = float.js.start()
+    let host = vm.library(["$$"], HOST, "host")
+    let table = vm.natives
+    let _ = vm.call(host, .Undef, [table, .Bool(true)]) catch { float.js.Thrown { v } => v }
+    for path in std.os.args() {
+        let src = std.sys.Fs.read_text(path) ?? ""
+        let _ = vm.evaluate(src, path) catch { float.js.Thrown { v } => {
+            let why = vm.explain(v)
+            vm.console.push("Uncaught $why")
+            v
+        } }
+        vm.run_jobs()
+    }
+    for line in vm.console { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
+    std.sys.Stdio.write_out("${vm.steps_run} steps, ${vm.made} strings, ${vm.objs.len()} objects\n") catch { _ => {} }
+}

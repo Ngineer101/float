@@ -1,0 +1,607 @@
+/// Turning values into other values, comparing them and computing with them.
+namespace float.js
+
+pub fn Vm.truthy(vm: Vm, v: Val) -> bool {
+    match v {
+        .Undef | .Null | .Tdz | .Hole => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0 && n == n,
+        .Str(s) => s != EMPTY && vm.byte_len(s) > 0,
+        .Big(b) => !vm.bigs[b].is_zero(),
+        _ => true,
+    }
+}
+
+pub fn to_int32(v: f64) -> i32 {
+    let i = v.to_i32()
+    if i.to_f64() == v { return i }
+    to_uint32(v).to_i32()
+}
+
+pub fn to_uint32(v: f64) -> u32 {
+    if v != v || std.f64.abs(v) > 1.7976931348623157e308 { return 0 }
+    if std.f64.abs(v) < 9.0e18 { return v.to_i64().to_u32() }
+    let t = std.f64.trunc(v)
+    let m = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
+    m.to_u32()
+}
+
+pub fn remainder(a: f64, b: f64) -> f64 {
+    if a != a || b != b || b == 0.0 || std.f64.is_infinite(a) { return 0.0 / 0.0 * 1.0 }
+    if std.f64.is_infinite(b) || a == 0.0 { return a }
+    if std.f64.abs(a) < 9.0e15 && std.f64.abs(b) < 9.0e15 {
+        let x = a.to_i64()
+        let y = b.to_i64()
+        if x.to_f64() == a && y.to_f64() == b {
+            let r = x % y
+            return if r == 0 && a < 0.0 { -0.0 } else { r.to_f64() }
+        }
+    }
+    // Take off multiples from the top so that nothing is rounded.
+    let x = std.f64.abs(a)
+    let y = std.f64.abs(b)
+    while x >= y {
+        let t = y
+        while t * 2.0 <= x { t = t * 2.0 }
+        x -= t
+    }
+    if a < 0.0 { -x } else { x }
+}
+
+/// Rounds toward zero, with NaN as 0.
+pub fn whole(v: f64) -> f64 { if v != v { 0.0 } else { std.f64.trunc(v) + 0.0 } }
+
+pub fn nan() -> f64 { std.f64.from_bits(0x7ff8_0000_0000_0000) }
+
+pub fn infinity() -> f64 { std.f64.from_bits(0x7ff0_0000_0000_0000) }
+
+/// Whether a character counts as white space.
+pub fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0xa0 || c == 0xfeff || c == 0x2028 || c == 0x2029 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+pub fn trim_text(s: str, start: bool, end: bool) -> str {
+    let b: [u8] = s
+    let from: u64 = 0
+    let to = b.len()
+    if start {
+        while from < to {
+            let (v, n) = float.paint.decode(b, from)
+            if !is_space(v) { break }
+            from += n
+        }
+    }
+    if end {
+        while to > from {
+            let i = to - 1
+            while i > from && (b[i] & 0xc0) == 0x80 { i -= 1 }
+            let (v, _) = float.paint.decode(b, i)
+            if !is_space(v) { break }
+            to = i
+        }
+    }
+    s[from..to].clone()
+}
+
+/// The number some text spells, or NaN.
+pub fn number_of(text: str) -> f64 {
+    let t = trim_text(text, true, true)
+    let b: [u8] = t
+    if b.len() == 0 { return 0.0 }
+    if b.len() > 2 && b[0] == '0' {
+        let base: u32 = match b[1] | 32 { 'x' => 16, 'o' => 8, 'b' => 2, _ => 0 }
+        if base > 0 {
+            let v: f64 = 0.0
+            for i in 2..b.len() {
+                let .Some(d) = hex_digit(b[i]) else { return nan() }
+                if d >= base { return nan() }
+                v = v * base.to_f64() + d.to_f64()
+            }
+            return v
+        }
+    }
+    let n = decimal_length(b)
+    if n != b.len() || n == 0 { return nan() }
+    decimal_value(t)
+}
+
+/// How much of the start of some text is a decimal number.
+pub fn decimal_length(b: [u8]) -> u64 {
+    let i: u64 = 0
+    if b.len() > 0 && (b[0] == '+' || b[0] == '-') { i = 1 }
+    if float.html.matches_at(b, i, "Infinity") { return i + 8 }
+    let digits: u64 = 0
+    while i < b.len() && float.html.is_digit(b[i]) { i += 1; digits += 1 }
+    if i < b.len() && b[i] == '.' {
+        let j = i + 1
+        let more: u64 = 0
+        while j < b.len() && float.html.is_digit(b[j]) { j += 1; more += 1 }
+        if digits + more > 0 { i = j; digits += more }
+    }
+    if digits == 0 { return 0 }
+    if i < b.len() && (b[i] | 32) == 'e' {
+        let j = i + 1
+        if j < b.len() && (b[j] == '+' || b[j] == '-') { j += 1 }
+        if j < b.len() && float.html.is_digit(b[j]) {
+            while j < b.len() && float.html.is_digit(b[j]) { j += 1 }
+            i = j
+        }
+    }
+    i
+}
+
+/// The value of text that `decimal_length` accepts whole.
+pub fn decimal_value(text: str) -> f64 {
+    let s = text.clone()
+    let sign: f64 = 1.0
+    if s.starts_with("-") { sign = -1.0 }
+    if s.starts_with("-") || s.starts_with("+") { s = s[1..].clone() }
+    if s == "Infinity" { return sign * infinity() }
+    if s.starts_with(".") { s = "0$s" }
+    let out = ""
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '+' { continue }
+        if b[i] == '.' && (i + 1 >= b.len() || !float.html.is_digit(b[i + 1])) { continue }
+        out.push(s[i..i + 1])
+    }
+    sign * (std.num.parse_f64(out) ?? nan())
+}
+
+pub fn Vm.type_name(vm: Vm, v: Val) -> u32 {
+    match v {
+        .Undef | .Tdz | .Hole | .Cell(_) => A_UNDEFINED,
+        .Null => A_OBJECT,
+        .Bool(_) => A_BOOLEAN,
+        .Num(_) => A_NUMBER,
+        .Str(_) => A_STRING,
+        .Sym(_) => A_SYMBOL,
+        .Big(_) => A_BIGINT,
+        .Obj(_) => if vm.callable(v) { K_FUNCTION } else { A_OBJECT },
+    }
+}
+
+/// `hint` is 0 for either, 1 for a number and 2 for text.
+pub fn Vm.to_primitive(mut vm: Vm, v: Val, hint: u8) -> Val fails { Thrown } {
+    let .Obj(o) = v else { return v }
+    let special = vm.get(v, sym(SYM_TO_PRIMITIVE))?
+    if !(special is .Undef | .Null) {
+        let name = match hint { 1 => A_NUMBER, 2 => A_STRING, _ => K_DEFAULT }
+        let r = vm.call(special, v, [.Str(name)])?
+        if r is .Obj(_) { fail vm.wrong("Cannot convert object to primitive value") }
+        return r
+    }
+    let first = if hint == 2 { A_TOSTRING } else { A_VALUEOF }
+    for name in [first, A_TOSTRING + A_VALUEOF - first] {
+        let f = vm.get(v, .Name(name))?
+        if vm.callable(f) {
+            let r = vm.call(f, v, [])?
+            if !(r is .Obj(_)) { return r }
+        }
+    }
+    let _ = o
+    fail vm.wrong("Cannot convert object to primitive value")
+}
+
+pub fn Vm.to_number(mut vm: Vm, v: Val) -> f64 fails { Thrown } {
+    match v {
+        .Num(n) => n,
+        .Undef => nan(),
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Str(s) => { vm.flat(s); number_of(vm.text(s)) },
+        .Sym(_) => fail vm.wrong("Cannot convert a Symbol value to a number"),
+        .Big(_) => fail vm.wrong("Cannot convert a BigInt value to a number"),
+        .Obj(_) => { let p = vm.to_primitive(v, 1)?; vm.to_number(p)? },
+        _ => 0.0,
+    }
+}
+
+/// A number or a bigint.
+pub fn Vm.to_numeric(mut vm: Vm, v: Val) -> Val fails { Thrown } {
+    if v is .Num(_) | .Big(_) { return v }
+    let p = vm.to_primitive(v, 1)?
+    if p is .Big(_) { return p }
+    .Num(vm.to_number(p)?)
+}
+
+/// A whole number, with NaN as 0.
+pub fn Vm.to_whole(mut vm: Vm, v: Val) -> f64 fails { Thrown } { whole(vm.to_number(v)?) }
+
+/// A position counted from the end when negative, kept within `0..=n`.
+pub fn Vm.to_place(mut vm: Vm, v: Val, n: f64, other: f64) -> f64 fails { Thrown } {
+    if v is .Undef { return other }
+    let i = vm.to_whole(v)?
+    if i < 0.0 { std.num.max(n + i, 0.0) } else { std.num.min(i, n) }
+}
+
+/// The value as text: an atom or heap string.
+pub fn Vm.to_str(mut vm: Vm, v: Val) -> u32 fails { Thrown } {
+    match v {
+        .Str(s) => s,
+        .Undef | .Hole => A_UNDEFINED,
+        .Null => K_NULL,
+        .Bool(b) => if b { K_TRUE } else { K_FALSE },
+        .Num(n) => vm.number_str(n),
+        .Sym(_) => fail vm.wrong("Cannot convert a Symbol value to a string"),
+        .Big(b) => { let s = vm.str(vm.bigs[b].to_str()); if s is .Str(id) { id } else { EMPTY } },
+        .Obj(_) => { let p = vm.to_primitive(v, 2)?; vm.to_str(p)? },
+        _ => EMPTY,
+    }
+}
+
+pub fn Vm.number_str(mut vm: Vm, n: f64) -> u32 {
+    if n >= 0.0 && n < 1000.0 && std.f64.floor(n) == n { return vm.atoms.of(number_text(n)) }
+    if vm.str(number_text(n)) is .Str(id) { id } else { EMPTY }
+}
+
+/// The value as an owned string.
+pub fn Vm.to_text(mut vm: Vm, v: Val) -> str fails { Thrown } { let s = vm.to_str(v)?; vm.own(s) }
+
+pub fn Vm.to_object(mut vm: Vm, v: Val) -> u32 fails { Thrown } {
+    let proto = match v {
+        .Obj(o) => return o,
+        .Bool(_) => vm.p.boolean,
+        .Num(_) => vm.p.number,
+        .Str(_) => vm.p.string,
+        .Sym(_) => vm.p.symbol,
+        .Big(_) => vm.p.bigint,
+        _ => fail vm.wrong("Cannot convert undefined or null to object"),
+    }
+    let o = vm.make(proto, .Wrapped(v))
+    if v is .Str(s) {
+        let n = vm.str_len(s)
+        vm.add_slot(o, A_LENGTH, .Num(n.to_f64()), 0)
+    }
+    o
+}
+
+pub fn Vm.to_key(mut vm: Vm, v: Val) -> Key fails { Thrown } {
+    match v {
+        .Num(n) => {
+            if n >= 0.0 && n < 4294967295.0 && n.to_u32().to_f64() == n { return .At(n.to_u32()) }
+            let s = vm.number_str(n)
+            .Name(vm.atom_of(s))
+        },
+        .Str(s) => { let a = vm.atom_of(s); vm.key_of_atom(a) },
+        .Sym(s) => .Name(HEAP + s),
+        .Obj(_) => { let p = vm.to_primitive(v, 2)?; vm.to_key(p)? },
+        _ => { let s = vm.to_str(v)?; let a = vm.atom_of(s); vm.key_of_atom(a) },
+    }
+}
+
+/// A key as the value programs see.
+pub fn Vm.key_value(mut vm: Vm, k: Key) -> Val {
+    match k {
+        .Name(n) => if n >= HEAP { .Sym(n - HEAP) } else { .Str(n) },
+        .At(i) => .Str(vm.index_name(i)),
+    }
+}
+
+pub fn Vm.index_name(mut vm: Vm, i: u32) -> u32 { vm.atoms.of("$i") }
+
+pub fn Vm.show_key(mut vm: Vm, v: Val) -> str {
+    match v {
+        .Sym(s) => if vm.syms[s].text == NIL { "Symbol()" } else { "Symbol(${vm.atoms.names[vm.syms[s].text]})" },
+        .Obj(_) => "[object]",
+        _ => vm.to_text(v) catch { Thrown { .. } => "" },
+    }
+}
+
+// Comparing
+
+pub fn Vm.same(mut vm: Vm, a: Val, b: Val) -> bool {
+    match a {
+        .Num(x) => if b is .Num(y) { x == y } else { false },
+        .Str(x) => if b is .Str(y) { vm.same_text(x, y) } else { false },
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .Obj(x) => if b is .Obj(y) { x == y } else { false },
+        .Sym(x) => if b is .Sym(y) { x == y } else { false },
+        .Big(x) => if b is .Big(y) { vm.bigs[x] == vm.bigs[y] } else { false },
+        .Undef => b is .Undef,
+        .Null => b is .Null,
+        _ => false,
+    }
+}
+
+/// Like `same`, except that NaN equals itself.
+pub fn Vm.same_zero(mut vm: Vm, a: Val, b: Val) -> bool {
+    if a is .Num(x) && b is .Num(y) && x != x && y != y { return true }
+    vm.same(a, b)
+}
+
+/// Like `same_zero`, except that 0 and -0 differ.
+pub fn Vm.same_value(mut vm: Vm, a: Val, b: Val) -> bool {
+    if a is .Num(x) && b is .Num(y) {
+        if x != x && y != y { return true }
+        if x == 0.0 && y == 0.0 { return std.f64.to_bits(x) == std.f64.to_bits(y) }
+    }
+    vm.same(a, b)
+}
+
+pub fn Vm.loosely_same(mut vm: Vm, a: Val, b: Val) -> bool fails { Thrown } {
+    if a is .Undef | .Null { return b is .Undef | .Null }
+    if b is .Undef | .Null { return false }
+    match a {
+        .Num(x) => {
+            if b is .Num(y) { return x == y }
+            if b is .Str(_) { return x == vm.to_number(b)? }
+            if b is .Big(y) { return vm.bigs[y].to_f64() == x }
+        },
+        .Str(_) => {
+            if b is .Str(_) { return vm.same(a, b) }
+            if b is .Num(y) { return vm.to_number(a)? == y }
+            if b is .Big(_) {
+                let c = vm.text_to_big(a)
+                return if c is .Big(_) { vm.same(b, c) } else { false }
+            }
+        },
+        .Big(_) => { if b is .Big(_) { return vm.same(a, b) }; if b is .Num(_) | .Str(_) { return vm.loosely_same(b, a)? } },
+        .Obj(_) => {
+            if b is .Obj(_) { return vm.same(a, b) }
+            if b is .Bool(y) { return vm.loosely_same(a, .Num(if y { 1.0 } else { 0.0 }))? }
+            let p = vm.to_primitive(a, 0)?
+            return vm.loosely_same(p, b)?
+        },
+        .Sym(_) => { if !(b is .Obj(_)) { return vm.same(a, b) } },
+        _ => {},
+    }
+    if a is .Bool(x) {
+        if b is .Bool(y) { return x == y }
+        return vm.loosely_same(.Num(if x { 1.0 } else { 0.0 }), b)?
+    }
+    if b is .Bool(y) { return vm.loosely_same(a, .Num(if y { 1.0 } else { 0.0 }))? }
+    if b is .Obj(_) {
+        let p = vm.to_primitive(b, 0)?
+        return vm.loosely_same(a, p)?
+    }
+    false
+}
+
+/// Orders text by UTF-16 units.
+pub fn Vm.text_less(mut vm: Vm, a: u32, b: u32) -> bool {
+    vm.flat(a)
+    vm.flat(b)
+    let x: [u8] = vm.text(a)
+    let y: [u8] = vm.text(b)
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if x[i] == y[i] { continue }
+        // Bytes order like code points; only pairs of surrogates sort elsewhere.
+        if x[i] >= 0xee && y[i] >= 0xee && (x[i] >= 0xf0) != (y[i] >= 0xf0) { return x[i] >= 0xf0 }
+        return x[i] < y[i]
+    }
+    x.len() < y.len()
+}
+
+/// Whether `a < b`: 1 for yes, 0 for no, 2 when either is NaN.
+fn Vm.less(mut vm: Vm, a: Val, b: Val) -> u8 fails { Thrown } {
+    if a is .Str(x) && b is .Str(y) { return if vm.text_less(x, y) { 1 } else { 0 } }
+    if a is .Big(x) && b is .Str(_) { let c = vm.text_to_big(b); return if c is .Big(y) { if vm.bigs[x] < vm.bigs[y] { 1 } else { 0 } } else { 2 } }
+    if a is .Str(_) && b is .Big(y) { let c = vm.text_to_big(a); return if c is .Big(x) { if vm.bigs[x] < vm.bigs[y] { 1 } else { 0 } } else { 2 } }
+    let l = vm.to_numeric(a)?
+    let r = vm.to_numeric(b)?
+    if l is .Big(x) && r is .Big(y) { return if vm.bigs[x] < vm.bigs[y] { 1 } else { 0 } }
+    if l is .Big(x) && r is .Num(y) { return if y != y { 2 } else if vm.big_against(x, y) < 0 { 1 } else { 0 } }
+    if l is .Num(x) && r is .Big(y) { return if x != x { 2 } else if vm.big_against(y, x) > 0 { 1 } else { 0 } }
+    if l is .Num(x) && r is .Num(y) { return if x != x || y != y { 2 } else if x < y { 1 } else { 0 } }
+    0
+}
+
+/// Whether a bigint is below (-1), at (0) or above (1) a number.
+fn Vm.big_against(vm: Vm, b: u32, n: f64) -> i32 {
+    if std.f64.is_infinite(n) { return if n > 0.0 { -1 } else { 1 } }
+    let f = std.f64.floor(n)
+    let w = big_from(f)
+    if vm.bigs[b] < w { return -1 }
+    if vm.bigs[b] == w { return if f == n { 0 } else { -1 } }
+    1
+}
+
+// Bigints
+
+pub fn Vm.big(mut vm: Vm, move b: std.bigint.BigInt) -> Val {
+    vm.bigs.push(move b)
+    .Big(vm.bigs.len().to_u32() - 1)
+}
+
+/// The bigint with the value of a whole number.
+pub fn big_from(n: f64) -> std.bigint.BigInt {
+    if std.f64.abs(n) < 9.0e18 { return std.bigint.BigInt.from_i64(n.to_i64()) }
+    let bits = std.f64.to_bits(n)
+    let exp = (bits >> 52) & 0x7ff
+    let m = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    let v = std.bigint.BigInt.from_u64(m).shl(exp - 1075)
+    if n < 0.0 { v.neg() } else { v }
+}
+
+fn Vm.big_literal(mut vm: Vm, s: u32) -> Val {
+    let v = std.bigint.BigInt.parse(vm.atoms.names[s]) catch { _ => std.bigint.BigInt.zero() }
+    vm.big(move v)
+}
+
+/// The bigint some text spells, or undefined.
+pub fn Vm.text_to_big(mut vm: Vm, v: Val) -> Val {
+    let .Str(s) = v else { return .Undef }
+    vm.flat(s)
+    let t = trim_text(vm.text(s), true, true)
+    if t.is_empty() { return vm.big(std.bigint.BigInt.zero()) }
+    let b: [u8] = t
+    let base: u32 = 10
+    if b.len() > 2 && b[0] == '0' { base = match b[1] | 32 { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 } }
+    let digits = if base == 10 { t.clone() } else { t[2..].clone() }
+    let d: [u8] = digits
+    for i in 0..d.len() {
+        if base == 10 && i == 0 && d.len() > 1 && (d[0] == '-' || d[0] == '+') { continue }
+        let .Some(x) = hex_digit(d[i]) else { return .Undef }
+        if x >= base { return .Undef }
+    }
+    if digits.starts_with("+") { digits = digits[1..].clone() }
+    let out = std.bigint.BigInt.parse_radix(digits, base) catch { _ => return .Undef }
+    vm.big(move out)
+}
+
+pub fn Vm.to_big(mut vm: Vm, v: Val) -> u32 fails { Thrown } {
+    let p = vm.to_primitive(v, 1)?
+    match p {
+        .Big(b) => return b,
+        .Bool(b) => { if vm.big(std.bigint.BigInt.from_i64(if b { 1 } else { 0 })) is .Big(id) { return id } },
+        .Str(_) => {
+            if vm.text_to_big(p) is .Big(id) { return id }
+            fail vm.fault(.Syntax, "Cannot convert ${vm.show_key(p)} to a BigInt")
+        },
+        _ => {},
+    }
+    fail vm.wrong("Cannot convert ${vm.describe_value(p)} to a BigInt")
+}
+
+fn Vm.describe_value(mut vm: Vm, v: Val) -> str { vm.show_key(v) }
+
+fn Vm.big_step(mut vm: Vm, v: Val, by: i64) -> Val {
+    let .Big(b) = v else { return v }
+    let r = vm.bigs[b].add(std.bigint.BigInt.from_i64(by))
+    vm.big(move r)
+}
+
+/// `a op b` for whatever the interpreter's loop doesn't do itself.
+pub fn Vm.binary(mut vm: Vm, op: Bin, a: Val, b: Val) -> Val fails { Thrown } {
+    match op {
+        .Same => return .Bool(vm.same(a, b)),
+        .NotSame => return .Bool(!vm.same(a, b)),
+        .Eq => return .Bool(vm.loosely_same(a, b)?),
+        .Ne => return .Bool(!vm.loosely_same(a, b)?),
+        .Add => {
+            if a is .Str(x) && b is .Str(y) { return vm.join(x, y)? }
+            let l = vm.to_primitive(a, 0)?
+            let r = vm.to_primitive(b, 0)?
+            if l is .Str(_) || r is .Str(_) {
+                let x = vm.to_str(l)?
+                let y = vm.to_str(r)?
+                return vm.join(x, y)?
+            }
+            return vm.arithmetic(op, l, r)?
+        },
+        .Lt | .Gt | .Le | .Ge => {
+            let l = vm.to_primitive(a, 1)?
+            let r = vm.to_primitive(b, 1)?
+            return .Bool(match op {
+                .Lt => vm.less(l, r)? == 1,
+                .Gt => vm.less(r, l)? == 1,
+                .Le => vm.less(r, l)? == 0,
+                _ => vm.less(l, r)? == 0,
+            })
+        },
+        .In => {
+            let .Obj(o) = b else { fail vm.wrong("Cannot use 'in' operator to search for '${vm.show_key(a)}' in ${vm.show_key(b)}") }
+            let key = vm.to_key(a)?
+            return .Bool(vm.has(o, key)?)
+        },
+        .InstanceOf => return .Bool(vm.instance_of(a, b)?),
+        _ => {},
+    }
+    vm.arithmetic(op, a, b)?
+}
+
+fn Vm.join(mut vm: Vm, a: u32, b: u32) -> Val fails { Thrown } {
+    if vm.byte_len(a).to_u64() + vm.byte_len(b).to_u64() > 0x1fff_ffff { fail vm.fault(.Range, "Invalid string length") }
+    vm.concat(a, b)
+}
+
+fn Vm.arithmetic(mut vm: Vm, op: Bin, a: Val, b: Val) -> Val fails { Thrown } {
+    let l = vm.to_numeric(a)?
+    let r = vm.to_numeric(b)?
+    if l is .Num(x) && r is .Num(y) {
+        return match op {
+            .Add => .Num(x + y),
+            .Sub => .Num(x - y),
+            .Mul => .Num(x * y),
+            .Div => .Num(x / y),
+            .Mod => .Num(remainder(x, y)),
+            .Pow => .Num(power(x, y)),
+            .And => .Num((to_int32(x) & to_int32(y)).to_f64()),
+            .Or => .Num((to_int32(x) | to_int32(y)).to_f64()),
+            .Xor => .Num((to_int32(x) ^ to_int32(y)).to_f64()),
+            .Shl => .Num((to_int32(x) << (to_uint32(y) & 31).to_i32()).to_f64()),
+            .Shr => .Num((to_int32(x) >> (to_uint32(y) & 31).to_i32()).to_f64()),
+            _ => .Num((to_uint32(x) >> (to_uint32(y) & 31)).to_f64()),
+        }
+    }
+    let .Big(i) = l else { fail vm.wrong("Cannot mix BigInt and other types, use explicit conversions") }
+    let .Big(j) = r else { fail vm.wrong("Cannot mix BigInt and other types, use explicit conversions") }
+    let x = vm.bigs[i].clone()
+    let y = vm.bigs[j].clone()
+    let out = match op {
+        .Add => x.add(y),
+        .Sub => x.sub(y),
+        .Mul => x.mul(y),
+        .Div => x.div(y) catch { _ => fail vm.fault(.Range, "Division by zero") },
+        .Mod => x.rem(y) catch { _ => fail vm.fault(.Range, "Division by zero") },
+        .Pow => {
+            if y.is_neg() { fail vm.fault(.Range, "Exponent must be non-negative") }
+            let e = small(y)
+            if e > 1_000_000 && x.bit_len() > 1 || e * x.bit_len() > 30_000_000 { fail vm.fault(.Range, "Maximum BigInt size exceeded") }
+            // Only 0 and 1 have powers this high, which repeat.
+            x.pow(if e > 1_000_000 { 2 + (e % 2).to_u32() } else { e.to_u32() })
+        },
+        .And => x.bit_and(y),
+        .Or => x.bit_or(y),
+        .Xor => x.bit_xor(y),
+        .Shl | .Shr => {
+            let left = (op is .Shl) != y.is_neg()
+            let n = small(y.abs())
+            if left {
+                if n > 30_000_000 && !x.is_zero() { fail vm.fault(.Range, "Maximum BigInt size exceeded") }
+                x.shl(n)
+            } else { x.shr(n) }
+        },
+        _ => fail vm.wrong("BigInts have no unsigned right shift, use >> instead"),
+    }
+    vm.big(move out)
+}
+
+/// A bigint that isn't negative as a count, cut off where counts stop making sense.
+fn small(b: std.bigint.BigInt) -> u64 { if b.bit_len() > 32 { 0xffff_ffff } else { b.to_u64_wrapping() } }
+
+pub fn power(x: f64, y: f64) -> f64 {
+    if y != y { return y }
+    if y == 0.0 { return 1.0 }
+    if std.f64.is_infinite(y) && std.f64.abs(x) == 1.0 { return nan() }
+    if y == 2.0 { return x * x }
+    if y == 0.5 && x >= 0.0 && !std.f64.is_infinite(x) { return std.f64.sqrt(x) + 0.0 }
+    // Small whole powers come out exact this way.
+    if y > 0.0 && y <= 64.0 && std.f64.floor(y) == y {
+        let out: f64 = 1.0
+        let b = x
+        let n = y.to_u64()
+        while n > 0 {
+            if n & 1 == 1 { out *= b }
+            b *= b
+            n >>= 1
+        }
+        if std.f64.abs(out) < 9007199254740992.0 { return out }
+    }
+    std.f64.pow(x, y)
+}
+
+pub fn Vm.instance_of(mut vm: Vm, v: Val, class: Val) -> bool fails { Thrown } {
+    if !(class is .Obj(_)) { fail vm.wrong("Right-hand side of 'instanceof' is not an object") }
+    let f = vm.get(class, sym(SYM_HAS_INSTANCE))?
+    if !(f is .Undef | .Null) { let r = vm.call(f, class, [v])?; return vm.truthy(r) }
+    if !vm.callable(class) { fail vm.wrong("Right-hand side of 'instanceof' is not callable") }
+    vm.inherits(v, class)?
+}
+
+/// The usual meaning of `instanceof`.
+pub fn Vm.inherits(mut vm: Vm, v: Val, class: Val) -> bool fails { Thrown } {
+    let .Obj(c) = class else { return false }
+    if !vm.callable(class) { return false }
+    if vm.objs[c].kind is .Bound { f, .. } { let to = f; return vm.instance_of(v, .Obj(to))? }
+    let .Obj(o) = v else { return false }
+    let .Obj(proto) = vm.get(class, .Name(A_PROTOTYPE))? else { fail vm.wrong("Function has non-object prototype in instanceof check") }
+    let at = o
+    loop {
+        at = vm.proto_through(at)?
+        if at == NIL { return false }
+        if at == proto { return true }
+    }
+}

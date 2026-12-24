@@ -1,0 +1,379 @@
+/// Addresses, read the way browsers read them.
+namespace float.url
+
+@derive(Eq)
+pub struct Url {
+    pub scheme: str = ""
+    pub user: str = ""
+    pub password: str = ""
+    pub host: str = ""
+    /// Empty when it is the scheme's usual one.
+    pub port: str = ""
+    pub path: str = ""
+    /// With their `?` and `#`, or empty.
+    pub query: str = ""
+    pub hash: str = ""
+    /// `mailto:` and its like, whose path is just text.
+    pub opaque: bool = false
+    pub has_host: bool = false
+}
+
+pub fn usual_port(scheme: str) -> str { match scheme { "http" | "ws" => "80", "https" | "wss" => "443", "ftp" => "21", _ => "" } }
+
+/// Schemes whose addresses always name a host.
+pub fn is_special(scheme: str) -> bool { match scheme { "http" | "https" | "ws" | "wss" | "ftp" | "file" => true, _ => false } }
+
+priv fn is_alpha(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+/// Percent-encodes bytes outside ASCII, controls, and those listed.
+pub fn encode(s: str, also: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let b: [u8] = s
+    let set: [u8] = also
+    let out = ""
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let plain = c > 32 && c < 127
+        if plain { for x in set { if x == c { plain = false } } }
+        if c == 32 && !also.contains(" ") { plain = true }
+        if plain { continue }
+        out.push(s[from..i])
+        let v = c.to_u64()
+        out.push("%${hex[v >> 4..(v >> 4) + 1]}${hex[v & 15..(v & 15) + 1]}")
+        from = i + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+priv fn hex(c: u8) -> u32 { if c >= '0' && c <= '9' { (c - '0').to_u32() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { 99 } }
+
+pub fn decode(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex(b[i + 1]) < 16 && hex(b[i + 2]) < 16 {
+            out.push((hex(b[i + 1]) * 16 + hex(b[i + 2])).to_u8())
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Url.host_port(u: Url) -> str { if u.port.is_empty() { u.host.clone() } else { "${u.host}:${u.port}" } }
+
+pub fn Url.origin(u: Url) -> str {
+    match u.scheme { "http" | "https" | "ws" | "wss" | "ftp" => "${u.scheme}://${u.host_port()}", _ => "null" }
+}
+
+pub fn Url.show(u: Url) -> str {
+    let out = "${u.scheme}:"
+    if u.has_host {
+        out.push("//")
+        if !u.user.is_empty() || !u.password.is_empty() {
+            out.push(u.user)
+            if !u.password.is_empty() { out.push(":${u.password}") }
+            out.push("@")
+        }
+        out.push(u.host_port())
+    } else if !u.opaque && u.path.starts_with("//") {
+        out.push("/.")
+    }
+    out.push(u.path)
+    out.push(u.query)
+    out.push(u.hash)
+    out
+}
+
+/// Drops the spaces around an address and the line breaks within.
+priv fn clean(s: str) -> str {
+    let b: [u8] = s
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && b[from] <= 32 { from += 1 }
+    while to > from && b[to - 1] <= 32 { to -= 1 }
+    let t = s[from..to].clone()
+    t.replace("\n", "").replace("\r", "").replace("\t", "")
+}
+
+/// Reads an address, relative to `base` if there is one.
+pub fn parse(text: str, base: Option<Url>) -> Option<Url> {
+    let s = clean(text)
+    let u = Url {}
+    if (try s.find("#")).ok() is .Some(i) {
+        let h = s[i..].clone()
+        u.hash = if h.len() == 1 { "" } else { "#${encode(h[1..], " \"<>`")}" }
+        s = s[..i].clone()
+    }
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && (is_alpha(b[i]) || (i > 0 && ((b[i] >= '0' && b[i] <= '9') || b[i] == '+' || b[i] == '-' || b[i] == '.'))) { i += 1 }
+    let rest = s.clone()
+    if i > 0 && i < b.len() && b[i] == ':' {
+        u.scheme = std.text.ascii_lower_str(s[..i].clone())
+        rest = s[i + 1..].clone()
+        let same = if base is .Some(x) { x.scheme == u.scheme && is_special(x.scheme) } else { false }
+        if !(same && !rest.starts_with("/") && !rest.starts_with("\\")) { return u.absolute(rest) }
+    }
+    let .Some(from) = base else { return .None }
+    // Relative to the base.
+    u.scheme = from.scheme.clone()
+    if from.opaque {
+        if !rest.is_empty() { return .None }
+        let same = from.clone()
+        same.hash = u.hash
+        return .Some(same)
+    }
+    let special = is_special(u.scheme)
+    if special { rest = slashes(rest) }
+    if rest.starts_with("//") { return u.absolute(rest) }
+    u.user = from.user.clone()
+    u.password = from.password.clone()
+    u.host = from.host.clone()
+    u.port = from.port.clone()
+    u.has_host = from.has_host
+    let (path, query) = cut_query(rest)
+    if path.is_empty() {
+        u.path = from.path.clone()
+        u.query = if query.is_empty() && !rest.contains("?") { from.query.clone() } else { query_text(query, special) }
+        return .Some(u)
+    }
+    if !path.starts_with("/") {
+        let dir = if (try from.path.rfind("/")).ok() is .Some(k) { from.path[..k + 1].clone() } else { "/" }
+        path = "$dir$path"
+    }
+    u.path = tidy_path(path, u.scheme)
+    u.query = query_text(query, special)
+    .Some(u)
+}
+
+/// Turns the backslashes before a query into slashes.
+priv fn slashes(s: str) -> str {
+    let (path, query) = cut_query(s)
+    "${path.replace("\\", "/")}$query"
+}
+
+priv fn cut_query(s: str) -> (str, str) { if (try s.find("?")).ok() is .Some(i) { (s[..i].clone(), s[i..].clone()) } else { (s.clone(), "") } }
+
+priv fn query_text(q: str, special: bool) -> str { if q.len() < 2 { "" } else { "?${encode(q[1..], if special { " \"<>'" } else { " \"<>" })}" } }
+
+/// Reads what follows the scheme.
+priv fn Url.absolute(given: Url, text: str) -> Option<Url> {
+    let u = given.clone()
+    let special = is_special(u.scheme)
+    let rest = if special { slashes(text) } else { text.clone() }
+    if !special && !rest.starts_with("/") {
+        u.opaque = true
+        let (path, query) = cut_query(rest)
+        u.path = encode(path, "")
+        u.query = query_text(query, false)
+        return .Some(u)
+    }
+    if special {
+        let b: [u8] = rest
+        let i: u64 = 0
+        while i < b.len() && b[i] == '/' { i += 1 }
+        if u.scheme == "file" {
+            // file:///path, file://host/path and file:/path
+            rest = if i == 2 { rest[2..].clone() } else { "/${rest[i..]}" }
+        } else {
+            rest = rest[i..].clone()
+        }
+    } else if rest.starts_with("//") { rest = rest[2..].clone() } else {
+        let (path, query) = cut_query(rest)
+        u.path = tidy_path(path, u.scheme)
+        u.query = query_text(query, false)
+        return .Some(u)
+    }
+    u.has_host = true
+    let b: [u8] = rest
+    let end: u64 = 0
+    while end < b.len() && b[end] != '/' && b[end] != '?' { end += 1 }
+    let host = rest[..end].clone()
+    let tail = rest[end..].clone()
+    if (try host.rfind("@")).ok() is .Some(i) {
+        let who = host[..i].clone()
+        host = host[i + 1..].clone()
+        if (try who.find(":")).ok() is .Some(j) { u.password = encode(who[j + 1..], " \"#<>?`{}/:;=@[\\]^|"); who = who[..j].clone() }
+        u.user = encode(who, " \"#<>?`{}/:;=@[\\]^|")
+    }
+    if !host.ends_with("]") && (try host.rfind(":")).ok() is .Some(i) {
+        let port = host[i + 1..].clone()
+        host = host[..i].clone()
+        let v: u32 = 0
+        let digits: [u8] = port
+        for c in digits {
+            if c < '0' || c > '9' { return .None }
+            v = v * 10 + (c - '0').to_u32()
+            if v > 65535 { return .None }
+        }
+        if !port.is_empty() { port = "$v" }
+        u.port = if port == usual_port(u.scheme) { "" } else { port }
+    }
+    if special {
+        let .Some(h) = host_text(host) else { return .None }
+        host = h
+        if host.is_empty() && u.scheme != "file" { return .None }
+        if u.scheme == "file" && host == "localhost" { host = "" }
+    }
+    u.host = host
+    let (path, query) = cut_query(tail)
+    u.path = if path.is_empty() && !special { "" } else { tidy_path(if path.is_empty() { "/" } else { path }, u.scheme) }
+    u.query = query_text(query, special)
+    .Some(u)
+}
+
+/// A host in its usual form, or nothing when it can't be one.
+priv fn host_text(text: str) -> Option<str> {
+    if text.starts_with("[") { return if text.ends_with("]") { .Some(std.text.ascii_lower_str(text)) } else { .None } }
+    let s = std.text.lower(decode(text))
+    let b: [u8] = s
+    for c in b { if c <= 32 || c == 127 || "#%/:<>?@[\\]^|".contains(std.text.from_utf8_lossy([c])) { return .None } }
+    // Hosts beyond ASCII travel in punycode, label by label.
+    let parts: Vec<str> = []
+    for p in s.split(".") {
+        let ascii = true
+        let q: [u8] = p
+        for c in q { if c >= 128 { ascii = false } }
+        parts.push(if ascii { p.clone() } else { "xn--${punycode(p.clone())}" })
+    }
+    if parts.len() > 0 {
+        let last = parts[parts.len() - 1].clone()
+        if last.is_empty() && parts.len() > 1 { last = parts[parts.len() - 2].clone() }
+        if number(last) is .Some(_) { return ipv4(parts) }
+    }
+    .Some(std.text.join(parts, "."))
+}
+
+priv fn number(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    let base: u32 = 10
+    let i: u64 = 0
+    if b.len() > 1 && b[0] == '0' { if (b[1] | 32) == 'x' { base = 16; i = 2 } else { base = 8; i = 1 } }
+    let v: u64 = 0
+    while i < b.len() {
+        let d = hex(b[i])
+        if d >= base || v > 0xffff_ffff { return .None }
+        v = v * base.to_u64() + d.to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn ipv4(list: Vec<str>) -> Option<str> {
+    let parts = list.clone()
+    if parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    if parts.len() > 4 { return .None }
+    let v: u64 = 0
+    for i in 0..parts.len() {
+        let .Some(n) = number(parts[i]) else { return .None }
+        if i + 1 < parts.len() {
+            if n > 255 { return .None }
+            v += n << ((3 - i) * 8)
+        } else {
+            if n >= 1u64 << ((5 - parts.len()) * 8) { return .None }
+            v += n
+        }
+    }
+    .Some("${v >> 24}.${(v >> 16) & 255}.${(v >> 8) & 255}.${v & 255}")
+}
+
+priv fn punycode(s: str) -> str {
+    let points: Vec<u32> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    let out = ""
+    let digits = "abcdefghijklmnopqrstuvwxyz0123456789"
+    while i < b.len() {
+        let (c, n) = float.paint.decode(b, i)
+        points.push(c)
+        if c < 128 { out.push(s[i..i + n]) }
+        i += n
+    }
+    let done = out.len().to_u32()
+    let basic = done
+    if basic > 0 { out.push("-") }
+    let n: u32 = 128
+    let delta: u32 = 0
+    let bias: u32 = 72
+    while done.to_u64() < points.len() {
+        let next: u32 = 0xffff_ffff
+        for c in points { if c >= n && c < next { next = c } }
+        delta += (next - n) * (done + 1)
+        n = next
+        for c in points {
+            if c < n { delta += 1 }
+            if c != n { continue }
+            let q = delta
+            let k: u32 = 36
+            loop {
+                let t: u32 = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+                if q < t { break }
+                let d = (t + (q - t) % (36 - t)).to_u64()
+                out.push(digits[d..d + 1])
+                q = (q - t) / (36 - t)
+                k += 36
+            }
+            out.push(digits[q.to_u64()..q.to_u64() + 1])
+            delta = if done == basic { delta / 700 } else { delta / 2 }
+            delta += delta / (done + 1)
+            k = 0
+            while delta > 455 { delta = delta / 35; k += 36 }
+            bias = k + 36 * delta / (delta + 38)
+            delta = 0
+            done += 1
+        }
+        delta += 1
+        n += 1
+    }
+    out
+}
+
+/// Resolves `.` and `..`, and encodes what needs it.
+priv fn tidy_path(path: str, scheme: str) -> str {
+    let _ = scheme
+    let out: Vec<str> = []
+    let parts: Vec<str> = []
+    let p = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    for x in p.split("/") { parts.push(x.clone()) }
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        let name = std.text.ascii_lower_str(parts[i]).replace("%2e", ".")
+        if name == ".." {
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            if last { out.push("") }
+        } else if name == "." {
+            if last { out.push("") }
+        } else {
+            out.push(encode(parts[i], " \"#<>?`{}^"))
+        }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+/// `to` as seen from `base`, or `to` itself when that makes no sense.
+pub fn join(base: str, to: str) -> str {
+    let from = parse(base, .None)
+    if parse(to, from) is .Some(u) { u.show() } else { to.clone() }
+}
+
+test "addresses" {
+    assert join("http://a/b/c/d;p?q", "../g") == "http://a/b/g"
+    assert join("http://a/b/c/d;p?q", "?y") == "http://a/b/c/d;p?y"
+    assert join("http://a/b/c/d;p?q", "g?y#s") == "http://a/b/c/g?y#s"
+    assert join("http://a/b/c/d;p?q", "") == "http://a/b/c/d;p?q"
+    assert join("http://a/b/c/d;p?q", "../../../../g") == "http://a/g"
+    assert join("http://a/b", "//Example.COM:80/x y") == "http://example.com/x%20y"
+    assert join("", "HTTPS://user:pa@ex.com:443") == "https://user:pa@ex.com/"
+    assert join("", "http://0x7f.1/") == "http://127.0.0.1/"
+    assert join("", "http://bücher.example/ä") == "http://xn--bcher-kva.example/%C3%A4"
+    assert join("file:///home/me/a.html", "b.css") == "file:///home/me/b.css"
+    assert join("", "mailto:me@example.com") == "mailto:me@example.com"
+    assert join("http://a/", "http:\\\\b\\c") == "http://b/c"
+}

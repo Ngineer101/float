@@ -1,0 +1,533 @@
+/// Splitting JavaScript into tokens.
+namespace float.js
+
+@derive(Copy, Eq, Show)
+pub enum T {
+    Eof
+    /// A name or keyword.
+    Word(u32)
+    /// `#name`, hash included
+    Private(u32)
+    /// Up to four characters, packed with the first one highest.
+    Punct(u32)
+    Num(f64)
+    Big(u32)
+    Str(u32)
+    /// A backquote; the parser reads what follows with `piece`.
+    Tick
+    Regex { body: u32, flags: u32 }
+}
+
+@derive(Copy)
+pub struct Token {
+    pub t: T
+    pub at: u32
+    pub end: u32
+    /// Whether a line ends before it.
+    pub nl: bool = false
+    /// Whether a word was spelled with escapes, or a string holds an octal one.
+    pub escaped: bool = false
+}
+
+@derive(Show)
+pub struct SyntaxError {
+    pub why: str
+    pub at: u32
+}
+
+pub struct Lexer {
+    src: str
+    at: u64
+    atoms: Atoms
+}
+
+/// Packs punctuation the way tokens hold it.
+pub fn p(s: str) -> u32 {
+    let b: [u8] = s
+    let v: u32 = 0
+    for c in b { v = v * 256 + c.to_u32() }
+    v
+}
+
+priv const PUNCT4: [str; 1] = [">>>="]
+priv const PUNCT3: [str; 10] = ["...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??="]
+priv const PUNCT2: [str; 21] = ["=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>"]
+
+priv fn at_byte(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+priv fn word_start(c: u32) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || (c >= 0xaa && c != 0xd7 && c != 0xf7 && !is_blank(c) && !(c >= 0x2010 && c <= 0x206f) && !(c >= 0x3000 && c <= 0x3004) && c != 0xab && c != 0xbb && !(c >= 0xac && c <= 0xb4) && !(c >= 0xb6 && c <= 0xb9) && !(c >= 0xbc && c <= 0xbf) && !(c >= 0x2190 && c <= 0x2bff))
+}
+
+priv fn word_part(c: u32) -> bool { word_start(c) || (c >= 48 && c <= 57) || c == 0x200c || c == 0x200d || c == 0xb7 }
+
+priv fn is_blank(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0xa0 || c == 0xfeff || c == 0x2028 || c == 0x2029 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+priv fn peek_char(b: [u8], i: u64) -> (u32, u64) { if i < b.len() { float.paint.decode(b, i) } else { (0, 0) } }
+
+fn Lexer.bad(l: Lexer, why: str) -> SyntaxError { SyntaxError { why: why.clone(), at: l.at.to_u32() } }
+
+/// Skips blanks and comments, answering whether a line ended.
+priv fn Lexer.blanks(mut l: Lexer) -> bool fails { SyntaxError } {
+    let b: [u8] = l.src
+    let nl = l.at == 0
+    let i = l.at
+    loop {
+        let c = at_byte(b, i)
+        if i >= b.len() { break }
+        if c == '\n' || c == '\r' {
+            nl = true
+            i += 1
+        } else if c == ' ' || (c >= 9 && c <= 12) {
+            i += 1
+        } else if c == '/' && at_byte(b, i + 1) == '/' || (nl && c == '-' && float.html.matches_at(b, i, "-->")) || (c == '<' && float.html.matches_at(b, i, "<!--")) || (i == 0 && c == '#' && at_byte(b, 1) == '!') {
+            while i < b.len() && b[i] != '\n' && b[i] != '\r' && !(b[i] == 0xe2 && at_byte(b, i + 1) == 0x80 && (at_byte(b, i + 2) | 1) == 0xa9) { i += 1 }
+        } else if c == '/' && at_byte(b, i + 1) == '*' {
+            i += 2
+            while i < b.len() && !(b[i] == '*' && at_byte(b, i + 1) == '/') {
+                if b[i] == '\n' || b[i] == '\r' || (b[i] == 0xe2 && at_byte(b, i + 1) == 0x80 && (at_byte(b, i + 2) | 1) == 0xa9) { nl = true }
+                i += 1
+            }
+            if i >= b.len() { fail l.bad("a comment never ends") }
+            i += 2
+        } else if c >= 0x80 {
+            let (v, n) = float.paint.decode(b, i)
+            if !is_blank(v) { break }
+            if v == 0x2028 || v == 0x2029 { nl = true }
+            i += n
+        } else {
+            break
+        }
+    }
+    l.at = i
+    nl
+}
+
+pub fn Lexer.next(mut l: Lexer) -> Token fails { SyntaxError } {
+    let nl = l.blanks()?
+    let from = l.at
+    let escaped = false
+    let t = l.scan(mut escaped)?
+    Token { t, at: from.to_u32(), end: l.at.to_u32(), nl, escaped }
+}
+
+/// Reads the regular expression whose opening slash is at `at`.
+pub fn Lexer.regex(mut l: Lexer, at: u32) -> Token fails { SyntaxError } {
+    let b: [u8] = l.src
+    let i = at.to_u64() + 1
+    let class = false
+    loop {
+        let c = at_byte(b, i)
+        if i >= b.len() || c == '\n' || c == '\r' { fail l.bad("a regular expression never ends") }
+        if c == '\\' { i += 1 } else if c == '[' { class = true } else if c == ']' { class = false } else if c == '/' && !class { break }
+        i += 1
+    }
+    let body = std.text.from_utf8_lossy(b[at.to_u64() + 1..i])
+    let end = i + 1
+    while end < b.len() && word_part(b[end].to_u32()) && b[end] < 0x80 { end += 1 }
+    let flags = std.text.from_utf8_lossy(b[i + 1..end])
+    l.at = end
+    Token { t: .Regex { body: l.atoms.of(body), flags: l.atoms.of(flags) }, at, end: end.to_u32() }
+}
+
+priv fn Lexer.scan(mut l: Lexer, mut escaped: bool) -> T fails { SyntaxError } {
+    let b: [u8] = l.src
+    if l.at >= b.len() { return .Eof }
+    let c = b[l.at]
+    if c == '"' || c == '\'' { return l.string(c, mut escaped)? }
+    if c == '`' {
+        l.at += 1
+        return .Tick
+    }
+    if float.html.is_digit(c) || (c == '.' && float.html.is_digit(at_byte(b, l.at + 1))) { return l.number(mut escaped)? }
+    let (v, _) = float.paint.decode(b, l.at)
+    if word_start(v) || c == '\\' { return .Word(l.word(mut escaped)?) }
+    if c == '#' {
+        l.at += 1
+        let (after, _) = peek_char(b, l.at)
+        if !word_start(after) && after != 92 { fail l.bad("a stray #") }
+        let w = l.word(mut escaped)?
+        let full = "#${l.atoms.names[w]}"
+        return .Private(l.atoms.of(full))
+    }
+    for s in PUNCT4 { if float.html.matches_at(b, l.at, s) { l.at += 4; return .Punct(p(s)) } }
+    for s in PUNCT3 { if float.html.matches_at(b, l.at, s) { l.at += 3; return .Punct(p(s)) } }
+    for s in PUNCT2 {
+        if float.html.matches_at(b, l.at, s) {
+            // `a?.5:b` is a conditional.
+            if s == "?." && float.html.is_digit(at_byte(b, l.at + 2)) { continue }
+            l.at += 2
+            return .Punct(p(s))
+        }
+    }
+    if float.html.matches_at(b, l.at, "**") {
+        l.at += 2
+        return .Punct(p("**"))
+    }
+    match c {
+        '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '!' | '~' | '?' | ':' | '=' | '.' | '@' => {
+            l.at += 1
+            .Punct(c.to_u32())
+        },
+        _ => fail l.bad("a character that means nothing here"),
+    }
+}
+
+priv fn Lexer.word(mut l: Lexer, mut escaped: bool) -> u32 fails { SyntaxError } {
+    let b: [u8] = l.src
+    let from = l.at
+    let i = from
+    while i < b.len() && b[i] < 0x80 && word_part(b[i].to_u32()) { i += 1 }
+    if i >= b.len() || (b[i] < 0x80 && b[i] != '\\') {
+        l.at = i
+        let name = std.text.from_utf8_lossy(b[from..i])
+        return l.atoms.of(name)
+    }
+    let name = ""
+    i = from
+    while i < b.len() {
+        let (v, n) = float.paint.decode(b, i)
+        if v == 92 {
+            if at_byte(b, i + 1) != 'u' { fail l.bad("a name can't hold that escape") }
+            l.at = i + 2
+            v = l.unicode()?
+            n = l.at - i
+            escaped = true
+            if !(if i == from { word_start(v) } else { word_part(v) }) { fail l.bad("a name can't hold that escape") }
+        } else if !word_part(v) {
+            break
+        }
+        std.text.push_char(mut name, std.text.Char.check(v) ?? std.text.Char(0xfffd))
+        i += n
+    }
+    l.at = i
+    l.atoms.of(name)
+}
+
+/// Reads the digits after `\u`.
+priv fn Lexer.unicode(mut l: Lexer) -> u32 fails { SyntaxError } {
+    let b: [u8] = l.src
+    let v: u32 = 0
+    if at_byte(b, l.at) == '{' {
+        l.at += 1
+        let n: u64 = 0
+        while at_byte(b, l.at) != '}' {
+            let .Some(d) = hex_digit(at_byte(b, l.at)) else { fail l.bad("a broken unicode escape") }
+            v = v * 16 + d
+            if v > 0x10ffff { fail l.bad("a broken unicode escape") }
+            l.at += 1
+            n += 1
+        }
+        if n == 0 { fail l.bad("a broken unicode escape") }
+        l.at += 1
+        return v
+    }
+    for _ in 0..4u64 {
+        let .Some(d) = hex_digit(at_byte(b, l.at)) else { fail l.bad("a broken unicode escape") }
+        v = v * 16 + d
+        l.at += 1
+    }
+    v
+}
+
+priv fn Lexer.string(mut l: Lexer, quote: u8, mut escaped: bool) -> T fails { SyntaxError } {
+    let b: [u8] = l.src
+    let from = l.at + 1
+    let i = from
+    while i < b.len() && b[i] != quote && b[i] != '\\' && b[i] != '\n' && b[i] != '\r' { i += 1 }
+    if at_byte(b, i) == quote && i < b.len() {
+        l.at = i + 1
+        let text = std.text.from_utf8_lossy(b[from..i])
+        return .Str(l.atoms.of(text))
+    }
+    let out = ""
+    l.at = from
+    loop {
+        if l.at >= b.len() { fail l.bad("a string never ends") }
+        let c = b[l.at]
+        if c == quote { break }
+        if c == '\n' || c == '\r' { fail l.bad("a string never ends") }
+        if c == '\\' {
+            if float.html.is_digit(at_byte(b, l.at + 1)) && !(at_byte(b, l.at + 1) == '0' && !float.html.is_digit(at_byte(b, l.at + 2))) { escaped = true }
+            l.escape(mut out)?
+        } else {
+            let (v, n) = float.paint.decode(b, l.at)
+            std.text.push_char(mut out, std.text.Char.check(v) ?? std.text.Char(0xfffd))
+            l.at += n
+        }
+    }
+    l.at += 1
+    .Str(l.atoms.of(out))
+}
+
+/// Lone surrogates have no UTF-8 form, so strings keep them as characters from a private plane.
+pub const SURROGATE: u32 = 0x10_0000
+
+priv fn push_unit(mut out: str, v: u32) {
+    let c = if v >= 0xd800 && v < 0xe000 { SURROGATE + v } else { v }
+    std.text.push_char(mut out, std.text.Char.check(c) ?? std.text.Char(0xfffd))
+}
+
+/// Reads the escape at the lexer's position.
+pub fn Lexer.escape(mut l: Lexer, mut out: str) fails { SyntaxError } {
+    let b: [u8] = l.src
+    let c = at_byte(b, l.at + 1)
+    l.at += 2
+    match c {
+        'n' => out.push("\n"),
+        't' => out.push("\t"),
+        'r' => out.push("\r"),
+        'b' => out.push("\u{8}"),
+        'f' => out.push("\u{c}"),
+        'v' => out.push("\u{b}"),
+        '\r' => { if at_byte(b, l.at) == '\n' { l.at += 1 } },
+        '\n' => {},
+        'x' => {
+            let hi = hex_digit(at_byte(b, l.at))
+            let lo = hex_digit(at_byte(b, l.at + 1))
+            if hi is .Some(h) && lo is .Some(d) {
+                push_unit(mut out, h * 16 + d)
+                l.at += 2
+            } else {
+                fail l.bad("a broken escape")
+            }
+        },
+        'u' => {
+            let v = l.unicode()?
+            if v >= 0xd800 && v < 0xdc00 && at_byte(b, l.at) == '\\' && at_byte(b, l.at + 1) == 'u' {
+                let mark = l.at
+                l.at += 2
+                let w = l.unicode()?
+                if w >= 0xdc00 && w < 0xe000 { push_unit(mut out, 0x10000 + ((v - 0xd800) << 10) + (w - 0xdc00)) } else {
+                    l.at = mark
+                    push_unit(mut out, v)
+                }
+            } else {
+                push_unit(mut out, v)
+            }
+        },
+        _ => {
+            if c >= '0' && c <= '7' {
+                let v = (c - '0').to_u32()
+                let limit: u32 = if c <= '3' { 2 } else { 1 }
+                while limit > 0 && at_byte(b, l.at) >= '0' && at_byte(b, l.at) <= '7' {
+                    v = v * 8 + (b[l.at] - '0').to_u32()
+                    l.at += 1
+                    limit -= 1
+                }
+                push_unit(mut out, v)
+            } else {
+                let (v, n) = peek_char(b, l.at - 1)
+                l.at = l.at - 1 + n
+                if v != 0x2028 && v != 0x2029 { push_unit(mut out, v) }
+            }
+        },
+    }
+}
+
+/// Reads a template's text up to its end or the next `${`: the text with escapes resolved
+/// (`NIL` when one is broken), the text as written, and whether the template ended.
+pub fn Lexer.piece(mut l: Lexer) -> (u32, u32, bool) fails { SyntaxError } {
+    let cooked = ""
+    let raw = ""
+    let broken = false
+    loop {
+        let b: [u8] = l.src
+        if l.at >= b.len() { fail l.bad("a template never ends") }
+        let c = b[l.at]
+        let last = c == '`'
+        if last || (c == '$' && at_byte(b, l.at + 1) == '{') {
+            l.at += if last { 1 } else { 2 }
+            let r = l.atoms.of(raw)
+            let k = if broken { NIL } else { l.atoms.of(cooked) }
+            return (k, r, last)
+        }
+        let from = l.at
+        if c == '\\' {
+            let next = at_byte(b, l.at + 1)
+            if float.html.is_digit(next) && !(next == '0' && !float.html.is_digit(at_byte(b, l.at + 2))) {
+                broken = true
+                l.at += 2
+            } else {
+                l.escape(mut cooked) catch { SyntaxError { why, at } => {
+                    broken = true
+                    l.at = from + 2
+                } }
+            }
+        } else if c == '\r' {
+            l.at += if at_byte(b, l.at + 1) == '\n' { 2 } else { 1 }
+            cooked.push("\n")
+            raw.push("\n")
+            continue
+        } else {
+            let (v, n) = float.paint.decode(b, l.at)
+            std.text.push_char(mut cooked, std.text.Char.check(v) ?? std.text.Char(0xfffd))
+            l.at += n
+        }
+        raw.push(std.text.from_utf8_lossy(l.src[from..l.at]))
+    }
+}
+
+priv fn Lexer.number(mut l: Lexer, mut octal: bool) -> T fails { SyntaxError } {
+    let b: [u8] = l.src
+    let i = l.at
+    let base: u32 = match float.html.lower(at_byte(b, i + 1)) { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 }
+    let digits = ""
+    if b[i] == '0' && base != 10 {
+        i += 2
+        let v: f64 = 0.0
+        let n: u64 = 0
+        while i < b.len() {
+            if b[i] == '_' && n > 0 && !(hex_digit(at_byte(b, i + 1)) is .None) && at_byte(b, i - 1) != '_' {
+                i += 1
+                continue
+            }
+            let .Some(d) = hex_digit(b[i]) else { break }
+            if d >= base { break }
+            v = v * base.to_f64() + d.to_f64()
+            n += 1
+            i += 1
+        }
+        if n == 0 { fail l.bad("a number without digits") }
+        if at_byte(b, i) == 'n' {
+            l.at = i + 1
+            return .Big(l.atoms.of(number_text(v)))
+        }
+        l.at = i
+        l.after_number()?
+        return .Num(v)
+    }
+    // An old-style octal such as `017`.
+    if b[i] == '0' && float.html.is_digit(at_byte(b, i + 1)) {
+        octal = true
+        let j = i
+        let v: f64 = 0.0
+        while at_byte(b, j) >= '0' && at_byte(b, j) <= '7' {
+            v = v * 8.0 + (b[j] - '0').to_f64()
+            j += 1
+        }
+        if !float.html.is_digit(at_byte(b, j)) {
+            l.at = j
+            l.after_number()?
+            return .Num(v)
+        }
+    }
+    let whole = true
+    let seen = false
+    while i < b.len() {
+        let c = b[i]
+        if float.html.is_digit(c) {
+            digits.push(std.text.from_utf8_lossy([c]))
+            seen = true
+        } else if c == '_' && seen && float.html.is_digit(at_byte(b, i + 1)) && at_byte(b, i - 1) != '_' && !octal {
+            // A separator.
+        } else if c == '.' && whole {
+            whole = false
+            if digits.is_empty() { digits.push("0") }
+            digits.push(".")
+            if !float.html.is_digit(at_byte(b, i + 1)) { digits.push("0") }
+            seen = false
+        } else {
+            break
+        }
+        i += 1
+    }
+    if at_byte(b, i) == 'n' && whole {
+        l.at = i + 1
+        return .Big(l.atoms.of(digits))
+    }
+    if float.html.lower(at_byte(b, i)) == 'e' {
+        digits.push("e")
+        i += 1
+        if at_byte(b, i) == '-' { digits.push("-") }
+        if at_byte(b, i) == '-' || at_byte(b, i) == '+' { i += 1 }
+        if !float.html.is_digit(at_byte(b, i)) { fail l.bad("a number without an exponent") }
+        while float.html.is_digit(at_byte(b, i)) || (at_byte(b, i) == '_' && float.html.is_digit(at_byte(b, i + 1)) && at_byte(b, i - 1) != '_') {
+            if b[i] != '_' { digits.push(std.text.from_utf8_lossy([b[i]])) }
+            i += 1
+        }
+    }
+    l.at = i
+    l.after_number()?
+    .Num(std.num.parse_f64(digits) ?? 0.0)
+}
+
+priv fn Lexer.after_number(l: Lexer) fails { SyntaxError } {
+    let b: [u8] = l.src
+    let (v, _) = peek_char(b, l.at)
+    if l.at < b.len() && (word_part(v) || v == 92) { fail l.bad("a number runs into a name") }
+}
+
+/// Writes a number the way JavaScript does.
+pub fn number_text(v: f64) -> str {
+    if v != v { return "NaN" }
+    if v == 0.0 { return "0" }
+    if v > 1.7976931348623157e308 { return "Infinity" }
+    if v < -1.7976931348623157e308 { return "-Infinity" }
+    if std.f64.abs(v) < 9007199254740992.0 && std.f64.floor(v) == v { return "${v.to_i64()}" }
+    let raw = "${std.f64.abs(v)}"
+    let digits = ""
+    let point: i64 = 0
+    let exp: i64 = 0
+    let body = raw.clone()
+    let e = raw.find("e") catch { NotFound {} => raw.len() }
+    if e < raw.len() {
+        body = raw[..e].clone()
+        let power = raw[e + 1..].clone().replace("+", "")
+        exp = std.num.parse_i64(power) ?? 0
+    }
+    let dot = body.find(".") catch { NotFound {} => body.len() }
+    digits = body[..dot].clone()
+    if dot < body.len() { digits.push(body[dot + 1..]) }
+    point = dot.to_i64() + exp
+    let from: u64 = 0
+    let b: [u8] = digits
+    while from + 1 < b.len() && b[from] == '0' {
+        from += 1
+        point -= 1
+    }
+    let to = b.len()
+    while to > from + 1 && b[to - 1] == '0' { to -= 1 }
+    let d = digits[from..to].clone()
+    let k = d.len().to_i64()
+    let sign = if v < 0.0 { "-" } else { "" }
+    if k <= point && point <= 21 { return "$sign$d${"0".repeat((point - k).to_u64())}" }
+    if 0 < point && point <= 21 { return "$sign${d[..point.to_u64()]}.${d[point.to_u64()..]}" }
+    if -6 < point && point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}$d" }
+    let x = point - 1
+    let s = if x < 0 { "-" } else { "+" }
+    let tail = if k == 1 { "" } else { ".${d[1..]}" }
+    "$sign${d[..1]}${tail}e$s${if x < 0 { -x } else { x }}"
+}
+
+test "numbers print as JavaScript prints them" {
+    let got = ""
+    for v in [0.1f64, 1.0e21, 123456789012.5, 5.0e-324, 1.7976931348623157e308, 1.0e-7, 100.0, -0.0, 1.0e20, 0.000001, -1.5e-9, 123456789012345680000.0, 4.35] { got.push("${number_text(v)} ") }
+    assert got == "0.1 1e+21 123456789012.5 5e-324 1.7976931348623157e+308 1e-7 100 0 100000000000000000000 0.000001 -1.5e-9 123456789012345680000 4.35 "
+}
+
+test "tokens" {
+    let l = Lexer { src: "a /b/g; x = y / 2 0x1F 1_000 .5e1 'q\\x41\\u{42}' a?.5:1", at: 0, atoms: Atoms.new() }
+    let out = ""
+    loop {
+        let t = l.next()?
+        match t.t {
+            .Eof => break,
+            .Word(w) => out.push("${l.atoms.names[w]} "),
+            .Punct(v) => out.push("p$v "),
+            .Num(v) => out.push("${number_text(v)} "),
+            .Str(s) => out.push("'${l.atoms.names[s]}' "),
+            _ => out.push("? "),
+        }
+    }
+    assert out == "a p47 b p47 g p59 x p61 y p47 2 31 1000 5 'qAB' a p63 0.5 p58 1 "
+}

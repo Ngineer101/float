@@ -1,0 +1,200 @@
+/// The syntax tree: nodes in one list, pointing at each other by number.
+namespace float.js
+
+pub const NIL: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum Decl {
+    Var
+    Let
+    Const
+}
+
+@derive(Copy, Eq, Show)
+pub enum Un {
+    Neg
+    Plus
+    Not
+    BitNot
+    Typeof
+    Void
+    Delete
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bin {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Shl
+    Shr
+    Ushr
+    And
+    Or
+    Xor
+    Eq
+    Ne
+    Same
+    NotSame
+    Lt
+    Gt
+    Le
+    Ge
+    In
+    InstanceOf
+}
+
+@derive(Copy, Eq, Show)
+pub enum Logic {
+    And
+    Or
+    Nullish
+}
+
+@derive(Copy, Eq, Show)
+pub enum How {
+    Value
+    Get
+    Set
+    Spread
+    /// A class field.
+    Field
+    /// A `static {}` block.
+    Block
+}
+
+/// A property of an object literal or class.
+@derive(Copy)
+pub struct Prop {
+    pub how: How
+    /// An atom, unless `computed` says it is a node.
+    pub key: u32
+    pub computed: bool = false
+    pub value: u32 = NIL
+    pub is_static: bool = false
+    pub private: bool = false
+    /// A method, which gets a home object for `super`.
+    pub method: bool = false
+    /// Written `{ a }`, or `{ a = 1 }` when it may only become a pattern.
+    pub short: bool = false
+}
+
+@derive(Copy)
+pub struct Case {
+    /// `NIL` for `default`.
+    pub on: u32
+    pub from: u64
+    pub to: u64
+}
+
+pub enum Node {
+    Num(f64)
+    Big(u32)
+    Str(u32)
+    Bool(bool)
+    Null
+    This
+    Super
+    NewTarget
+    ImportMeta
+    Name(u32)
+    Regex { body: u32, flags: u32 }
+    /// Text pieces, with an expression between each two. A piece with a broken escape is `NIL` when cooked.
+    Template { cooked: Vec<u32>, raw: Vec<u32>, holes: Vec<u32>, tag: u32 }
+    Array(Vec<u32>)
+    Object(Vec<Prop>)
+    Func(u32)
+    Class { name: u32, base: u32, props: Vec<Prop>, ctor: u32 }
+    Unary { op: Un, a: u32 }
+    Update { prefix: bool, add: bool, a: u32 }
+    Binary { op: Bin, a: u32, b: u32 }
+    Logical { op: Logic, a: u32, b: u32 }
+    Assign { to: u32, value: u32 }
+    /// `a += b`
+    Combine { op: Bin, to: u32, value: u32 }
+    /// `a ||= b`
+    Choose { op: Logic, to: u32, value: u32 }
+    Cond { cond: u32, a: u32, b: u32 }
+    Call { f: u32, args: Vec<u32>, optional: bool }
+    New { f: u32, args: Vec<u32> }
+    Member { obj: u32, name: u32, optional: bool }
+    Index { obj: u32, key: u32, optional: bool }
+    Private { obj: u32, name: u32, optional: bool }
+    /// `#x in obj`
+    HasPrivate { name: u32, obj: u32 }
+    /// The whole of an expression with `?.` in it.
+    Chain(u32)
+    Seq(Vec<u32>)
+    Spread(u32)
+    Yield { a: u32, all: bool }
+    Await(u32)
+    Import(u32)
+    Hole
+    // Patterns
+    ArrayPat(Vec<u32>)
+    ObjectPat(Vec<Prop>)
+    Default { to: u32, value: u32 }
+    Rest(u32)
+    // Statements
+    Vars { kind: Decl, list: Vec<(u32, u32)> }
+    Expr(u32)
+    Block(Vec<u32>)
+    If { cond: u32, a: u32, b: u32 }
+    For { init: u32, cond: u32, step: u32, body: u32 }
+    ForIn { decl: Option<Decl>, to: u32, obj: u32, body: u32 }
+    ForOf { decl: Option<Decl>, to: u32, obj: u32, body: u32, wait: bool }
+    While { cond: u32, body: u32 }
+    DoWhile { cond: u32, body: u32 }
+    Return(u32)
+    Break(u32)
+    Continue(u32)
+    Throw(u32)
+    Try { body: u32, param: u32, handler: u32, last: u32 }
+    Switch { on: u32, cases: Vec<Case>, body: Vec<u32> }
+    Label { name: u32, body: u32 }
+    /// A function or class declaration.
+    Declare { name: u32, value: u32 }
+    Empty
+    Imports { from: u32, names: Vec<(u32, u32)> }
+    /// Exported name and local name, from another module when `from` isn't `NIL`.
+    Exports { from: u32, names: Vec<(u32, u32)>, decl: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Plain
+    Arrow
+    Method
+    /// A class constructor, and one of a class that extends another.
+    Ctor
+    Derived
+    /// Class field initializers and static blocks.
+    Init
+}
+
+pub struct Func {
+    pub name: u32
+    pub params: Vec<u32>
+    pub body: Vec<u32>
+    pub role: Role
+    pub is_async: bool = false
+    pub is_gen: bool = false
+    pub strict: bool = false
+    /// The function's own source, for `toString`.
+    pub from: u32 = 0
+    pub to: u32 = 0
+    /// Whether its body names `arguments`, or has an arrow function that does.
+    pub uses_args: bool = false
+    /// Whether its parameters are plain names.
+    pub simple: bool = true
+}
+
+pub struct Ast {
+    pub nodes: Vec<Node> = []
+    /// Where each node starts in the source.
+    pub at: Vec<u32> = []
+    pub funcs: Vec<Func> = []
+}

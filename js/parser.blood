@@ -1,0 +1,1641 @@
+/// Reading JavaScript into a syntax tree.
+namespace float.js
+
+pub struct Parser {
+    l: Lexer
+    t: Token
+    /// Where the token before `t` ended.
+    end: u32 = 0
+    pub ast: Ast = Ast {}
+    strict: bool = false
+    module: bool = false
+    in_func: bool = false
+    in_gen: bool = false
+    in_async: bool = false
+    /// Whether `in` is not an operator here, as at the start of a `for`.
+    no_in: bool = false
+    loops: u32 = 0
+    breaks: u32 = 0
+    labels: Vec<(u32, bool)> = []
+    uses_args: bool = false
+    /// Whether `super.x` and `super()` make sense here.
+    has_super: bool = false
+    has_super_call: bool = false
+    /// Where the first `{ a = 1 }` was read that must still become a pattern.
+    cover: u32 = NIL
+    in_field: bool = false
+    depth: u32 = 0
+}
+
+/// Parses a script or module into a function that runs it.
+pub fn parse_program(src: str, move atoms: Atoms, module: bool) -> (Ast, u32, Atoms, Option<SyntaxError>) {
+    let x = Parser { l: Lexer { src: src.clone(), at: 0, atoms }, t: Token { t: .Eof, at: 0, end: 0 }, strict: module, module, in_async: module }
+    let main: u32 = 0
+    let bad: Option<SyntaxError> = .None
+    main = x.program() catch { SyntaxError { why, at } => {
+        bad = .Some(SyntaxError { why, at })
+        0
+    } }
+    (x.ast, main, x.l.atoms, bad)
+}
+
+/// Parses what `new Function` is given.
+pub fn parse_function(params: str, body: str, move atoms: Atoms, gen: bool, wait: bool) -> (Ast, u32, Atoms, Option<SyntaxError>) {
+    let star = if gen { "*" } else { "" }
+    let pre = if wait { "async " } else { "" }
+    let (ast, main, names, bad) = parse_program("(${pre}function$star anonymous($params\n) {\n$body\n})", move atoms, false)
+    (ast, main, names, bad)
+}
+
+priv fn Parser.bad(x: Parser, why: str) -> SyntaxError { SyntaxError { why: why.clone(), at: x.t.at } }
+
+priv fn Parser.node(mut x: Parser, move n: Node, at: u32) -> u32 {
+    x.ast.nodes.push(move n)
+    x.ast.at.push(at)
+    x.ast.nodes.len().to_u32() - 1
+}
+
+priv fn Parser.step(mut x: Parser) fails { SyntaxError } {
+    x.end = x.t.end
+    x.t = x.l.next()?
+}
+
+priv fn Parser.is(x: Parser, s: str) -> bool { if x.t.t is .Punct(v) { v == p(s) } else { false } }
+
+priv fn Parser.word(x: Parser, w: u32) -> bool { if x.t.t is .Word(v) { v == w && !x.t.escaped } else { false } }
+
+priv fn Parser.eat(mut x: Parser, s: str) -> bool fails { SyntaxError } {
+    if !x.is(s) { return false }
+    x.step()?
+    true
+}
+
+priv fn Parser.eat_word(mut x: Parser, w: u32) -> bool fails { SyntaxError } {
+    if !x.word(w) { return false }
+    x.step()?
+    true
+}
+
+priv fn Parser.want(mut x: Parser, s: str) fails { SyntaxError } {
+    if !x.eat(s)? { fail x.bad("expected $s") }
+}
+
+priv fn Parser.want_word(mut x: Parser, w: u32) fails { SyntaxError } {
+    if !x.eat_word(w)? { fail x.bad("expected ${x.l.atoms.names[w]}") }
+}
+
+/// Ends a statement, with a semicolon or where one may be left out.
+priv fn Parser.semi(mut x: Parser) fails { SyntaxError } {
+    if x.eat(";")? || x.is("}") || x.t.t is .Eof || x.t.nl { return }
+    fail x.bad("expected ;")
+}
+
+/// Whether a word may name a variable here.
+priv fn Parser.names_variable(x: Parser, w: u32) -> bool {
+    if w != 0 && w <= LAST_KEYWORD { return false }
+    if w == A_YIELD { return !x.in_gen && !x.strict }
+    if w == A_AWAIT { return !x.in_async && !x.module }
+    if x.strict {
+        if w == A_LET || w == A_STATIC { return false }
+        match x.l.atoms.names[w] { "implements" | "interface" | "package" | "private" | "protected" | "public" => return false, _ => {} }
+    }
+    true
+}
+
+priv fn Parser.name(mut x: Parser) -> u32 fails { SyntaxError } {
+    let .Word(w) = x.t.t else { fail x.bad("expected a name") }
+    if !x.names_variable(w) { fail x.bad("${x.l.atoms.names[w]} can't be a name here") }
+    x.step()?
+    w
+}
+
+/// A name that is about to be bound.
+priv fn Parser.binding_name(mut x: Parser) -> u32 fails { SyntaxError } {
+    if x.strict && (x.word(A_EVAL) || x.word(A_ARGUMENTS)) { fail x.bad("strict code can't rebind that name") }
+    x.name()?
+}
+
+priv fn Parser.program(mut x: Parser) -> u32 fails { SyntaxError } {
+    x.step()?
+    x.directives()?
+    let body: Vec<u32> = []
+    while !(x.t.t is .Eof) { body.push(x.item()?) }
+    let end = x.t.at
+    x.ast.funcs.push(Func { name: 0, params: [], body, role: .Plain, is_async: x.module, strict: x.strict, to: end })
+    x.ast.funcs.len().to_u32() - 1
+}
+
+/// Looks for "use strict" at the start of a body, leaving the tokens to be read as statements.
+priv fn Parser.directives(mut x: Parser) -> bool fails { SyntaxError } {
+    let mark = x.l.at
+    let t = x.t
+    let end = x.end
+    let found = false
+    while x.t.t is .Str(s) {
+        let raw = x.t.end - x.t.at
+        x.step()?
+        if !(x.is(";") || x.is("}") || x.t.nl || x.t.t is .Eof) { break }
+        if s == A_USE_STRICT && raw == 12 { found = true }
+        let _ = x.eat(";")?
+    }
+    x.l.at = mark
+    x.t = t
+    x.end = end
+    if found { x.strict = true }
+    found
+}
+
+priv fn Parser.enter(mut x: Parser) fails { SyntaxError } {
+    x.depth += 1
+    if x.depth > 900 { fail x.bad("this is nested too deeply") }
+}
+
+/// A statement or declaration.
+priv fn Parser.item(mut x: Parser) -> u32 fails { SyntaxError } {
+    let s = x.item_inner()?
+    if x.cover != NIL { fail SyntaxError { why: "= can't stand here", at: x.cover } }
+    s
+}
+
+priv fn Parser.item_inner(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    if x.word(K_FUNCTION) { return x.func_declaration(at, false)? }
+    if x.word(K_CLASS) {
+        let c = x.class(true)?
+        let name = if x.ast.nodes[c] is .Class { name, .. } { name } else { 0 }
+        return x.node(.Declare { name, value: c }, at)
+    }
+    if x.word(K_CONST) { return x.vars(true)? }
+    if x.word(A_LET) {
+        let mark = x.l.at
+        let t = x.t
+        let end = x.end
+        x.step()?
+        let decl = match x.t.t { .Word(w) => w > LAST_KEYWORD || w == 0 || w == A_YIELD || w == A_LET, .Punct(v) => v == p("[") || v == p("{"), _ => false }
+        x.l.at = mark
+        x.t = t
+        x.end = end
+        if decl { return x.vars(true)? }
+    }
+    if x.word(A_ASYNC) {
+        let mark = x.l.at
+        let t = x.t
+        let end = x.end
+        x.step()?
+        if x.word(K_FUNCTION) && !x.t.nl { return x.func_declaration(at, true)? }
+        x.l.at = mark
+        x.t = t
+        x.end = end
+    }
+    if x.module && x.word(K_IMPORT) {
+        let mark = x.l.at
+        let t = x.t
+        let end = x.end
+        x.step()?
+        if !x.is("(") && !x.is(".") { return x.import_statement(at)? }
+        x.l.at = mark
+        x.t = t
+        x.end = end
+    }
+    if x.module && x.word(K_EXPORT) { return x.export_statement()? }
+    x.statement()?
+}
+
+priv fn Parser.func_declaration(mut x: Parser, at: u32, wait: bool) -> u32 fails { SyntaxError } {
+    x.step()?
+    let gen = x.eat("*")?
+    let name = x.binding_name()?
+    let f = x.function(name, at, .Plain, wait, gen)?
+    x.node(.Declare { name, value: f }, at)
+}
+
+priv fn Parser.module_name(mut x: Parser) -> u32 fails { SyntaxError } {
+    if x.t.t is .Str(s) {
+        x.step()?
+        return s
+    }
+    let .Word(w) = x.t.t else { fail x.bad("expected a name") }
+    x.step()?
+    w
+}
+
+priv fn Parser.from_clause(mut x: Parser) -> u32 fails { SyntaxError } {
+    x.want_word(A_FROM)?
+    let .Str(from) = x.t.t else { fail x.bad("expected a module's address") }
+    x.step()?
+    if x.eat_word(K_WITH)? {
+        x.want("{")?
+        while !x.eat("}")? { x.step()? }
+    }
+    x.semi()?
+    from
+}
+
+/// `NIL` stands for a whole module where a name is expected.
+priv fn Parser.import_statement(mut x: Parser, at: u32) -> u32 fails { SyntaxError } {
+    let names: Vec<(u32, u32)> = []
+    if x.t.t is .Str(from) {
+        x.step()?
+        x.semi()?
+        return x.node(.Imports { from, names }, at)
+    }
+    let more = true
+    if x.t.t is .Word(_) {
+        names.push((K_DEFAULT, x.binding_name()?))
+        more = x.eat(",")?
+    }
+    if more && x.eat("*")? {
+        x.want_word(A_AS)?
+        names.push((NIL, x.binding_name()?))
+    } else if more {
+        x.want("{")?
+        while !x.eat("}")? {
+            let plain = !(x.t.t is .Str(_))
+            let out = x.module_name()?
+            if x.eat_word(A_AS)? { names.push((out, x.binding_name()?)) } else {
+                if !plain || !x.names_variable(out) { fail x.bad("expected as") }
+                names.push((out, out))
+            }
+            if !x.is("}") { x.want(",")? }
+        }
+    }
+    let from = x.from_clause()?
+    x.node(.Imports { from, names }, at)
+}
+
+priv fn Parser.export_statement(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    x.step()?
+    let names: Vec<(u32, u32)> = []
+    if x.eat("*")? {
+        let out = if x.eat_word(A_AS)? { x.module_name()? } else { NIL }
+        let from = x.from_clause()?
+        names.push((out, NIL))
+        return x.node(.Exports { from, names, decl: NIL }, at)
+    }
+    if x.eat("{")? {
+        while !x.eat("}")? {
+            let local = x.module_name()?
+            let out = if x.eat_word(A_AS)? { x.module_name()? } else { local }
+            names.push((out, local))
+            if !x.is("}") { x.want(",")? }
+        }
+        let from = NIL
+        if x.word(A_FROM) { from = x.from_clause()? } else { x.semi()? }
+        return x.node(.Exports { from, names, decl: NIL }, at)
+    }
+    if x.eat_word(K_DEFAULT)? {
+        let start = x.t.at
+        let wait = false
+        if x.word(A_ASYNC) {
+            let mark = x.l.at
+            let t = x.t
+            let end = x.end
+            x.step()?
+            wait = x.word(K_FUNCTION) && !x.t.nl
+            if !wait {
+                x.l.at = mark
+                x.t = t
+                x.end = end
+            }
+        }
+        let decl: u32 = 0
+        if x.word(K_FUNCTION) {
+            x.step()?
+            let gen = x.eat("*")?
+            let name = if x.is("(") { K_DEFAULT } else { x.binding_name()? }
+            let f = x.function(name, start, .Plain, wait, gen)?
+            names.push((K_DEFAULT, name))
+            decl = x.node(.Declare { name, value: f }, start)
+        } else if x.word(K_CLASS) {
+            let c = x.class(false)?
+            let name = if x.ast.nodes[c] is .Class { name, .. } { name } else { 0 }
+            if name == 0 { name = K_DEFAULT }
+            names.push((K_DEFAULT, name))
+            decl = x.node(.Declare { name, value: c }, start)
+        } else {
+            let v = x.assign()?
+            x.semi()?
+            names.push((K_DEFAULT, K_DEFAULT))
+            let to = x.node(.Name(K_DEFAULT), start)
+            decl = x.node(.Vars { kind: .Const, list: [(to, v)] }, start)
+        }
+        return x.node(.Exports { from: NIL, names, decl }, at)
+    }
+    let decl = x.item()?
+    let bound: Vec<u32> = []
+    match x.ast.nodes[decl] {
+        .Declare { name, .. } => bound.push(name),
+        .Vars { list, .. } => { for v in list { bound_names(x.ast, v.0, mut bound) } },
+        _ => fail x.bad("nothing here to export"),
+    }
+    for n in bound { names.push((n, n)) }
+    x.node(.Exports { from: NIL, names, decl }, at)
+}
+
+/// Collects the names a pattern binds.
+pub fn bound_names(a: Ast, n: u32, mut out: Vec<u32>) {
+    if n == NIL { return }
+    match a.nodes[n] {
+        .Name(w) => out.push(w),
+        .ArrayPat(list) => { for k in list { bound_names(a, k, mut out) } },
+        .ObjectPat(props) => { for q in props { bound_names(a, q.value, mut out) } },
+        .Default { to, .. } => bound_names(a, to, mut out),
+        .Rest(k) => bound_names(a, k, mut out),
+        _ => {},
+    }
+}
+
+/// `var`, `let` or `const`, up to and including the semicolon when `whole`.
+priv fn Parser.vars(mut x: Parser, whole: bool) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let kind: Decl = if x.word(K_VAR) { .Var } else if x.word(K_CONST) { .Const } else { .Let }
+    x.step()?
+    let list: Vec<(u32, u32)> = []
+    loop {
+        let plain = x.t.t is .Word(_)
+        if !(kind is .Var) && x.word(A_LET) { fail x.bad("let can't be a name here") }
+        let to = x.target()?
+        let value = NIL
+        if x.eat("=")? {
+            value = x.assign()?
+            x.name_function(to, value)
+        } else if whole && (!plain || kind is .Const) {
+            fail x.bad("this declaration needs a value")
+        }
+        list.push((to, value))
+        if !x.eat(",")? { break }
+    }
+    if whole { x.semi()? }
+    x.node(.Vars { kind, list }, at)
+}
+
+/// Gives an anonymous function or class the name of what it is assigned to.
+priv fn Parser.name_function(mut x: Parser, to: u32, value: u32) {
+    if x.ast.nodes[to] is .Name(w) { x.rename(value, w) }
+}
+
+priv fn Parser.rename(mut x: Parser, value: u32, name: u32) {
+    let f = NIL
+    let class = false
+    match x.ast.nodes[value] {
+        .Func(k) => { f = k },
+        .Class { name: own, ctor, .. } => { if own == 0 { f = ctor; class = true } },
+        _ => {},
+    }
+    if f != NIL && (class || x.ast.funcs[f].name == 0) { x.ast.funcs[f].name = name }
+}
+
+/// A name or pattern being declared.
+priv fn Parser.target(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    if x.eat("[")? {
+        let list: Vec<u32> = []
+        while !x.eat("]")? {
+            if x.is(",") {
+                x.step()?
+                list.push(NIL)
+                continue
+            }
+            if x.eat("...")? {
+                let to = x.target()?
+                list.push(x.node(.Rest(to), at))
+                x.want("]")?
+                break
+            }
+            list.push(x.target_or_default()?)
+            if !x.is("]") { x.want(",")? }
+        }
+        return x.node(.ArrayPat(list), at)
+    }
+    if x.eat("{")? {
+        let props: Vec<Prop> = []
+        while !x.eat("}")? {
+            if x.eat("...")? {
+                let start = x.t.at
+                let w = x.binding_name()?
+                props.push(Prop { how: .Spread, key: 0, value: x.node(.Name(w), start) })
+                x.want("}")?
+                break
+            }
+            let start = x.t.at
+            let is_word = x.t.t is .Word(_)
+            let strict_bad = x.strict && (x.word(A_EVAL) || x.word(A_ARGUMENTS))
+            let (key, computed) = x.key()?
+            if x.eat(":")? {
+                props.push(Prop { how: .Value, key, computed, value: x.target_or_default()? })
+            } else {
+                if !is_word || strict_bad || !x.names_variable(key) { fail x.bad("expected a name") }
+                let to = x.node(.Name(key), start)
+                if x.eat("=")? {
+                    let value = x.with_in()?
+                    x.name_function(to, value)
+                    to = x.node(.Default { to, value }, start)
+                }
+                props.push(Prop { how: .Value, key, value: to })
+            }
+            if !x.is("}") { x.want(",")? }
+        }
+        return x.node(.ObjectPat(props), at)
+    }
+    let w = x.binding_name()?
+    x.node(.Name(w), at)
+}
+
+priv fn Parser.target_or_default(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let to = x.target()?
+    if !x.eat("=")? { return to }
+    let value = x.with_in()?
+    x.name_function(to, value)
+    x.node(.Default { to, value }, at)
+}
+
+/// An assignment expression in which `in` is an operator again.
+priv fn Parser.with_in(mut x: Parser) -> u32 fails { SyntaxError } {
+    let was = x.no_in
+    x.no_in = false
+    let v = x.assign()?
+    x.no_in = was
+    v
+}
+
+/// A property's name, and whether it is an expression.
+priv fn Parser.key(mut x: Parser) -> (u32, bool) fails { SyntaxError } {
+    match x.t.t {
+        .Word(w) | .Str(w) => {
+            x.step()?
+            return (w, false)
+        },
+        .Num(v) => {
+            x.step()?
+            return (x.l.atoms.of(number_text(v)), false)
+        },
+        .Big(w) => {
+            x.step()?
+            return (w, false)
+        },
+        _ => {},
+    }
+    x.want("[")?
+    let e = x.with_in()?
+    x.want("]")?
+    (e, true)
+}
+
+priv fn Parser.block(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    x.want("{")?
+    let body: Vec<u32> = []
+    while !x.is("}") {
+        if x.t.t is .Eof { fail x.bad("expected }") }
+        body.push(x.item()?)
+    }
+    x.step()?
+    x.node(.Block(body), at)
+}
+
+/// The body of `if`, a loop or a label, where declarations aren't allowed.
+priv fn Parser.nested(mut x: Parser, looping: bool) -> u32 fails { SyntaxError } {
+    if looping {
+        x.loops += 1
+        x.breaks += 1
+    }
+    let at = x.t.at
+    let s = if x.word(K_FUNCTION) && !x.strict && !looping {
+        let d = x.func_declaration(at, false)?
+        x.node(.Block([d]), at)
+    } else {
+        if x.word(K_CLASS) || x.word(K_CONST) || x.word(K_FUNCTION) { fail x.bad("a declaration can't stand here") }
+        x.statement()?
+    }
+    if looping {
+        x.loops -= 1
+        x.breaks -= 1
+    }
+    s
+}
+
+priv fn Parser.statement(mut x: Parser) -> u32 fails { SyntaxError } {
+    x.enter()?
+    let s = x.statement_inner()?
+    x.depth -= 1
+    s
+}
+
+priv fn Parser.statement_inner(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    if x.is("{") { return x.block()? }
+    if x.eat(";")? { return x.node(.Empty, at) }
+    let w = if x.t.t is .Word(w) && !x.t.escaped { w } else { 0 }
+    match w {
+        K_VAR => return x.vars(true)?,
+        K_IF => {
+            x.step()?
+            let cond = x.group()?
+            let a = x.nested(false)?
+            let b = if x.eat_word(K_ELSE)? { x.nested(false)? } else { NIL }
+            return x.node(.If { cond, a, b }, at)
+        },
+        K_FOR => return x.for_statement()?,
+        K_WHILE => {
+            x.step()?
+            let cond = x.group()?
+            let body = x.nested(true)?
+            return x.node(.While { cond, body }, at)
+        },
+        K_DO => {
+            x.step()?
+            let body = x.nested(true)?
+            x.want_word(K_WHILE)?
+            let cond = x.group()?
+            let _ = x.eat(";")?
+            return x.node(.DoWhile { cond, body }, at)
+        },
+        K_RETURN => {
+            if !x.in_func { fail x.bad("return stands outside a function") }
+            x.step()?
+            let v = NIL
+            if !x.is(";") && !x.is("}") && !x.t.nl && !(x.t.t is .Eof) { v = x.expr()? }
+            x.semi()?
+            return x.node(.Return(v), at)
+        },
+        K_BREAK | K_CONTINUE => {
+            x.step()?
+            let label: u32 = 0
+            if x.t.t is .Word(l) && !x.t.nl && x.names_variable(l) {
+                label = l
+                let found = false
+                for y in x.labels { if y.0 == l && (w == K_BREAK || y.1) { found = true } }
+                if !found { fail x.bad("no such label") }
+                x.step()?
+            } else if (w == K_BREAK && x.breaks == 0) || (w == K_CONTINUE && x.loops == 0) {
+                fail x.bad("nothing here to leave")
+            }
+            x.semi()?
+            return x.node(if w == K_BREAK { .Break(label) } else { .Continue(label) }, at)
+        },
+        K_THROW => {
+            x.step()?
+            if x.t.nl { fail x.bad("throw needs a value on its own line") }
+            let v = x.expr()?
+            x.semi()?
+            return x.node(.Throw(v), at)
+        },
+        K_TRY => {
+            x.step()?
+            let body = x.block()?
+            let param = NIL
+            let handler = NIL
+            let last = NIL
+            if x.eat_word(K_CATCH)? {
+                if x.eat("(")? {
+                    param = x.target()?
+                    x.want(")")?
+                }
+                handler = x.block()?
+            }
+            if x.eat_word(K_FINALLY)? { last = x.block()? }
+            if handler == NIL && last == NIL { fail x.bad("expected catch or finally") }
+            return x.node(.Try { body, param, handler, last }, at)
+        },
+        K_SWITCH => return x.switch_statement()?,
+        K_DEBUGGER => {
+            x.step()?
+            x.semi()?
+            return x.node(.Empty, at)
+        },
+        K_WITH => fail x.bad("with is not supported"),
+        K_IMPORT => {},
+        K_FUNCTION | K_CLASS | K_CONST => fail x.bad("a declaration can't stand here"),
+        _ => {},
+    }
+    let e = x.expr()?
+    if x.is(":") && x.ast.nodes[e] is .Name(label) && x.ast.nodes.len().to_u32() - 1 == e {
+        x.step()?
+        for y in x.labels { if y.0 == label { fail x.bad("this label is already in use") } }
+        let looping = x.word(K_FOR) || x.word(K_WHILE) || x.word(K_DO)
+        // A label on a label on a loop still names the loop.
+        if !looping && x.t.t is .Word(_) { looping = true }
+        x.labels.push((label, looping))
+        let body = x.nested(false)?
+        x.labels.truncate(x.labels.len() - 1)
+        return x.node(.Label { name: label, body }, at)
+    }
+    x.semi()?
+    x.node(.Expr(e), at)
+}
+
+/// `( expression )`
+priv fn Parser.group(mut x: Parser) -> u32 fails { SyntaxError } {
+    x.want("(")?
+    let e = x.expr()?
+    x.want(")")?
+    e
+}
+
+priv fn Parser.switch_statement(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    x.step()?
+    let on = x.group()?
+    x.want("{")?
+    x.breaks += 1
+    let cases: Vec<Case> = []
+    let body: Vec<u32> = []
+    let seen = false
+    while !x.eat("}")? {
+        let cond = NIL
+        if x.eat_word(K_DEFAULT)? {
+            if seen { fail x.bad("a switch has one default") }
+            seen = true
+        } else {
+            x.want_word(K_CASE)?
+            cond = x.expr()?
+        }
+        x.want(":")?
+        let from = body.len()
+        while !x.is("}") && !x.word(K_CASE) && !x.word(K_DEFAULT) { body.push(x.item()?) }
+        cases.push(Case { on: cond, from, to: body.len() })
+    }
+    x.breaks -= 1
+    x.node(.Switch { on, cases, body }, at)
+}
+
+priv fn Parser.for_statement(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    x.step()?
+    let wait = x.in_async && x.eat_word(A_AWAIT)?
+    x.want("(")?
+    let init = NIL
+    let decl: Option<Decl> = .None
+    x.no_in = true
+    let start_let = x.word(A_LET)
+    let start_async = x.word(A_ASYNC)
+    if x.is(";") {
+        x.no_in = false
+    } else {
+        let declares = x.word(K_VAR) || x.word(K_CONST)
+        if start_let {
+            let mark = x.l.at
+            let t = x.t
+            let end = x.end
+            x.step()?
+            declares = match x.t.t { .Word(w) => w != K_IN && w != A_OF, .Punct(v) => v == p("[") || v == p("{"), _ => false }
+            x.l.at = mark
+            x.t = t
+            x.end = end
+        }
+        if declares {
+            init = x.vars(false)?
+            if x.ast.nodes[init] is .Vars { kind, .. } { decl = .Some(kind) }
+        } else {
+            let before = x.cover
+            x.cover = NIL
+            init = x.expr()?
+            if (x.word(A_OF) || x.word(K_IN)) && !(start_let && x.word(A_OF)) { x.cover = NIL }
+            if x.cover != NIL { fail SyntaxError { why: "= can't stand here", at: x.cover } }
+            x.cover = before
+        }
+        x.no_in = false
+        let of = x.word(A_OF)
+        if of && start_async && !wait && x.ast.nodes[init] is .Name(_) { of = false }
+        if of || x.word(K_IN) {
+            let to = init
+            if decl is .Some(_) {
+                let one = if x.ast.nodes[init] is .Vars { list, .. } && list.len() == 1 { list[0] } else { fail x.bad("a loop binds one thing") }
+                if one.1 != NIL { fail x.bad("a loop's variable can't have a value") }
+                to = one.0
+            } else {
+                x.into_pattern(init, false)?
+            }
+            x.step()?
+            let obj = if of { x.assign()? } else { x.expr()? }
+            x.want(")")?
+            let body = x.nested(true)?
+            return x.node(if of { .ForOf { decl, to, obj, body, wait } } else { .ForIn { decl, to, obj, body } }, at)
+        }
+        if decl is .Some(_) && x.ast.nodes[init] is .Vars { list, kind } {
+            for v in list {
+                if v.1 == NIL && (kind is .Const || !(x.ast.nodes[v.0] is .Name(_))) { fail x.bad("this declaration needs a value") }
+            }
+        }
+    }
+    x.want(";")?
+    let cond = if x.is(";") { NIL } else { x.expr()? }
+    x.want(";")?
+    let step = if x.is(")") { NIL } else { x.expr()? }
+    x.want(")")?
+    let body = x.nested(true)?
+    x.node(.For { init, cond, step, body }, at)
+}
+
+/// Reads parameters and a body, whose `(` is next.
+priv fn Parser.function(mut x: Parser, name: u32, from: u32, role: Role, wait: bool, gen: bool) -> u32 fails { SyntaxError } {
+    let (strict, in_func, in_gen, in_async, uses, no_in) = (x.strict, x.in_func, x.in_gen, x.in_async, x.uses_args, x.no_in)
+    let (has_super, has_call, field) = (x.has_super, x.has_super_call, x.in_field)
+    x.has_super = !(role is .Plain)
+    x.has_super_call = role is .Derived
+    x.in_field = false
+    x.in_gen = gen
+    x.in_async = wait
+    x.uses_args = false
+    x.no_in = false
+    x.want("(")?
+    let params: Vec<u32> = []
+    while !x.eat(")")? {
+        if x.eat("...")? {
+            let at = x.t.at
+            let to = x.target()?
+            params.push(x.node(.Rest(to), at))
+            x.want(")")?
+            break
+        }
+        params.push(x.target_or_default()?)
+        if !x.is(")") { x.want(",")? }
+    }
+    let f = x.body(name, move params, from, role, wait, gen)?
+    x.strict = strict
+    x.in_func = in_func
+    x.in_gen = in_gen
+    x.in_async = in_async
+    x.uses_args = uses
+    x.no_in = no_in
+    x.has_super = has_super
+    x.has_super_call = has_call
+    x.in_field = field
+    x.node(.Func(f), from)
+}
+
+/// Reads `{ .. }` into a function. The caller has set the flags for its kind, and restores them.
+priv fn Parser.body(mut x: Parser, name: u32, move params: Vec<u32>, from: u32, role: Role, wait: bool, gen: bool) -> u32 fails { SyntaxError } {
+    let (loops, breaks) = (x.loops, x.breaks)
+    let labels = std.mem.take(mut x.labels)
+    x.loops = 0
+    x.breaks = 0
+    x.in_func = true
+    x.enter()?
+    x.want("{")?
+    let simple = true
+    for k in params { if !(x.ast.nodes[k] is .Name(_)) { simple = false } }
+    let was = x.strict
+    if x.directives()? && !simple { fail x.bad("a function with such parameters can't ask for strict mode") }
+    if x.strict && !was && x.ast.nodes.len() > 0 {
+        let names: Vec<u32> = [name]
+        for k in params { bound_names(x.ast, k, mut names) }
+        for w in names { if w == A_EVAL || w == A_ARGUMENTS || !x.names_variable(w) && w != name { fail x.bad("strict code can't bind that name") } }
+    }
+    let names: Vec<u32> = []
+    for k in params { bound_names(x.ast, k, mut names) }
+    if x.strict || !simple || role is .Arrow | .Method {
+        for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { fail x.bad("two parameters share a name") } } }
+    }
+    let body: Vec<u32> = []
+    while !x.is("}") {
+        if x.t.t is .Eof { fail x.bad("expected }") }
+        body.push(x.item()?)
+    }
+    let to = x.t.end
+    let strict = x.strict
+    x.ast.funcs.push(Func { name, params, body, role, is_async: wait, is_gen: gen, strict, from, to, uses_args: x.uses_args, simple })
+    let id = x.ast.funcs.len().to_u32() - 1
+    x.depth -= 1
+    x.loops = loops
+    x.breaks = breaks
+    x.labels = labels
+    x.strict = was
+    x.step()?
+    id
+}
+
+/// An arrow function, whose `=>` is next.
+priv fn Parser.arrow(mut x: Parser, move params: Vec<u32>, from: u32, wait: bool) -> u32 fails { SyntaxError } {
+    if x.t.nl { fail x.bad("=> can't start a line") }
+    let (in_func, in_gen, in_async, no_in) = (x.in_func, x.in_gen, x.in_async, x.no_in)
+    x.step()?
+    x.in_gen = false
+    x.in_async = wait
+    let f: u32 = 0
+    if x.is("{") {
+        x.no_in = false
+        f = x.body(0, move params, from, .Arrow, wait, false)?
+    } else {
+        let names: Vec<u32> = []
+        for k in params { bound_names(x.ast, k, mut names) }
+        for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { fail x.bad("two parameters share a name") } } }
+        let at = x.t.at
+        let simple = true
+        for k in params { if !(x.ast.nodes[k] is .Name(_)) { simple = false } }
+        x.enter()?
+        let e = x.assign()?
+        x.depth -= 1
+        let r = x.node(.Return(e), at)
+        let to = x.end
+        x.ast.funcs.push(Func { name: 0, params, body: [r], role: .Arrow, is_async: wait, strict: x.strict, from, to, uses_args: x.uses_args, simple })
+        f = x.ast.funcs.len().to_u32() - 1
+    }
+    x.in_func = in_func
+    x.in_gen = in_gen
+    x.in_async = in_async
+    x.no_in = no_in
+    x.node(.Func(f), from)
+}
+
+priv fn Parser.class(mut x: Parser, named: bool) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    x.step()?
+    let was = x.strict
+    x.strict = true
+    let name: u32 = 0
+    if named || (x.t.t is .Word(w) && w != K_EXTENDS) { name = x.binding_name()? }
+    let base = if x.eat_word(K_EXTENDS)? { x.left_side()? } else { NIL }
+    x.want("{")?
+    let props: Vec<Prop> = []
+    let ctor = NIL
+    while !x.eat("}")? {
+        if x.eat(";")? { continue }
+        x.member(mut props, mut ctor, base != NIL)?
+    }
+    if ctor == NIL {
+        x.ast.funcs.push(Func { name, params: [], body: [], role: if base == NIL { .Ctor } else { .Derived }, strict: true, from: at, to: x.end, simple: false })
+        ctor = x.ast.funcs.len().to_u32() - 1
+    } else {
+        x.ast.funcs[ctor].name = name
+        x.ast.funcs[ctor].from = at
+        x.ast.funcs[ctor].to = x.end
+    }
+    x.strict = was
+    x.node(.Class { name, base, props, ctor }, at)
+}
+
+/// Whether the word just read was a modifier: something else's name follows it.
+priv fn Parser.modifies(x: Parser) -> bool {
+    match x.t.t { .Punct(v) => v == p("[") || v == p("*"), .Eof => false, _ => true }
+}
+
+priv fn Parser.member(mut x: Parser, mut props: Vec<Prop>, mut ctor: u32, derived: bool) fails { SyntaxError } {
+    let from = x.t.at
+    let is_static = false
+    let wait = false
+    let gen = false
+    let how: How = .Value
+    let key: u32 = 0
+    let computed = false
+    let private = false
+    let have = false
+    let quoted = x.t.t is .Str(_)
+    if x.word(A_STATIC) {
+        x.step()?
+        if x.is("{") {
+            let f = x.initializer(NIL, from)?
+            props.push(Prop { how: .Block, key: 0, value: f, is_static: true })
+            return
+        }
+        if x.modifies() || x.t.t is .Private(_) { is_static = true } else { key = A_STATIC; have = true }
+        from = x.t.at
+    }
+    if !have && x.word(A_ASYNC) {
+        x.step()?
+        if x.modifies() && !x.t.nl { wait = true } else { key = A_ASYNC; have = true }
+    }
+    if !have && x.eat("*")? { gen = true }
+    if !have && !wait && !gen && (x.word(A_GET) || x.word(A_SET)) {
+        let get = x.word(A_GET)
+        x.step()?
+        if x.modifies() && !x.is("*") { how = if get { .Get } else { .Set } } else { key = if get { A_GET } else { A_SET }; have = true }
+    }
+    if !have {
+        quoted = x.t.t is .Str(_)
+        if x.t.t is .Private(w) {
+            private = true
+            key = w
+            if x.l.atoms.names[w] == "#constructor" { fail x.bad("#constructor is not allowed") }
+            x.step()?
+        } else {
+            let (k, c) = x.key()?
+            key = k
+            computed = c
+        }
+    }
+    let is_ctor = !is_static && !computed && !private && key == A_CONSTRUCTOR
+    if x.is("(") {
+        if is_ctor {
+            if !(how is .Value) || gen || wait || ctor != NIL { fail x.bad("a class has one plain constructor") }
+            let f = x.function(0, from, if derived { .Derived } else { .Ctor }, false, false)?
+            if x.ast.nodes[f] is .Func(k) { ctor = k }
+            return
+        }
+        if is_static && !computed && !private && key == A_PROTOTYPE { fail x.bad("a class can't have a static prototype") }
+        let f = x.function(if computed { 0 } else { key }, from, .Method, wait, gen)?
+        props.push(Prop { how, key, computed, value: f, is_static, private, method: true })
+        return
+    }
+    if !(how is .Value) || gen || wait || is_ctor || (is_static && !computed && !private && key == A_PROTOTYPE) { fail x.bad("expected (") }
+    let value = NIL
+    if x.is("=") { value = x.initializer(if computed { 0 } else { key }, from)? }
+    if !x.eat(";")? && !x.is("}") && !x.t.nl { fail x.bad("expected ;") }
+    props.push(Prop { how: .Field, key, computed, value, is_static, private })
+    let _ = quoted
+}
+
+/// Reads a field's value, or a static block, into a function of its own. `=` or `{` is next.
+priv fn Parser.initializer(mut x: Parser, name: u32, from: u32) -> u32 fails { SyntaxError } {
+    let (in_func, in_gen, in_async, uses) = (x.in_func, x.in_gen, x.in_async, x.uses_args)
+    let (has_super, has_call, field) = (x.has_super, x.has_super_call, x.in_field)
+    x.has_super = true
+    x.has_super_call = false
+    x.in_gen = false
+    x.in_async = false
+    x.uses_args = false
+    x.in_field = true
+    let f: u32 = 0
+    if x.is("{") {
+        f = x.body(0, [], from, .Init, false, false)?
+    } else {
+        x.step()?
+        let at = x.t.at
+        let v = x.with_in()?
+        if name != NIL && name != 0 { x.rename(v, name) }
+        let r = x.node(.Return(v), at)
+        x.ast.funcs.push(Func { name: 0, params: [], body: [r], role: .Init, strict: true, from, to: x.end })
+        f = x.ast.funcs.len().to_u32() - 1
+    }
+    x.in_func = in_func
+    x.in_gen = in_gen
+    x.in_async = in_async
+    x.uses_args = uses
+    x.has_super = has_super
+    x.has_super_call = has_call
+    x.in_field = field
+    x.node(.Func(f), from)
+}
+
+priv fn Parser.expr(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let e = x.assign()?
+    if !x.is(",") { return e }
+    let list: Vec<u32> = [e]
+    while x.eat(",")? { list.push(x.assign()?) }
+    x.node(.Seq(list), at)
+}
+
+priv fn Parser.assign(mut x: Parser) -> u32 fails { SyntaxError } {
+    x.enter()?
+    let before = x.cover
+    x.cover = NIL
+    let e = x.assign_inner()?
+    // A `{ a = 1 }` left over here may still become a pattern further out.
+    if before != NIL { x.cover = before }
+    x.depth -= 1
+    e
+}
+
+priv fn Parser.assign_inner(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    if x.in_gen && x.word(A_YIELD) {
+        if x.in_field { fail x.bad("yield can't stand here") }
+        x.step()?
+        if x.t.nl || x.is(")") || x.is("]") || x.is("}") || x.is(",") || x.is(";") || x.is(":") || x.t.t is .Eof || x.word(K_IN) || x.word(A_OF) { return x.node(.Yield { a: NIL, all: false }, at) }
+        let all = x.eat("*")?
+        let a = x.assign()?
+        return x.node(.Yield { a, all }, at)
+    }
+    if x.word(A_ASYNC) {
+        let mark = x.l.at
+        let t = x.t
+        let end = x.end
+        x.step()?
+        if x.t.t is .Word(w) && !x.t.nl && w != K_FUNCTION && (w > LAST_KEYWORD) {
+            let start = x.t.at
+            x.step()?
+            if x.is("=>") {
+                if w == A_AWAIT { fail x.bad("await can't be a name here") }
+                let q = x.node(.Name(w), start)
+                return x.arrow([q], at, true)?
+            }
+        }
+        x.l.at = mark
+        x.t = t
+        x.end = end
+    }
+    let starts_word = x.t.t is .Word(_)
+    let e = x.conditional()?
+    if x.is("=>") {
+        if starts_word && x.ast.nodes[e] is .Name(_) { return x.arrow([e], at, false)? }
+        fail x.bad("=> can't stand here")
+    }
+    let .Punct(op) = x.t.t else { return e }
+    if op == p("=") {
+        let pattern = x.ast.nodes[e] is .Array(_) | .Object(_)
+        x.into_pattern(e, false)?
+        if pattern { x.cover = NIL }
+        x.step()?
+        let value = x.assign()?
+        x.name_function(e, value)
+        return x.node(.Assign { to: e, value }, at)
+    }
+    let logic: Option<Logic> = .None
+    if op == p("&&=") { logic = .Some(.And) }
+    if op == p("||=") { logic = .Some(.Or) }
+    if op == p("??=") { logic = .Some(.Nullish) }
+    let bin: Option<Bin> = .None
+    if op == p("+=") { bin = .Some(.Add) }
+    if op == p("-=") { bin = .Some(.Sub) }
+    if op == p("*=") { bin = .Some(.Mul) }
+    if op == p("/=") { bin = .Some(.Div) }
+    if op == p("%=") { bin = .Some(.Mod) }
+    if op == p("**=") { bin = .Some(.Pow) }
+    if op == p("<<=") { bin = .Some(.Shl) }
+    if op == p(">>=") { bin = .Some(.Shr) }
+    if op == p(">>>=") { bin = .Some(.Ushr) }
+    if op == p("&=") { bin = .Some(.And) }
+    if op == p("|=") { bin = .Some(.Or) }
+    if op == p("^=") { bin = .Some(.Xor) }
+    if logic is .None && bin is .None { return e }
+    x.simple_target(e)?
+    x.step()?
+    let value = x.assign()?
+    if logic is .Some(l) {
+        x.name_function(e, value)
+        return x.node(.Choose { op: l, to: e, value }, at)
+    }
+    x.node(.Combine { op: bin ?? .Add, to: e, value }, at)
+}
+
+priv fn Parser.simple_target(x: Parser, n: u32) fails { SyntaxError } {
+    match x.ast.nodes[n] {
+        .Name(w) => { if x.strict && (w == A_EVAL || w == A_ARGUMENTS) { fail x.bad("strict code can't assign that name") } },
+        .Member { optional, .. } | .Index { optional, .. } | .Private { optional, .. } => { if optional { fail x.bad("this can't be assigned") } },
+        _ => fail x.bad("this can't be assigned"),
+    }
+}
+
+/// Turns an expression that proved to be a pattern into one, where it lies.
+priv fn Parser.into_pattern(mut x: Parser, n: u32, binding: bool) fails { SyntaxError } {
+    let list: Vec<u32> = []
+    let props: Vec<Prop> = []
+    let shape: u8 = 0
+    let pair = (NIL, NIL)
+    match x.ast.nodes[n] {
+        .Array(items) => { list = items.clone(); shape = 1 },
+        .Object(items) => { props = items.clone(); shape = 2 },
+        .Assign { to, value } => { pair = (to, value); shape = 3 },
+        .Name(w) => {
+            if binding && !x.names_variable(w) { fail x.bad("that can't be a name here") }
+            if x.strict && (w == A_EVAL || w == A_ARGUMENTS) { fail x.bad("strict code can't assign that name") }
+        },
+        .Member { optional, .. } | .Index { optional, .. } | .Private { optional, .. } => { if binding || optional { fail x.bad("this can't be assigned") } },
+        .ArrayPat(_) | .ObjectPat(_) | .Default { .. } | .Rest(_) => {},
+        _ => fail x.bad("this can't be assigned"),
+    }
+    if shape == 1 {
+        for i in 0..list.len() {
+            let k = list[i]
+            if x.ast.nodes[k] is .Hole { list[i] = NIL; continue }
+            if x.ast.nodes[k] is .Spread(a) {
+                if i + 1 != list.len() || x.ast.nodes[a] is .Assign { .. } { fail x.bad("a rest element comes last") }
+                x.into_pattern(a, binding)?
+                x.ast.nodes[k] = .Rest(a)
+                continue
+            }
+            x.into_pattern(k, binding)?
+        }
+        x.ast.nodes[n] = .ArrayPat(list)
+    } else if shape == 2 {
+        for i in 0..props.len() {
+            let q = props[i]
+            if q.how is .Spread {
+                if i + 1 != props.len() { fail x.bad("a rest element comes last") }
+                if x.ast.nodes[q.value] is .Array(_) | .Object(_) | .Assign { .. } { fail x.bad("this can't be assigned") }
+            }
+            if q.how is .Get | .Set || q.method { fail x.bad("this can't be assigned") }
+            if !(x.ast.nodes[q.value] is .Default { .. }) { x.into_pattern(q.value, binding)? }
+        }
+        x.ast.nodes[n] = .ObjectPat(props)
+    } else if shape == 3 {
+        x.into_pattern(pair.0, binding)?
+        x.ast.nodes[n] = .Default { to: pair.0, value: pair.1 }
+    }
+}
+
+priv fn Parser.conditional(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let cond = x.binary(0)?
+    if !x.is("?") { return cond }
+    x.step()?
+    let a = x.with_in()?
+    x.want(":")?
+    let b = x.assign()?
+    x.node(.Cond { cond, a, b }, at)
+}
+
+priv fn binding_power(t: T, no_in: bool) -> u32 {
+    match t {
+        .Word(w) => if w == K_INSTANCEOF || (w == K_IN && !no_in) { 8 } else { 0 },
+        .Punct(v) => {
+            if v < 256 {
+                return match v.to_u8() { '|' => 4, '^' => 5, '&' => 6, '<' | '>' => 8, '+' | '-' => 10, '*' | '/' | '%' => 11, _ => 0 }
+            }
+            if v == p("??") { return 1 }
+            if v == p("||") { return 2 }
+            if v == p("&&") { return 3 }
+            if v == p("==") || v == p("!=") || v == p("===") || v == p("!==") { return 7 }
+            if v == p("<=") || v == p(">=") { return 8 }
+            if v == p("<<") || v == p(">>") || v == p(">>>") { return 9 }
+            if v == p("**") { return 12 }
+            0
+        },
+        _ => 0,
+    }
+}
+
+priv fn Parser.binary(mut x: Parser, min: u32) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let a = NIL
+    let bare = !x.is("(")
+    if x.t.t is .Private(name) {
+        x.step()?
+        if !x.word(K_IN) || min >= 8 { fail x.bad("a private name can't stand alone") }
+        x.step()?
+        let obj = x.binary(9)?
+        a = x.node(.HasPrivate { name, obj }, at)
+    } else {
+        a = x.unary()?
+    }
+    loop {
+        let t = x.t.t
+        let power = binding_power(t, x.no_in)
+        if power == 0 || power <= min { return a }
+        if power == 12 && bare && x.ast.nodes[a] is .Unary { .. } | .Await(_) { fail x.bad("** needs parentheses here") }
+        x.step()?
+        let start_paren = x.is("(")
+        let b = x.binary(if power == 12 { 11 } else { power })?
+        if t is .Word(w) {
+            a = x.node(.Binary { op: if w == K_IN { .In } else { .InstanceOf }, a, b }, at)
+            continue
+        }
+        let .Punct(v) = t else { return a }
+        if power <= 3 {
+            let op: Logic = if power == 1 { .Nullish } else if power == 2 { .Or } else { .And }
+            if !bare { bare = true } else if power != 1 && x.ast.nodes[a] is .Logical { op: other, .. } && other is .Nullish { fail x.bad("mixing ?? with || needs parentheses") } else if power == 1 && x.ast.nodes[a] is .Logical { op: other, .. } && !(other is .Nullish) { fail x.bad("mixing ?? with || needs parentheses") }
+            if !start_paren && power == 1 && x.ast.nodes[b] is .Logical { op: other, .. } && !(other is .Nullish) { fail x.bad("mixing ?? with || needs parentheses") }
+            a = x.node(.Logical { op, a, b }, at)
+            continue
+        }
+        bare = true
+        let op: Bin = .Add
+        if v == p("-") { op = .Sub }
+        if v == p("*") { op = .Mul }
+        if v == p("/") { op = .Div }
+        if v == p("%") { op = .Mod }
+        if v == p("**") { op = .Pow }
+        if v == p("<<") { op = .Shl }
+        if v == p(">>") { op = .Shr }
+        if v == p(">>>") { op = .Ushr }
+        if v == p("&") { op = .And }
+        if v == p("|") { op = .Or }
+        if v == p("^") { op = .Xor }
+        if v == p("==") { op = .Eq }
+        if v == p("!=") { op = .Ne }
+        if v == p("===") { op = .Same }
+        if v == p("!==") { op = .NotSame }
+        if v == p("<") { op = .Lt }
+        if v == p(">") { op = .Gt }
+        if v == p("<=") { op = .Le }
+        if v == p(">=") { op = .Ge }
+        a = x.node(.Binary { op, a, b }, at)
+    }
+}
+
+priv fn Parser.unary(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let op: Option<Un> = .None
+    match x.t.t {
+        .Punct(v) => {
+            if v == p("!") { op = .Some(.Not) }
+            if v == p("-") { op = .Some(.Neg) }
+            if v == p("+") { op = .Some(.Plus) }
+            if v == p("~") { op = .Some(.BitNot) }
+            if v == p("++") || v == p("--") {
+                x.step()?
+                let a = x.unary()?
+                x.simple_target(a)?
+                return x.node(.Update { prefix: true, add: v == p("++"), a }, at)
+            }
+        },
+        .Word(w) => {
+            if !x.t.escaped {
+                if w == K_TYPEOF { op = .Some(.Typeof) }
+                if w == K_VOID { op = .Some(.Void) }
+                if w == K_DELETE { op = .Some(.Delete) }
+                if w == A_AWAIT && x.in_async && !x.in_field {
+                    x.step()?
+                    x.enter()?
+                    let a = x.unary()?
+                    x.depth -= 1
+                    return x.node(.Await(a), at)
+                }
+            }
+        },
+        _ => {},
+    }
+    if op is .Some(o) {
+        x.step()?
+        x.enter()?
+        let a = x.unary()?
+        x.depth -= 1
+        if o is .Delete && x.strict && x.ast.nodes[a] is .Name(_) { fail x.bad("strict code can't delete a variable") }
+        return x.node(.Unary { op: o, a }, at)
+    }
+    let e = x.left_side()?
+    if (x.is("++") || x.is("--")) && !x.t.nl {
+        x.simple_target(e)?
+        let add = x.is("++")
+        x.step()?
+        return x.node(.Update { prefix: false, add, a: e }, at)
+    }
+    e
+}
+
+priv fn Parser.arguments(mut x: Parser) -> Vec<u32> fails { SyntaxError } {
+    let was = x.no_in
+    x.no_in = false
+    let args: Vec<u32> = []
+    x.want("(")?
+    while !x.eat(")")? {
+        let at = x.t.at
+        if x.eat("...")? {
+            let a = x.assign()?
+            args.push(x.node(.Spread(a), at))
+        } else {
+            args.push(x.assign()?)
+        }
+        if !x.is(")") { x.want(",")? }
+    }
+    x.no_in = was
+    args
+}
+
+/// Calls and member accesses.
+priv fn Parser.left_side(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let was_async = x.word(A_ASYNC)
+    let e = if x.word(K_NEW) { x.new_expression()? } else { x.primary()? }
+    if x.ast.nodes[e] is .Func(f) && x.ast.funcs[f].role is .Arrow && x.end == x.ast.funcs[f].to { return e }
+    let chain = false
+    loop {
+        if x.is("(") {
+            let nl = x.t.nl
+            let args = x.arguments()?
+            if x.is("=>") && was_async && !nl && x.ast.nodes[e] is .Name(A_ASYNC) {
+                for i in 0..args.len() {
+                    if x.ast.nodes[args[i]] is .Spread(a) {
+                        x.into_pattern(a, true)?
+                        x.ast.nodes[args[i]] = .Rest(a)
+                    } else {
+                        x.into_pattern(args[i], true)?
+                    }
+                }
+                x.cover = NIL
+                return x.arrow(move args, at, true)?
+            }
+            e = x.node(.Call { f: e, args, optional: false }, at)
+        } else if x.is("?.") {
+            chain = true
+            x.step()?
+            if x.is("(") {
+                let args = x.arguments()?
+                e = x.node(.Call { f: e, args, optional: true }, at)
+            } else if x.eat("[")? {
+                let was = x.no_in
+                x.no_in = false
+                let key = x.expr()?
+                x.no_in = was
+                x.want("]")?
+                e = x.node(.Index { obj: e, key, optional: true }, at)
+            } else if x.t.t is .Private(name) {
+                x.step()?
+                e = x.node(.Private { obj: e, name, optional: true }, at)
+            } else if x.t.t is .Word(name) {
+                x.step()?
+                e = x.node(.Member { obj: e, name, optional: true }, at)
+            } else {
+                fail x.bad("expected a name")
+            }
+        } else if x.t.t is .Tick {
+            if chain { fail x.bad("a template can't follow ?.") }
+            e = x.template(e, at)?
+        } else {
+            let next = x.access(e, at)?
+            if next == NIL { break }
+            e = next
+        }
+    }
+    if x.cover != NIL && x.cover == at && !(x.ast.nodes[e] is .Object(_) | .Array(_)) { fail SyntaxError { why: "= can't stand here", at } }
+    if chain { x.node(.Chain(e), at) } else { e }
+}
+
+/// `.name`, `[key]` or `.#name` after an expression, or `NIL`.
+priv fn Parser.access(mut x: Parser, obj: u32, at: u32) -> u32 fails { SyntaxError } {
+    if x.eat("[")? {
+        let was = x.no_in
+        x.no_in = false
+        let key = x.expr()?
+        x.no_in = was
+        x.want("]")?
+        return x.node(.Index { obj, key, optional: false }, at)
+    }
+    if !x.eat(".")? { return NIL }
+    if x.t.t is .Private(name) {
+        x.step()?
+        return x.node(.Private { obj, name, optional: false }, at)
+    }
+    let .Word(name) = x.t.t else { fail x.bad("expected a name") }
+    x.step()?
+    x.node(.Member { obj, name, optional: false }, at)
+}
+
+priv fn Parser.new_expression(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    x.step()?
+    if x.eat(".")? {
+        if !x.word(A_TARGET) { fail x.bad("expected target") }
+        if !x.in_func && !x.in_field { fail x.bad("new.target stands outside a function") }
+        x.step()?
+        return x.node(.NewTarget, at)
+    }
+    if x.word(K_IMPORT) { fail x.bad("import can't be constructed") }
+    x.enter()?
+    let start = x.t.at
+    let f = if x.word(K_NEW) { x.new_expression()? } else { x.primary()? }
+    x.depth -= 1
+    loop {
+        if x.t.t is .Tick {
+            f = x.template(f, start)?
+            continue
+        }
+        let next = x.access(f, start)?
+        if next == NIL { break }
+        f = next
+    }
+    if x.is("?.") { fail x.bad("new can't take ?.") }
+    let args: Vec<u32> = []
+    if x.is("(") { args = x.arguments()? }
+    x.node(.New { f, args }, at)
+}
+
+/// A template whose backquote is the current token.
+priv fn Parser.template(mut x: Parser, tag: u32, at: u32) -> u32 fails { SyntaxError } {
+    let cooked: Vec<u32> = []
+    let raw: Vec<u32> = []
+    let holes: Vec<u32> = []
+    let was = x.no_in
+    x.no_in = false
+    loop {
+        let (k, r, last) = x.l.piece()?
+        if k == NIL && tag == NIL { fail x.bad("a broken escape") }
+        cooked.push(k)
+        raw.push(r)
+        if last { break }
+        x.step()?
+        holes.push(x.expr()?)
+        if !x.is("}") { fail x.bad("expected }") }
+        x.l.at = x.t.end.to_u64()
+    }
+    x.no_in = was
+    x.t.end = x.l.at.to_u32()
+    x.step()?
+    x.node(.Template { cooked, raw, holes, tag }, at)
+}
+
+priv fn Parser.primary(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    match x.t.t {
+        .Num(v) => {
+            if x.strict && x.t.escaped { fail x.bad("strict code has no octal numbers") }
+            x.step()?
+            return x.node(.Num(v), at)
+        },
+        .Big(w) => { x.step()?; return x.node(.Big(w), at) },
+        .Str(w) => {
+            if x.strict && x.t.escaped { fail x.bad("strict code has no octal escapes") }
+            x.step()?
+            return x.node(.Str(w), at)
+        },
+        .Tick => return x.template(NIL, at)?,
+        .Word(w) => return x.primary_word(w, at)?,
+        .Punct(v) => {
+            if v == p("/") || v == p("/=") {
+                x.t = x.l.regex(at)?
+                let .Regex { body, flags } = x.t.t else { fail x.bad("expected a regular expression") }
+                x.step()?
+                return x.node(.Regex { body, flags }, at)
+            }
+        },
+        _ => fail x.bad(if x.t.t is .Eof { "the program ends too soon" } else { "this can't start an expression" }),
+    }
+    if x.is("(") { return x.parens()? }
+    if x.eat("[")? {
+        let was = x.no_in
+        x.no_in = false
+        let list: Vec<u32> = []
+        while !x.eat("]")? {
+            let start = x.t.at
+            if x.eat(",")? {
+                list.push(x.node(.Hole, start))
+                continue
+            }
+            if x.eat("...")? {
+                let a = x.assign()?
+                list.push(x.node(.Spread(a), start))
+            } else {
+                list.push(x.assign()?)
+            }
+            if !x.is("]") { x.want(",")? }
+        }
+        x.no_in = was
+        return x.node(.Array(list), at)
+    }
+    if x.is("{") { return x.object()? }
+    fail x.bad("this can't start an expression")
+}
+
+priv fn Parser.primary_word(mut x: Parser, w: u32, at: u32) -> u32 fails { SyntaxError } {
+    if w == 0 || w > LAST_KEYWORD {
+        if w == A_ASYNC && !x.t.escaped {
+            x.step()?
+            if x.word(K_FUNCTION) && !x.t.nl { return x.func_expression(at, true)? }
+            return x.node(.Name(w), at)
+        }
+        if w == A_ARGUMENTS {
+            if x.in_field { fail x.bad("arguments can't stand here") }
+            x.uses_args = true
+        }
+        let n = x.name()?
+        return x.node(.Name(n), at)
+    }
+    if x.t.escaped { fail x.bad("a keyword can't hold escapes") }
+    match w {
+        K_FUNCTION => return x.func_expression(at, false)?,
+        K_CLASS => return x.class(false)?,
+        K_THIS => { x.step()?; return x.node(.This, at) },
+        K_NULL => { x.step()?; return x.node(.Null, at) },
+        K_TRUE | K_FALSE => { x.step()?; return x.node(.Bool(w == K_TRUE), at) },
+        K_SUPER => {
+            x.step()?
+            if x.is("(") { if !x.has_super_call { fail x.bad("super() stands outside a derived constructor") } } else if !(x.is(".") || x.is("[")) || !x.has_super { fail x.bad("super can't stand here") }
+            return x.node(.Super, at)
+        },
+        K_IMPORT => {
+            x.step()?
+            if x.eat(".")? {
+                if !x.word(A_META) || !x.module { fail x.bad("expected meta") }
+                x.step()?
+                return x.node(.ImportMeta, at)
+            }
+            x.want("(")?
+            let from = x.with_in()?
+            if x.eat(",")? && !x.is(")") {
+                let _ = x.with_in()?
+                let _ = x.eat(",")?
+            }
+            x.want(")")?
+            return x.node(.Import(from), at)
+        },
+        _ => fail x.bad("${x.l.atoms.names[w]} can't start an expression"),
+    }
+}
+
+priv fn Parser.func_expression(mut x: Parser, at: u32, wait: bool) -> u32 fails { SyntaxError } {
+    x.step()?
+    let gen = x.eat("*")?
+    let name: u32 = 0
+    if !x.is("(") {
+        let (g, a) = (x.in_gen, x.in_async)
+        x.in_gen = gen
+        x.in_async = wait
+        name = x.binding_name()?
+        x.in_gen = g
+        x.in_async = a
+    }
+    let f = x.function(name, at, .Plain, wait, gen)?
+    // Only a function that names itself can see its own name; `Func.name` alone says nothing of that.
+    if name != 0 { return x.node(.Declare { name, value: f }, at) }
+    f
+}
+
+/// `( .. )`, which may turn out to be an arrow function's parameters.
+priv fn Parser.parens(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let was = x.no_in
+    let before = x.cover
+    x.cover = NIL
+    x.no_in = false
+    x.step()?
+    let list: Vec<u32> = []
+    let only_params = false
+    while !x.is(")") {
+        let start = x.t.at
+        if x.eat("...")? {
+            let to = x.target()?
+            list.push(x.node(.Rest(to), start))
+            only_params = true
+            break
+        }
+        list.push(x.assign()?)
+        if !x.eat(",")? { break }
+        if x.is(")") { only_params = true }
+    }
+    x.want(")")?
+    x.no_in = was
+    if x.is("=>") {
+        for k in list { x.into_pattern(k, true)? }
+        x.cover = before
+        return x.arrow(move list, at, false)?
+    }
+    if list.len() == 0 || only_params { fail x.bad("expected =>") }
+    if x.cover != NIL { fail SyntaxError { why: "= can't stand here", at: x.cover } }
+    x.cover = before
+    if list.len() == 1 {
+        // Patterns can't be made of what stands in parentheses.
+        let one = list[0]
+        if x.ast.nodes[one] is .Array(_) | .Object(_) | .Assign { .. } { return x.node(.Seq(list), at) }
+        return one
+    }
+    x.node(.Seq(list), at)
+}
+
+priv fn Parser.object(mut x: Parser) -> u32 fails { SyntaxError } {
+    let at = x.t.at
+    let was = x.no_in
+    x.no_in = false
+    x.step()?
+    let props: Vec<Prop> = []
+    let has_proto = false
+    while !x.eat("}")? {
+        let from = x.t.at
+        if x.eat("...")? {
+            let a = x.assign()?
+            props.push(Prop { how: .Spread, key: 0, value: a })
+            if !x.is("}") { x.want(",")? }
+            continue
+        }
+        let how: How = .Value
+        let wait = false
+        let gen = false
+        let have = false
+        let key: u32 = 0
+        let computed = false
+        let word = x.t.t is .Word(_)
+        let escaped = x.t.escaped
+        if x.word(A_ASYNC) {
+            x.step()?
+            if x.modifies() && !x.t.nl { wait = true } else { key = A_ASYNC; have = true }
+        }
+        if !have && x.eat("*")? { gen = true }
+        if !have && !wait && !gen && (x.word(A_GET) || x.word(A_SET)) {
+            let get = x.word(A_GET)
+            x.step()?
+            if x.modifies() && !x.is("*") { how = if get { .Get } else { .Set } } else { key = if get { A_GET } else { A_SET }; have = true }
+        }
+        if !have {
+            word = x.t.t is .Word(_)
+            escaped = x.t.escaped
+            let (k, c) = x.key()?
+            key = k
+            computed = c
+        }
+        if x.is("(") {
+            let f = x.function(if computed { 0 } else { key }, from, .Method, wait, gen)?
+            props.push(Prop { how, key, computed, value: f, method: true })
+        } else if !(how is .Value) || wait || gen {
+            fail x.bad("expected (")
+        } else if x.eat(":")? {
+            let v = x.assign()?
+            if !computed {
+                if key == A_PROTO {
+                    if has_proto { fail x.bad("an object has one __proto__") }
+                    has_proto = true
+                } else {
+                    x.rename(v, key)
+                }
+            }
+            props.push(Prop { how, key, computed, value: v })
+        } else {
+            if !word || computed || !x.names_variable(key) || (escaped && key <= LAST_KEYWORD) { fail x.bad("expected :") }
+            if key == A_ARGUMENTS { x.uses_args = true }
+            let n = x.node(.Name(key), from)
+            if x.is("=") {
+                if x.cover == NIL { x.cover = at }
+                x.step()?
+                let value = x.assign()?
+                x.cover = at
+                x.name_function(n, value)
+                n = x.node(.Default { to: n, value }, from)
+            }
+            props.push(Prop { how, key, value: n, short: true })
+        }
+        if !x.is("}") { x.want(",")? }
+    }
+    x.no_in = was
+    x.node(.Object(props), at)
+}

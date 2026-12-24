@@ -1,0 +1,1785 @@
+/// Built-in functions that the library, which is itself JavaScript, is made of.
+///
+/// The library sees them as members of `$$`. A name such as `Array.push` belongs to a prototype,
+/// where the library puts it under what follows the dot.
+namespace float.js
+
+@derive(Copy)
+pub enum Native {
+    Error(Wrong)
+    ToObject
+    ToInt
+    ToLength
+    Len
+    ToStr
+    ToKey
+    ToNum
+    ToNumeric
+    ToPrimitive
+    IsFn
+    IsCtor
+    SameValue
+    SameZero
+    KindOf
+    Become
+    Methods
+    Natives
+    Hide
+    Fixed
+    Stack
+    Intrinsic
+    GetOwn
+    Define
+    Put
+    Keys
+    GetProto
+    SetProto
+    Extensible
+    Fix
+    HasOwn
+    Shown
+    Create
+    Delete
+    Set
+    Get
+    MakeFunction
+    FnText
+    Bind
+    Construct
+    Proxy
+    Symbol
+    SymFor
+    SymKey
+    SymDesc
+    WellKnown
+    Primitive
+    NumText
+    Fixed_
+    ParseInt
+    ParseFloat
+    Math(MathOp)
+    BigOf
+    BigText
+    BigAs
+    CharCodeAt
+    CodePointAt
+    CharAt
+    FromCharCode
+    FromCodePoint
+    StrFind
+    StrFindLast
+    Cut
+    Lower
+    Upper
+    Trim
+    Repeat
+    StrSplit
+    StrLess
+    WellFormed
+    TextIter
+    TextNext
+    RegexMake
+    RegexRun
+    RegexFlag
+    RegexSource
+    Push
+    Pop
+    Shift
+    Unshift
+    Dense
+    FastSlice
+    FastFind
+    Join
+    ArrayIter
+    ArrayNext
+    TableGet
+    TableSet
+    TableHas
+    TableDelete
+    TableClear
+    TableSize
+    TableAdd
+    TableIter
+    TableNext
+    GenNext(u8)
+    AsyncGenNext(u8)
+    NewPromise
+    Settlers
+    PromiseThen
+    PromiseState
+    Capability
+    PromiseOf
+    Resolve
+    Inner
+    Buffer
+    BufferLen
+    BufferCopy
+    BufferResize
+    Typed
+    TypedInfo
+    ReadElem
+    WriteElem
+    Now
+    Date
+    JsonParse
+    JsonText
+    Quote
+    Uri(u8)
+    Eval
+    Log
+    Job
+    Throwless
+    Deref
+    Trace
+    Import
+    RunModule
+    BoundTo
+    BigNum
+    NormalForm
+    Forget
+}
+
+@derive(Copy)
+pub enum MathOp {
+    Abs
+    Acos
+    Acosh
+    Asin
+    Asinh
+    Atan
+    Atanh
+    Atan2
+    Cbrt
+    Ceil
+    Clz32
+    Cos
+    Cosh
+    Exp
+    Expm1
+    Floor
+    Fround
+    Hypot
+    Imul
+    Log
+    Log1p
+    Log10
+    Log2
+    Max
+    Min
+    Pow
+    Random
+    Round
+    Sign
+    Sin
+    Sinh
+    Sqrt
+    Tan
+    Tanh
+    Trunc
+}
+
+/// Names, how many arguments they say they take, and what they are.
+priv fn natives() -> Vec<(str, u8, Native)> {
+    [
+        ("type", 1, .Error(.Type)), ("range", 1, .Error(.Range)), ("syntax", 1, .Error(.Syntax)), ("reference", 1, .Error(.Reference)),
+        ("toObject", 1, .ToObject), ("toInt", 1, .ToInt), ("toLength", 1, .ToLength), ("len", 1, .Len), ("toStr", 1, .ToStr),
+        ("toKey", 1, .ToKey), ("toNum", 1, .ToNum), ("toNumeric", 1, .ToNumeric), ("toPrimitive", 2, .ToPrimitive),
+        ("isFn", 1, .IsFn), ("isCtor", 1, .IsCtor), ("Object.is", 2, .SameValue), ("sameZero", 2, .SameZero),
+        ("kind", 1, .KindOf), ("become", 2, .Become), ("methods", 3, .Methods), ("natives", 2, .Natives), ("hide", 4, .Hide), ("fixed", 1, .Fixed), ("stack", 1, .Stack), ("intrinsic", 2, .Intrinsic),
+        ("getOwn", 2, .GetOwn), ("define", 3, .Define), ("put", 3, .Put), ("keys", 2, .Keys), ("getProto", 1, .GetProto), ("setProto", 2, .SetProto), ("extensible", 1, .Extensible), ("fix", 1, .Fix), ("hasOwn", 2, .HasOwn), ("shown", 2, .Shown), ("create", 1, .Create), ("delete", 2, .Delete), ("set", 4, .Set), ("get", 3, .Get),
+        ("makeFunction", 3, .MakeFunction), ("fnText", 1, .FnText), ("bind", 3, .Bind), ("construct", 3, .Construct), ("proxy", 2, .Proxy),
+        ("symbol", 1, .Symbol), ("Symbol.for", 1, .SymFor), ("Symbol.keyFor", 1, .SymKey), ("symDesc", 1, .SymDesc), ("wellKnown", 1, .WellKnown), ("primitive", 2, .Primitive),
+        ("numText", 2, .NumText), ("fixedText", 3, .Fixed_), ("Global.parseInt", 2, .ParseInt), ("Global.parseFloat", 1, .ParseFloat),
+        ("Math.abs", 1, .Math(.Abs)), ("Math.acos", 1, .Math(.Acos)), ("Math.acosh", 1, .Math(.Acosh)), ("Math.asin", 1, .Math(.Asin)), ("Math.asinh", 1, .Math(.Asinh)), ("Math.atan", 1, .Math(.Atan)), ("Math.atanh", 1, .Math(.Atanh)), ("Math.atan2", 2, .Math(.Atan2)), ("Math.cbrt", 1, .Math(.Cbrt)), ("Math.ceil", 1, .Math(.Ceil)), ("Math.clz32", 1, .Math(.Clz32)), ("Math.cos", 1, .Math(.Cos)), ("Math.cosh", 1, .Math(.Cosh)), ("Math.exp", 1, .Math(.Exp)), ("Math.expm1", 1, .Math(.Expm1)), ("Math.floor", 1, .Math(.Floor)), ("Math.fround", 1, .Math(.Fround)), ("Math.hypot", 2, .Math(.Hypot)), ("Math.imul", 2, .Math(.Imul)), ("Math.log", 1, .Math(.Log)), ("Math.log1p", 1, .Math(.Log1p)), ("Math.log10", 1, .Math(.Log10)), ("Math.log2", 1, .Math(.Log2)), ("Math.max", 2, .Math(.Max)), ("Math.min", 2, .Math(.Min)), ("Math.pow", 2, .Math(.Pow)), ("Math.random", 0, .Math(.Random)), ("Math.round", 1, .Math(.Round)), ("Math.sign", 1, .Math(.Sign)), ("Math.sin", 1, .Math(.Sin)), ("Math.sinh", 1, .Math(.Sinh)), ("Math.sqrt", 1, .Math(.Sqrt)), ("Math.tan", 1, .Math(.Tan)), ("Math.tanh", 1, .Math(.Tanh)), ("Math.trunc", 1, .Math(.Trunc)),
+        ("bigOf", 1, .BigOf), ("bigText", 2, .BigText), ("bigAs", 3, .BigAs),
+        ("String.charCodeAt", 1, .CharCodeAt), ("String.codePointAt", 1, .CodePointAt), ("String.charAt", 1, .CharAt), ("StringStatic.fromCharCode", 1, .FromCharCode), ("StringStatic.fromCodePoint", 1, .FromCodePoint), ("strFind", 3, .StrFind), ("strFindLast", 3, .StrFindLast), ("cut", 3, .Cut), ("String.toLowerCase", 0, .Lower), ("String.toUpperCase", 0, .Upper), ("trim", 3, .Trim), ("repeat", 2, .Repeat), ("strSplit", 3, .StrSplit), ("strLess", 2, .StrLess), ("wellFormed", 2, .WellFormed), ("textIter", 1, .TextIter), ("StringIterator.next", 0, .TextNext),
+        ("regexMake", 3, .RegexMake), ("regexRun", 3, .RegexRun), ("regexFlag", 2, .RegexFlag), ("regexSource", 2, .RegexSource),
+        ("Array.push", 1, .Push), ("Array.pop", 0, .Pop), ("Array.shift", 0, .Shift), ("Array.unshift", 1, .Unshift), ("dense", 1, .Dense), ("fastSlice", 3, .FastSlice), ("fastFind", 3, .FastFind), ("Array.join", 1, .Join), ("arrayIter", 2, .ArrayIter), ("ArrayIterator.next", 0, .ArrayNext),
+        ("Map.get", 1, .TableGet), ("Map.set", 2, .TableSet), ("tableHas", 3, .TableHas), ("tableDelete", 3, .TableDelete), ("tableClear", 2, .TableClear), ("tableSize", 2, .TableSize), ("tableAdd", 3, .TableAdd), ("tableIter", 3, .TableIter), ("tableNext", 2, .TableNext),
+        ("Generator.next", 1, .GenNext(0)), ("Generator.return", 1, .GenNext(2)), ("Generator.throw", 1, .GenNext(1)), ("AsyncGenerator.next", 1, .AsyncGenNext(0)), ("AsyncGenerator.return", 1, .AsyncGenNext(2)), ("AsyncGenerator.throw", 1, .AsyncGenNext(1)),
+        ("promise", 0, .NewPromise), ("settlers", 1, .Settlers), ("promiseThen", 4, .PromiseThen), ("promiseState", 1, .PromiseState), ("capability", 2, .Capability), ("promiseOf", 1, .PromiseOf), ("resolve", 3, .Resolve), ("inner", 1, .Inner),
+        ("buffer", 2, .Buffer), ("bufferLen", 1, .BufferLen), ("bufferCopy", 5, .BufferCopy), ("bufferResize", 2, .BufferResize), ("typed", 5, .Typed), ("typedInfo", 1, .TypedInfo), ("readElem", 4, .ReadElem), ("writeElem", 5, .WriteElem),
+        ("now", 0, .Now), ("date", 2, .Date),
+        ("jsonParse", 1, .JsonParse), ("jsonText", 3, .JsonText), ("quote", 1, .Quote),
+        ("Global.decodeURI", 1, .Uri(0)), ("Global.decodeURIComponent", 1, .Uri(1)), ("Global.encodeURI", 1, .Uri(2)), ("Global.encodeURIComponent", 1, .Uri(3)), ("Global.escape", 1, .Uri(4)), ("Global.unescape", 1, .Uri(5)), ("Global.eval", 1, .Eval),
+        ("log", 1, .Log), ("job", 1, .Job), ("quiet", 1, .Throwless), ("deref", 1, .Deref), ("trace", 0, .Trace), ("import", 1, .Import), ("runModule", 1, .RunModule), ("boundTo", 1, .BoundTo), ("bigNum", 1, .BigNum), ("normalForm", 3, .NormalForm), ("forget", 2, .Forget),
+    ]
+}
+
+/// The object that holds every native, for the library.
+pub fn Vm.native_table(mut vm: Vm) -> u32 {
+    let table = vm.object()
+    for n in natives() {
+        let name = n.0.clone()
+        let short = if (try name.find(".")).ok() is .Some(i) { name[i + 1..].clone() } else { name.clone() }
+        let f = vm.make(vm.p.function, .Native(n.2))
+        vm.add_slot(f, A_LENGTH, .Num(n.1.to_f64()), CONFIGURABLE)
+        let s = vm.atoms.of(short)
+        vm.add_slot(f, A_NAME, .Str(s), CONFIGURABLE)
+        let key = vm.atoms.of(name)
+        vm.add_slot(table, key, .Obj(f), PLAIN)
+    }
+    table
+}
+
+fn Vm.call_native(mut vm: Vm, o: u32, this: Val, a: Args, target: Val) -> Val fails { Thrown } {
+    match vm.objs[o].kind {
+        .Native(n) => { let what = n; return vm.native(what, this, a)? },
+        .Settle { promise, reject, twin, used } => {
+            let (p, r, t, done) = (promise, reject, twin, used)
+            if done { return .Undef }
+            vm.objs[o].kind = .Settle { promise: p, reject: r, twin: t, used: true }
+            if vm.objs[t].kind is .Settle { promise: p2, reject: r2, twin: t2, .. } { vm.objs[t].kind = .Settle { promise: p2, reject: r2, twin: t2, used: true } }
+            if r { vm.settle(p, true, vm.arg(a, 0)) } else { vm.resolve(p, vm.arg(a, 0)) }
+            return .Undef
+        },
+        .Revoke(p) => {
+            let id = p
+            if id != NIL && vm.objs[id].kind is .Proxy { target, callable, .. } { vm.objs[id].kind = .Proxy { target, handler: NIL, callable } }
+            vm.objs[o].kind = .Revoke(NIL)
+            return .Undef
+        },
+        .Proxy { .. } => {
+            let list: Vec<Val> = []
+            for i in 0..a.n { list.push(vm.arg(a, i)) }
+            if target is .Undef {
+                let (f, h, t) = vm.trap(o, "apply")?
+                if f is .Undef { return vm.call(.Obj(t), this, list)? }
+                return vm.call(f, h, [.Obj(t), this, vm.array(move list)])?
+            }
+            let (f, h, t) = vm.trap(o, "construct")?
+            if f is .Undef { return vm.construct(.Obj(t), list, if target is .Obj(x) && x == o { .Obj(t) } else { target })? }
+            let v = vm.call(f, h, [.Obj(t), vm.array(move list), target])?
+            if !(v is .Obj(_)) { fail vm.wrong("proxy [[Construct]] must return an object") }
+            return v
+        },
+        _ => {},
+    }
+    fail vm.wrong("object is not a function")
+}
+
+fn Vm.obj(mut vm: Vm, v: Val) -> u32 fails { Thrown } {
+    if v is .Obj(o) { return o }
+    fail vm.wrong("${vm.show_key(v)} is not an object")
+}
+
+/// The text of `this` for a string method.
+fn Vm.this_text(mut vm: Vm, this: Val) -> u32 fails { Thrown } {
+    if this is .Undef | .Null { fail vm.wrong("String.prototype method called on null or undefined") }
+    let s = vm.to_str(this)?
+    vm.flat(s)
+    s
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Array => "Array",
+        .Func { .. } | .Native(_) | .Bound { .. } | .Settle { .. } | .Revoke(_) => "Function",
+        .Error => "Error",
+        .Wrapped(v) => match v { .Bool(_) => "Boolean", .Num(_) => "Number", .Str(_) => "String", .Sym(_) => "Symbol", _ => "BigInt" },
+        .Date(_) => "Date",
+        .Regex(_) => "RegExp",
+        .Table(_) => "Map",
+        .Set(_) => "Set",
+        .WeakMap(_) => "WeakMap",
+        .WeakSet(_) => "WeakSet",
+        .WeakRef(_) => "WeakRef",
+        .ArrayIter { .. } => "ArrayIter",
+        .TableIter { .. } => "TableIter",
+        .TextIter { .. } => "TextIter",
+        .AsyncIter { .. } => "AsyncIter",
+        .Co(_) => "Generator",
+        .Promise(_) => "Promise",
+        .Proxy { .. } => "Proxy",
+        .Buffer(_) => "ArrayBuffer",
+        .Typed { .. } => "Typed",
+        .View { .. } => "DataView",
+        .Arguments => "Arguments",
+        .Namespace(_) => "Module",
+        .Host { .. } => "Host",
+        _ => "Object",
+    }
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 { ((x ^ x >> 32) * 0x9e37_79b9_7f4a_7c15) >> 8 }
+
+/// How values land in a `Map`'s index.
+fn Vm.hash_of(mut vm: Vm, v: Val) -> u64 {
+    match v {
+        .Num(n) => if n == 0.0 || n != n { 1 } else { mix(std.f64.to_bits(n)) },
+        .Str(s) => vm.atom_of(s).to_u64() * 8 + 2,
+        .Obj(o) => o.to_u64() * 8 + 3,
+        .Sym(s) => s.to_u64() * 8 + 4,
+        .Big(b) => vm.bigs[b].to_u64_wrapping() >> 3,
+        .Bool(b) => if b { 5 } else { 6 },
+        .Null => 7,
+        _ => 0,
+    }
+}
+
+/// The table an object holds, or `NIL`.
+fn table_in(k: Kind) -> u32 { match k { .Table(t) | .Set(t) | .WeakMap(t) | .WeakSet(t) => t, _ => NIL } }
+
+/// Where a key is in an object's table, or `NIL`.
+fn Vm.table_find(mut vm: Vm, o: u32, key: Val) -> u32 {
+    let t = table_in(vm.objs[o].kind)
+    if t == NIL { return NIL }
+    let h = vm.hash_of(key)
+    let n: u64 = if vm.tables[t].index.get_view(h) is .Some(list) { list.len() } else { 0 }
+    for j in 0..n {
+        let i = if vm.tables[t].index.get_view(h) is .Some(list) { list[j] } else { NIL }
+        let k = vm.tables[t].keys[i]
+        if vm.same_zero(k, key) { return i }
+    }
+    NIL
+}
+
+fn Vm.table_put(mut vm: Vm, o: u32, key: Val, v: Val) {
+    let i = vm.table_find(o, key)
+    let t = table_in(vm.objs[o].kind)
+    if t == NIL { return }
+    if i != NIL { vm.tables[t].values[i] = v; return }
+    let h = vm.hash_of(key)
+    let at = vm.tables[t].keys.len().to_u32()
+    vm.tables[t].keys.push(if key is .Num(n) && n == 0.0 { .Num(0.0) } else { key })
+    vm.tables[t].values.push(v)
+    vm.tables[t].count += 1
+    let list = vm.tables[t].index.remove(h) ?? []
+    list.push(at)
+    vm.tables[t].index.insert(h, move list)
+}
+
+fn Vm.table_remove(mut vm: Vm, o: u32, key: Val) -> bool {
+    let i = vm.table_find(o, key)
+    if i == NIL { return false }
+    let t = table_in(vm.objs[o].kind)
+    let h = vm.hash_of(key)
+    // Leave a hole, so that iterators keep their place.
+    vm.tables[t].keys[i] = .Hole
+    vm.tables[t].values[i] = .Undef
+    vm.tables[t].count -= 1
+    let rest = [j for j in vm.tables[t].index.remove(h) ?? [] if j != i]
+    if rest.len() > 0 { vm.tables[t].index.insert(h, move rest) }
+    true
+}
+
+/// Checks that `this` is the kind of table a method is for.
+fn Vm.table_of(mut vm: Vm, v: Val, what: str) -> u32 fails { Thrown } {
+    if v is .Obj(o) && kind_name(vm.objs[o].kind) == what { return o }
+    fail vm.wrong("Method $what.prototype called on incompatible receiver ${vm.show_key(v)}")
+}
+
+fn elem_kind(n: f64) -> Num { match n.to_u8() { 0 => .I8, 1 => .U8, 2 => .C8, 3 => .I16, 4 => .U16, 5 => .I32, 6 => .U32, 7 => .F32, 8 => .F64, 9 => .I64, _ => .U64 } }
+
+fn elem_number(n: Num) -> f64 { match n { .I8 => 0.0, .U8 => 1.0, .C8 => 2.0, .I16 => 3.0, .U16 => 4.0, .I32 => 5.0, .U32 => 6.0, .F32 => 7.0, .F64 => 8.0, .I64 => 9.0, .U64 => 10.0 } }
+
+fn Vm.str_arg(mut vm: Vm, a: Args, i: u64) -> str { if vm.arg(a, i) is .Str(s) { vm.own(s) } else { "" } }
+
+fn Vm.num_arg(vm: Vm, a: Args, i: u64) -> f64 { if vm.arg(a, i) is .Num(n) { n } else { 0.0 } }
+
+fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } {
+    let v = vm.arg(a, 0)
+    match f {
+        .Error(kind) => { let s = vm.to_text(v)?; vm.fault(kind, s).v },
+        .ToObject => .Obj(vm.to_object(v)?),
+        .ToInt => .Num(vm.to_whole(v)?),
+        .ToLength => .Num(vm.to_length(v)?),
+        .Len => .Num(vm.length_of(vm.obj(v)?)?),
+        .ToStr => .Str(vm.to_str(v)?),
+        .ToKey => { let k = vm.to_key(v)?; vm.key_value(k) },
+        .ToNum => .Num(vm.to_number(v)?),
+        .ToNumeric => vm.to_numeric(v)?,
+        .ToPrimitive => vm.to_primitive(v, vm.num_arg(a, 1).to_u8())?,
+        .IsFn => .Bool(vm.callable(v)),
+        .IsCtor => .Bool(vm.constructs(v)),
+        .SameValue => .Bool(vm.same_value(v, vm.arg(a, 1))),
+        .SameZero => .Bool(vm.same_zero(v, vm.arg(a, 1))),
+        .KindOf => {
+            let .Obj(o) = v else { return .Str(EMPTY) }
+            let name = kind_name(vm.objs[o].kind)
+            .Str(vm.atoms.of(name))
+        },
+        .Become => {
+            let o = vm.obj(v)?
+            let what = vm.str_arg(a, 1)
+            let more = vm.arg(a, 2)
+            vm.objs[o].kind = match what {
+                "Map" => .Table(vm.new_table()),
+                "Set" => .Set(vm.new_table()),
+                "WeakMap" => .WeakMap(vm.new_table()),
+                "WeakSet" => .WeakSet(vm.new_table()),
+                "WeakRef" => .WeakRef(more),
+                "Promise" => vm.promise_state(),
+                "Error" => .Error,
+                "Array" => .Array,
+                "Date" => .Date(vm.num_arg(a, 2)),
+                "Wrapped" => .Wrapped(more),
+                "AsyncIter" => .AsyncIter { of: more, next: vm.arg(a, 3) },
+                "DataView" => .View { buffer: vm.obj(more)?, from: vm.num_arg(a, 3).to_u32(), len: if vm.arg(a, 4) is .Num(n) { n.to_u32() } else { NIL } },
+                "Host" => .Host { what: vm.num_arg(a, 2).to_u32(), a: vm.num_arg(a, 3).to_u32(), b: vm.num_arg(a, 4).to_u32() },
+                _ => .Plain,
+            }
+            if more is .Str(s) && what == "Wrapped" { let n = vm.str_len(s); vm.add_slot(o, A_LENGTH, .Num(n.to_f64()), 0) }
+            v
+        },
+        .Methods => {
+            // Copies members over, hidden from enumeration.
+            let to = vm.obj(v)?
+            let from = vm.obj(vm.arg(a, 1))?
+            for k in vm.own_keys(from)? {
+                let .Some(s) = vm.own_slot(from, k)? else { continue }
+                let flags = if s.flags & ACCESSOR != 0 { ACCESSOR | CONFIGURABLE } else if vm.arg(a, 2) is .Num(n) { n.to_u8() } else { HIDDEN }
+                vm.put_hidden(to, k, s.v, flags)
+            }
+            v
+        },
+        .Natives => {
+            let to = vm.obj(v)?
+            let from = vm.obj(this)?
+            let start = vm.str_arg(a, 1)
+            for k in vm.own_keys(from)? {
+                let .Name(n) = k else { continue }
+                if !vm.atoms.names[n].starts_with(start) { continue }
+                let short = vm.atoms.names[n][start.len()..].clone()
+                let key = vm.atoms.of(short)
+                let f = vm.get(this, k)?
+                vm.put_hidden(to, .Name(key), f, HIDDEN)
+            }
+            v
+        },
+        .Hide => {
+            let to = vm.obj(v)?
+            let k = vm.to_key(vm.arg(a, 1))?
+            vm.put_hidden(to, k, vm.arg(a, 2), if vm.arg(a, 3) is .Num(n) { n.to_u8() } else { HIDDEN })
+            v
+        },
+        .Fixed => {
+            // A constructor's `prototype` can't be replaced, and points back unseen.
+            let o = vm.obj(v)?
+            vm.thaw(o)
+            let at = vm.shapes[vm.objs[o].shape].find(A_PROTOTYPE)
+            if at != NIL {
+                vm.set_flags(o, at, 0)
+                if vm.arg(a, 1) is .Obj(_) {
+                    vm.objs[o].slots[at.to_u64()] = vm.arg(a, 1)
+                    vm.put_hidden(vm.obj(vm.arg(a, 1))?, .Name(A_CONSTRUCTOR), v, HIDDEN)
+                }
+            }
+            v
+        },
+        .Stack => { vm.add_stack(vm.obj(v)?); v },
+        .Intrinsic => {
+            // Tells the engine about something it reaches for itself.
+            let o = vm.obj(vm.arg(a, 1))?
+            match vm.str_arg(a, 0) {
+                "iterator" => { vm.p.iterator = o },
+                "asyncIterator" => { vm.p.async_iterator = o },
+                "arrayIterator" => { vm.p.array_iter = o },
+                "arrayNext" => { vm.p.array_next = o },
+                "arrayValues" => { vm.p.array_values = o },
+                "tableIterator" => { vm.p.table_iter = o },
+                "textIterator" => { vm.p.text_iter = o },
+                "asyncFromSync" => { vm.p.async_from_sync = o },
+                "generator" => { vm.p.generator = o },
+                "asyncGenerator" => { vm.p.async_generator = o },
+                "genFunction" => { vm.p.gen_function = o },
+                "asyncFunction" => { vm.p.async_function = o },
+                "asyncGenFunction" => { vm.p.async_gen_function = o },
+                "promise" => { vm.p.promise = o },
+                "Promise" => { vm.p.promise_ctor = o },
+                "regex" => { vm.p.regex = o },
+                "number" => { vm.p.number = o; vm.objs[o].kind = .Wrapped(.Num(0.0)) },
+                "string" => { vm.p.string = o; vm.objs[o].kind = .Wrapped(.Str(EMPTY)); vm.add_slot(o, A_LENGTH, .Num(0.0), 0) },
+                "boolean" => { vm.p.boolean = o; vm.objs[o].kind = .Wrapped(.Bool(false)) },
+                "symbol" => { vm.p.symbol = o },
+                "bigint" => { vm.p.bigint = o },
+                "thrower" => { vm.p.thrower = o },
+                "Array" => { vm.p.array_ctor = o },
+                "runModules" => { vm.run_modules = .Obj(o) },
+                "makeConstant" => { vm.make_constant = .Obj(o) },
+                "error" => vm.p.errors.push(o),
+                "arrayBuffer" => { vm.p.buffer = o },
+                "typed" => vm.p.typed.push(o),
+                _ => {},
+            }
+            .Undef
+        },
+        .GetOwn => {
+            let k = vm.to_key(vm.arg(a, 1))?
+            let .Some(s) = vm.own_slot(vm.obj(v)?, k)? else { return .Undef }
+            vm.slot_desc(s)
+        },
+        .Define => {
+            let k = vm.to_key(vm.arg(a, 1))?
+            let d = vm.read_desc(vm.arg(a, 2))?
+            .Bool(vm.define_own(vm.obj(v)?, k, d)?)
+        },
+        .Put => {
+            let k = vm.to_key(vm.arg(a, 1))?
+            vm.create(vm.obj(v)?, k, vm.arg(a, 2))?
+            v
+        },
+        .Keys => {
+            // 0 for all, 1 for names, 2 for symbols, 3 for enumerable names.
+            let how = vm.num_arg(a, 1)
+            let o = vm.obj(v)?
+            let out: Vec<Val> = []
+            for k in vm.own_keys(o)? {
+                let is_sym = if k is .Name(n) { n >= HEAP } else { false }
+                if (how == 1.0 || how == 3.0) && is_sym || how == 2.0 && !is_sym { continue }
+                if how == 3.0 {
+                    let .Some(s) = vm.own_slot(o, k)? else { continue }
+                    if s.flags & ENUMERABLE == 0 { continue }
+                }
+                out.push(vm.key_value(k))
+            }
+            vm.array(move out)
+        },
+        .GetProto => { let p = vm.proto_through(vm.obj(v)?)?; if p == NIL { .Null } else { .Obj(p) } },
+        .SetProto => .Bool(vm.change_proto(vm.obj(v)?, if vm.arg(a, 1) is .Obj(p) { p } else { NIL })?),
+        .Extensible => .Bool(vm.extensible(vm.obj(v)?)?),
+        .Fix => .Bool(vm.fix(vm.obj(v)?)?),
+        .HasOwn => { let k = vm.to_key(vm.arg(a, 1))?; .Bool(vm.own_slot(vm.obj(v)?, k)? is .Some(_)) },
+        .Shown => { let k = vm.to_key(vm.arg(a, 1))?; .Bool(if vm.own_slot(vm.obj(v)?, k)? is .Some(s) { s.flags & ENUMERABLE != 0 } else { false }) },
+        .Create => .Obj(vm.make(if v is .Obj(p) { p } else { NIL }, .Plain)),
+        .Delete => { let k = vm.to_key(vm.arg(a, 1))?; .Bool(vm.remove(vm.obj(v)?, k)?) },
+        .Set => { let k = vm.to_key(vm.arg(a, 1))?; .Bool(vm.set_on(vm.obj(v)?, k, vm.arg(a, 2), vm.arg(a, 3))?) },
+        .Get => { let k = vm.to_key(vm.arg(a, 1))?; vm.get_from(vm.obj(v)?, k, vm.arg(a, 2))? },
+        .MakeFunction => vm.make_function(vm.num_arg(a, 0).to_u8(), vm.arg(a, 1))?,
+        .FnText => vm.function_text(v)?,
+        .Bind => {
+            let list: Vec<Val> = []
+            if vm.arg(a, 2) is .Obj(o) { list = vm.objs[o].items.clone() }
+            let f = vm.obj(v)?
+            let b = vm.make(vm.proto_through(f)?, .Bound { f, this: vm.arg(a, 1) })
+            vm.objs[b].items = move list
+            .Obj(b)
+        },
+        .Construct => {
+            let list: Vec<Val> = []
+            if vm.arg(a, 1) is .Obj(o) { list = vm.objs[o].items.clone() }
+            vm.construct(v, list, vm.arg(a, 2))?
+        },
+        .Proxy => {
+            let target = vm.obj(v)?
+            let handler = vm.obj(vm.arg(a, 1))?
+            let p = vm.make(NIL, .Proxy { target, handler, callable: vm.callable(v) })
+            if vm.arg(a, 2) is .Bool(_) {
+                let r = vm.make(vm.p.function, .Revoke(p))
+                vm.add_slot(r, A_LENGTH, .Num(0.0), CONFIGURABLE)
+                vm.add_slot(r, A_NAME, .Str(EMPTY), CONFIGURABLE)
+                return vm.array([.Obj(p), .Obj(r)])
+            }
+            .Obj(p)
+        },
+        .Symbol => {
+            let text = NIL
+            if !(v is .Undef) { let s = vm.to_str(v)?; text = vm.atom_of(s) }
+            vm.syms.push(Sym { text })
+            .Sym(vm.syms.len().to_u32() - 1)
+        },
+        .SymFor => {
+            let s = vm.to_str(v)?
+            let text = vm.atom_of(s)
+            if vm.registry.lookup(text) is .Some(id) { return .Sym(id) }
+            vm.syms.push(Sym { text, registered: true })
+            let id = vm.syms.len().to_u32() - 1
+            vm.registry.insert(text, id)
+            .Sym(id)
+        },
+        .SymKey => {
+            let .Sym(s) = v else { fail vm.wrong("${vm.show_key(v)} is not a symbol") }
+            if vm.syms[s].registered { .Str(vm.syms[s].text) } else { .Undef }
+        },
+        .SymDesc => if v is .Sym(s) && vm.syms[s].text != NIL { .Str(vm.syms[s].text) } else { .Undef },
+        .WellKnown => .Sym(vm.num_arg(a, 0).to_u32()),
+        .Primitive => {
+            // The primitive value of `this` for `Number.prototype.valueOf` and its like.
+            let what = vm.str_arg(a, 1)
+            let x = v
+            if v is .Obj(o) && vm.objs[o].kind is .Wrapped(w) { x = w }
+            let ok = match x { .Num(_) => what == "Number", .Str(_) => what == "String", .Bool(_) => what == "Boolean", .Sym(_) => what == "Symbol", .Big(_) => what == "BigInt", _ => false }
+            if !ok { fail vm.wrong("$what.prototype method requires that 'this' be a $what") }
+            x
+        },
+        .NumText => vm.str(radix_text(vm.num_arg(a, 0), vm.num_arg(a, 1).to_u32())),
+        .Fixed_ => vm.str(digits_text(vm.num_arg(a, 0), vm.num_arg(a, 1).to_u32(), vm.num_arg(a, 2))),
+        .ParseInt => {
+            if v is .Num(n) && a.n == 1 && std.f64.abs(n) < 1.0e15 && std.f64.floor(n) == n { return .Num(n + 0.0) }
+            let s = vm.to_text(v)?
+            let base = to_int32(vm.to_number(vm.arg(a, 1))?)
+            .Num(parse_int(s, base))
+        },
+        .ParseFloat => {
+            if v is .Num(n) { return .Num(n + 0.0) }
+            let s = trim_text(vm.to_text(v)?, true, false)
+            let n = decimal_length(s)
+            .Num(if n == 0 { nan() } else { decimal_value(s[..n].clone()) })
+        },
+        .Math(op) => vm.math(op, a)?,
+        .BigOf => {
+            let p = vm.to_primitive(v, 1)?
+            if p is .Num(n) {
+                if std.f64.floor(n) != n || std.f64.is_infinite(n) { fail vm.fault(.Range, "The number ${number_text(n)} cannot be converted to a BigInt because it is not an integer") }
+                return vm.big(big_from(n))
+            }
+            .Big(vm.to_big(p)?)
+        },
+        .BigText => if v is .Big(b) { vm.str(vm.bigs[b].to_str_radix(vm.num_arg(a, 1).to_u32())) } else { .Str(EMPTY) },
+        .BigAs => {
+            let bits = vm.num_arg(a, 0).to_u64()
+            let b = vm.to_big(vm.arg(a, 1))?
+            let signed = vm.arg(a, 2) is .Bool(_)
+            if bits == 0 { return vm.big(std.bigint.BigInt.zero()) }
+            if vm.bigs[b].bit_len() < bits && !vm.bigs[b].is_neg() { return .Big(b) }
+            if bits > 30_000_000 { if vm.bigs[b].is_neg() && !signed { fail vm.fault(.Range, "Maximum BigInt size exceeded") }; return .Big(b) }
+            let top = std.bigint.BigInt.one().shl(bits)
+            let low = vm.bigs[b].bit_and(top.sub(std.bigint.BigInt.one()))
+            if signed && low.bit_len() == bits { return vm.big(low.sub(top)) }
+            vm.big(move low)
+        },
+        .CharCodeAt | .CodePointAt | .CharAt => {
+            let s = vm.this_text(this)?
+            let i = if v is .Num(n) { whole(n) } else { vm.to_whole(v)? }
+            let n = vm.str_len(s)
+            if i < 0.0 || i >= n.to_f64() { return match f { .CharCodeAt => .Num(nan()), .CharAt => .Str(EMPTY), _ => .Undef } }
+            if f is .CharAt { return vm.cut(s, i.to_u32(), i.to_u32() + 1) }
+            let c = vm.unit(s, i.to_u32())
+            if f is .CodePointAt && (c & 0xfc00) == 0xd800 && i.to_u32() + 1 < n {
+                let d = vm.unit(s, i.to_u32() + 1)
+                if (d & 0xfc00) == 0xdc00 { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00) }
+            }
+            .Num(c.to_f64())
+        },
+        .FromCharCode => {
+            let out = ""
+            for i in 0..a.n { let n = vm.to_number(vm.arg(a, i))?; push_unit(mut out, to_uint32(n) & 0xffff) }
+            if a.n == 1 { return .Str(vm.atoms.of(out)) }
+            vm.str(join_surrogates(move out))
+        },
+        .FromCodePoint => {
+            let out = ""
+            for i in 0..a.n {
+                let n = vm.to_number(vm.arg(a, i))?
+                if !(n >= 0.0 && n <= 1114111.0) || std.f64.floor(n) != n { fail vm.fault(.Range, "Invalid code point ${number_text(n)}") }
+                push_unit(mut out, n.to_u32())
+            }
+            vm.str(join_surrogates(move out))
+        },
+        .StrFind | .StrFindLast => {
+            let .Str(s) = v else { return .Num(-1.0) }
+            let .Str(t) = vm.arg(a, 1) else { return .Num(-1.0) }
+            .Num(vm.find_text(s, t, vm.num_arg(a, 2).to_u32(), f is .StrFindLast))
+        },
+        .Cut => if v is .Str(s) { vm.cut(s, vm.num_arg(a, 1).to_u32(), vm.num_arg(a, 2).to_u32()) } else { .Str(EMPTY) },
+        .Lower | .Upper => {
+            let s = vm.this_text(this)?
+            let made = if f is .Lower { std.text.lower(vm.text(s)) } else { std.text.upper(vm.text(s)) }
+            if made == vm.text(s) { .Str(s) } else { vm.str(move made) }
+        },
+        .Trim => { let s = vm.own(vm.to_str(v)?); vm.str(trim_text(s, vm.truthy(vm.arg(a, 1)), vm.truthy(vm.arg(a, 2)))) },
+        .Repeat => {
+            let .Str(s) = v else { return v }
+            let n = vm.num_arg(a, 1)
+            if vm.byte_len(s).to_f64() * n > 536870888.0 { fail vm.fault(.Range, "Invalid string length") }
+            let one = vm.own(s)
+            let out = ""
+            if one.len() > 0 { for _ in 0..n.to_u64() { out.push(one) } }
+            vm.str(join_surrogates(move out))
+        },
+        .StrSplit => {
+            let s = vm.str_arg(a, 0)
+            let by = vm.str_arg(a, 1)
+            let most = vm.num_arg(a, 2)
+            let out: Vec<Val> = []
+            if by.is_empty() {
+                if v is .Str(id) { for i in 0..vm.str_len(id) { if i.to_f64() >= most { break }; out.push(vm.cut(id, i, i + 1)) } }
+                return vm.array(move out)
+            }
+            let from: u64 = 0
+            loop {
+                if out.len().to_f64() >= most { break }
+                if (try s.find_from(by, from)).ok() is .Some(i) {
+                    out.push(vm.short(s[from..i].clone()))
+                    from = i + by.len()
+                } else {
+                    out.push(vm.short(s[from..].clone()))
+                    break
+                }
+            }
+            vm.array(move out)
+        },
+        .StrLess => if v is .Str(x) && vm.arg(a, 1) is .Str(y) { .Bool(vm.text_less(x, y)) } else { .Bool(false) },
+        .WellFormed => {
+            let s = vm.str_arg(a, 0)
+            let b: [u8] = s
+            let out = ""
+            let fine = true
+            let i: u64 = 0
+            while i < b.len() {
+                let (c, n) = float.paint.decode(b, i)
+                if c >= SURROGATE + 0xd800 && c < SURROGATE + 0xe000 { fine = false; push_unit(mut out, 0xfffd) } else { out.push(s[i..i + n]) }
+                i += n
+            }
+            if vm.arg(a, 1) is .Bool(_) { .Bool(fine) } else if fine { v } else { vm.str(move out) }
+        },
+        .TextIter => if v is .Str(s) { .Obj(vm.make(vm.p.text_iter, .TextIter { of: s, at: 0 })) } else { .Undef },
+        .TextNext => {
+            if this is .Obj(o) && vm.objs[o].kind is .TextIter { of, at } {
+                let (s, i) = (of, at)
+                if s == NIL { return vm.iter_result(.Undef, true) }
+                let n = vm.str_len(s)
+                if i >= n {
+                    vm.objs[o].kind = .TextIter { of: NIL, at: i }
+                    return vm.iter_result(.Undef, true)
+                }
+                let w: u32 = 1
+                if (vm.unit(s, i) & 0xfc00) == 0xd800 && i + 1 < n && (vm.unit(s, i + 1) & 0xfc00) == 0xdc00 { w = 2 }
+                vm.objs[o].kind = .TextIter { of: s, at: i + w }
+                let c = vm.cut(s, i, i + w)
+                return vm.iter_result(c, false)
+            }
+            fail vm.wrong("next method called on incompatible receiver")
+        },
+        .Push => {
+            let o = vm.to_object(this)?
+            if vm.objs[o].kind is .Array && !vm.objs[o].fixed && !vm.objs[o].len_fixed && !vm.objs[o].sparse && vm.objs[o].items.len() == vm.objs[o].len.to_u64() && !vm.objs[o].is_proto {
+                for i in 0..a.n { vm.objs[o].items.push(vm.arg(a, i)) }
+                vm.objs[o].len += a.n.to_u32()
+                return .Num(vm.objs[o].len.to_f64())
+            }
+            let n = vm.length_of(o)?
+            if n + a.n.to_f64() > 9007199254740991.0 { fail vm.wrong("Pushing ${a.n} elements on an array-like of length ${number_text(n)} is disallowed") }
+            for i in 0..a.n { let k = vm.place_key(n + i.to_f64()); vm.set(.Obj(o), k, vm.arg(a, i), true)? }
+            vm.set(.Obj(o), .Name(A_LENGTH), .Num(n + a.n.to_f64()), true)?
+            .Num(n + a.n.to_f64())
+        },
+        .Pop => {
+            let o = vm.to_object(this)?
+            if vm.is_dense(o) && vm.objs[o].len > 0 {
+                let n = vm.objs[o].items.len() - 1
+                let last = vm.objs[o].items[n]
+                if !(last is .Hole) {
+                    vm.objs[o].items.truncate(n)
+                    vm.objs[o].len -= 1
+                    return last
+                }
+            }
+            let n = vm.length_of(o)?
+            if n == 0.0 { vm.set(.Obj(o), .Name(A_LENGTH), .Num(0.0), true)?; return .Undef }
+            let k = vm.place_key(n - 1.0)
+            let last = vm.get(.Obj(o), k)?
+            if !vm.remove(o, k)? { fail vm.wrong("Cannot delete property '${number_text(n - 1.0)}'") }
+            vm.set(.Obj(o), .Name(A_LENGTH), .Num(n - 1.0), true)?
+            last
+        },
+        .Shift => {
+            let o = vm.to_object(this)?
+            if vm.is_dense(o) && vm.objs[o].len > 0 && !(vm.objs[o].items[0] is .Hole) {
+                vm.objs[o].len -= 1
+                return vm.objs[o].items.remove(0) catch { NotFound {} => .Undef }
+            }
+            let n = vm.length_of(o)?
+            if n == 0.0 { vm.set(.Obj(o), .Name(A_LENGTH), .Num(0.0), true)?; return .Undef }
+            let first = vm.get(.Obj(o), .At(0))?
+            vm.shift_items(o, 1.0, 0.0, n - 1.0)?
+            let k = vm.place_key(n - 1.0)
+            if !vm.remove(o, k)? { fail vm.wrong("Cannot delete property") }
+            vm.set(.Obj(o), .Name(A_LENGTH), .Num(n - 1.0), true)?
+            first
+        },
+        .Unshift => {
+            let o = vm.to_object(this)?
+            let n = vm.length_of(o)?
+            let by = a.n.to_f64()
+            if a.n > 0 {
+                if vm.is_dense(o) {
+                    let list: Vec<Val> = Vec.with_capacity(vm.objs[o].items.len() + a.n)
+                    for i in 0..a.n { list.push(vm.arg(a, i)) }
+                    for x in vm.objs[o].items { list.push(x) }
+                    vm.objs[o].len = list.len().to_u32()
+                    vm.objs[o].items = move list
+                    return .Num(n + by)
+                }
+                if n + by > 9007199254740991.0 { fail vm.wrong("Invalid array length") }
+                vm.shift_items(o, 0.0, by, n)?
+                for i in 0..a.n { vm.set(.Obj(o), .At(i.to_u32()), vm.arg(a, i), true)? }
+            }
+            vm.set(.Obj(o), .Name(A_LENGTH), .Num(n + by), true)?
+            .Num(n + by)
+        },
+        .Dense => .Bool(if v is .Obj(o) { vm.is_dense(o) } else { false }),
+        .FastSlice => {
+            let o = vm.obj(v)?
+            let (from, to) = (vm.num_arg(a, 1).to_u64(), vm.num_arg(a, 2).to_u64())
+            let out: Vec<Val> = []
+            for i in from..std.num.min(to, vm.objs[o].items.len()) { out.push(vm.objs[o].items[i]) }
+            vm.array(move out)
+        },
+        .FastFind => {
+            let o = vm.obj(v)?
+            let want = vm.arg(a, 1)
+            let i = vm.num_arg(a, 2).to_u64()
+            while i < vm.objs[o].items.len() { if vm.same(vm.objs[o].items[i], want) { return .Num(i.to_f64()) }; i += 1 }
+            .Num(-1.0)
+        },
+        .Join => {
+            let o = vm.to_object(this)?
+            let n = vm.length_of(o)?
+            let by = if v is .Undef { "," } else { vm.to_text(v)? }
+            // An array inside itself shows as nothing.
+            for x in vm.joining { if x == o { return .Str(EMPTY) } }
+            vm.joining.push(o)
+            let r = vm.join_items(o, n, by) catch { Thrown { v } => {
+                vm.joining.truncate(vm.joining.len() - 1)
+                fail Thrown { v }
+            } }
+            vm.joining.truncate(vm.joining.len() - 1)
+            r
+        },
+        .ArrayIter => {
+            let o = vm.obj(v)?
+            .Obj(vm.make(vm.p.array_iter, .ArrayIter { of: o, at: 0, how: match vm.num_arg(a, 1).to_u8() { 0 => .Keys, 1 => .Values, _ => .Entries } }))
+        },
+        .ArrayNext => {
+            if this is .Obj(o) && vm.objs[o].kind is .ArrayIter { .. } {
+                return if vm.array_step(o)? is .Some(x) { vm.iter_result(x, false) } else { vm.iter_result(.Undef, true) }
+            }
+            fail vm.wrong("next method called on incompatible receiver")
+        },
+        .TableGet => {
+            let t = vm.table_of(this, "Map")?
+            let i = vm.table_find(t, v)
+            if i == NIL { return .Undef }
+            vm.tables[table_in(vm.objs[t].kind)].values[i]
+        },
+        .TableSet => { let t = vm.table_of(this, "Map")?; vm.table_put(t, v, vm.arg(a, 1)); this },
+        .TableHas => {
+            // Table, its kind, key; and whether to answer the value instead.
+            let t = vm.table_of(v, vm.str_arg(a, 1))?
+            let i = vm.table_find(t, vm.arg(a, 2))
+            if a.n < 4 { return .Bool(i != NIL) }
+            if i == NIL { return .Undef }
+            vm.tables[table_in(vm.objs[t].kind)].values[i]
+        },
+        .TableDelete => { let t = vm.table_of(v, vm.str_arg(a, 1))?; .Bool(vm.table_remove(t, vm.arg(a, 2))) },
+        .TableClear => {
+            let t = vm.table_of(v, vm.str_arg(a, 1))?
+            let x = table_in(vm.objs[t].kind)
+            for i in 0..vm.tables[x].keys.len() { vm.tables[x].keys[i] = .Hole; vm.tables[x].values[i] = .Undef }
+            vm.tables[x].index = Map.new()
+            vm.tables[x].count = 0
+            .Undef
+        },
+        .TableSize => { let t = vm.table_of(v, vm.str_arg(a, 1))?; .Num(vm.tables[table_in(vm.objs[t].kind)].count.to_f64()) },
+        .TableAdd => { let t = vm.table_of(v, vm.str_arg(a, 1))?; vm.table_put(t, vm.arg(a, 2), if a.n > 3 { vm.arg(a, 3) } else { vm.arg(a, 2) }); v },
+        .TableIter => {
+            let t = vm.table_of(v, vm.str_arg(a, 1))?
+            let proto = vm.obj(vm.arg(a, 3))?
+            .Obj(vm.make(proto, .TableIter { of: t, at: 0, how: match vm.num_arg(a, 2).to_u8() { 0 => .Keys, 1 => .Values, _ => .Entries } }))
+        },
+        .TableNext => {
+            if v is .Obj(o) && vm.objs[o].kind is .TableIter { of, at, how } {
+                let (t, i, w) = (of, at.to_u64(), how)
+                if t == NIL { return vm.iter_result(.Undef, true) }
+                if kind_name(vm.objs[t].kind) != vm.str_arg(a, 1) { fail vm.wrong("next method called on incompatible receiver") }
+                let (k, x) = (Val.Hole, Val.Undef)
+                let tab = table_in(vm.objs[t].kind)
+                while i < vm.tables[tab].keys.len() && vm.tables[tab].keys[i] is .Hole { i += 1 }
+                if i < vm.tables[tab].keys.len() { k = vm.tables[tab].keys[i]; x = vm.tables[tab].values[i] }
+                let over = k is .Hole
+                vm.objs[o].kind = .TableIter { of: if over { NIL } else { t }, at: i.to_u32() + 1, how: w }
+                if over { return vm.iter_result(.Undef, true) }
+                let out = match w { .Keys => k, .Values => x, .Entries => vm.array([k, x]) }
+                return vm.iter_result(out, false)
+            }
+            fail vm.wrong("next method called on incompatible receiver")
+        },
+        .GenNext(how) => {
+            if this is .Obj(o) && vm.objs[o].kind is .Co(c) && !vm.cos[c].is_async {
+                let (state, started) = (vm.cos[c].state, vm.cos[c].started)
+                if state is .Running { fail vm.wrong("Generator is already running") }
+                if state is .Ready && !started && how != 0 { if vm.objs[o].kind is .Co(c) { vm.cos[c].state = .Done }; state = .Done }
+                if state is .Done {
+                    if how == 1 { fail Thrown { v } }
+                    return vm.iter_result(if how == 2 { v } else { .Undef }, true)
+                }
+                let (out, done) = vm.gen_resume(o, how.to_u32(), v)?
+                // `yield*` hands results over as they are.
+                return vm.iter_result(out, done)
+            }
+            fail vm.wrong("next method called on incompatible receiver ${vm.show_key(this)}")
+        },
+        .AsyncGenNext(how) => {
+            let p = vm.new_promise()
+            if this is .Obj(o) && vm.objs[o].kind is .Co(c) && vm.cos[c].is_async && vm.cos[c].is_gen {
+                if vm.objs[o].kind is .Co(c) { vm.cos[c].queue.push((how.to_u32(), v, p)) }
+                vm.gen_drain(o)
+                return .Obj(p)
+            }
+            let bad = vm.wrong("next method called on incompatible receiver")
+            vm.settle(p, true, bad.v)
+            .Obj(p)
+        },
+        .NewPromise => .Obj(vm.new_promise()),
+        .Settlers => { let (x, y) = vm.settlers(vm.obj(v)?); vm.array([x, y]) },
+        .PromiseThen => { vm.subscribe(vm.obj(v)?, .Then { ok: vm.arg(a, 1), bad: vm.arg(a, 2), to: if vm.arg(a, 3) is .Obj(p) { p } else { NIL } }); .Undef },
+        .PromiseState => { if v is .Obj(o) && vm.objs[o].kind is .Promise(p) { let (s, x) = (vm.promises[p].state, vm.promises[p].value); vm.array([.Num(s.to_f64()), x]) } else { .Undef } },
+        .Capability => .Obj(vm.make(NIL, .Capability { resolve: v, reject: vm.arg(a, 1) })),
+        .PromiseOf => .Obj(vm.promise_of(v)?),
+        .Resolve => { let p = vm.obj(v)?; if vm.truthy(vm.arg(a, 2)) { vm.settle(p, true, vm.arg(a, 1)) } else { vm.resolve(p, vm.arg(a, 1)) }; .Undef },
+        .Inner => {
+            if v is .Obj(o) {
+                match vm.objs[o].kind {
+                    .AsyncIter { of, next } => { let (x, y) = (of, next); return vm.array([x, y]) },
+                    .View { buffer, from, len } => { let (b, f, n) = (buffer, from, len); return vm.array([.Obj(b), .Num(f.to_f64()), if n == NIL { .Undef } else { .Num(n.to_f64()) }]) },
+                    .Host { what, a, b } => { let (w, x, y) = (what, a, b); return vm.array([.Num(w.to_f64()), .Num(x.to_f64()), .Num(y.to_f64())]) },
+                    .Proxy { target, handler, .. } => { let (t, h) = (target, handler); return if h == NIL { .Null } else { .Obj(t) } },
+                    _ => {},
+                }
+            }
+            .Undef
+        },
+        .Buffer => {
+            let n = vm.num_arg(a, 1)
+            if n > 1073741824.0 { fail vm.fault(.Range, "Array buffer allocation failed") }
+            let o = vm.obj(v)?
+            vm.objs[o].kind = vm.new_buffer(Vec.filled(n.to_u64(), 0u8))
+            v
+        },
+        .BufferLen => .Num(if v is .Obj(o) && vm.objs[o].kind is .Buffer(b) { vm.buffers[b].len().to_f64() } else { -1.0 }),
+        .BufferCopy => {
+            // to, at, from, start, count
+            let part: Vec<u8> = []
+            let (at, start, n) = (vm.num_arg(a, 1).to_u64(), vm.num_arg(a, 3).to_u64(), vm.num_arg(a, 4).to_u64())
+            if vm.arg(a, 2) is .Obj(o) && vm.objs[o].kind is .Buffer(b) { for i in start..std.num.min(start + n, vm.buffers[b].len()) { part.push(vm.buffers[b][i]) } }
+            if v is .Obj(o) && vm.objs[o].kind is .Buffer(b) { for i in 0..part.len() { if at + i < vm.buffers[b].len() { vm.buffers[b][at + i] = part[i] } } }
+            v
+        },
+        .BufferResize => {
+            let n = vm.num_arg(a, 1).to_u64()
+            if v is .Obj(o) && vm.objs[o].kind is .Buffer(b) { if n < vm.buffers[b].len() { vm.buffers[b].truncate(n) } else { while vm.buffers[b].len() < n { vm.buffers[b].push(0) } } }
+            v
+        },
+        .Typed => {
+            let o = vm.obj(v)?
+            vm.objs[o].kind = .Typed { of: elem_kind(vm.num_arg(a, 1)), buffer: vm.obj(vm.arg(a, 2))?, from: vm.num_arg(a, 3).to_u32(), len: if vm.arg(a, 4) is .Num(n) { n.to_u32() } else { NIL } }
+            v
+        },
+        .TypedInfo => {
+            if v is .Obj(o) && vm.objs[o].kind is .Typed { of, buffer, from, len } {
+                let (t, b, f, n) = (of, buffer, from, len)
+                let now = vm.length_of(o)?
+                let whole_len: f64 = 0.0
+                if vm.objs[b].kind is .Buffer(x) { whole_len = vm.buffers[x].len().to_f64() }
+                let out = whole_len < f.to_f64() || (n != NIL && f.to_f64() + n.to_f64() * elem_size(t).to_f64() > whole_len)
+                return vm.array([.Num(elem_number(t)), .Obj(b), .Num(f.to_f64()), .Num(now), .Bool(out), .Num(elem_size(t).to_f64()), .Bool(n == NIL)])
+            }
+            .Undef
+        },
+        .ReadElem => vm.read_elem(vm.obj(v)?, vm.num_arg(a, 1).to_u64(), elem_kind(vm.num_arg(a, 2)), vm.truthy(vm.arg(a, 3))),
+        .WriteElem => {
+            let t = elem_kind(vm.num_arg(a, 2))
+            let bits = vm.elem_bits(t, vm.arg(a, 3))?
+            vm.write_elem(vm.obj(v)?, vm.num_arg(a, 1).to_u64(), t, bits, vm.truthy(vm.arg(a, 4)))
+            .Undef
+        },
+        // A script may look at the clock in a loop, so let it move with the work done.
+        .Now => .Num(std.f64.floor(vm.now + (vm.steps_run / 50_000).to_f64())),
+        .Date => {
+            let .Obj(o) = v else { return .Undef }
+            if !(vm.objs[o].kind is .Date(_)) { fail vm.wrong("this is not a Date object.") }
+            if vm.arg(a, 1) is .Num(n) { vm.objs[o].kind = .Date(n) }
+            if vm.objs[o].kind is .Date(t) { .Num(t) } else { .Undef }
+        },
+        .RegexMake => {
+            let o = vm.obj(v)?
+            let (source, flags) = (vm.str_arg(a, 1), vm.str_arg(a, 2))
+            let re = compile_regex(source, flags, mut vm.atoms) catch { BadRegex { why } => fail vm.fault(.Syntax, "Invalid regular expression: /$source/$flags: $why") }
+            vm.regexes.push(move re)
+    vm.objs[o].kind = .Regex(vm.regexes.len().to_u32() - 1)
+            v
+        },
+        .RegexRun => {
+            let .Str(s) = vm.arg(a, 1) else { return .Null }
+            let from = vm.num_arg(a, 2)
+            if from > vm.str_len(s).to_f64() { return .Null }
+            vm.regex_run(vm.obj(v)?, s, from.to_u32())?
+        },
+        .RegexFlag => {
+            if v is .Obj(o) && vm.objs[o].kind is .Regex(r) {
+                let flags = vm.atoms.names[vm.regexes[r].flags].clone()
+                let want = vm.str_arg(a, 1)
+                return if want.is_empty() { .Str(vm.atoms.of(flags)) } else { .Bool(flags.contains(want)) }
+            }
+            .Undef
+        },
+        .RegexSource => if v is .Obj(o) && vm.objs[o].kind is .Regex(r) { .Str(vm.regexes[r].source) } else { .Undef },
+        .JsonParse => {
+            let s = vm.to_text(v)?
+            let i: u64 = 0
+            let out = vm.json_value(s, mut i, 0)?
+            json_space(s, mut i)
+            if i < s.len() { fail vm.json_bad(s, i) }
+            out
+        },
+        .JsonText => vm.json_text(v, vm.arg(a, 1), vm.str_arg(a, 2))?,
+        .Quote => { let s = quote_json(vm.str_arg(a, 0)); vm.str(move s) },
+        .Uri(how) => { let s = vm.to_text(v)?; vm.uri(s, how)? },
+        .Eval => {
+            let .Str(s) = v else { return v }
+            let text = vm.own(s)
+            vm.evaluate(text, "eval")?
+        },
+        .Log => { let s = vm.to_text(v)?; vm.console.push(s); .Undef },
+        .Job => { vm.jobs.push(Job { wake: .Then { ok: v, bad: .Undef, to: NIL }, reject: false, v: .Undef }); .Undef },
+        .Throwless => { let x = vm.call(v, .Undef, []) catch { Thrown { v } => v }; x },
+        .Deref => if v is .Obj(o) && vm.objs[o].kind is .WeakRef(x) { x } else { .Undef },
+        .Trace => { let e = vm.make(vm.p.errors[0], .Error); vm.add_stack(e); vm.get(.Obj(e), .Name(A_STACK))? },
+        .Import => vm.import_call(v)?,
+        .BoundTo => if v is .Obj(o) && vm.objs[o].kind is .Bound { f, .. } { .Obj(f) } else { .Undef },
+        .BigNum => if v is .Big(b) { .Num(vm.bigs[b].to_f64()) } else { v },
+        .NormalForm => { let s = normal_form(vm.str_arg(a, 0), vm.num_arg(a, 1) == 1.0, vm.num_arg(a, 2) == 1.0); vm.str(move s) },
+        .Forget => {
+            let o = vm.obj(v)?
+            let k = vm.to_key(vm.arg(a, 1))?
+            if k is .Name(n) { let at = vm.shapes[vm.objs[o].shape].find(n); if at != NIL { vm.remove_slot(o, at) } }
+            v
+        },
+        .RunModule => vm.run_module(vm.num_arg(a, 0).to_u32())?,
+    }
+}
+
+/// A string for a short-lived piece of text, as an atom when it is tiny.
+fn Vm.short(mut vm: Vm, s: str) -> Val { if s.len() <= 1 { .Str(vm.atoms.of(s)) } else { vm.str(s.clone()) } }
+
+/// Puts a property there no matter what, with these flags.
+pub fn Vm.put_hidden(mut vm: Vm, o: u32, k: Key, v: Val, flags: u8) {
+    let name = match k { .Name(n) => n, .At(i) => vm.index_name(i) }
+    vm.thaw(o)
+    let at = vm.shapes[vm.objs[o].shape].find(name)
+    if at == NIL { vm.add_slot(o, name, v, flags); return }
+    vm.set_flags(o, at, flags)
+    vm.objs[o].slots[at.to_u64()] = v
+}
+
+/// Whether an array's elements all lie side by side, and nothing it inherits could show through.
+fn Vm.is_dense(vm: Vm, o: u32) -> bool {
+    if !(vm.objs[o].kind is .Array) || vm.objs[o].fixed || vm.objs[o].len_fixed || vm.objs[o].sparse || vm.objs[o].items.len() != vm.objs[o].len.to_u64() { return false }
+    let p = vm.proto_of(o)
+    p == vm.p.array && vm.objs[p].items.is_empty() && !vm.objs[p].sparse && vm.objs[vm.p.object].items.is_empty() && !vm.objs[vm.p.object].sparse
+}
+
+/// Moves `n` elements starting at `from` to `to`, holes included.
+fn Vm.shift_items(mut vm: Vm, o: u32, from: f64, to: f64, n: f64) fails { Thrown } {
+    let i: f64 = 0.0
+    while i < n {
+        let j = if from < to { n - 1.0 - i } else { i }
+        let a = vm.place_key(from + j)
+        let b = vm.place_key(to + j)
+        if vm.has(o, a)? {
+            let v = vm.get(.Obj(o), a)?
+            vm.set(.Obj(o), b, v, true)?
+        } else if !vm.remove(o, b)? {
+            fail vm.wrong("Cannot delete property")
+        }
+        i += 1.0
+    }
+}
+
+fn Vm.join_items(mut vm: Vm, o: u32, n: f64, by: str) -> Val fails { Thrown } {
+    let out = ""
+    let i: f64 = 0.0
+    while i < n {
+        if i > 0.0 { out.push(by) }
+        let k = vm.place_key(i)
+        let v = vm.get(.Obj(o), k)?
+        if !(v is .Undef | .Null) { let s = vm.to_str(v)?; vm.flat(s); out.push(vm.text(s)) }
+        if out.len() > 536870888 { fail vm.fault(.Range, "Invalid string length") }
+        i += 1.0
+    }
+    vm.str(join_surrogates(move out))
+}
+
+/// Where a string occurs in another, as a UTF-16 position or -1.
+fn Vm.find_text(mut vm: Vm, s: u32, t: u32, from: u32, last: bool) -> f64 {
+    let n = vm.str_len(s)
+    let m = vm.str_len(t)
+    if m > n { return -1.0 }
+    if last {
+        let i = std.num.min(from, n - m).to_u64()
+        let (start, _) = vm.offset(s, i.to_u32())
+        let a: [u8] = vm.text(s)
+        let b = vm.text(t)
+        loop {
+            if start + b.len() <= a.len() && float.html.matches_at(a, start, b) { return units_before(vm.text(s), start) }
+            if start == 0 { return -1.0 }
+            start -= 1
+            while start > 0 && (a[start] & 0xc0) == 0x80 { start -= 1 }
+        }
+    }
+    if from > n { return -1.0 }
+    let (start, _) = vm.offset(s, from)
+    let ascii = n == vm.byte_len(s)
+    if (try vm.text(s)[start..].find(vm.text(t))).ok() is .Some(i) { return if ascii { (start + i).to_f64() } else { units_before(vm.text(s), start + i) } }
+    -1.0
+}
+
+priv fn units_before(s: str, at: u64) -> f64 { units(s[..at]).to_f64() }
+
+// Accents
+
+/// Letters that have accented forms, and for each accent from U+0300 on those that exist.
+priv const ACCENTS: [(u32, str, str); 11] = [
+    (0x300, "AEIOUaeiouNnWwYy", "ÀÈÌÒÙàèìòùǸǹẀẁỲỳ"),
+    (0x301, "AEIOUYaeiouyCcLlNnRrSsZzGgWwKkMmPp", "ÁÉÍÓÚÝáéíóúýĆćĹĺŃńŔŕŚśŹźǴǵẂẃḰḱḾḿṔṕ"),
+    (0x302, "AEIOUaeiouCcGgHhJjSsWwYyZz", "ÂÊÎÔÛâêîôûĈĉĜĝĤĥĴĵŜŝŴŵŶŷẐẑ"),
+    (0x303, "ANOanoIiUuEeYyVv", "ÃÑÕãñõĨĩŨũẼẽỸỹṼṽ"),
+    (0x304, "AEIOUaeiouYyGg", "ĀĒĪŌŪāēīōūȲȳḠḡ"),
+    (0x306, "AaEeGgIiOoUu", "ĂăĔĕĞğĬĭŎŏŬŭ"),
+    (0x307, "CcEeGgIZzAaOoBbDdFfHhMmNnPpRrSsTtWwXxYy", "ĊċĖėĠġİŻżȦȧȮȯḂḃḊḋḞḟḢḣṀṁṄṅṖṗṘṙṠṡṪṫẆẇẊẋẎẏ"),
+    (0x308, "AEIOUaeiouyYHhWwXxt", "ÄËÏÖÜäëïöüÿŸḦḧẄẅẌẍẗ"),
+    (0x30a, "AaUuwy", "ÅåŮůẘẙ"),
+    (0x30c, "CcDdEeNnRrSsTtZzAaIiOoUuGgKkHhj", "ČčĎďĚěŇňŘřŠšŤťŽžǍǎǏǐǑǒǓǔǦǧǨǩȞȟǰ"),
+    (0x327, "CcGgKkLlNnRrSsTtEeDdHh", "ÇçĢģĶķĻļŅņŖŗŞşŢţȨȩḐḑḨḩ"),
+]
+
+/// Splits accents off letters or joins them again, for Latin letters and Korean syllables.
+fn normal_form(s: str, split: bool, strip: bool) -> str {
+    let b: [u8] = s
+    let ascii = true
+    for c in b { if c >= 128 { ascii = false; break } }
+    if ascii { return s.clone() }
+    let whole: Map<u32, (u32, u32)> = Map.new()
+    let joined: Map<u64, u32> = Map.new()
+    for row in ACCENTS {
+        let x: [u8] = row.1
+        let y: [u8] = row.2
+        let j: u64 = 0
+        for i in 0..x.len() {
+            let (v, n) = float.paint.decode(y, j)
+            j += n
+            whole.insert(v, (x[i].to_u32(), row.0))
+            joined.insert(x[i].to_u64() << 32 | row.0.to_u64(), v)
+        }
+    }
+    let flat: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, n) = float.paint.decode(b, i)
+        i += n
+        if whole.lookup(c) is .Some(p) { flat.push(p.0); flat.push(p.1) } else if c >= 0xac00 && c < 0xd7a4 && !strip {
+            let k = c - 0xac00
+            flat.push(0x1100 + k / 588)
+            flat.push(0x1161 + k % 588 / 28)
+            if k % 28 > 0 { flat.push(0x11a7 + k % 28) }
+        } else { flat.push(c) }
+    }
+    let out: Vec<u32> = []
+    for c in flat {
+        if strip && c >= 0x300 && c < 0x370 { continue }
+        let n = out.len()
+        if !split && n > 0 {
+            let last = out[n - 1]
+            if joined.lookup(last.to_u64() << 32 | c.to_u64()) is .Some(v) { out[n - 1] = v; continue }
+            if last >= 0x1100 && last < 0x1113 && c >= 0x1161 && c < 0x1176 { out[n - 1] = 0xac00 + (last - 0x1100) * 588 + (c - 0x1161) * 28; continue }
+            if last >= 0xac00 && last < 0xd7a4 && (last - 0xac00) % 28 == 0 && c > 0x11a7 && c < 0x11c3 { out[n - 1] = last + c - 0x11a7; continue }
+        }
+        out.push(c)
+    }
+    let text = ""
+    for c in out { push_unit(mut text, c) }
+    text
+}
+
+// Numbers
+
+pub fn parse_int(text: str, base: i32) -> f64 {
+    let s = trim_text(text, true, false)
+    let sign: f64 = 1.0
+    if s.starts_with("-") { sign = -1.0 }
+    if s.starts_with("-") || s.starts_with("+") { s = s[1..].clone() }
+    let r = base
+    if r != 0 && (r < 2 || r > 36) { return nan() }
+    if (r == 0 || r == 16) && (s.starts_with("0x") || s.starts_with("0X")) { s = s[2..].clone(); r = 16 }
+    if r == 0 { r = 10 }
+    let b: [u8] = s
+    let n: u64 = 0
+    let v: f64 = 0.0
+    while n < b.len() {
+        let c = b[n] | 32
+        let d = if float.html.is_digit(b[n]) { (b[n] - '0').to_i32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_i32() + 10 } else { 99 }
+        if d >= r { break }
+        v = v * r.to_f64() + d.to_f64()
+        n += 1
+    }
+    if n == 0 { return nan() }
+    // Past what fits exactly, let the careful parser do it.
+    if r == 10 && n > 15 { return sign * decimal_value(s[..n].clone()) }
+    sign * v
+}
+
+/// A number in another base, with as many digits as it takes.
+fn radix_text(n: f64, base: u32) -> str {
+    if n != n { return "NaN" }
+    if std.f64.is_infinite(n) { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    if base == 10 { return number_text(n) }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let v = std.f64.abs(n)
+    let head = std.f64.floor(v)
+    let out = big_from(head).to_str_radix(base)
+    let rest = v - head
+    if rest > 0.0 {
+        out.push(".")
+        // Stop once what is left is below the precision of the number.
+        let small_enough = std.num.max(0.5 * (std.f64.from_bits(std.f64.to_bits(v) + 1) - v), 5.0e-324)
+        let done = false
+        while !done {
+            rest = rest * base.to_f64()
+            small_enough = small_enough * base.to_f64()
+            let d = std.f64.floor(rest)
+            rest -= d
+            if rest > 0.5 && rest + small_enough > 1.0 { d += 1.0; done = true }
+            if rest < small_enough { done = true }
+            let i = std.num.min(d.to_u64(), base.to_u64() - 1)
+            out.push(digits[i..i + 1])
+        }
+    }
+    if n < 0.0 { "-$out" } else { out }
+}
+
+/// A finite number's exact decimal digits rounded to `keep` after the point.
+priv fn rounded(n: f64, keep: i64) -> std.bigint.BigInt {
+    // n = m * 2^e exactly; scale by 10^keep and round half up.
+    let bits = std.f64.to_bits(n)
+    let exp = ((bits >> 52) & 0x7ff).to_i64()
+    let m = bits & 0xf_ffff_ffff_ffff
+    if exp > 0 { m |= 0x10_0000_0000_0000 } else { exp = 1 }
+    let e = exp - 1075
+    let top = std.bigint.BigInt.from_u64(m)
+    let under = std.bigint.BigInt.one()
+    let ten = std.bigint.BigInt.from_i64(10)
+    if keep >= 0 { top = top.mul(ten.pow(keep.to_u32())) } else { under = under.mul(ten.pow((-keep).to_u32())) }
+    if e >= 0 { top = top.shl(e.to_u64()) } else { under = under.shl((-e).to_u64()) }
+    top.shl(1).add(under).div(under.shl(1)) catch { _ => std.bigint.BigInt.zero() }
+}
+
+priv fn zeros(n: i64) -> str { let out = ""; for _ in 0..n { out.push("0") }; out }
+
+/// `toFixed` (0), `toExponential` (1) and `toPrecision` (2). For 1, digits below 0 mean "as needed".
+priv fn tenth_power(s: str) -> i64 { std.num.parse_i64(s.replace("+", "")) catch { _ => 0 } }
+
+fn digits_text(n: f64, how: u32, digits: f64) -> str {
+    let v = std.f64.abs(n)
+    let sign = if n < 0.0 { "-" } else { "" }
+    let d = digits.to_i64()
+    if how == 0 {
+        let s = rounded(v, d).to_str()
+        if d == 0 { return "$sign$s" }
+        while s.len().to_i64() <= d { s = "0$s" }
+        let cut = s.len() - d.to_u64()
+        return "$sign${s[..cut]}.${s[cut..]}"
+    }
+    let want = if how == 1 { d + 1 } else { d }
+    let e: i64 = 0
+    let s = ""
+    if v == 0.0 { s = zeros(std.num.max(want, 1)) } else if how == 1 && d < 0 {
+        // The shortest digits, taken from the usual form.
+        let t = number_text(v)
+        let shift: i64 = 0
+        if (try t.find("e")).ok() is .Some(i) { shift = tenth_power(t[i + 1..].clone()); t = t[..i].clone() }
+        let point = if (try t.find(".")).ok() is .Some(i) { i } else { t.len() }
+        let all = t.replace(".", "")
+        let skip: u64 = 0
+        while skip + 1 < all.len() && all[skip..skip + 1] == "0" { skip += 1 }
+        e = point.to_i64() - 1 - skip.to_i64() + shift
+        s = all[skip..].clone()
+        while s.len() > 1 && s.ends_with("0") { s = s[..s.len() - 1].clone() }
+        want = s.len().to_i64()
+    } else {
+        e = std.f64.floor(std.f64.log10(v)).to_i64()
+        s = rounded(v, want - 1 - e).to_str()
+        if s.len().to_i64() > want { e += 1; s = rounded(v, want - 1 - e).to_str() }
+        if s.len().to_i64() < want { e -= 1; s = rounded(v, want - 1 - e).to_str() }
+    }
+    if how == 2 && e >= -6 && e < want {
+        if e + 1 == want { return "$sign$s" }
+        if e >= 0 { return "$sign${s[..e.to_u64() + 1]}.${s[e.to_u64() + 1..]}" }
+        return "${sign}0.${zeros(-e - 1)}$s"
+    }
+    let mark = if e < 0 { "-" } else { "+" }
+    let power_text = "e$mark${if e < 0 { -e } else { e }}"
+    if s.len() == 1 { "$sign$s$power_text" } else { "$sign${s[..1]}.${s[1..]}$power_text" }
+}
+
+fn Vm.math(mut vm: Vm, op: MathOp, a: Args) -> Val fails { Thrown } {
+    match op {
+        .Max | .Min | .Hypot => {
+            let list: Vec<f64> = []
+            for i in 0..a.n { list.push(vm.to_number(vm.arg(a, i))?) }
+            let out = match op { .Max => -infinity(), .Min => infinity(), _ => 0.0 }
+            let bad = false
+            let endless = false
+            for v in list {
+                if v != v { bad = true }
+                match op {
+                    .Max => { if v > out || (v == 0.0 && out == 0.0 && std.f64.to_bits(v) == 0) { out = v } },
+                    .Min => { if v < out || (v == 0.0 && out == 0.0 && std.f64.to_bits(v) != 0) { out = v } },
+                    _ => { if std.f64.is_infinite(v) { endless = true }; out = std.f64.hypot(out, v) },
+                }
+            }
+            return .Num(if endless { infinity() } else if bad { nan() } else { out })
+        },
+        .Random => {
+            let x = vm.seed
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            vm.seed = x
+            return .Num((x >> 11).to_f64() / 9007199254740992.0)
+        },
+        _ => {},
+    }
+    let x = vm.to_number(vm.arg(a, 0))?
+    .Num(match op {
+        .Abs => std.f64.abs(x),
+        .Acos => std.f64.acos(x),
+        .Acosh => if x < 1.0 { nan() } else if x > 1.0e150 { std.f64.ln(x) + 0.6931471805599453 } else { std.f64.ln(x + std.f64.sqrt(x * x - 1.0)) },
+        .Asin => std.f64.asin(x),
+        .Asinh => if x == 0.0 || std.f64.is_infinite(x) { x } else { let v = std.f64.abs(x); let r = if v > 1.0e150 { std.f64.ln(v) + 0.6931471805599453 } else { std.f64.log1p(v + v * v / (1.0 + std.f64.sqrt(v * v + 1.0))) }; if x < 0.0 { -r } else { r } },
+        .Atan => std.f64.atan(x),
+        .Atanh => if x == 0.0 { x } else { 0.5 * std.f64.log1p(2.0 * x / (1.0 - x)) },
+        .Atan2 => { let y = vm.to_number(vm.arg(a, 1))?; std.f64.atan2(x, y) },
+        .Cbrt => std.f64.cbrt(x),
+        .Ceil => std.f64.ceil(x),
+        .Clz32 => { let v = to_uint32(x); let n: u32 = 0; while n < 32 && v & (0x8000_0000 >> n) == 0 { n += 1 }; n.to_f64() },
+        .Cos => std.f64.cos(x),
+        .Cosh => std.f64.cosh(x),
+        .Exp => std.f64.exp(x),
+        .Expm1 => if x == 0.0 { x } else { std.f64.expm1(x) },
+        .Floor => std.f64.floor(x),
+        .Fround => x.to_f32().to_f64(),
+        .Imul => { let y = vm.to_number(vm.arg(a, 1))?; (to_uint32(x).to_u64() * to_uint32(y).to_u64()).to_i32().to_f64() },
+        .Log => std.f64.ln(x),
+        .Log1p => if x == 0.0 { x } else { std.f64.log1p(x) },
+        .Log10 => std.f64.log10(x),
+        .Log2 => std.f64.log2(x),
+        .Pow => { let y = vm.to_number(vm.arg(a, 1))?; power(x, y) },
+        .Round => if std.f64.abs(x) >= 4503599627370496.0 || x != x || x == 0.0 { x } else if x < 0.0 && x >= -0.5 { -0.0 } else { let f = std.f64.floor(x); if x - f >= 0.5 { f + 1.0 } else { f } },
+        .Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x },
+        .Sin => std.f64.sin(x),
+        .Sinh => if x == 0.0 { x } else { std.f64.sinh(x) },
+        .Sqrt => std.f64.sqrt(x),
+        .Tan => std.f64.tan(x),
+        .Tanh => if x == 0.0 { x } else { std.f64.tanh(x) },
+        .Trunc => std.f64.trunc(x),
+        _ => x,
+    })
+}
+
+// Regular expressions
+
+/// Runs a pattern once, answering the array `exec` gives, or null.
+fn Vm.regex_run(mut vm: Vm, o: u32, s: u32, from: u32) -> Val fails { Thrown } {
+    if vm.matched != s {
+        vm.flat(s)
+        vm.subject = utf16(vm.text(s))
+        vm.matched = s
+    }
+    let found: Option<Vec<u32>> = .None
+    let names: Vec<(u32, u32)> = []
+    let spans = false
+    let heavy = false
+    if vm.objs[o].kind is .Regex(r) {
+        found = vm.regexes[r].find(vm.subject, from.to_u64(), vm.regexes[r].sticky) catch { TooMuch {} => {
+            heavy = true
+            .None
+        } }
+        names = vm.regexes[r].names.clone()
+        spans = vm.regexes[r].indices
+    }
+    if heavy { fail vm.fault(.Range, "This regular expression took too long") }
+    let .Some(m) = found else { return .Null }
+    let items: Vec<Val> = []
+    for i in 0..m.len() / 2 { items.push(if m[i * 2] == NIL || m[i * 2 + 1] == NIL { .Undef } else { vm.cut(s, m[i * 2], m[i * 2 + 1]) }) }
+    let groups: Val = .Undef
+    if names.len() > 0 {
+        let g = vm.make(NIL, .Plain)
+        for n in names { vm.add_slot(g, n.0, items[n.1.to_u64()], PLAIN) }
+        groups = .Obj(g)
+    }
+    let out = vm.array(move items)
+    if out is .Obj(id) {
+        vm.add_slot(id, A_INDEX, .Num(m[0].to_f64()), PLAIN)
+        vm.add_slot(id, A_INPUT, .Str(s), PLAIN)
+        vm.add_slot(id, A_GROUPS, groups, PLAIN)
+        if spans {
+            let pairs: Vec<Val> = []
+            for i in 0..m.len() / 2 { pairs.push(if m[i * 2] == NIL { .Undef } else { vm.array([.Num(m[i * 2].to_f64()), .Num(m[i * 2 + 1].to_f64())]) }) }
+            let named: Val = .Undef
+            if names.len() > 0 {
+                let g = vm.make(NIL, .Plain)
+                for n in names { vm.add_slot(g, n.0, pairs[n.1.to_u64()], PLAIN) }
+                named = .Obj(g)
+            }
+            let list = vm.array(move pairs)
+            if list is .Obj(l) { vm.add_slot(l, A_GROUPS, named, PLAIN) }
+            let key = vm.atoms.of("indices")
+            vm.add_slot(id, key, list, PLAIN)
+        }
+    }
+    out
+}
+
+fn Vm.make_regex(mut vm: Vm, body: u32, flags: u32) -> Val fails { Thrown } {
+    let o = vm.make(vm.p.regex, .Plain)
+    let source = vm.atoms.names[body].clone()
+    let f = vm.atoms.names[flags].clone()
+    let re = compile_regex(source, f, mut vm.atoms) catch { BadRegex { why } => fail vm.fault(.Syntax, "Invalid regular expression: /$source/$f: $why") }
+    vm.regexes.push(move re)
+    vm.objs[o].kind = .Regex(vm.regexes.len().to_u32() - 1)
+    vm.add_slot(o, A_LASTINDEX, .Num(0.0), WRITABLE)
+    .Obj(o)
+}
+
+// JSON
+
+priv fn json_space(b: [u8], mut i: u64) { while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') { i += 1 } }
+
+fn Vm.json_bad(mut vm: Vm, s: str, i: u64) -> Thrown {
+    if i >= s.len() { return vm.fault(.Syntax, "Unexpected end of JSON input") }
+    let (_, n) = float.paint.decode(s, i)
+    vm.fault(.Syntax, "Unexpected token '${s[i..i + n]}' in JSON at position $i")
+}
+
+fn Vm.json_value(mut vm: Vm, s: str, mut i: u64, depth: u32) -> Val fails { Thrown } {
+    let b: [u8] = s
+    json_space(b, mut i)
+    if i >= b.len() { fail vm.json_bad(s, i) }
+    if depth > 2000 { fail vm.fault(.Range, "Maximum call stack size exceeded") }
+    match b[i] {
+        '{' => {
+            i += 1
+            let o = vm.object()
+            json_space(b, mut i)
+            if i < b.len() && b[i] == '}' { i += 1; return .Obj(o) }
+            loop {
+                json_space(b, mut i)
+                if i >= b.len() || b[i] != '"' { fail vm.json_bad(s, i) }
+                let name = vm.json_string(s, mut i)?
+                let a = vm.atoms.of(name)
+                json_space(b, mut i)
+                if i >= b.len() || b[i] != ':' { fail vm.json_bad(s, i) }
+                i += 1
+                let v = vm.json_value(s, mut i, depth + 1)?
+                vm.create(o, vm.key_of_atom(a), v)?
+                json_space(b, mut i)
+                if i < b.len() && b[i] == ',' { i += 1; continue }
+                if i < b.len() && b[i] == '}' { i += 1; return .Obj(o) }
+                fail vm.json_bad(s, i)
+            }
+        },
+        '[' => {
+            i += 1
+            let items: Vec<Val> = []
+            json_space(b, mut i)
+            if i < b.len() && b[i] == ']' { i += 1; return vm.array(move items) }
+            loop {
+                items.push(vm.json_value(s, mut i, depth + 1)?)
+                json_space(b, mut i)
+                if i < b.len() && b[i] == ',' { i += 1; continue }
+                if i < b.len() && b[i] == ']' { i += 1; return vm.array(move items) }
+                fail vm.json_bad(s, i)
+            }
+        },
+        '"' => { let t = vm.json_string(s, mut i)?; return vm.short(t) },
+        't' => { if float.html.matches_at(b, i, "true") { i += 4; return .Bool(true) } },
+        'f' => { if float.html.matches_at(b, i, "false") { i += 5; return .Bool(false) } },
+        'n' => { if float.html.matches_at(b, i, "null") { i += 4; return .Null } },
+        _ => {
+            let from = i
+            let j = i
+            if b[j] == '-' { j += 1 }
+            let digits = j
+            while j < b.len() && float.html.is_digit(b[j]) { j += 1 }
+            if j == digits { i = j; fail vm.json_bad(s, i) }
+            if b[digits] == '0' && j - digits > 1 { i = digits + 1; fail vm.json_bad(s, i) }
+            if j < b.len() && b[j] == '.' {
+                j += 1
+                let more = j
+                while j < b.len() && float.html.is_digit(b[j]) { j += 1 }
+                if j == more { i = j; fail vm.json_bad(s, i) }
+            }
+            if j < b.len() && (b[j] | 32) == 'e' {
+                j += 1
+                if j < b.len() && (b[j] == '+' || b[j] == '-') { j += 1 }
+                let more = j
+                while j < b.len() && float.html.is_digit(b[j]) { j += 1 }
+                if j == more { i = j; fail vm.json_bad(s, i) }
+            }
+            i = j
+            if j - digits < 16 && j - from > 0 {
+                let v: f64 = 0.0
+                let plain = true
+                for k in digits..j { if !float.html.is_digit(b[k]) { plain = false } else { v = v * 10.0 + (b[k] - '0').to_f64() } }
+                if plain { return .Num(if digits > from { -v } else { v }) }
+            }
+            return .Num(decimal_value(s[from..j].clone()))
+        },
+    }
+    fail vm.json_bad(s, i)
+}
+
+/// A quoted string from its opening quote on.
+fn Vm.json_string(mut vm: Vm, s: str, mut i: u64) -> str fails { Thrown } {
+    let b: [u8] = s
+    i += 1
+    let out = ""
+    let from = i
+    loop {
+        if i >= b.len() { fail vm.fault(.Syntax, "Unterminated string in JSON") }
+        let c = b[i]
+        if c == '"' {
+            out.push(s[from..i])
+            i += 1
+            break
+        }
+        if c < 32 { fail vm.fault(.Syntax, "Bad control character in string literal in JSON at position $i") }
+        if c != '\\' { i += 1; continue }
+        out.push(s[from..i])
+        i += 1
+        if i >= b.len() { fail vm.fault(.Syntax, "Unterminated string in JSON") }
+        match b[i] {
+            'n' => out.push("\n"),
+            't' => out.push("\t"),
+            'r' => out.push("\r"),
+            'b' => push_unit(mut out, 8),
+            'f' => push_unit(mut out, 12),
+            '"' => out.push("\""),
+            '\\' => out.push("\\"),
+            '/' => out.push("/"),
+            'u' => {
+                let v: u32 = 0
+                for k in 1u64..5u64 {
+                    let d = if i + k < b.len() { hex_digit(b[i + k]) ?? NIL } else { NIL }
+                    if d == NIL { fail vm.fault(.Syntax, "Bad Unicode escape in JSON at position $i") }
+                    v = v * 16 + d
+                }
+                push_unit(mut out, v)
+                i += 4
+            },
+            _ => fail vm.fault(.Syntax, "Bad escaped character in JSON at position $i"),
+        }
+        i += 1
+        from = i
+    }
+    join_surrogates(move out)
+}
+
+pub fn quote_json(s: str) -> str {
+    let b: [u8] = s
+    let out = "\""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let lone = c == 0xf4 && i + 3 < b.len() && b[i + 1] == 0x8d && b[i + 2] >= 0xa0
+        if c >= 32 && c != '"' && c != '\\' && !lone { i += 1; continue }
+        out.push(s[from..i])
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            8 => out.push("\\b"),
+            12 => out.push("\\f"),
+            _ => {
+                let v = c.to_u32()
+                if lone { let (u, _) = float.paint.decode(b, i); v = u - SURROGATE; i += 3 }
+                let digits = "0123456789abcdef"
+                out.push("\\u")
+                for k in [12u32, 8, 4, 0] { let d = ((v >> k) & 15).to_u64(); out.push(digits[d..d + 1]) }
+            },
+        }
+        i += 1
+        from = i
+    }
+    out.push(s[from..])
+    out.push("\"")
+    out
+}
+
+/// `JSON.stringify`: `filter` is a function, an array of names, or undefined.
+fn Vm.json_text(mut vm: Vm, v: Val, filter: Val, gap: str) -> Val fails { Thrown } {
+    let names: Vec<u32> = []
+    let f: Val = .Undef
+    let only = false
+    if vm.callable(filter) { f = filter } else if filter is .Obj(o) {
+        only = true
+        for x in vm.objs[o].items { if x is .Str(s) { names.push(s) } }
+        for i in 0..names.len() { names[i] = vm.atom_of(names[i]) }
+    }
+    let holder = vm.object()
+    vm.add_slot(holder, EMPTY, v, PLAIN)
+    let out = ""
+    let w = JsonOut { gap: gap.clone(), f, only, names }
+    if !vm.json_put(mut w, .Obj(holder), .Str(EMPTY), v, mut out, 0)? { return .Undef }
+    vm.str(move out)
+}
+
+priv struct JsonOut {
+    gap: str
+    f: Val
+    only: bool
+    names: Vec<u32>
+    within: Vec<u32> = []
+}
+
+priv fn json_line(mut out: str, gap: str, depth: u64) {
+    if gap.is_empty() { return }
+    out.push("\n")
+    for _ in 0..depth { out.push(gap) }
+}
+
+/// Writes one value, or answers false when it has no JSON form.
+fn Vm.json_put(mut vm: Vm, mut w: JsonOut, holder: Val, key: Val, given: Val, mut out: str, depth: u64) -> bool fails { Thrown } {
+    let v = given
+    if v is .Obj(_) | .Big(_) {
+        let f = vm.get(v, .Name(A_TOJSON))?
+        if vm.callable(f) { let k: Val = .Str(vm.to_str(key)?); v = vm.call(f, v, [k])? }
+    }
+    if !(w.f is .Undef) { let k: Val = .Str(vm.to_str(key)?); v = vm.call(w.f, holder, [k, v])? }
+    if v is .Obj(o) && vm.objs[o].kind is .Wrapped(x) {
+        match x { .Num(_) => { v = .Num(vm.to_number(v)?) }, .Str(_) => { v = .Str(vm.to_str(v)?) }, .Bool(_) | .Big(_) => { v = x }, _ => {} }
+    }
+    match v {
+        .Null => { out.push("null"); return true },
+        .Bool(b) => { out.push(if b { "true" } else { "false" }); return true },
+        .Num(n) => { out.push(if n != n || std.f64.is_infinite(n) { "null" } else { number_text(n) }); return true },
+        .Str(s) => { vm.flat(s); out.push(quote_json(vm.text(s))); return true },
+        .Big(_) => fail vm.wrong("Do not know how to serialize a BigInt"),
+        .Obj(_) => {},
+        _ => return false,
+    }
+    let .Obj(o) = v else { return false }
+    if vm.callable(v) { return false }
+    for x in w.within { if x == o { fail vm.wrong("Converting circular structure to JSON") } }
+    if depth > 2000 { fail vm.fault(.Range, "Maximum call stack size exceeded") }
+    w.within.push(o)
+    if vm.is_array(o)? {
+        let n = vm.length_of(o)?.to_u32()
+        out.push("[")
+        for i in 0..n {
+            if i > 0 { out.push(",") }
+            json_line(mut out, w.gap, depth + 1)
+            let x = vm.get(v, .At(i))?
+            if !vm.json_put(mut w, v, .Num(i.to_f64()), x, mut out, depth + 1)? { out.push("null") }
+        }
+        if n > 0 { json_line(mut out, w.gap, depth) }
+        out.push("]")
+    } else {
+        let keys: Vec<Key> = []
+        if w.only { for n in w.names { keys.push(vm.key_of_atom(n)) } } else {
+            for k in vm.own_keys(o)? {
+                if k is .Name(n) && n >= HEAP { continue }
+                if vm.own_slot(o, k)? is .Some(s) && s.flags & ENUMERABLE != 0 { keys.push(k) }
+            }
+        }
+        out.push("{")
+        let any = false
+        for k in keys {
+            let x = vm.get(v, k)?
+            let name = vm.key_value(k)
+            let mark = out.len()
+            if any { out.push(",") }
+            json_line(mut out, w.gap, depth + 1)
+            out.push(quote_json(vm.to_text(name)?))
+            out.push(if w.gap.is_empty() { ":" } else { ": " })
+            if vm.json_put(mut w, v, name, x, mut out, depth + 1)? { any = true } else { out = out[..mark].clone() }
+        }
+        if any { json_line(mut out, w.gap, depth) }
+        out.push("}")
+    }
+    w.within.truncate(w.within.len() - 1)
+    true
+}
+
+/// Whether something is an array, or a proxy for one.
+pub fn Vm.is_array(mut vm: Vm, o: u32) -> bool fails { Thrown } {
+    let at = o
+    loop {
+        if vm.objs[at].kind is .Array { return true }
+        let .Proxy { target, handler, .. } = vm.objs[at].kind else { return false }
+        let (t, h) = (target, handler)
+        if h == NIL { fail vm.wrong("Cannot perform 'IsArray' on a proxy that has been revoked") }
+        at = t
+    }
+}
+
+// Addresses
+
+/// Decodes (0, 1) or encodes (2, 3) as a whole address or as a part of one, or the old way (4, 5).
+fn Vm.uri(mut vm: Vm, s: str, how: u8) -> Val fails { Thrown } {
+    let b: [u8] = s
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    let i: u64 = 0
+    if how == 4 {
+        while i < b.len() {
+            let (c, n) = float.paint.decode(b, i)
+            let plain = c < 128 && ((word_part(c) && c != 36) || c == 64 || c == 42 || c == 43 || c == 45 || c == 46 || c == 47)
+            if plain { out.push(s[i..i + 1]) } else {
+                for u in utf16(s[i..i + n]) {
+                    let v = u.to_u64()
+                    if v > 255 { out.push("%u"); for k in [12u64, 8, 4, 0] { let d = (v >> k) & 15; out.push(hex[d..d + 1]) } } else { out.push("%${hex[v >> 4..(v >> 4) + 1]}${hex[v & 15..(v & 15) + 1]}") }
+                }
+            }
+            i += n
+        }
+        return vm.str(move out)
+    }
+    if how == 5 {
+        while i < b.len() {
+            let from = if b[i] == '%' && i + 1 < b.len() && b[i + 1] == 'u' { i + 2 } else { i + 1 }
+            let n: u64 = if from == i + 2 { 4 } else { 2 }
+            let v: u32 = 0
+            let ok = b[i] == '%' && from + n <= b.len()
+            if ok { for k in from..from + n { let d = hex_digit(b[k]) ?? NIL; if d == NIL { ok = false; break }; v = v * 16 + d } }
+            if ok { push_unit(mut out, v); i = from + n } else { let (_, w) = float.paint.decode(b, i); out.push(s[i..i + w]); i += w }
+        }
+        return vm.str(join_surrogates(move out))
+    }
+    if how >= 2 {
+        while i < b.len() {
+            let (c, n) = float.paint.decode(b, i)
+            if c >= SURROGATE + 0xd800 && c < SURROGATE + 0xe000 { fail vm.fault(.Uri, "URI malformed") }
+            let plain = c < 128 && (float.html.is_digit(c.to_u8()) || ((c | 32) >= 97 && (c | 32) <= 122) || "-_.!~*'()".contains(s[i..i + n]) || (how == 2 && ";/?:@&=+$$,#".contains(s[i..i + n])))
+            if plain { out.push(s[i..i + n]) } else { for k in i..i + n { let v = b[k].to_u64(); out.push("%${hex[v >> 4..(v >> 4) + 1]}${hex[v & 15..(v & 15) + 1]}") } }
+            i += n
+        }
+        return vm.str(move out)
+    }
+    while i < b.len() {
+        if b[i] != '%' { let (_, n) = float.paint.decode(b, i); out.push(s[i..i + n]); i += n; continue }
+        let from = i
+        let bytes: Vec<u8> = []
+        let need: u64 = 1
+        while bytes.len() < need {
+            if i + 2 >= b.len() + 0 && !(i + 2 < b.len()) || b[i] != '%' { fail vm.fault(.Uri, "URI malformed") }
+            let x = hex_digit(b[i + 1]) ?? NIL
+            let y = hex_digit(b[i + 2]) ?? NIL
+            if x == NIL || y == NIL { fail vm.fault(.Uri, "URI malformed") }
+            bytes.push((x * 16 + y).to_u8())
+            i += 3
+            if bytes.len() == 1 {
+                let c = bytes[0]
+                need = if c < 0x80 { 1 } else if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { fail vm.fault(.Uri, "URI malformed") }
+            }
+        }
+        let t = std.text.from_utf8(bytes) catch { _ => fail vm.fault(.Uri, "URI malformed") }
+        if how == 0 && ";/?:@&=+$$,#".contains(t) { out.push(s[from..i]) } else { out.push(t) }
+    }
+    vm.str(move out)
+}

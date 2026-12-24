@@ -1,0 +1,1881 @@
+/// Turning syntax trees into instructions.
+namespace float.js
+
+@derive(Copy)
+priv struct Var {
+    name: u32
+    konst: bool = false
+    captured: bool = false
+    /// Whether it surely has a value by now.
+    ready: bool = true
+    /// Whether some instruction checks it for a value.
+    checked: bool = false
+    /// A function expression's own name, which can't be changed but doesn't say so.
+    own_name: bool = false
+    /// Declared by a `Tdz` instruction, which makes its cell.
+    late: bool = false
+    lexical: bool = false
+}
+
+@derive(Copy)
+priv struct UpVar {
+    name: u32
+    local: bool
+    index: u32
+    konst: bool
+    ready: bool
+    own_name: bool
+}
+
+@derive(Copy)
+priv enum Route {
+    Break(u32)
+    Continue(u32)
+    Return
+}
+
+priv enum Ctl {
+    Loop { labels: Vec<u32> }
+    /// A `switch`, or a labelled statement that isn't a loop.
+    Block { labels: Vec<u32>, plain: bool }
+    Handler
+    Finally { slot: u32 }
+    Iter { slot: u32, wait: bool }
+}
+
+/// Something open around the code being written, and the jumps that leave it.
+priv struct Open {
+    ctl: Ctl
+    breaks: Vec<u64> = []
+    continues: Vec<u64> = []
+    routes: Vec<Route> = []
+}
+
+priv struct Level {
+    code: Code
+    vars: Vec<Var> = []
+    active: Vec<u32> = []
+    ups: Vec<UpVar> = []
+    ctl: Vec<Open> = []
+    this_slot: u32 = NIL
+    target_slot: u32 = NIL
+    func_slot: u32 = NIL
+    args_slot: u32 = NIL
+    own_name: u32 = 0
+    uses_args: bool = false
+    chains: Vec<Vec<u64>> = []
+    labels: Vec<u32> = []
+    at: u32 = 0
+    /// The top level of a script, whose variables belong to the global object.
+    script: bool = false
+    /// Where a script keeps the value of its last expression.
+    result: u32 = NIL
+}
+
+@derive(Copy)
+priv enum Place {
+    Slot(u32)
+    Up(u32)
+    Global(u32)
+}
+
+pub struct Compiler {
+    pub codes: Vec<Code> = []
+    /// Added to the numbers of codes, caches and templates, which land after those already there.
+    pub code_base: u32 = 0
+    pub cache_base: u32 = 0
+    pub caches: u32 = 0
+    pub template_base: u32 = 0
+    pub templates: Vec<(Vec<u32>, Vec<u32>)> = []
+    pub source: u32 = 0
+    levels: Vec<Level> = []
+    pub module: bool = false
+    /// While compiling the library, the atoms of `$$` and `call`: `$$.call(f, this, ..)` is a plain call.
+    pub own_name: u32 = NIL
+    pub own_call: u32 = NIL
+    /// A module's variables, and whether each starts out undefined rather than unset.
+    pub cells: Vec<(u32, bool)> = []
+    /// Which atoms are array indices.
+    pub indexes: Vec<bool> = []
+}
+
+priv fn Compiler.bad(c: Compiler, why: str) -> SyntaxError { SyntaxError { why: why.clone(), at: c.levels[c.levels.len() - 1].at } }
+
+priv fn Compiler.emit(mut c: Compiler, op: Op) -> u64 {
+    let l = c.levels.len() - 1
+    let at = c.levels[l].at
+    c.levels[l].code.ops.push(op)
+    c.levels[l].code.at.push(at)
+    c.levels[l].code.ops.len() - 1
+}
+
+priv fn Compiler.here(c: Compiler) -> u64 { c.levels[c.levels.len() - 1].code.ops.len() }
+
+/// Points the jump at `from` to where the next instruction will go.
+priv fn Compiler.land(mut c: Compiler, from: u64) { let to = c.here(); c.aim(from, to) }
+
+priv fn Compiler.aim(mut c: Compiler, from: u64, to: u64) {
+    let d = to.to_i32() - from.to_i32() - 1
+    let l = c.levels.len() - 1
+    let op = c.levels[l].code.ops[from]
+    c.levels[l].code.ops[from] = match op {
+        .Jump(_) => .Jump(d),
+        .JumpTrue(_) => .JumpTrue(d),
+        .JumpFalse(_) => .JumpFalse(d),
+        .KeepTrue(_) => .KeepTrue(d),
+        .KeepFalse(_) => .KeepFalse(d),
+        .KeepSome(_) => .KeepSome(d),
+        .Default(_) => .Default(d),
+        .Chain(_) => .Chain(d),
+        .ChainCall(_) => .ChainCall(d),
+        .Try(_) => .Try(d),
+        .OnReturn(_) => .OnReturn(d),
+        _ => op,
+    }
+}
+
+priv fn Compiler.jump_to(mut c: Compiler, to: u64) {
+    let j = c.emit(.Jump(0))
+    c.aim(j, to)
+}
+
+priv fn Compiler.cache(mut c: Compiler) -> u32 {
+    c.caches += 1
+    c.cache_base + c.caches - 1
+}
+
+// Variables
+
+priv fn Compiler.new_var(mut c: Compiler, v: Var) -> u32 {
+    let l = c.levels.len() - 1
+    c.levels[l].vars.push(v)
+    c.levels[l].vars.len().to_u32() - 1
+}
+
+/// Slots no name reaches.
+priv fn Compiler.hidden(mut c: Compiler, n: u32) -> u32 {
+    let first = c.new_var(Var { name: NIL })
+    for _ in 1..n { let _ = c.new_var(Var { name: NIL }) }
+    first
+}
+
+priv fn Compiler.declare(mut c: Compiler, v: Var) -> u32 {
+    let id = c.new_var(v)
+    let l = c.levels.len() - 1
+    c.levels[l].active.push(id)
+    id
+}
+
+priv fn Compiler.scope(c: Compiler) -> u64 { c.levels[c.levels.len() - 1].active.len() }
+
+priv fn Compiler.leave(mut c: Compiler, mark: u64) { let l = c.levels.len() - 1; c.levels[l].active.truncate(mark) }
+
+/// The slot of something a function has without declaring it.
+priv fn Compiler.special(mut c: Compiler, l: u64, name: u32) -> u32 {
+    let is_arrow = c.levels[l].code.role is .Arrow
+    if is_arrow || c.levels[l].code.slots == NIL { return NIL }
+    let derived = c.levels[l].code.role is .Derived
+    let known = match name {
+        K_THIS => c.levels[l].this_slot,
+        K_NEW => c.levels[l].target_slot,
+        K_FUNCTION => c.levels[l].func_slot,
+        _ => c.levels[l].args_slot,
+    }
+    if known != NIL { return known }
+    if name == A_ARGUMENTS && !c.levels[l].uses_args { return NIL }
+    c.levels[l].vars.push(Var { name, ready: !(derived && name == K_THIS) })
+    let id = c.levels[l].vars.len().to_u32() - 1
+    match name {
+        K_THIS => { c.levels[l].this_slot = id },
+        K_NEW => { c.levels[l].target_slot = id },
+        K_FUNCTION => { c.levels[l].func_slot = id },
+        _ => { c.levels[l].args_slot = id },
+    }
+    id
+}
+
+priv fn Compiler.find_local(mut c: Compiler, l: u64, name: u32) -> u32 {
+    let i = c.levels[l].active.len()
+    while i > 0 {
+        i -= 1
+        let v = c.levels[l].active[i]
+        if c.levels[l].vars[v.to_u64()].name == name { return v }
+    }
+    if name == K_THIS || name == K_NEW || name == K_FUNCTION || name == A_ARGUMENTS { return c.special(l, name) }
+    if name != 0 && name == c.levels[l].own_name {
+        let id = c.special(l, K_FUNCTION)
+        if id != NIL { c.levels[l].vars[id.to_u64()].own_name = true }
+        return id
+    }
+    NIL
+}
+
+/// Finds a variable of an enclosing function, adding it to what each one between captures.
+priv fn Compiler.find_up(mut c: Compiler, l: u64, name: u32) -> u32 {
+    for i in 0..c.levels[l].ups.len() {
+        if c.levels[l].ups[i].name == name {
+            // The same name may mean another variable by now.
+            if !c.levels[l].ups[i].local { return i.to_u32() }
+            if c.find_local(l - 1, name) == c.levels[l].ups[i].index { return i.to_u32() }
+        }
+    }
+    if l == 0 { return NIL }
+    let v = c.find_local(l - 1, name)
+    if v != NIL {
+        c.levels[l - 1].vars[v.to_u64()].captured = true
+        let x = c.levels[l - 1].vars[v.to_u64()]
+        c.levels[l].ups.push(UpVar { name, local: true, index: v, konst: x.konst, ready: x.ready, own_name: x.own_name })
+        return c.levels[l].ups.len().to_u32() - 1
+    }
+    let u = c.find_up(l - 1, name)
+    if u == NIL { return NIL }
+    let x = c.levels[l - 1].ups[u.to_u64()]
+    c.levels[l].ups.push(UpVar { name, local: false, index: u, konst: x.konst, ready: x.ready, own_name: x.own_name })
+    c.levels[l].ups.len().to_u32() - 1
+}
+
+priv fn Compiler.place(mut c: Compiler, name: u32) -> Place {
+    let l = c.levels.len() - 1
+    let v = c.find_local(l, name)
+    if v != NIL { return .Slot(v) }
+    let u = c.find_up(l, name)
+    if u != NIL { .Up(u) } else { .Global(name) }
+}
+
+priv fn Compiler.get(mut c: Compiler, name: u32) {
+    let l = c.levels.len() - 1
+    match c.place(name) {
+        .Slot(v) => {
+            if c.levels[l].vars[v.to_u64()].ready { let _ = c.emit(.Get(v)) } else {
+                c.levels[l].vars[v.to_u64()].checked = true
+                let _ = c.emit(.GetCheck(v))
+            }
+        },
+        .Up(u) => { let _ = c.emit(if c.levels[l].ups[u.to_u64()].ready { .GetUp(u) } else { .GetUpCheck(u) }) },
+        .Global(n) => { let cache = c.cache(); let _ = c.emit(.GetGlobal { name: n, cache }) },
+    }
+}
+
+/// Assigns the value on the stack, dropping it.
+priv fn Compiler.put(mut c: Compiler, name: u32) {
+    let l = c.levels.len() - 1
+    match c.place(name) {
+        .Slot(v) => {
+            let x = c.levels[l].vars[v.to_u64()]
+            if x.own_name {
+                let _ = c.emit(if c.levels[l].code.strict { .ThrowConst(name) } else { .Pop })
+                return
+            }
+            if !x.ready { c.levels[l].vars[v.to_u64()].checked = true }
+            if x.konst {
+                if !x.ready { let _ = c.emit(.GetCheck(v)) }
+                let _ = c.emit(.ThrowConst(name))
+                return
+            }
+            let _ = c.emit(if x.ready { .Put(v) } else { .PutCheck(v) })
+        },
+        .Up(u) => {
+            let x = c.levels[l].ups[u.to_u64()]
+            if x.own_name {
+                let _ = c.emit(if c.levels[l].code.strict { .ThrowConst(name) } else { .Pop })
+                return
+            }
+            if x.konst {
+                if !x.ready { let _ = c.emit(.GetUpCheck(u)) }
+                let _ = c.emit(.ThrowConst(name))
+                return
+            }
+            let _ = c.emit(if x.ready { .PutUp(u) } else { .PutUpCheck(u) })
+        },
+        .Global(n) => { let strict = c.levels[l].code.strict; let _ = c.emit(.PutGlobal { name: n, strict }) },
+    }
+}
+
+/// Gives a declared variable its first value.
+priv fn Compiler.init(mut c: Compiler, name: u32) {
+    let l = c.levels.len() - 1
+    match c.place(name) {
+        .Slot(v) => {
+            let _ = c.emit(.Put(v))
+            c.levels[l].vars[v.to_u64()].ready = true
+        },
+        .Up(u) => {
+            let _ = c.emit(.PutUp(u))
+            if l == 1 && c.module { c.levels[l].ups[u.to_u64()].ready = true }
+        },
+        .Global(n) => { let _ = c.emit(.InitLex(n)) },
+    }
+}
+
+// Programs and functions
+
+/// Compiles a script, answering the number of its code.
+pub fn Compiler.script(mut c: Compiler, a: Ast, main: u32) -> u32 fails { SyntaxError } {
+    let f = main.to_u64()
+    let strict = a.funcs[f].strict
+    c.levels.push(Level { code: Code { strict, source: c.source }, script: true })
+    c.levels[0].result = c.hidden(1)
+    let vars: Vec<u32> = []
+    for s in a.funcs[f].body { var_names(a, s, mut vars, !strict, true) }
+    let lets: Vec<(u32, bool)> = []
+    for s in a.funcs[f].body { lexical_names(a, s, mut lets, true) }
+    c.no_twins(lets)?
+    for x in lets {
+        for v in vars { if v == x.0 { fail c.bad("a name is declared twice") } }
+        let _ = c.emit(.DeclareLex { name: x.0, konst: x.1 })
+    }
+    for v in vars { let _ = c.emit(.DeclareVar(v)) }
+    for s in a.funcs[f].body {
+        if a.nodes[s] is .Declare { name, value } && a.nodes[value] is .Func(k) {
+            c.function(a, k, 0)?
+            let _ = c.emit(.DeclareFunc(name))
+        }
+    }
+    for s in a.funcs[f].body { c.statement(a, s)? }
+    let result = c.levels[0].result
+    let _ = c.emit(.Get(result))
+    let _ = c.emit(.Return)
+    c.finish()
+}
+
+/// Compiles a module. Its variables are cells made before it runs, listed in `cells`.
+pub fn Compiler.module_code(mut c: Compiler, a: Ast, main: u32) -> u32 fails { SyntaxError } {
+    let f = main.to_u64()
+    c.module = true
+    // A level that stands for the module's scope, with every variable captured.
+    c.levels.push(Level { code: Code { strict: true, slots: NIL } })
+    let vars: Vec<u32> = [K_DEFAULT]
+    let lets: Vec<(u32, bool)> = []
+    for s in a.funcs[f].body {
+        let inner = s
+        if a.nodes[s] is .Imports { names, .. } { for n in names { lets.push((n.1, true)) } }
+        if a.nodes[s] is .Exports { decl, .. } {
+            if decl == NIL { continue }
+            inner = decl
+        }
+        var_names(a, inner, mut vars, false, true)
+        lexical_names(a, inner, mut lets, true)
+        if a.nodes[inner] is .Declare { name, value } && a.nodes[value] is .Func(_) { vars.push(name) }
+    }
+    c.no_twins(lets)?
+    for x in lets { if x.0 != K_DEFAULT { let _ = c.declare(Var { name: x.0, konst: x.1, ready: false, captured: true }) } }
+    for i in 0..vars.len() {
+        let again = false
+        for v in c.levels[0].vars { if v.name == vars[i] { again = true } }
+        if !again { let _ = c.declare(Var { name: vars[i], captured: true }) }
+    }
+    c.cells = [(v.name, v.ready) for v in c.levels[0].vars]
+    c.levels.push(Level { code: Code { strict: true, source: c.source, is_async: true } })
+    let _ = c.emit(.AsyncStart)
+    for s in a.funcs[f].body {
+        let inner = if a.nodes[s] is .Exports { decl, .. } { decl } else { s }
+        if inner != NIL && a.nodes[inner] is .Declare { name, value } && a.nodes[value] is .Func(k) {
+            c.function(a, k, 0)?
+            c.init(name)
+        }
+    }
+    for s in a.funcs[f].body { c.statement(a, s)? }
+    let _ = c.emit(.Undef)
+    let _ = c.emit(.Return)
+    c.finish()
+}
+
+priv fn Compiler.no_twins(c: Compiler, lets: Vec<(u32, bool)>) fails { SyntaxError } {
+    if lets.len() < 12 {
+        for i in 0..lets.len() { for j in 0..i { if lets[i].0 == lets[j].0 { fail c.bad("a name is declared twice") } } }
+        return
+    }
+    let seen: Set<u32> = Set.new()
+    for x in lets {
+        if seen.contains(x.0) { fail c.bad("a name is declared twice") }
+        seen.insert(x.0)
+    }
+}
+
+/// Rewrites what touches captured variables, and files the code.
+priv fn Compiler.finish(mut c: Compiler) -> u32 {
+    let l = c.levels.len() - 1
+    let level = c.levels.pop() catch { NotFound {} => return 0 }
+    let start: Vec<Op> = []
+    if level.this_slot != NIL { start.push(.SaveThis(level.this_slot)) }
+    if level.target_slot != NIL { start.push(.SaveTarget(level.target_slot)) }
+    if level.func_slot != NIL { start.push(.SaveFunc(level.func_slot)) }
+    if level.args_slot != NIL { start.push(.SaveArgs(level.args_slot)) }
+    for i in 0..level.vars.len() { if level.vars[i].captured && !level.vars[i].late { start.push(.Box(i.to_u32())) } }
+    let code = move level.code
+    let ops = std.mem.take(mut code.ops)
+    let at = std.mem.take(mut code.at)
+    let first = if at.len() > 0 { at[0] } else { 0 }
+    for _ in start { code.at.push(first) }
+    for p in at { code.at.push(p) }
+    code.ops = start
+    for op in ops {
+        code.ops.push(match op {
+            .Get(s) => if level.vars[s.to_u64()].captured { .GetBox(s) } else { op },
+            .Put(s) => if level.vars[s.to_u64()].captured { .PutBox(s) } else { op },
+            .GetCheck(s) => if level.vars[s.to_u64()].captured { .GetBoxCheck(s) } else { op },
+            .PutCheck(s) => if level.vars[s.to_u64()].captured { .PutBoxCheck(s) } else { op },
+            .Tdz(s) => if level.vars[s.to_u64()].captured { .NewBox(s) } else if level.vars[s.to_u64()].checked { op } else { .Nop },
+            .Copy(s) => if level.vars[s.to_u64()].captured { .CopyBox(s) } else { .Nop },
+            _ => op,
+        })
+    }
+    code.slots = level.vars.len().to_u32()
+    if level.args_slot != NIL { code.wants_args = true }
+    for u in level.ups { code.ups.push(Up { local: u.local, index: u.index }) }
+    c.codes.push(move code)
+    let _ = l
+    c.code_base + c.codes.len().to_u32() - 1
+}
+
+/// Compiles a function and leaves code that makes its closure.
+priv fn Compiler.function(mut c: Compiler, a: Ast, id: u32, own_name: u32) fails { SyntaxError } {
+    let code = c.function_code(a, id, own_name)?
+    let _ = c.emit(.Closure(code))
+}
+
+priv fn Compiler.function_code(mut c: Compiler, a: Ast, id: u32, own_name: u32) -> u32 fails { SyntaxError } {
+    let f: view Func = a.funcs[id]
+    if c.levels.len() > 200 { fail c.bad("functions are nested too deeply") }
+    let code = Code { name: f.name, role: f.role, is_async: f.is_async, is_gen: f.is_gen, strict: f.strict, source: c.source, from: f.from, to: f.to }
+    c.levels.push(Level { code, own_name, uses_args: f.uses_args, at: f.from })
+    let l = c.levels.len() - 1
+    if f.is_async && !f.is_gen { let _ = c.emit(.AsyncStart) }
+    let counting = true
+    for k in f.params {
+        if a.nodes[k] is .Rest(_) { counting = false } else {
+            c.levels[l].code.params += 1
+            if a.nodes[k] is .Default { .. } { counting = false }
+            if counting { c.levels[l].code.length += 1 }
+        }
+    }
+    if f.simple {
+        for k in f.params { if a.nodes[k] is .Name(w) { let _ = c.declare(Var { name: w }) } }
+    } else {
+        // The raw arguments come first, then the names they are taken apart into.
+        for _ in f.params { let _ = c.new_var(Var { name: NIL }) }
+        let names: Vec<u32> = []
+        for k in f.params { bound_names(a, k, mut names) }
+        for n in names {
+            let v = c.declare(Var { name: n, ready: false, late: true, lexical: true })
+            let _ = c.emit(.Tdz(v))
+        }
+        for i in 0..f.params.len() {
+            let k = f.params[i]
+            if a.nodes[k] is .Rest(to) {
+                c.levels[l].code.wants_args = true
+                let _ = c.emit(.Rest(i.to_u32()))
+                c.bind(a, to, true)?
+            } else {
+                let _ = c.emit(.Get(i.to_u32()))
+                c.bind(a, k, true)?
+            }
+        }
+    }
+    let params: Vec<u32> = []
+    for k in f.params { bound_names(a, k, mut params) }
+    if f.is_gen { let _ = c.emit(.GenStart) }
+    let vars: Vec<u32> = []
+    for s in f.body { var_names(a, s, mut vars, !f.strict, true) }
+    let lets: Vec<(u32, bool)> = []
+    for s in f.body { lexical_names(a, s, mut lets, true) }
+    c.no_twins(lets)?
+    for x in lets {
+        for v in vars { if v == x.0 { fail c.bad("a name is declared twice") } }
+        for v in params { if v == x.0 { fail c.bad("a name is declared twice") } }
+    }
+    let seen: Set<u32> = Set.new()
+    for v in params { seen.insert(v) }
+    if f.uses_args && !(f.role is .Arrow) { seen.insert(A_ARGUMENTS) }
+    for v in vars {
+        if seen.contains(v) { continue }
+        seen.insert(v)
+        let _ = c.declare(Var { name: v })
+    }
+    for s in f.body {
+        if a.nodes[s] is .Declare { name, value } && a.nodes[value] is .Func(_) {
+            if !seen.contains(name) {
+                seen.insert(name)
+                let _ = c.declare(Var { name })
+            }
+        }
+    }
+    c.declare_lexical(lets)
+    for s in f.body {
+        if a.nodes[s] is .Declare { name, value } && a.nodes[value] is .Func(k) {
+            c.function(a, k, 0)?
+            c.init(name)
+        }
+    }
+    for s in f.body { c.statement(a, s)? }
+    let _ = c.emit(.Undef)
+    c.end_return()
+    c.finish()
+}
+
+/// Emits the last step of returning the value on the stack.
+priv fn Compiler.end_return(mut c: Compiler) {
+    let l = c.levels.len() - 1
+    if c.levels[l].code.role is .Derived {
+        // Without an object to return, `this` must have been set.
+        let slot = c.special(l, K_THIS)
+        let _ = c.emit(.Get(slot))
+        let _ = c.emit(.CtorReturn)
+    }
+    let _ = c.emit(.Return)
+}
+
+priv fn Compiler.declare_lexical(mut c: Compiler, lets: Vec<(u32, bool)>) {
+    for x in lets {
+        let v = c.declare(Var { name: x.0, konst: x.1, ready: false, late: true, lexical: true })
+        let _ = c.emit(.Tdz(v))
+    }
+}
+
+/// Names declared with `var` in a statement, looking into blocks but not functions. With `loose`,
+/// functions in blocks count too, the way old scripts expect.
+priv fn var_names(a: Ast, n: u32, mut out: Vec<u32>, loose: bool, top: bool) {
+    if n == NIL { return }
+    match a.nodes[n] {
+        .Vars { kind, list } => { if kind is .Var { for v in list { bound_names(a, v.0, mut out) } } },
+        .Block(body) => { for s in body { var_names(a, s, mut out, loose, false) } },
+        .If { a: x, b, .. } => { var_names(a, x, mut out, loose, false); var_names(a, b, mut out, loose, false) },
+        .For { init, body, .. } => { var_names(a, init, mut out, loose, false); var_names(a, body, mut out, loose, false) },
+        .ForIn { decl, to, body, .. } | .ForOf { decl, to, body, .. } => {
+            if decl is .Some(.Var) { bound_names(a, to, mut out) }
+            var_names(a, body, mut out, loose, false)
+        },
+        .While { body, .. } | .DoWhile { body, .. } | .Label { body, .. } => var_names(a, body, mut out, loose, top),
+        .Try { body, handler, last, .. } => {
+            var_names(a, body, mut out, loose, false)
+            var_names(a, handler, mut out, loose, false)
+            var_names(a, last, mut out, loose, false)
+        },
+        .Switch { body, .. } => { for s in body { var_names(a, s, mut out, loose, false) } },
+        .Declare { name, value } => { if loose && !top && a.nodes[value] is .Func(f) && !a.funcs[f].is_gen && !a.funcs[f].is_async { out.push(name) } },
+        _ => {},
+    }
+}
+
+/// What `let`, `const` and `class` declare directly in a list of statements, and functions too
+/// unless at the `top` of a function.
+priv fn lexical_names(a: Ast, n: u32, mut out: Vec<(u32, bool)>, top: bool) {
+    match a.nodes[n] {
+        .Vars { kind, list } => {
+            if kind is .Var { return }
+            let names: Vec<u32> = []
+            for v in list { bound_names(a, v.0, mut names) }
+            for w in names { out.push((w, kind is .Const)) }
+        },
+        .Declare { name, value } => { if !top || !(a.nodes[value] is .Func(_)) { out.push((name, false)) } },
+        .Exports { decl, .. } => { if decl != NIL { lexical_names(a, decl, mut out, top) } },
+        _ => {},
+    }
+}
+
+// Statements
+
+/// Enters a block: declares its names and makes its functions.
+priv fn Compiler.open_block(mut c: Compiler, a: Ast, body: Vec<u32>) fails { SyntaxError } {
+    let lets: Vec<(u32, bool)> = []
+    for s in body { lexical_names(a, s, mut lets, false) }
+    if lets.is_empty() { return }
+    let strict = c.levels[c.levels.len() - 1].code.strict
+    if strict { c.no_twins(lets)? }
+    c.declare_lexical(lets)
+    for s in body {
+        if a.nodes[s] is .Declare { name, value } && a.nodes[value] is .Func(k) {
+            c.function(a, k, 0)?
+            c.init(name)
+        }
+    }
+}
+
+priv fn Compiler.block(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    let mark = c.scope()
+    if a.nodes[n] is .Block(body) {
+        c.open_block(a, body)?
+        for s in body { c.statement(a, s)? }
+    } else {
+        c.statement(a, n)?
+    }
+    c.leave(mark)
+}
+
+priv fn Compiler.push_ctl(mut c: Compiler, move x: Ctl) { let l = c.levels.len() - 1; c.levels[l].ctl.push(Open { ctl: move x }) }
+
+priv fn Compiler.pop_ctl(mut c: Compiler) -> Open { let l = c.levels.len() - 1; c.levels[l].ctl.pop() catch { NotFound {} => Open { ctl: .Handler } } }
+
+/// Takes the labels that stand right before a statement.
+priv fn Compiler.take_labels(mut c: Compiler) -> Vec<u32> { let l = c.levels.len() - 1; std.mem.take(mut c.levels[l].labels) }
+
+priv fn Compiler.land_all(mut c: Compiler, jumps: Vec<u64>) { for j in jumps { c.land(j) } }
+
+/// Where `continue` lands, while the loop is still open.
+priv fn Compiler.land_continues(mut c: Compiler) {
+    let l = c.levels.len() - 1
+    let top = c.levels[l].ctl.len() - 1
+    let jumps = c.levels[l].ctl[top].continues.clone()
+    c.land_all(jumps)
+}
+
+priv fn Compiler.end_loop(mut c: Compiler) {
+    let open = c.pop_ctl()
+    c.land_all(open.breaks)
+}
+
+/// Leaves blocks up to a loop, a label or the function. A returned value waits on the stack.
+priv fn Compiler.exit(mut c: Compiler, route: Route, from: u64) {
+    let l = c.levels.len() - 1
+    let i = from
+    while i > 0 {
+        i -= 1
+        let kind: u32 = 0
+        let slot: u32 = 0
+        let waits = false
+        let hit = false
+        match c.levels[l].ctl[i].ctl {
+            .Loop { labels, .. } => {
+                hit = match route { .Break(w) | .Continue(w) => w == 0 || labels.contains(w), .Return => false }
+            },
+            .Block { labels, plain, .. } => { hit = match route { .Break(w) => if w == 0 { !plain } else { labels.contains(w) }, _ => false } },
+            .Handler => { kind = 1 },
+            .Finally { slot: s } => { kind = 2; slot = s },
+            .Iter { slot: s, wait } => { kind = 3; slot = s; waits = wait },
+        }
+        if hit {
+            let j = c.emit(.Jump(0))
+            let is_break = route is .Break(_)
+            if is_break { c.levels[l].ctl[i].breaks.push(j) } else { c.levels[l].ctl[i].continues.push(j) }
+            return
+        }
+        if kind == 1 { let _ = c.emit(.PopTry) }
+        if kind == 2 {
+            let _ = c.emit(.PopTry)
+            if route is .Return { let _ = c.emit(.Put(slot + 1)) }
+            let n = c.levels[l].ctl[i].routes.len()
+            let _ = c.emit(.Num(n.to_f64() + 2.0))
+            let _ = c.emit(.Put(slot))
+            let j = c.emit(.Jump(0))
+            c.levels[l].ctl[i].routes.push(route)
+            c.levels[l].ctl[i].breaks.push(j)
+            return
+        }
+        if kind == 3 {
+            let _ = c.emit(.PopTry)
+            // `continue` goes on with the loop this iterator belongs to.
+            let stays = if route is .Continue(w) && i > 0 && c.levels[l].ctl[i - 1].ctl is .Loop { labels } { w == 0 || labels.contains(w) } else { false }
+            if stays { continue }
+            if waits {
+                let _ = c.emit(.IterReturn(slot))
+                let _ = c.emit(.Await)
+                let _ = c.emit(.IterCheck(slot))
+            } else {
+                let _ = c.emit(.IterClose(slot))
+            }
+        }
+    }
+    if route is .Return { c.end_return() }
+}
+
+priv fn Compiler.leave_to(mut c: Compiler, route: Route) { let n = c.levels[c.levels.len() - 1].ctl.len(); c.exit(route, n) }
+
+priv fn Compiler.statement(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    let l = c.levels.len() - 1
+    c.levels[l].at = a.at[n]
+    match a.nodes[n] {
+        .Expr(e) => {
+            let slot = c.levels[l].result
+            c.expr(a, e)?
+            let _ = c.emit(if slot != NIL { .Put(slot) } else { .Pop })
+        },
+        .Vars { kind, list } => {
+            for v in list {
+                if v.1 == NIL {
+                    if kind is .Var { continue }
+                    let _ = c.emit(.Undef)
+                } else {
+                    c.expr(a, v.1)?
+                }
+                c.bind(a, v.0, !(kind is .Var))?
+            }
+        },
+        .Declare { name, value } => {
+            if a.nodes[value] is .Func(f) {
+                // A function in a block also sets the variable outside it, in old-style code.
+                if !c.levels[l].code.strict && !a.funcs[f].is_gen && !a.funcs[f].is_async { c.leak(name) }
+            } else {
+                c.expr(a, value)?
+                c.init(name)
+            }
+        },
+        .Block(_) => c.block(a, n)?,
+        .Empty => {},
+        .If { cond, a: x, b } => {
+            c.expr(a, cond)?
+            let no = c.emit(.JumpFalse(0))
+            c.block(a, x)?
+            if b != NIL {
+                let end = c.emit(.Jump(0))
+                c.land(no)
+                c.block(a, b)?
+                c.land(end)
+            } else {
+                c.land(no)
+            }
+        },
+        .While { cond, body } => {
+            let labels = c.take_labels()
+            c.push_ctl(.Loop { labels })
+            let enter = c.emit(.Jump(0))
+            let top = c.here()
+            c.block(a, body)?
+            c.land_continues()
+            c.land(enter)
+            c.expr(a, cond)?
+            let j = c.emit(.JumpTrue(0))
+            c.aim(j, top)
+            c.end_loop()
+        },
+        .DoWhile { cond, body } => {
+            let labels = c.take_labels()
+            c.push_ctl(.Loop { labels })
+            let top = c.here()
+            c.block(a, body)?
+            c.land_continues()
+            c.expr(a, cond)?
+            let j = c.emit(.JumpTrue(0))
+            c.aim(j, top)
+            c.end_loop()
+        },
+        .For { init, cond, step, body } => {
+            let labels = c.take_labels()
+            let mark = c.scope()
+            let fresh: Vec<u32> = []
+            if init != NIL {
+                if a.nodes[init] is .Vars { kind, .. } {
+                    if !(kind is .Var) {
+                        let lets: Vec<(u32, bool)> = []
+                        lexical_names(a, init, mut lets, true)
+                        c.no_twins(lets)?
+                        c.declare_lexical(lets)
+                        if kind is .Let { for i in mark..c.scope() { fresh.push(c.levels[l].active[i]) } }
+                    }
+                    c.statement(a, init)?
+                } else {
+                    c.expr(a, init)?
+                    let _ = c.emit(.Pop)
+                }
+            }
+            for v in fresh { let _ = c.emit(.Copy(v)) }
+            c.push_ctl(.Loop { labels })
+            let enter = c.emit(.Jump(0))
+            let top = c.here()
+            c.block(a, body)?
+            c.land_continues()
+            for v in fresh { let _ = c.emit(.Copy(v)) }
+            if step != NIL {
+                c.expr(a, step)?
+                let _ = c.emit(.Pop)
+            }
+            c.land(enter)
+            if cond != NIL {
+                c.expr(a, cond)?
+                let j = c.emit(.JumpTrue(0))
+                c.aim(j, top)
+            } else {
+                c.jump_to(top)
+            }
+            c.end_loop()
+            c.leave(mark)
+        },
+        .ForIn { decl, to, obj, body } => c.for_each(a, decl, to, obj, body, 0)?,
+        .ForOf { decl, to, obj, body, wait } => c.for_each(a, decl, to, obj, body, if wait { 2 } else { 1 })?,
+        .Return(v) => {
+            if v == NIL { let _ = c.emit(.Undef) } else { c.expr(a, v)? }
+            if c.levels[l].code.is_async && c.levels[l].code.is_gen { let _ = c.emit(.Await) }
+            c.leave_to(.Return)
+        },
+        .Break(w) => c.leave_to(.Break(w)),
+        .Continue(w) => c.leave_to(.Continue(w)),
+        .Throw(v) => {
+            c.expr(a, v)?
+            let _ = c.emit(.Throw)
+        },
+        .Try { .. } => c.try_statement(a, n)?,
+        .Switch { on, cases, body } => {
+            let _ = c.take_labels()
+            c.expr(a, on)?
+            let slot = c.hidden(1)
+            let _ = c.emit(.Put(slot))
+            let mark = c.scope()
+            c.open_block(a, body)?
+            // One case may skip another's declarations, so nothing counts as ready here.
+            let jumps: Vec<u64> = []
+            for k in cases {
+                if k.on == NIL { jumps.push(0); continue }
+                let _ = c.emit(.Get(slot))
+                c.expr(a, k.on)?
+                let _ = c.emit(.Bin(.Same))
+                jumps.push(c.emit(.JumpTrue(0)))
+            }
+            let other = c.emit(.Jump(0))
+            c.push_ctl(.Block { labels: [], plain: false })
+            let has_default = false
+            for i in 0..cases.len() {
+                if cases[i].on == NIL { c.land(other); has_default = true } else { c.land(jumps[i]) }
+                let first = c.scope()
+                for j in cases[i].from..cases[i].to { c.statement(a, body[j])? }
+                for j in mark..first { let v = c.levels[l].active[j].to_u64(); if c.levels[l].vars[v].late { c.levels[l].vars[v].ready = false } }
+            }
+            c.end_loop()
+            if !has_default { c.land(other) }
+            c.leave(mark)
+        },
+        .Label { name, body } => {
+            c.levels[l].labels.push(name)
+            if a.nodes[body] is .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .Label { .. } {
+                c.statement(a, body)?
+            } else {
+                let labels = c.take_labels()
+                c.push_ctl(.Block { labels, plain: true })
+                c.block(a, body)?
+                c.end_loop()
+            }
+        },
+        .Imports { .. } => {},
+        .Exports { decl, .. } => { if decl != NIL { c.statement(a, decl)? } },
+        _ => fail c.bad("this isn't a statement"),
+    }
+}
+
+/// Copies a block's function to the variable of the same name outside.
+priv fn Compiler.leak(mut c: Compiler, name: u32) {
+    let l = c.levels.len() - 1
+    let inner = c.find_local(l, name)
+    if inner == NIL || !c.levels[l].vars[inner.to_u64()].lexical { return }
+    // Look past the block's own.
+    let outer = NIL
+    let i = c.levels[l].active.len()
+    let seen = false
+    while i > 0 {
+        i -= 1
+        let v = c.levels[l].active[i]
+        if c.levels[l].vars[v.to_u64()].name != name { continue }
+        if v == inner { seen = true; continue }
+        if seen { outer = v; break }
+    }
+    if outer != NIL {
+        if c.levels[l].vars[outer.to_u64()].lexical { return }
+        let _ = c.emit(.Get(inner))
+        let _ = c.emit(.Put(outer))
+    } else if c.levels[l].script {
+        let _ = c.emit(.Get(inner))
+        let _ = c.emit(.PutGlobal { name, strict: false })
+    }
+}
+
+/// `for in` (0), `for of` (1) and `for await` (2).
+priv fn Compiler.for_each(mut c: Compiler, a: Ast, decl: Option<Decl>, to: u32, obj: u32, body: u32, how: u8) fails { SyntaxError } {
+    let labels = c.take_labels()
+    let l = c.levels.len() - 1
+    let mark = c.scope()
+    let lets: Vec<(u32, bool)> = []
+    let binds = decl is .Some(.Let) | .Some(.Const)
+    if binds {
+        let names: Vec<u32> = []
+        bound_names(a, to, mut names)
+        for w in names { lets.push((w, decl is .Some(.Const))) }
+        c.no_twins(lets)?
+        // The object can't see the loop's names, but they do hide outer ones from it.
+        c.declare_lexical(lets)
+    }
+    c.expr(a, obj)?
+    c.leave(mark)
+    let slot = c.hidden(2)
+    let _ = c.emit(match how { 0 => .NameOpen(slot), 1 => .IterOpen(slot), _ => .IterOpenAsync(slot) })
+    c.push_ctl(.Loop { labels })
+    let top = c.here()
+    match how {
+        0 => { let _ = c.emit(.NameStep(slot)) },
+        1 => { let _ = c.emit(.IterStep(slot)) },
+        _ => {
+            let _ = c.emit(.IterCall(slot))
+            let _ = c.emit(.Await)
+            let _ = c.emit(.IterDone(slot))
+        },
+    }
+    let end = c.emit(.JumpFalse(0))
+    let guard: u64 = 0
+    if how > 0 {
+        // The value stays below the handler's height so that it is there when binding.
+        let hold = c.hidden(1)
+        let _ = c.emit(.Put(hold))
+        guard = c.emit(.Try(0))
+        c.push_ctl(.Iter { slot, wait: how == 2 })
+        let _ = c.emit(.Get(hold))
+    }
+    if binds { c.declare_lexical(lets) }
+    c.bind(a, to, binds)?
+    c.block(a, body)?
+    c.leave(mark)
+    if how > 0 {
+        let _ = c.pop_ctl()
+        let _ = c.emit(.PopTry)
+    }
+    c.land_continues()
+    c.jump_to(top)
+    if how > 0 {
+        c.land(guard)
+        if how == 2 {
+            // Whatever closing says, the first failure is the one to report.
+            let hold = c.hidden(1)
+            let _ = c.emit(.Put(hold))
+            let quiet = c.emit(.Try(0))
+            let _ = c.emit(.IterReturn(slot))
+            let _ = c.emit(.Await)
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.PopTry)
+            let _ = c.emit(.Get(hold))
+            let _ = c.emit(.Throw)
+            c.land(quiet)
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Get(hold))
+        } else {
+            let _ = c.emit(.IterQuiet(slot))
+        }
+        let _ = c.emit(.Throw)
+    }
+    c.land(end)
+    c.end_loop()
+    let _ = l
+}
+
+priv fn Compiler.try_statement(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    let .Try { body, param, handler, last } = a.nodes[n] else { return }
+    let slot: u32 = 0
+    let guard: u64 = 0
+    if last != NIL {
+        slot = c.hidden(2)
+        guard = c.emit(.Try(0))
+        c.push_ctl(.Finally { slot })
+    }
+    if handler != NIL {
+        let catching = c.emit(.Try(0))
+        c.push_ctl(.Handler)
+        c.block(a, body)?
+        let _ = c.pop_ctl()
+        let _ = c.emit(.PopTry)
+        let done = c.emit(.Jump(0))
+        c.land(catching)
+        let mark = c.scope()
+        if param == NIL { let _ = c.emit(.Pop) } else {
+            let names: Vec<u32> = []
+            bound_names(a, param, mut names)
+            let lets = [(w, false) for w in names]
+            c.no_twins(lets)?
+            c.declare_lexical(lets)
+            c.bind(a, param, true)?
+        }
+        c.block(a, handler)?
+        c.leave(mark)
+        c.land(done)
+    } else {
+        c.block(a, body)?
+    }
+    if last == NIL { return }
+    let open = c.pop_ctl()
+    let routes = open.routes.clone()
+    let jumps = open.breaks.clone()
+    let _ = c.emit(.PopTry)
+    let _ = c.emit(.Num(0.0))
+    let _ = c.emit(.Put(slot))
+    let over = c.emit(.Jump(0))
+    c.land(guard)
+    let _ = c.emit(.Put(slot + 1))
+    let _ = c.emit(.Num(1.0))
+    let _ = c.emit(.Put(slot))
+    c.land(over)
+    c.land_all(jumps)
+    c.block(a, last)?
+    let _ = c.emit(.Get(slot))
+    let _ = c.emit(.Num(1.0))
+    let _ = c.emit(.Bin(.Same))
+    let fine = c.emit(.JumpFalse(0))
+    let _ = c.emit(.Get(slot + 1))
+    let _ = c.emit(.Throw)
+    c.land(fine)
+    for i in 0..routes.len() {
+        let _ = c.emit(.Get(slot))
+        let _ = c.emit(.Num(i.to_f64() + 2.0))
+        let _ = c.emit(.Bin(.Same))
+        let other = c.emit(.JumpFalse(0))
+        if routes[i] is .Return { let _ = c.emit(.Get(slot + 1)) }
+        c.leave_to(routes[i])
+        c.land(other)
+    }
+}
+
+// Patterns and assignment
+
+/// Takes the value on the stack apart into a name or pattern. With `first`, the names are being
+/// declared; otherwise they are assigned.
+priv fn Compiler.bind(mut c: Compiler, a: Ast, n: u32, first: bool) fails { SyntaxError } {
+    match a.nodes[n] {
+        .Name(w) => if first { c.init(w) } else { c.put(w) },
+        .Default { to, value } => {
+            let have = c.emit(.Default(0))
+            c.expr(a, value)?
+            c.land(have)
+            c.bind(a, to, first)?
+        },
+        .ArrayPat(list) => {
+            let slot = c.hidden(2)
+            let _ = c.emit(.IterOpen(slot))
+            let guard = c.emit(.Try(0))
+            c.push_ctl(.Iter { slot, wait: false })
+            for k in list {
+                if k == NIL {
+                    let _ = c.emit(.IterTake(slot))
+                    let _ = c.emit(.Pop)
+                } else if a.nodes[k] is .Rest(to) {
+                    let _ = c.emit(.IterRest(slot))
+                    c.bind(a, to, first)?
+                } else {
+                    let _ = c.emit(.IterTake(slot))
+                    c.bind(a, k, first)?
+                }
+            }
+            let _ = c.pop_ctl()
+            let _ = c.emit(.PopTry)
+            let _ = c.emit(.IterClose(slot))
+            let over = c.emit(.Jump(0))
+            c.land(guard)
+            let _ = c.emit(.IterQuiet(slot))
+            let _ = c.emit(.Throw)
+            c.land(over)
+        },
+        .ObjectPat(props) => {
+            let _ = c.emit(.NeedObject)
+            let rest = false
+            for q in props { if q.how is .Spread { rest = true } }
+            if rest {
+                // Keep the names already taken below the object.
+                let slot = c.hidden(1)
+                let _ = c.emit(.Put(slot))
+                let _ = c.emit(.Get(slot))
+                let taken: u32 = 0
+                for q in props {
+                    if q.how is .Spread {
+                        let _ = c.emit(.RestOf(taken))
+                        c.bind(a, q.value, first)?
+                        break
+                    }
+                    if q.computed {
+                        c.expr(a, q.key)?
+                        let _ = c.emit(.ToKey)
+                    } else {
+                        let _ = c.emit(.Str(q.key))
+                    }
+                    let _ = c.emit(.Dup)
+                    let _ = c.emit(.Get(slot))
+                    let _ = c.emit(.Swap)
+                    let _ = c.emit(.Index)
+                    c.bind(a, q.value, first)?
+                    taken += 1
+                }
+                return
+            }
+            for q in props {
+                let _ = c.emit(.Dup)
+                if q.computed {
+                    c.expr(a, q.key)?
+                    let _ = c.emit(.Index)
+                } else {
+                    c.field(q.key)
+                }
+                c.bind(a, q.value, first)?
+            }
+            let _ = c.emit(.Pop)
+        },
+        .Member { obj, name, .. } => {
+            if a.nodes[obj] is .Super {
+                c.get(K_THIS)
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.Str(name))
+                let _ = c.emit(.Swap)
+                c.put_super()
+            } else {
+                c.expr(a, obj)?
+                let _ = c.emit(.Swap)
+                c.put_field(name)
+            }
+            let _ = c.emit(.Pop)
+        },
+        .Index { obj, key, .. } => {
+            let strict = c.levels[c.levels.len() - 1].code.strict
+            if a.nodes[obj] is .Super { c.get(K_THIS) } else { c.expr(a, obj)? }
+            c.expr(a, key)?
+            // value obj key -> obj key value
+            let hold = c.hidden(3)
+            let _ = c.emit(.Put(hold))
+            let _ = c.emit(.Put(hold + 1))
+            let _ = c.emit(.Put(hold + 2))
+            let _ = c.emit(.Get(hold + 1))
+            let _ = c.emit(.Get(hold))
+            let _ = c.emit(.Get(hold + 2))
+            if a.nodes[obj] is .Super { c.put_super() } else { let _ = c.emit(.PutIndex(strict)) }
+            let _ = c.emit(.Pop)
+        },
+        .Private { obj, name, .. } => {
+            c.expr(a, obj)?
+            let _ = c.emit(.Swap)
+            c.private_name(name)?
+            let _ = c.emit(.Swap)
+            let _ = c.emit(.PutPrivate)
+            let _ = c.emit(.Pop)
+        },
+        _ => fail c.bad("this can't be assigned"),
+    }
+}
+
+priv fn Compiler.field(mut c: Compiler, name: u32) {
+    if c.is_index(name) {
+        let _ = c.emit(.Str(name))
+        let _ = c.emit(.Index)
+    } else {
+        let cache = c.cache()
+        let _ = c.emit(.Field { name, cache })
+    }
+}
+
+priv fn Compiler.put_field(mut c: Compiler, name: u32) {
+    let cache = c.cache()
+    let strict = c.levels[c.levels.len() - 1].code.strict
+    let _ = c.emit(.PutField { name, cache, strict })
+}
+
+/// Whether a name is really an array index.
+priv fn Compiler.is_index(c: Compiler, name: u32) -> bool { name.to_u64() < c.indexes.len() && c.indexes[name.to_u64()] }
+
+/// Loads the symbol a private name stands for.
+priv fn Compiler.private_name(mut c: Compiler, name: u32) fails { SyntaxError } {
+    if c.place(name) is .Global(_) { fail c.bad("no such private name") }
+    c.get(name)
+}
+
+// Expressions
+
+/// Leaves an expression's value on the stack.
+priv fn Compiler.expr(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    let l = c.levels.len() - 1
+    c.levels[l].at = a.at[n]
+    match a.nodes[n] {
+        .Num(v) => { let _ = c.emit(.Num(v)) },
+        .Str(s) => { let _ = c.emit(.Str(s)) },
+        .Big(s) => { let _ = c.emit(.Big(s)) },
+        .Bool(v) => { let _ = c.emit(if v { .True } else { .False }) },
+        .Null => { let _ = c.emit(.Null) },
+        .This => c.this(),
+        .NewTarget => c.get(K_NEW),
+        .ImportMeta => { let _ = c.emit(.ImportMeta) },
+        .Name(w) => c.get(w),
+        .Regex { body, flags } => { let _ = c.emit(.Regex { body, flags }) },
+        .Template { cooked, holes, raw, tag } => {
+            if tag != NIL {
+                c.callee(a, tag)?
+                c.templates.push((cooked.clone(), raw.clone()))
+                let id = c.template_base + c.templates.len().to_u32() - 1
+                let _ = c.emit(.Template(id))
+                for h in holes { c.expr(a, h)? }
+                c.levels[l].at = a.at[n]
+                let _ = c.emit(.Call(holes.len().to_u32() + 1))
+                return
+            }
+            let _ = c.emit(.Str(cooked[0]))
+            for i in 0..holes.len() {
+                c.expr(a, holes[i])?
+                let _ = c.emit(.ToText)
+                let _ = c.emit(.Bin(.Add))
+                if cooked[i + 1] != EMPTY {
+                    let _ = c.emit(.Str(cooked[i + 1]))
+                    let _ = c.emit(.Bin(.Add))
+                }
+            }
+        },
+        .Array(list) => c.array(a, list)?,
+        .Object(props) => c.object(a, props)?,
+        .Func(f) => c.function(a, f, 0)?,
+        .Declare { name, value } => { if a.nodes[value] is .Func(f) { c.function(a, f, name)? } },
+        .Class { .. } => c.class(a, n)?,
+        .Unary { op, a: x } => c.unary(a, op, x)?,
+        .Update { prefix, add, a: x } => {
+            let op: Op = if add { .Inc } else { .Dec }
+            c.target_get(a, x)?
+            if prefix {
+                let _ = c.emit(op)
+                c.target_put(a, x, true)?
+            } else {
+                let _ = c.emit(.ToNumeric)
+                let hold = c.hidden(1)
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.Put(hold))
+                let _ = c.emit(op)
+                c.target_put(a, x, false)?
+                let _ = c.emit(.Get(hold))
+            }
+        },
+        .Binary { op, a: x, b } => {
+            c.expr(a, x)?
+            c.expr(a, b)?
+            c.levels[l].at = a.at[n]
+            let _ = c.emit(.Bin(op))
+        },
+        .Logical { op, a: x, b } => {
+            c.expr(a, x)?
+            let j = c.emit(match op { .And => .KeepFalse(0), .Or => .KeepTrue(0), .Nullish => .KeepSome(0) })
+            c.expr(a, b)?
+            c.land(j)
+        },
+        .Assign { to, value } => c.assign(a, to, value)?,
+        .Combine { op, to, value } => {
+            c.target_get(a, to)?
+            c.expr(a, value)?
+            c.levels[l].at = a.at[n]
+            let _ = c.emit(.Bin(op))
+            c.target_put(a, to, true)?
+        },
+        .Choose { op, to, value } => {
+            c.target_get(a, to)?
+            let j = c.emit(match op { .And => .KeepFalse(0), .Or => .KeepTrue(0), .Nullish => .KeepSome(0) })
+            c.expr(a, value)?
+            c.target_put(a, to, true)?
+            let end = c.emit(.Jump(0))
+            c.land(j)
+            // Drop what the reference left below the value.
+            let below: u32 = match a.nodes[to] { .Member { obj, .. } => if a.nodes[obj] is .Super { 2 } else { 1 }, .Index { .. } | .Private { .. } => 2, _ => 0 }
+            for _ in 0..below {
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.Pop)
+            }
+            c.land(end)
+        },
+        .Cond { cond, a: x, b } => {
+            c.expr(a, cond)?
+            let no = c.emit(.JumpFalse(0))
+            c.expr(a, x)?
+            let end = c.emit(.Jump(0))
+            c.land(no)
+            c.expr(a, b)?
+            c.land(end)
+        },
+        .Call { f, args, optional } => c.call(a, n, f, args, optional)?,
+        .New { f, args } => {
+            c.expr(a, f)?
+            let _ = c.emit(.Undef)
+            if has_spread(a, args) {
+                c.array(a, args)?
+                c.levels[l].at = a.at[n]
+                let _ = c.emit(.NewSpread)
+            } else {
+                for x in args { c.expr(a, x)? }
+                c.levels[l].at = a.at[n]
+                let _ = c.emit(.New(args.len().to_u32()))
+            }
+        },
+        .Member { obj, name, optional } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                let _ = c.emit(.Str(name))
+                c.super_get()
+                return
+            }
+            c.expr(a, obj)?
+            if optional { c.chain(.Chain(0)) }
+            c.levels[l].at = a.at[n]
+            c.field(name)
+        },
+        .Index { obj, key, optional } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                c.expr(a, key)?
+                c.super_get()
+                return
+            }
+            c.expr(a, obj)?
+            if optional { c.chain(.Chain(0)) }
+            c.expr(a, key)?
+            c.levels[l].at = a.at[n]
+            let _ = c.emit(.Index)
+        },
+        .Private { obj, name, optional } => {
+            c.expr(a, obj)?
+            if optional { c.chain(.Chain(0)) }
+            c.private_name(name)?
+            let _ = c.emit(.Private)
+        },
+        .HasPrivate { name, obj } => {
+            c.expr(a, obj)?
+            c.private_name(name)?
+            let _ = c.emit(.HasPrivate)
+        },
+        .Chain(e) => {
+            c.levels[l].chains.push([])
+            c.expr(a, e)?
+            c.end_chain()
+        },
+        .Seq(list) => {
+            for i in 0..list.len() {
+                if i > 0 { let _ = c.emit(.Pop) }
+                c.expr(a, list[i])?
+            }
+        },
+        .Yield { a: x, all } => c.yield_expr(a, x, all)?,
+        .Await(x) => {
+            c.expr(a, x)?
+            let _ = c.emit(.Await)
+        },
+        .Import(x) => {
+            c.expr(a, x)?
+            let _ = c.emit(.Import)
+        },
+        _ => fail c.bad("this isn't an expression"),
+    }
+}
+
+priv fn Compiler.this(mut c: Compiler) {
+    let l = c.levels.len() - 1
+    if c.levels[l].code.role is .Arrow | .Derived || (c.module && l == 1) { c.get_this() } else { let _ = c.emit(.This) }
+}
+
+priv fn Compiler.get_this(mut c: Compiler) {
+    let l = c.levels.len() - 1
+    if c.module && l == 1 { let _ = c.emit(.Undef); return }
+    match c.place(K_THIS) { .Global(_) => { let _ = c.emit(if c.module { .Undef } else { .This }) }, _ => c.get(K_THIS) }
+}
+
+/// `this key -> value`, found from the home of the method this is in.
+priv fn Compiler.super_get(mut c: Compiler) {
+    c.get(K_FUNCTION)
+    let _ = c.emit(.Super)
+}
+
+priv fn Compiler.chain(mut c: Compiler, op: Op) {
+    let j = c.emit(op)
+    let l = c.levels.len() - 1
+    let i = c.levels[l].chains.len()
+    if i > 0 { c.levels[l].chains[i - 1].push(j) }
+}
+
+priv fn Compiler.end_chain(mut c: Compiler) {
+    let l = c.levels.len() - 1
+    let jumps = c.levels[l].chains.pop() catch { NotFound {} => [] }
+    c.land_all(jumps)
+}
+
+priv fn has_spread(a: Ast, list: Vec<u32>) -> bool {
+    for k in list { if a.nodes[k] is .Spread(_) { return true } }
+    false
+}
+
+priv fn Compiler.array(mut c: Compiler, a: Ast, list: Vec<u32>) fails { SyntaxError } {
+    let n: u32 = 0
+    let open = false
+    for k in list {
+        let plain = !(a.nodes[k] is .Spread(_) | .Hole)
+        if !open && (!plain || n == 32) {
+            let _ = c.emit(.Array(n))
+            open = true
+        }
+        match a.nodes[k] {
+            .Spread(x) => {
+                c.expr(a, x)?
+                let _ = c.emit(.PushAll)
+            },
+            .Hole => { let _ = c.emit(.PushHole) },
+            _ => {
+                c.expr(a, k)?
+                if open { let _ = c.emit(.Push) } else { n += 1 }
+            },
+        }
+    }
+    if !open { let _ = c.emit(.Array(n)) }
+}
+
+priv fn Compiler.object(mut c: Compiler, a: Ast, props: Vec<Prop>) fails { SyntaxError } {
+    let _ = c.emit(.Object)
+    for q in props {
+        if q.how is .Spread {
+            c.expr(a, q.value)?
+            let _ = c.emit(.CopyAll)
+            continue
+        }
+        if !q.computed && !q.method && q.how is .Value {
+            c.expr(a, q.value)?
+            if q.key == A_PROTO && !q.short {
+                let _ = c.emit(.SetProto)
+            } else if c.is_index(q.key) {
+                let _ = c.emit(.Str(q.key))
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.DefineKey)
+            } else {
+                let _ = c.emit(.Define(q.key))
+            }
+            continue
+        }
+        c.key(a, q)?
+        c.expr(a, q.value)?
+        let how: u8 = match q.how { .Get => 1, .Set => 2, _ => 0 }
+        if q.computed && is_function(a, q.value) { let _ = c.emit(.SetName(how)) }
+        if q.method { let _ = c.emit(.Method { how, shown: true }) } else { let _ = c.emit(.DefineKey) }
+    }
+}
+
+priv fn is_function(a: Ast, n: u32) -> bool {
+    match a.nodes[n] { .Func(f) => a.funcs[f].name == 0, .Class { name, .. } => name == 0, _ => false }
+}
+
+priv fn Compiler.key(mut c: Compiler, a: Ast, q: Prop) fails { SyntaxError } {
+    if q.private { c.private_name(q.key)? } else if q.computed {
+        c.expr(a, q.key)?
+        let _ = c.emit(.ToKey)
+    } else {
+        let _ = c.emit(.Str(q.key))
+    }
+}
+
+priv fn Compiler.class(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    let .Class { name, base, props, ctor } = a.nodes[n] else { return }
+    let l = c.levels.len() - 1
+    let was = c.levels[l].code.strict
+    c.levels[l].code.strict = true
+    let mark = c.scope()
+    if name != 0 { c.declare_lexical([(name, true)]) }
+    // Private names are symbols made anew each time the class is.
+    let seen: Vec<(u32, How, bool)> = []
+    for q in props {
+        if !q.private { continue }
+        let again = false
+        for s in seen {
+            if s.0 != q.key { continue }
+            again = true
+            let pair = (s.1 is .Get && q.how is .Set) || (s.1 is .Set && q.how is .Get)
+            if !pair || s.2 != q.is_static { fail c.bad("a private name is declared twice") }
+        }
+        seen.push((q.key, q.how, q.is_static))
+        if again { continue }
+        let v = c.declare(Var { name: q.key, late: true })
+        let _ = c.emit(.Tdz(v))
+        let _ = c.emit(.NewPrivate(q.key))
+        let _ = c.emit(.Put(v))
+    }
+    if base != NIL { c.expr(a, base)? }
+    let code = c.function_code(a, ctor, 0)?
+    let _ = c.emit(.Class { code, derived: base != NIL })
+    let slot = c.hidden(2)
+    let _ = c.emit(.Put(slot + 1))
+    let _ = c.emit(.Put(slot))
+    // Methods first, then instance fields, then what runs on the class itself, in order.
+    let keys: Vec<u32> = []
+    for q in props {
+        let hold = NIL
+        if q.how is .Field && !(q.computed) || q.how is .Block { keys.push(hold); continue }
+        if q.how is .Field {
+            hold = c.hidden(1)
+            c.expr(a, q.key)?
+            let _ = c.emit(.ToKey)
+            let _ = c.emit(.Put(hold))
+            keys.push(hold)
+            continue
+        }
+        keys.push(hold)
+        let how: u8 = match q.how { .Get => 1, .Set => 2, _ => 0 }
+        let _ = c.emit(.Get(if q.is_static || q.private { slot } else { slot + 1 }))
+        c.key(a, q)?
+        c.expr(a, q.value)?
+        if q.computed || q.private || how > 0 { let _ = c.emit(.SetName(how)) }
+        if q.private && !q.is_static {
+            // Its `super` starts from the prototype.
+            let _ = c.emit(.Get(slot + 1))
+            let _ = c.emit(.AddField(2 + how))
+        } else if q.private {
+            let _ = c.emit(.Get(slot))
+            let _ = c.emit(.AddField(12 + how))
+        } else {
+            let _ = c.emit(.Method { how, shown: false })
+        }
+        let _ = c.emit(.Pop)
+    }
+    if name != 0 {
+        let _ = c.emit(.Get(slot))
+        c.init(name)
+    }
+    for i in 0..props.len() {
+        let q = props[i]
+        if q.is_static || !(q.how is .Field) { continue }
+        let _ = c.emit(.Get(slot))
+        if keys[i] != NIL { let _ = c.emit(.Get(keys[i])) } else { c.key(a, q)? }
+        c.field_value(a, q.value)?
+        let _ = c.emit(.Get(slot + 1))
+        let _ = c.emit(.AddField(0))
+        let _ = c.emit(.Pop)
+    }
+    for i in 0..props.len() {
+        let q = props[i]
+        if !q.is_static { continue }
+        if q.how is .Block {
+            let _ = c.emit(.Undef)
+            c.expr(a, q.value)?
+            let _ = c.emit(.Get(slot))
+            // Make the class its home, then run it on the class.
+            let _ = c.emit(.AddField(20))
+            let _ = c.emit(.Get(slot))
+            let _ = c.emit(.Call(0))
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Pop)
+        } else if q.how is .Field {
+            let _ = c.emit(.Get(slot))
+            if keys[i] != NIL { let _ = c.emit(.Get(keys[i])) } else { c.key(a, q)? }
+            if q.value == NIL { let _ = c.emit(.Undef) } else {
+                let _ = c.emit(.Undef)
+                c.expr(a, q.value)?
+                let _ = c.emit(.Get(slot))
+                let _ = c.emit(.AddField(20))
+                let _ = c.emit(.Get(slot))
+                let _ = c.emit(.Call(0))
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.Pop)
+            }
+            let _ = c.emit(.DefineField)
+            let _ = c.emit(.Pop)
+        }
+    }
+    let _ = c.emit(.Get(slot))
+    c.leave(mark)
+    c.levels[l].code.strict = was
+}
+
+/// Leaves the function that works out a field's value, or undefined.
+priv fn Compiler.field_value(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    if n == NIL { let _ = c.emit(.Undef) } else { c.expr(a, n)? }
+}
+
+priv fn Compiler.unary(mut c: Compiler, a: Ast, op: Un, x: u32) fails { SyntaxError } {
+    match op {
+        .Typeof => {
+            if a.nodes[x] is .Name(w) && c.place(w) is .Global(_) {
+                let cache = c.cache()
+                let _ = c.emit(.TryGlobal { name: w, cache })
+            } else {
+                c.expr(a, x)?
+            }
+            let _ = c.emit(.Typeof)
+            return
+        },
+        .Delete => {
+            let strict = c.levels[c.levels.len() - 1].code.strict
+            let y = x
+            let chained = false
+            if a.nodes[y] is .Chain(e) { y = e; chained = true; let l = c.levels.len() - 1; c.levels[l].chains.push([]) }
+            match a.nodes[y] {
+                .Member { obj, name, optional } => {
+                    if a.nodes[obj] is .Super { let _ = c.emit(.Fail(K_SUPER)); return }
+                    c.expr(a, obj)?
+                    if optional { c.chain(.Chain(0)) }
+                    let _ = c.emit(.Str(name))
+                    let _ = c.emit(.Delete(strict))
+                },
+                .Index { obj, key, optional } => {
+                    if a.nodes[obj] is .Super { let _ = c.emit(.Fail(K_SUPER)); return }
+                    c.expr(a, obj)?
+                    if optional { c.chain(.Chain(0)) }
+                    c.expr(a, key)?
+                    let _ = c.emit(.Delete(strict))
+                },
+                .Private { .. } => fail c.bad("a private member can't be deleted"),
+                .Name(w) => {
+                    if c.place(w) is .Global(_) { let _ = c.emit(.DeleteGlobal(w)) } else { let _ = c.emit(.False) }
+                },
+                _ => {
+                    c.expr(a, y)?
+                    let _ = c.emit(.Pop)
+                    let _ = c.emit(.True)
+                },
+            }
+            if chained {
+                // A chain cut short leaves undefined, which deletes nothing and is fine.
+                let end = c.emit(.Jump(0))
+                c.end_chain()
+                let _ = c.emit(.Pop)
+                let _ = c.emit(.True)
+                c.land(end)
+            }
+            return
+        },
+        _ => {},
+    }
+    c.expr(a, x)?
+    match op {
+        .Neg => { let _ = c.emit(.Neg) },
+        .Plus => { let _ = c.emit(.Plus) },
+        .Not => { let _ = c.emit(.Not) },
+        .BitNot => { let _ = c.emit(.BitNot) },
+        _ => {
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.Undef)
+        },
+    }
+}
+
+/// Leaves what an assignment needs to refer to its target, then the target's value.
+priv fn Compiler.target_get(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
+    match a.nodes[n] {
+        .Name(w) => c.get(w),
+        .Member { obj, name, .. } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                let _ = c.emit(.Str(name))
+                let _ = c.emit(.Dup2)
+                c.super_get()
+                return
+            }
+            c.expr(a, obj)?
+            let _ = c.emit(.Dup)
+            c.field(name)
+        },
+        .Index { obj, key, .. } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                c.expr(a, key)?
+                let _ = c.emit(.ToKey)
+                let _ = c.emit(.Dup2)
+                c.super_get()
+                return
+            }
+            c.expr(a, obj)?
+            c.expr(a, key)?
+            let _ = c.emit(.KeyFor)
+            let _ = c.emit(.Dup2)
+            let _ = c.emit(.Index)
+        },
+        .Private { obj, name, .. } => {
+            c.expr(a, obj)?
+            c.private_name(name)?
+            let _ = c.emit(.Dup2)
+            let _ = c.emit(.Private)
+        },
+        _ => fail c.bad("this can't be assigned"),
+    }
+}
+
+/// Stores the value on the stack where `target_get` looked, keeping it if asked.
+priv fn Compiler.target_put(mut c: Compiler, a: Ast, n: u32, keep: bool) fails { SyntaxError } {
+    let strict = c.levels[c.levels.len() - 1].code.strict
+    match a.nodes[n] {
+        .Name(w) => {
+            if keep { let _ = c.emit(.Dup) }
+            c.put(w)
+            return
+        },
+        .Member { obj, name, .. } => {
+            if a.nodes[obj] is .Super { c.put_super() } else { c.put_field(name) }
+        },
+        .Index { obj, .. } => { if a.nodes[obj] is .Super { c.put_super() } else { let _ = c.emit(.PutIndex(strict)) } },
+        _ => { let _ = c.emit(.PutPrivate) },
+    }
+    if !keep { let _ = c.emit(.Pop) }
+}
+
+priv fn Compiler.put_super(mut c: Compiler) {
+    c.get(K_FUNCTION)
+    let _ = c.emit(.PutSuper)
+}
+
+priv fn Compiler.assign(mut c: Compiler, a: Ast, to: u32, value: u32) fails { SyntaxError } {
+    let strict = c.levels[c.levels.len() - 1].code.strict
+    match a.nodes[to] {
+        .Member { obj, name, .. } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                let _ = c.emit(.Str(name))
+                c.expr(a, value)?
+                c.put_super()
+                return
+            }
+            c.expr(a, obj)?
+            c.expr(a, value)?
+            let l = c.levels.len() - 1
+            c.levels[l].at = a.at[to]
+            c.put_field(name)
+        },
+        .Index { obj, key, .. } => {
+            if a.nodes[obj] is .Super { c.this() } else { c.expr(a, obj)? }
+            c.expr(a, key)?
+            c.expr(a, value)?
+            if a.nodes[obj] is .Super { c.put_super() } else { let _ = c.emit(.PutIndex(strict)) }
+        },
+        .Private { obj, name, .. } => {
+            c.expr(a, obj)?
+            c.private_name(name)?
+            c.expr(a, value)?
+            let _ = c.emit(.PutPrivate)
+        },
+        _ => {
+            c.expr(a, value)?
+            let _ = c.emit(.Dup)
+            c.bind(a, to, false)?
+        },
+    }
+}
+
+/// Leaves a function and the `this` to call it with.
+priv fn Compiler.callee(mut c: Compiler, a: Ast, f: u32) fails { SyntaxError } {
+    let l = c.levels.len() - 1
+    match a.nodes[f] {
+        .Member { obj, name, optional } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                let _ = c.emit(.Str(name))
+                c.super_get()
+                c.this()
+                return
+            }
+            c.expr(a, obj)?
+            if optional { c.chain(.Chain(0)) }
+            c.levels[l].at = a.at[f]
+            if c.is_index(name) {
+                let _ = c.emit(.Str(name))
+                let _ = c.emit(.IndexKeep)
+                return
+            }
+            let cache = c.cache()
+            let _ = c.emit(.FieldKeep { name, cache })
+        },
+        .Index { obj, key, optional } => {
+            if a.nodes[obj] is .Super {
+                c.this()
+                c.expr(a, key)?
+                c.super_get()
+                c.this()
+                return
+            }
+            c.expr(a, obj)?
+            if optional { c.chain(.Chain(0)) }
+            c.expr(a, key)?
+            let _ = c.emit(.IndexKeep)
+        },
+        .Private { obj, name, optional } => {
+            c.expr(a, obj)?
+            if optional { c.chain(.Chain(0)) }
+            c.private_name(name)?
+            let _ = c.emit(.PrivateKeep)
+        },
+        .Chain(e) => {
+            // `(a?.b)()` still calls with `a`.
+            c.levels[l].chains.push([])
+            c.callee(a, e)?
+            let end = c.emit(.Jump(0))
+            c.end_chain()
+            let _ = c.emit(.Undef)
+            c.land(end)
+        },
+        _ => {
+            c.expr(a, f)?
+            let _ = c.emit(.Undef)
+        },
+    }
+}
+
+priv fn Compiler.call(mut c: Compiler, a: Ast, n: u32, f: u32, args: Vec<u32>, optional: bool) fails { SyntaxError } {
+    let l = c.levels.len() - 1
+    if a.nodes[f] is .Super {
+        c.get(K_FUNCTION)
+        c.get(K_NEW)
+        let _ = c.emit(.Parent)
+        if has_spread(a, args) {
+            c.array(a, args)?
+            let _ = c.emit(.SuperSpread)
+        } else {
+            for x in args { c.expr(a, x)? }
+            let _ = c.emit(.SuperCall(args.len().to_u32()))
+        }
+        // `this` may be set once.
+        c.set_this()
+        return
+    }
+    let args = args.clone()
+    let own = false
+    if a.nodes[f] is .Member { obj, name, .. } && name == c.own_call && a.nodes[obj] is .Name(w) { own = w == c.own_name }
+    if own {
+        c.expr(a, args[0])?
+        c.expr(a, args[1])?
+        args = args[2..].to_vec()
+    } else {
+        c.callee(a, f)?
+    }
+    if optional { c.chain(.ChainCall(0)) }
+    if has_spread(a, args) {
+        c.array(a, args)?
+        c.levels[l].at = a.at[n]
+        let _ = c.emit(.CallSpread)
+    } else {
+        for x in args { c.expr(a, x)? }
+        c.levels[l].at = a.at[n]
+        let _ = c.emit(.Call(args.len().to_u32()))
+    }
+}
+
+/// `this -> this`, storing it in the constructor's `this`, which must be empty.
+priv fn Compiler.set_this(mut c: Compiler) {
+    match c.place(K_THIS) {
+        .Slot(v) => { let _ = c.emit(.FirstThis { slot: v, up: false }) },
+        .Up(u) => { let _ = c.emit(.FirstThis { slot: u, up: true }) },
+        .Global(_) => {},
+    }
+    // Fields are set once `this` is.
+    c.get(K_FUNCTION)
+    let _ = c.emit(.InitFields)
+}
+
+priv fn Compiler.yield_expr(mut c: Compiler, a: Ast, x: u32, all: bool) fails { SyntaxError } {
+    let l = c.levels.len() - 1
+    let wait = c.levels[l].code.is_async
+    if x == NIL { let _ = c.emit(.Undef) } else { c.expr(a, x)? }
+    if !all {
+        if wait { let _ = c.emit(.Await) }
+        let _ = c.emit(.Yield)
+        let go_on = c.emit(.OnReturn(0))
+        if wait { let _ = c.emit(.Await) }
+        c.leave_to(.Return)
+        c.land(go_on)
+        return
+    }
+    let slot = c.hidden(2)
+    let _ = c.emit(if wait { .IterOpenAsync(slot) } else { .IterOpen(slot) })
+    let _ = c.emit(.Undef)
+    let _ = c.emit(.Num(0.0))
+    let top = c.here()
+    if wait {
+        let _ = c.emit(.DelegateCall(slot))
+        let _ = c.emit(.Swap)
+        let _ = c.emit(.Await)
+        let _ = c.emit(.Swap)
+        let _ = c.emit(.DelegateDone)
+    } else {
+        let _ = c.emit(.Delegate(slot))
+    }
+    // value state
+    let state = c.hidden(1)
+    let _ = c.emit(.Put(state))
+    let _ = c.emit(.Get(state))
+    let over = c.emit(.JumpTrue(0))
+    let _ = c.emit(.YieldRaw)
+    c.jump_to(top)
+    c.land(over)
+    let _ = c.emit(.Get(state))
+    let _ = c.emit(.Num(2.0))
+    let _ = c.emit(.Bin(.Same))
+    let go_on = c.emit(.JumpFalse(0))
+    c.leave_to(.Return)
+    c.land(go_on)
+}

@@ -1,0 +1,529 @@
+/// Running programs: scripts, `Function`, and modules with what they import.
+namespace float.js
+
+pub struct Module {
+    pub url: str
+    code: u32 = 0
+    /// Names in the module's own scope, by cell.
+    cells: Map<u32, u32> = Map.new()
+    scope: Vec<u32> = []
+    /// Specifiers, and the modules they lead to once linked.
+    requests: Vec<u32> = []
+    links: Vec<u32> = []
+    imports: Vec<Bring> = []
+    exports: Vec<Bring> = []
+    pub state: Stage = .Wanted
+    promise: u32 = NIL
+    space: u32 = NIL
+    meta: u32 = NIL
+    error: Val = .Undef
+}
+
+/// A name taken from another module, or offered to others.
+@derive(Copy)
+struct Bring {
+    /// `NIL` for everything.
+    out: u32
+    local: u32
+    /// Which request it comes from, or `NIL`.
+    from: u32
+}
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Wanted
+    Loaded
+    Linked
+    Ran
+    Broken
+}
+
+/// An `import()`, or a module script, waiting for its files.
+struct Pending {
+    module: u32
+    promise: u32
+}
+
+/// A new engine with the language's own library in place.
+pub fn start() -> Vm {
+    let vm = Vm {}
+    vm.shapes.push(Shape { proto: NIL })
+    let base = vm.make(NIL, .Plain)
+    vm.p.object = base
+    vm.plain_shape = vm.root(base)
+    vm.p.function = vm.make(base, .Plain)
+    vm.p.array = vm.make(base, .Array)
+    vm.array_shape = vm.root(vm.p.array)
+    vm.global = vm.make(base, .Plain)
+    for name in ["iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable", "unscopables", "match", "matchAll", "replace", "search", "split"] {
+        let text = vm.atoms.of("Symbol.$name")
+        vm.syms.push(Sym { text })
+    }
+    // Errors raised before the library is there have to be something.
+    let error = vm.make(base, .Plain)
+    for _ in 0..8 { vm.p.errors.push(error) }
+    vm.p.errors.clear()
+    let table = vm.native_table()
+    vm.natives = .Obj(table)
+    vm.booting = true
+    let run = vm.library(["$$", "globalThis", "ObjectPrototype", "FunctionPrototype", "ArrayPrototype"], library_text(), "library")
+    let _ = vm.call(run, .Undef, [.Obj(table), .Obj(vm.global), .Obj(base), .Obj(vm.p.function), .Obj(vm.p.array)]) catch { Thrown { v } => {
+        let why = vm.explain(v)
+        vm.console.push("the library failed: $why")
+        .Undef
+    } }
+    vm.booting = false
+    vm.epoch += 1
+    vm
+}
+
+/// Compiles part of the library as a function of these parameters.
+pub fn Vm.library(mut vm: Vm, params: Vec<str>, source: str, name: str) -> Val {
+    let (ast, main, atoms, bad) = parse_function(std.text.join(params, ", "), source, std.mem.take(mut vm.atoms), false, false)
+    vm.atoms = move atoms
+    if bad is .Some(e) {
+        vm.console.push("$name: ${e.why} at ${e.at}: ${near(ast_text(params, source), e.at)}")
+        return .Undef
+    }
+    let f = vm.function_from(ast, main, "function anonymous(${std.text.join(params, ", ")}\n) {\n$source\n}", name, true) catch { Thrown { v } => {
+        vm.console.push("$name: ${vm.explain(v)}")
+        .Undef
+    } }
+    f
+}
+
+priv fn ast_text(params: Vec<str>, source: str) -> str { "(function anonymous(${std.text.join(params, ", ")}\n) {\n$source\n})" }
+
+priv fn near(s: str, at: u32) -> str {
+    let i = std.num.min(at.to_u64(), s.len())
+    let b: [u8] = s
+    let j = i
+    while j < s.len() && j - i < 40 { j += 1 }
+    while j < s.len() && (b[j] & 0xc0) == 0x80 { j += 1 }
+    s[i..j].clone()
+}
+
+/// What an uncaught value says, for the console.
+pub fn Vm.explain(mut vm: Vm, v: Val) -> str {
+    if v is .Obj(o) && vm.objs[o].kind is .Error {
+        if vm.peek(o, A_STACK) is .Str(s) { let t = vm.own(s); if !t.is_empty() { return t } }
+        return vm.error_text(o)
+    }
+    vm.to_text(v) catch { Thrown { .. } => "something that can't be shown" }
+}
+
+fn Vm.compiler(mut vm: Vm, source: str, name: str, library: bool) -> Compiler {
+    let id = LIBRARY
+    if !library || vm.sources.is_empty() {
+        if vm.sources.is_empty() && !library { vm.sources.push(""); vm.source_names.push("library") }
+        vm.sources.push(source.clone())
+        vm.source_names.push(name.clone())
+        id = vm.sources.len().to_u32() - 1
+    }
+    let c = Compiler {}
+    c.code_base = vm.codes.len().to_u32()
+    c.cache_base = vm.caches.len().to_u32()
+    c.template_base = vm.templates.len().to_u32()
+    c.source = id
+    if library { c.own_name = vm.atoms.of("$$"); c.own_call = vm.atoms.of("call") }
+    c.indexes = Vec.with_capacity(vm.atoms.names.len())
+    for n in vm.atoms.names { c.indexes.push(index_of_text(n) != NIL) }
+    c
+}
+
+/// Takes in what a compiler made.
+fn Vm.adopt(mut vm: Vm, move c: Compiler) {
+    let made = move c
+    for x in made.codes { vm.codes.push(x.clone()) }
+    for _ in 0..made.caches { vm.caches.push(Cache {}) }
+    for t in made.templates { vm.templates.push(t.clone()); vm.template_objs.push(NIL) }
+}
+
+fn Vm.syntax(mut vm: Vm, e: SyntaxError, source: str, name: str) -> Thrown {
+    let b: [u8] = source
+    let line: u64 = 1
+    for i in 0..std.num.min(e.at.to_u64(), b.len()) { if b[i] == '\n' { line += 1 } }
+    vm.fault(.Syntax, "${e.why} ($name:$line)")
+}
+
+/// Runs a script and answers its last value.
+pub fn Vm.evaluate(mut vm: Vm, source: str, name: str) -> Val fails { Thrown } {
+    let (ast, main, atoms, bad) = parse_program(source, std.mem.take(mut vm.atoms), false)
+    vm.atoms = move atoms
+    if bad is .Some(e) { fail vm.syntax(e, source, name) }
+    let c = vm.compiler(source, name, false)
+    let code = c.script(ast, main) catch { SyntaxError { why, at } => fail vm.syntax(SyntaxError { why, at }, source, name) }
+    vm.adopt(move c)
+    let shape = vm.root(vm.p.function)
+    let f = vm.alloc(Obj { shape, kind: .Func { code, home: NIL, brand: NIL } })
+    vm.call(.Obj(f), .Obj(vm.global), [])?
+}
+
+/// A closure of the function expression that a program consists of.
+fn Vm.function_from(mut vm: Vm, ast: Ast, main: u32, source: str, name: str, library: bool) -> Val fails { Thrown } {
+    let c = vm.compiler("($source)", name, library)
+    let code = c.script(ast, main) catch { SyntaxError { why, at } => fail vm.syntax(SyntaxError { why, at }, source, name) }
+    vm.adopt(move c)
+    let shape = vm.root(vm.p.function)
+    let f = vm.alloc(Obj { shape, kind: .Func { code, home: NIL, brand: NIL } })
+    vm.call(.Obj(f), .Obj(vm.global), [])?
+}
+
+/// `new Function(..)` and its relatives: 1 for generators, 2 for async functions, 3 for both.
+fn Vm.make_function(mut vm: Vm, how: u8, args: Val) -> Val fails { Thrown } {
+    let parts: Vec<str> = []
+    if args is .Obj(o) { for v in vm.objs[o].items.clone() { parts.push(vm.to_text(v)?) } }
+    let body = parts.pop() catch { NotFound {} => "" }
+    let params = std.text.join(parts, ",")
+    let (gen, wait) = (how & 1 == 1, how & 2 == 2)
+    // Each half has to stand on its own.
+    for piece in [(params.clone(), ""), ("", body.clone())] {
+        let (_, _, atoms, bad) = parse_function(piece.0, piece.1, std.mem.take(mut vm.atoms), gen, wait)
+        vm.atoms = move atoms
+        if bad is .Some(e) { fail vm.fault(.Syntax, e.why) }
+    }
+    let (ast, main, atoms, bad) = parse_function(params, body, std.mem.take(mut vm.atoms), gen, wait)
+    vm.atoms = move atoms
+    if bad is .Some(e) { fail vm.fault(.Syntax, e.why) }
+    let head = "${if wait { "async " } else { "" }}function${if gen { "*" } else { "" }} anonymous"
+    vm.function_from(ast, main, "$head($params\n) {\n$body\n}", "anonymous", false)?
+}
+
+/// `Function.prototype.toString`
+fn Vm.function_text(mut vm: Vm, f: Val) -> Val fails { Thrown } {
+    if !vm.callable(f) { fail vm.wrong("Function.prototype.toString requires that 'this' be a Function") }
+    if f is .Obj(o) && vm.objs[o].kind is .Func { code, .. } {
+        let k = code.to_u64()
+        let source = vm.codes[k].source
+        if source != LIBRARY {
+            let t = vm.sources[source][vm.codes[k].from.to_u64()..vm.codes[k].to.to_u64()].clone()
+            return vm.str(move t)
+        }
+    }
+    let name = ""
+    if f is .Obj(o) { vm.thaw(o); if vm.peek(o, A_NAME) is .Str(s) { name = vm.own(s) } }
+    if name.starts_with("[") || !(name.is_empty() || word_like(name)) { name = "" }
+    vm.str("function $name() { [native code] }")
+}
+
+priv fn word_like(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !word_part(c.to_u32()) { return false } }
+    b.len() > 0 && !float.html.is_digit(b[0])
+}
+
+// Modules
+
+/// The module at an address, asking for its file if it is new.
+pub fn Vm.module_at(mut vm: Vm, url: str) -> u32 {
+    for i in 0..vm.modules.len() { if vm.modules[i].url == url { return i.to_u32() } }
+    vm.modules.push(Module { url: url.clone() })
+    vm.wanted.push(url.clone())
+    vm.modules.len().to_u32() - 1
+}
+
+/// Hands over a module's source, `.None` when it couldn't be had.
+pub fn Vm.provide_module(mut vm: Vm, id: u32, source: Option<str>) {
+    let url = vm.modules[id].url.clone()
+    let text = match source {
+        .Some(s) => s,
+        .None => {
+            let bad = vm.wrong("Failed to fetch module $url")
+            vm.modules[id].state = .Broken
+            vm.modules[id].error = bad.v
+            return
+        },
+    }
+    vm.read_module(id, text, url) catch { Thrown { v } => {
+        vm.modules[id].state = .Broken
+        vm.modules[id].error = v
+    } }
+}
+
+fn Vm.read_module(mut vm: Vm, id: u32, source: str, url: str) fails { Thrown } {
+    let (ast, main, atoms, bad) = parse_program(source, std.mem.take(mut vm.atoms), true)
+    vm.atoms = move atoms
+    if bad is .Some(e) { fail vm.syntax(e, source, url) }
+    let c = vm.compiler(source, url, false)
+    let code = c.module_code(ast, main) catch { SyntaxError { why, at } => fail vm.syntax(SyntaxError { why, at }, source, url) }
+    let names = c.cells.clone()
+    vm.adopt(move c)
+    vm.modules[id].code = code
+    for n in names {
+        let cell = vm.cell(if n.1 { .Undef } else { .Tdz })
+        vm.modules[id].cells.insert(n.0, cell)
+        vm.modules[id].scope.push(n.0)
+    }
+    let taken: Map<u32, (u32, u32)> = Map.new()
+    for s in ast.funcs[main].body {
+        if ast.nodes[s] is .Imports { from, names } {
+            let r = vm.request(id, from)
+            for n in names {
+                vm.modules[id].imports.push(Bring { out: n.0, local: n.1, from: r })
+                taken.insert(n.1, (n.0, r))
+            }
+        }
+        if ast.nodes[s] is .Exports { from, .. } && from != NIL { let _ = vm.request(id, from) }
+    }
+    for s in ast.funcs[main].body {
+        let .Exports { from, names, .. } = ast.nodes[s] else { continue }
+        let r = if from == NIL { NIL } else { vm.request(id, from) }
+        for n in names {
+            for e in vm.modules[id].exports { if e.out == n.0 && n.0 != NIL { fail vm.fault(.Syntax, "Duplicate export of '${vm.atoms.names[n.0]}'") } }
+            let b = Bring { out: n.0, local: n.1, from: r }
+            if r == NIL {
+                // Exporting what was imported passes it straight on.
+                if taken.lookup(n.1) is .Some(t) { b = Bring { out: n.0, local: t.0, from: t.1 } } else if !vm.modules[id].cells.contains(n.1) { fail vm.fault(.Syntax, "Export '${vm.atoms.names[n.1]}' is not defined in module") }
+            }
+            vm.modules[id].exports.push(b)
+        }
+    }
+    vm.modules[id].state = .Loaded
+    for r in vm.modules[id].requests.clone() {
+        let to = float.js.resolve(url, vm.atoms.names[r], vm.import_map)
+        let m = vm.module_at(to)
+        vm.modules[id].links.push(m)
+    }
+}
+
+/// The address a specifier leads to from a module.
+pub fn resolve(base: str, spec: str, map: Vec<(str, str)>) -> str {
+    for m in map {
+        if m.0 == spec { return m.1.clone() }
+        if m.0.ends_with("/") && spec.starts_with(m.0) { return "${m.1}${spec[m.0.len()..]}" }
+    }
+    float.url.join(base, spec)
+}
+
+fn Vm.request(mut vm: Vm, id: u32, spec: u32) -> u32 {
+    for i in 0..vm.modules[id].requests.len() { if vm.modules[id].requests[i] == spec { return i.to_u32() } }
+    vm.modules[id].requests.push(spec)
+    vm.modules[id].requests.len().to_u32() - 1
+}
+
+/// Imports a module, answering a promise for its namespace.
+pub fn Vm.import(mut vm: Vm, url: str) -> u32 {
+    let module = vm.module_at(url)
+    let promise = vm.new_promise()
+    vm.pending.push(Pending { module, promise })
+    vm.advance_imports()
+    promise
+}
+
+/// Runs whatever modules now have all their files.
+pub fn Vm.advance_imports(mut vm: Vm) {
+    let waiting = std.mem.take(mut vm.pending)
+    for x in waiting {
+        let order: Vec<u32> = []
+        let ready = vm.gather(x.module, mut order)
+        if !ready { vm.pending.push(x.clone()); continue }
+        vm.launch(x.module, x.promise, order) catch { Thrown { v } => vm.settle(x.promise, true, v) }
+    }
+}
+
+/// Lists a module's imports before itself. Answers whether all their files are there.
+fn Vm.gather(vm: Vm, id: u32, mut order: Vec<u32>) -> bool {
+    let seen: Set<u32> = Set.new()
+    let ready = true
+    let todo: Vec<(u32, bool)> = [(id, false)]
+    while todo.len() > 0 {
+        let (m, after) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if after { order.push(m); continue }
+        if seen.contains(m) { continue }
+        seen.insert(m)
+        if vm.modules[m].state is .Wanted { ready = false }
+        todo.push((m, true))
+        let n = vm.modules[m].links.len()
+        for i in 0..n { todo.push((vm.modules[m].links[n - 1 - i], false)) }
+    }
+    ready
+}
+
+fn Vm.launch(mut vm: Vm, id: u32, promise: u32, order: Vec<u32>) fails { Thrown } {
+    for m in order { if vm.modules[m].state is .Broken { fail Thrown { v: vm.modules[m].error } } }
+    for m in order { if vm.modules[m].state is .Loaded { vm.link(m) catch { Thrown { v } => { vm.modules[m].state = .Broken; vm.modules[m].error = v; fail Thrown { v } } } } }
+    let list: Vec<Val> = []
+    for m in order { list.push(.Num(m.to_f64())) }
+    let items = vm.array(move list)
+    let run = vm.run_modules
+    let done = vm.call(run, .Undef, [items])?
+    // Settles with the namespace once every module has run.
+    let space = vm.namespace(id)
+    if done is .Obj(d) {
+        vm.subscribe(d, .Then { ok: vm.constant(.Obj(space)), bad: .Undef, to: promise })
+    }
+}
+
+/// A function that always answers the same.
+fn Vm.constant(mut vm: Vm, v: Val) -> Val {
+    let make = vm.make_constant
+    vm.call(make, .Undef, [v]) catch { Thrown { v } => v }
+}
+
+fn Vm.link(mut vm: Vm, id: u32) fails { Thrown } {
+    let n = vm.modules[id].imports.len()
+    for i in 0..n {
+        let b = vm.modules[id].imports[i]
+        let from = vm.modules[id].links[b.from]
+        let cell: u32 = 0
+        if b.out == NIL {
+            let space = vm.namespace(from)
+            cell = vm.cell(.Obj(space))
+        } else {
+            let seen: Vec<(u32, u32)> = []
+            let found = vm.find_export(from, b.out, mut seen)
+            if found >= NIL - 1 { fail vm.fault(.Syntax, "The requested module '${vm.modules[from].url}' ${if found == NIL { "does not provide an export named" } else { "contains conflicting star exports for name" }} '${vm.atoms.names[b.out]}'") }
+            cell = found
+        }
+        vm.modules[id].cells.insert(b.local, cell)
+    }
+    for i in 0..vm.modules[id].exports.len() {
+        let e = vm.modules[id].exports[i]
+        if e.from == NIL || e.out == NIL || e.local == NIL { continue }
+        let seen: Vec<(u32, u32)> = []
+        if vm.find_export(id, e.out, mut seen) >= NIL - 1 { fail vm.fault(.Syntax, "The requested module does not provide an export named '${vm.atoms.names[e.local]}'") }
+    }
+    vm.modules[id].state = .Linked
+}
+
+/// The cell behind an exported name: `NIL` for none, `NIL - 1` when two modules disagree.
+fn Vm.find_export(mut vm: Vm, id: u32, name: u32, mut seen: Vec<(u32, u32)>) -> u32 {
+    for s in seen { if s.0 == id && s.1 == name { return NIL } }
+    seen.push((id, name))
+    let n = vm.modules[id].exports.len()
+    for i in 0..n {
+        let e = vm.modules[id].exports[i]
+        if e.out != name { continue }
+        if e.from == NIL { return if vm.modules[id].cells.lookup(e.local) is .Some(c) { c } else { NIL } }
+        let to = vm.modules[id].links[e.from]
+        if e.local == NIL { return vm.space_cell(to) }
+        return vm.find_export(to, e.local, mut seen)
+    }
+    if name == K_DEFAULT { return NIL }
+    let found = NIL
+    for i in 0..n {
+        let e = vm.modules[id].exports[i]
+        if e.out != NIL { continue }
+        let c = vm.find_export(vm.modules[id].links[e.from], name, mut seen)
+        if c == NIL { continue }
+        if c == NIL - 1 || (found != NIL && found != c) { return NIL - 1 }
+        found = c
+    }
+    found
+}
+
+/// A cell holding a module's namespace, the same one each time.
+fn Vm.space_cell(mut vm: Vm, id: u32) -> u32 {
+    let key = NIL - 2
+    if vm.modules[id].cells.lookup(key) is .Some(c) { return c }
+    let space = vm.namespace(id)
+    let c = vm.cell(.Obj(space))
+    vm.modules[id].cells.insert(key, c)
+    c
+}
+
+pub fn Vm.namespace(mut vm: Vm, id: u32) -> u32 {
+    if vm.modules[id].space != NIL { return vm.modules[id].space }
+    let o = vm.make(NIL, .Namespace(id))
+    vm.modules[id].space = o
+    let tag = vm.str("Module")
+    vm.add_slot(o, HEAP + SYM_TAG, tag, 0)
+    o
+}
+
+fn Vm.export_names(mut vm: Vm, id: u32, mut out: Vec<u32>, mut seen: Vec<u32>) {
+    for s in seen { if s == id { return } }
+    seen.push(id)
+    for i in 0..vm.modules[id].exports.len() {
+        let e = vm.modules[id].exports[i]
+        if e.out != NIL { out.push(e.out); continue }
+        let more: Vec<u32> = []
+        vm.export_names(vm.modules[id].links[e.from], mut more, mut seen)
+        for n in more {
+            if n == K_DEFAULT { continue }
+            let known = false
+            for x in out { if x == n { known = true } }
+            if !known { out.push(n) }
+        }
+    }
+}
+
+fn Vm.namespace_keys(mut vm: Vm, id: u32) -> Vec<Key> {
+    let names: Vec<u32> = []
+    let seen: Vec<u32> = []
+    vm.export_names(id, mut names, mut seen)
+    let list: Vec<(str, u32)> = []
+    for n in names {
+        let trail: Vec<(u32, u32)> = []
+        if vm.find_export(id, n, mut trail) < NIL - 1 { list.push((vm.atoms.names[n].clone(), n)) }
+    }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Key> = []
+    for x in list { out.push(vm.key_of_atom(x.1)) }
+    out.push(.Name(HEAP + SYM_TAG))
+    out
+}
+
+fn Vm.namespace_own(mut vm: Vm, id: u32, key: Key) -> Option<Slot> fails { Thrown } {
+    let name = match key { .Name(n) => n, .At(i) => vm.index_name(i) }
+    if name >= HEAP {
+        if name == HEAP + SYM_TAG { return .Some(Slot { flags: 0, v: .Str(vm.atoms.of("Module")) }) }
+        return .None
+    }
+    let seen: Vec<(u32, u32)> = []
+    let c = vm.find_export(id, name, mut seen)
+    if c >= NIL - 1 { return .None }
+    let v = vm.cells[c]
+    if v is .Tdz { fail vm.fault(.Reference, "Cannot access '${vm.atoms.names[name]}' before initialization") }
+    .Some(Slot { flags: WRITABLE | ENUMERABLE, v })
+}
+
+/// Runs one module's body, answering the promise for its end. Later calls answer the same one.
+fn Vm.run_module(mut vm: Vm, id: u32) -> Val fails { Thrown } {
+    if vm.modules[id].promise != NIL { return .Obj(vm.modules[id].promise) }
+    vm.modules[id].state = .Ran
+    let code = vm.modules[id].code
+    let cells: Vec<u32> = []
+    for i in 0..vm.codes[code].ups.len() {
+        let name = vm.modules[id].scope[vm.codes[code].ups[i].index]
+        cells.push(if vm.modules[id].cells.lookup(name) is .Some(c) { c } else { 0 })
+    }
+    let shape = vm.root(vm.p.function)
+    let f = vm.alloc(Obj { shape, cells, kind: .Func { code, home: NIL, brand: NIL } })
+    let p = vm.call(.Obj(f), .Undef, [])?
+    if p is .Obj(o) { vm.modules[id].promise = o }
+    p
+}
+
+/// `import(..)`
+fn Vm.import_call(mut vm: Vm, from: Val) -> Val fails { Thrown } {
+    let base = vm.base_url.clone()
+    if vm.frames.len() > 0 {
+        let s = vm.codes[vm.frames[vm.frames.len() - 1].code].source
+        if vm.source_names[s].contains("/") { base = vm.source_names[s].clone() }
+    }
+    let spec = vm.to_text(from) catch { Thrown { v } => {
+        let p = vm.new_promise()
+        vm.settle(p, true, v)
+        return .Obj(p)
+    } }
+    let url = resolve(base, spec, vm.import_map)
+    .Obj(vm.import(url))
+}
+
+fn Vm.import_meta(mut vm: Vm) -> Val {
+    let s = vm.codes[vm.frames[vm.frames.len() - 1].code].source
+    for i in 0..vm.modules.len() {
+        if vm.modules[i].url != vm.source_names[s] { continue }
+        if vm.modules[i].meta == NIL {
+            let o = vm.make(NIL, .Plain)
+            let url = vm.str(vm.modules[i].url.clone())
+            let key = vm.atoms.of("url")
+            vm.add_slot(o, key, url, PLAIN)
+            vm.modules[i].meta = o
+        }
+        return .Obj(vm.modules[i].meta)
+    }
+    .Obj(vm.make(NIL, .Plain))
+}

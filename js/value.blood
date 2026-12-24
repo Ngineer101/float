@@ -1,0 +1,619 @@
+/// Values, objects and the shapes that say where an object's properties lie.
+namespace float.js
+
+@derive(Copy)
+pub enum Val {
+    Undef
+    Null
+    Bool(bool)
+    Num(f64)
+    /// An atom, or a heap string when the top bit is set.
+    Str(u32)
+    Sym(u32)
+    Big(u32)
+    Obj(u32)
+    /// A variable read before its declaration ran.
+    Tdz
+    /// A missing array element.
+    Hole
+    /// A captured variable's cell, only ever found in a frame's slots.
+    Cell(u32)
+}
+
+@derive(Copy, Eq)
+pub enum Key {
+    /// An atom, or a symbol when the top bit is set.
+    Name(u32)
+    At(u32)
+}
+
+pub const HEAP: u32 = 0x8000_0000
+
+pub const WRITABLE: u8 = 1
+pub const ENUMERABLE: u8 = 2
+pub const CONFIGURABLE: u8 = 4
+pub const ACCESSOR: u8 = 8
+pub const PLAIN: u8 = 7
+/// What built-in methods have.
+pub const HIDDEN: u8 = 5
+
+pub struct Thrown { pub v: Val }
+
+/// Where properties lie in objects made alike.
+pub struct Shape {
+    pub proto: u32
+    pub keys: Vec<u32> = []
+    pub flags: Vec<u8> = []
+    index: Map<u32, u32> = Map.new()
+    /// Shapes with one property more, by name and flags.
+    next: Map<u64, u32> = Map.new()
+    /// Belongs to a single object, and changes with it.
+    pub own: bool = false
+    /// Removed properties whose slots are still there.
+    gone: u32 = 0
+}
+
+/// A string made on the way, which stays in two halves until someone looks.
+pub struct Text {
+    pub s: str
+    left: u32 = NIL
+    right: u32 = NIL
+    /// Length in UTF-8 bytes, halves included.
+    bytes: u32 = 0
+    /// Length in UTF-16 units once counted.
+    units: u32 = NIL
+    atom: u32 = NIL
+    /// A UTF-16 position and its byte offset, so that walking a string is quick.
+    near: u32 = 0
+    near_byte: u32 = 0
+    mark: bool = false
+    free: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum State {
+    Ready
+    Running
+    Done
+}
+
+/// A suspended function.
+pub struct Coroutine {
+    pub frame: Frame
+    pub stack: Vec<Val> = []
+    pub handlers: Vec<Handler> = []
+    pub state: State = .Ready
+    pub started: bool = false
+    /// What an async function's caller holds.
+    pub promise: u32 = NIL
+    pub is_async: bool = false
+    pub is_gen: bool = false
+    /// Requests to an async generator: how, value, promise.
+    pub queue: Vec<(u32, Val, u32)> = []
+}
+
+pub struct Promise {
+    /// 0 waiting, 1 fulfilled, 2 rejected
+    pub state: u8 = 0
+    pub value: Val = .Undef
+    pub then: Vec<Reaction> = []
+    pub handled: bool = false
+}
+
+@derive(Copy)
+pub enum Wake {
+    /// Handlers given to `then`, and the promise it made (`NIL` when nobody holds it).
+    Then { ok: Val, bad: Val, to: u32 }
+    /// An `await` in a coroutine.
+    Resume(u32)
+    /// Settle another promise the same way.
+    Follow(u32)
+}
+
+@derive(Copy)
+pub struct Reaction { pub wake: Wake }
+
+/// `Map` and `Set`: entries in order, with an index by hash.
+pub struct Table {
+    pub keys: Vec<Val> = []
+    pub values: Vec<Val> = []
+    pub index: Map<u64, Vec<u32>> = Map.new()
+    pub count: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Num {
+    I8
+    U8
+    C8
+    I16
+    U16
+    I32
+    U32
+    F32
+    F64
+    I64
+    U64
+}
+
+@derive(Copy, Eq)
+pub enum Walk {
+    Keys
+    Values
+    Entries
+}
+
+@derive(Copy)
+pub enum Kind {
+    Plain
+    Array
+    /// The object `super` starts from, and a class's fields and private methods among `brands`.
+    Func { code: u32, home: u32, brand: u32 }
+    Native(Native)
+    /// Its first arguments are its `items`.
+    Bound { f: u32, this: Val }
+    Accessor { get: Val, set: Val }
+    Error
+    /// `new Boolean(..)` and its like.
+    Wrapped(Val)
+    Date(f64)
+    /// These lie in lists of the engine's own.
+    Regex(u32)
+    Table(u32)
+    Set(u32)
+    WeakMap(u32)
+    WeakSet(u32)
+    WeakRef(Val)
+    /// Walks an array, a typed array or `arguments`.
+    ArrayIter { of: u32, at: u32, how: Walk }
+    TableIter { of: u32, at: u32, how: Walk }
+    TextIter { of: u32, at: u32 }
+    /// Visits the names in its `cells` for a `for in`.
+    NameIter { of: u32, at: u32 }
+    /// Wraps a sync iterator for `for await`.
+    AsyncIter { of: Val, next: Val }
+    Co(u32)
+    Promise(u32)
+    /// The two functions a promise is settled with, sharing a flag.
+    Settle { promise: u32, reject: bool, twin: u32, used: bool }
+    /// The functions a subclass of `Promise` settles with.
+    Capability { resolve: Val, reject: Val }
+    Proxy { target: u32, handler: u32, callable: bool }
+    Revoke(u32)
+    Buffer(u32)
+    Typed { of: Num, buffer: u32, from: u32, len: u32 }
+    View { buffer: u32, from: u32, len: u32 }
+    Arguments
+    Namespace(u32)
+    /// Something from outside the language: what it is, and two numbers that say which.
+    Host { what: u32, a: u32, b: u32 }
+    Free
+}
+
+pub struct Obj {
+    pub shape: u32
+    pub slots: Vec<Val> = []
+    pub items: Vec<Val> = []
+    /// A function's captured variables.
+    cells: Vec<u32> = []
+    pub kind: Kind = .Plain
+    /// An array's length, which may pass what `items` holds.
+    pub len: u32 = 0
+    pub fixed: bool = false
+    /// An array whose length may not change.
+    pub len_fixed: bool = false
+    /// Whether some elements lie among the named properties.
+    pub sparse: bool = false
+    pub is_proto: bool = false
+    /// A function whose `name`, `length` and `prototype` aren't there yet.
+    pub lazy: bool = false
+    mark: bool = false
+}
+
+@derive(Copy)
+pub struct Slot {
+    pub flags: u8
+    pub v: Val
+}
+
+@derive(Copy)
+struct Cache {
+    shape: u32 = NIL
+    epoch: u32 = 0
+    holder: u32 = NIL
+    slot: u32 = 0
+}
+
+fn Shape.find(s: Shape, key: u32) -> u32 {
+    if s.keys.len() <= 8 {
+        for i in 0..s.keys.len() { if s.keys[i] == key { return i.to_u32() } }
+        return NIL
+    }
+    if s.index.lookup(key) is .Some(i) { i } else { NIL }
+}
+
+priv fn Shape.push(mut s: Shape, key: u32, flags: u8) {
+    s.keys.push(key)
+    s.flags.push(flags)
+    let n = s.keys.len()
+    if n == 9 { for i in 0..n { if s.keys[i] != NIL { s.index.insert(s.keys[i], i.to_u32()) } } }
+    if n > 9 { s.index.insert(key, n.to_u32() - 1) }
+}
+
+// Shapes
+
+/// The empty shape of objects with this prototype.
+pub fn Vm.root(mut vm: Vm, proto: u32) -> u32 {
+    if vm.roots.lookup(proto) is .Some(s) { return s }
+    vm.shapes.push(Shape { proto })
+    let id = vm.shapes.len().to_u32() - 1
+    vm.roots.insert(proto, id)
+    if proto != NIL { vm.objs[proto].is_proto = true }
+    id
+}
+
+/// Gives an object a shape nobody shares.
+fn Vm.own_shape(mut vm: Vm, o: u32) {
+    let s = vm.objs[o].shape
+    if vm.shapes[s].own { return }
+    let copy = Shape { proto: vm.shapes[s].proto, keys: vm.shapes[s].keys.clone(), flags: vm.shapes[s].flags.clone(), index: vm.shapes[s].index.clone(), own: true }
+    vm.shapes.push(move copy)
+    vm.objs[o].shape = vm.shapes.len().to_u32() - 1
+}
+
+/// Adds a property that isn't there.
+pub fn Vm.add_slot(mut vm: Vm, o: u32, key: u32, v: Val, flags: u8) {
+    let s = vm.objs[o].shape
+    if !vm.shapes[s].own && vm.shapes[s].keys.len() >= 64 {
+        vm.own_shape(o)
+        s = vm.objs[o].shape
+    }
+    if vm.shapes[s].own {
+        vm.shapes[s].push(key, flags)
+    } else {
+        let step = key.to_u64() * 256 + flags.to_u64()
+        let to = if vm.shapes[s].next.lookup(step) is .Some(t) { t } else { NIL }
+        if to == NIL {
+            let copy = Shape { proto: vm.shapes[s].proto, keys: vm.shapes[s].keys.clone(), flags: vm.shapes[s].flags.clone(), index: vm.shapes[s].index.clone() }
+            copy.push(key, flags)
+            vm.shapes.push(move copy)
+            to = vm.shapes.len().to_u32() - 1
+            vm.shapes[s].next.insert(step, to)
+        }
+        vm.objs[o].shape = to
+    }
+    vm.objs[o].slots.push(v)
+    if vm.objs[o].is_proto { vm.epoch += 1 }
+}
+
+fn Vm.set_flags(mut vm: Vm, o: u32, slot: u32, flags: u8) {
+    if vm.shapes[vm.objs[o].shape].flags[slot.to_u64()] == flags { return }
+    vm.own_shape(o)
+    let s = vm.objs[o].shape
+    vm.shapes[s].flags[slot.to_u64()] = flags
+    vm.epoch += 1
+}
+
+fn Vm.remove_slot(mut vm: Vm, o: u32, slot: u32) {
+    vm.own_shape(o)
+    let s = vm.objs[o].shape
+    let i = slot.to_u64()
+    let key = vm.shapes[s].keys[i]
+    vm.epoch += 1
+    if i + 1 == vm.shapes[s].keys.len() {
+        vm.shapes[s].keys.truncate(i)
+        vm.shapes[s].flags.truncate(i)
+        vm.objs[o].slots.truncate(i)
+    } else {
+        vm.shapes[s].keys[i] = NIL
+        vm.shapes[s].flags[i] = 0
+        vm.objs[o].slots[i] = .Undef
+        vm.shapes[s].gone += 1
+    }
+    let _ = vm.shapes[s].index.remove(key)
+    // Close the gaps once there are many, and whenever the short form would return.
+    let n = vm.shapes[s].keys.len()
+    if vm.shapes[s].gone > 0 && (n <= 9 || vm.shapes[s].gone.to_u64() * 2 > n) {
+        let keys = std.mem.take(mut vm.shapes[s].keys)
+        let flags = std.mem.take(mut vm.shapes[s].flags)
+        let slots = std.mem.take(mut vm.objs[o].slots)
+        vm.shapes[s].index = Map.new()
+        vm.shapes[s].gone = 0
+        for j in 0..keys.len() {
+            if keys[j] == NIL { continue }
+            vm.shapes[s].push(keys[j], flags[j])
+            vm.objs[o].slots.push(slots[j])
+        }
+    }
+}
+
+pub fn Vm.proto_of(vm: Vm, o: u32) -> u32 { vm.shapes[vm.objs[o].shape].proto }
+
+/// Changes an object's prototype, whatever the object thinks of it.
+pub fn Vm.set_proto(mut vm: Vm, o: u32, proto: u32) {
+    let s = vm.objs[o].shape
+    if vm.shapes[s].proto == proto { return }
+    vm.epoch += 1
+    if vm.shapes[s].own {
+        vm.shapes[s].proto = proto
+        if proto != NIL { vm.objs[proto].is_proto = true }
+        return
+    }
+    let keys = vm.shapes[s].keys.clone()
+    let flags = vm.shapes[s].flags.clone()
+    let slots = std.mem.take(mut vm.objs[o].slots)
+    vm.objs[o].shape = vm.root(proto)
+    for i in 0..keys.len() { vm.add_slot(o, keys[i], slots[i], flags[i]) }
+}
+
+// Objects
+
+pub fn Vm.alloc(mut vm: Vm, move o: Obj) -> u32 {
+    vm.made += 1
+    let n = vm.free.len()
+    if n > 0 {
+        let id = vm.free[n - 1]
+        vm.free.truncate(n - 1)
+        vm.objs[id] = move o
+        return id
+    }
+    vm.objs.push(move o)
+    vm.objs.len().to_u32() - 1
+}
+
+pub fn Vm.object(mut vm: Vm) -> u32 {
+    let shape = vm.plain_shape
+    vm.alloc(Obj { shape })
+}
+
+/// An object of some kind with this prototype.
+pub fn Vm.make(mut vm: Vm, proto: u32, move kind: Kind) -> u32 {
+    let shape = vm.root(proto)
+    vm.alloc(Obj { shape, kind })
+}
+
+pub fn Vm.array(mut vm: Vm, move items: Vec<Val>) -> Val {
+    let shape = vm.array_shape
+    let len = items.len().to_u32()
+    .Obj(vm.alloc(Obj { shape, items, kind: .Array, len }))
+}
+
+pub fn Vm.cell(mut vm: Vm, v: Val) -> u32 {
+    let n = vm.free_cells.len()
+    if n > 0 {
+        let id = vm.free_cells[n - 1]
+        vm.free_cells.truncate(n - 1)
+        vm.cells[id] = v
+        return id
+    }
+    vm.cells.push(v)
+    vm.cells.len().to_u32() - 1
+}
+
+// Text
+
+pub fn Vm.str(mut vm: Vm, move s: str) -> Val {
+    if s.is_empty() { return .Str(EMPTY) }
+    let bytes = s.len().to_u32()
+    vm.made += 1
+    vm.made_bytes += bytes.to_u64()
+    let t = Text { s: move s, bytes }
+    let n = vm.free_texts.len()
+    if n > 0 {
+        let id = vm.free_texts[n - 1]
+        vm.free_texts.truncate(n - 1)
+        vm.texts[id] = move t
+        return .Str(id + HEAP)
+    }
+    vm.texts.push(move t)
+    .Str(vm.texts.len().to_u32() - 1 + HEAP)
+}
+
+pub fn Vm.atom(mut vm: Vm, s: str) -> u32 { vm.atoms.of(s) }
+
+/// Puts a string's halves together.
+pub fn Vm.flat(mut vm: Vm, id: u32) {
+    if id < HEAP || vm.texts[id - HEAP].left == NIL { return }
+    let out = ""
+    let todo: Vec<u32> = [id]
+    while todo.len() > 0 {
+        let k = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if k >= HEAP && vm.texts[k - HEAP].left != NIL {
+            todo.push(vm.texts[k - HEAP].right)
+            todo.push(vm.texts[k - HEAP].left)
+        } else {
+            out.push(vm.text(k))
+        }
+    }
+    vm.texts[id - HEAP].s = join_surrogates(move out)
+    vm.texts[id - HEAP].left = NIL
+    vm.texts[id - HEAP].right = NIL
+    vm.texts[id - HEAP].bytes = vm.texts[id - HEAP].s.len().to_u32()
+}
+
+/// A string's text. Call `flat` first on one that may be in halves.
+pub fn Vm.text(vm: Vm, id: u32) -> view str {
+    if id < HEAP { vm.atoms.names[id] } else { vm.texts[id - HEAP].s }
+}
+
+/// The string's text as an owned string.
+pub fn Vm.own(mut vm: Vm, id: u32) -> str {
+    vm.flat(id)
+    vm.text(id).to_owned()
+}
+
+/// Merges a lone high surrogate with a lone low one that follows it.
+pub fn join_surrogates(move s: str) -> str {
+    let b: [u8] = s
+    let found = false
+    let i: u64 = 0
+    // A stand-in for a surrogate is F4 8D A0..BF xx, high ones up to AF.
+    while i + 7 < b.len() {
+        if b[i] == 0xf4 && b[i + 1] == 0x8d && b[i + 2] >= 0xa0 && b[i + 2] < 0xb0 && b[i + 4] == 0xf4 && b[i + 5] == 0x8d && b[i + 6] >= 0xb0 { found = true; break }
+        i += 1
+    }
+    if !found { return s }
+    let out = ""
+    i = 0
+    while i < b.len() {
+        let (v, n) = float.paint.decode(b, i)
+        if v >= SURROGATE + 0xd800 && v < SURROGATE + 0xdc00 && i + n < b.len() {
+            let (w, m) = float.paint.decode(b, i + n)
+            if w >= SURROGATE + 0xdc00 && w < SURROGATE + 0xe000 {
+                push_unit(mut out, 0x10000 + ((v - SURROGATE - 0xd800) << 10) + (w - SURROGATE - 0xdc00))
+                i += n + m
+                continue
+            }
+        }
+        out.push(s[i..i + n])
+        i += n
+    }
+    out
+}
+
+pub fn Vm.concat(mut vm: Vm, a: u32, b: u32) -> Val {
+    if a == EMPTY { return .Str(b) }
+    if b == EMPTY { return .Str(a) }
+    let la = vm.byte_len(a)
+    let lb = vm.byte_len(b)
+    if la + lb < 48 {
+        vm.flat(a)
+        vm.flat(b)
+        let s = "${vm.text(a)}${vm.text(b)}"
+        return vm.str(join_surrogates(move s))
+    }
+    let made = vm.str("?")
+    if made is .Str(id) {
+        let t = id - HEAP
+        vm.texts[t].s = ""
+        vm.texts[t].left = a
+        vm.texts[t].right = b
+        vm.texts[t].bytes = la + lb
+        vm.made_bytes += 32
+    }
+    made
+}
+
+pub fn Vm.byte_len(vm: Vm, id: u32) -> u32 {
+    if id < HEAP { vm.atoms.names[id].len().to_u32() } else { vm.texts[id - HEAP].bytes }
+}
+
+/// UTF-16 units in some text.
+pub fn units(s: str) -> u32 {
+    let b: [u8] = s
+    let n: u32 = 0
+    for c in b { n += if c < 0x80 { 1 } else if c < 0xc0 { 0 } else if c < 0xf0 { 1 } else { 2 } }
+    // Stand-ins for lone surrogates take four bytes but one unit.
+    if n.to_u64() != s.len() {
+        let i: u64 = 0
+        while i + 3 < b.len() {
+            if b[i] == 0xf4 && b[i + 1] == 0x8d && b[i + 2] >= 0xa0 { n -= 1 }
+            i += 1
+        }
+    }
+    n
+}
+
+/// A string's length as JavaScript counts it.
+pub fn Vm.str_len(mut vm: Vm, id: u32) -> u32 {
+    vm.flat(id)
+    if id < HEAP { return units(vm.atoms.names[id]) }
+    let known = vm.texts[id - HEAP].units
+    if known != NIL { return known }
+    let n = units(vm.texts[id - HEAP].s)
+    vm.texts[id - HEAP].units = n
+    n
+}
+
+/// The byte offset of a UTF-16 position, and whether it falls inside a pair.
+pub fn Vm.offset(mut vm: Vm, id: u32, at: u32) -> (u64, bool) {
+    let n = vm.str_len(id)
+    if n == vm.byte_len(id) { return (at.to_u64(), false) }
+    let u: u32 = 0
+    let i: u64 = 0
+    if id >= HEAP && vm.texts[id - HEAP].near <= at {
+        u = vm.texts[id - HEAP].near
+        i = vm.texts[id - HEAP].near_byte.to_u64()
+    }
+    let inside = false
+    {
+        let b: [u8] = vm.text(id)
+        while u < at && i < b.len() {
+            let c = b[i]
+            let w: u32 = if c >= 0xf0 && !(c == 0xf4 && b[i + 1] == 0x8d && b[i + 2] >= 0xa0) { 2 } else { 1 }
+            if w == 2 && u + 1 == at { inside = true; break }
+            u += w
+            i += if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        }
+    }
+    if id >= HEAP && !inside { vm.texts[id - HEAP].near = u; vm.texts[id - HEAP].near_byte = i.to_u32() }
+    (i, inside)
+}
+
+/// The UTF-16 unit at a position within the string.
+pub fn Vm.unit(mut vm: Vm, id: u32, at: u32) -> u32 {
+    let (i, inside) = vm.offset(id, at)
+    let b: [u8] = vm.text(id)
+    if b[i] < 0x80 { return b[i].to_u32() }
+    let (v, _) = float.paint.decode(b, i)
+    if v >= SURROGATE + 0xd800 && v < SURROGATE + 0xe000 { return v - SURROGATE }
+    if v < 0x10000 { return v }
+    if inside { 0xdc00 + ((v - 0x10000) & 0x3ff) } else { 0xd800 + ((v - 0x10000) >> 10) }
+}
+
+/// Part of a string, by UTF-16 positions within it.
+pub fn Vm.cut(mut vm: Vm, id: u32, from: u32, to: u32) -> Val {
+    if from >= to { return .Str(EMPTY) }
+    let n = vm.str_len(id)
+    if from == 0 && to >= n { return .Str(id) }
+    let (a, split_a) = vm.offset(id, from)
+    let (b, split_b) = vm.offset(id, to)
+    if !split_a && !split_b {
+        if b - a == 1 {
+            let s = vm.text(id)[a..b].clone()
+            return .Str(vm.atoms.of(s))
+        }
+        let s = vm.text(id)[a..b].clone()
+        return vm.str(move s)
+    }
+    let out = ""
+    for i in from..to { push_unit(mut out, vm.unit(id, i)) }
+    vm.str(join_surrogates(move out))
+}
+
+/// The atom with this string's text.
+pub fn Vm.atom_of(mut vm: Vm, id: u32) -> u32 {
+    if id < HEAP { return id }
+    let known = vm.texts[id - HEAP].atom
+    if known != NIL { return known }
+    vm.flat(id)
+    let a = vm.atoms.of(vm.texts[id - HEAP].s)
+    vm.texts[id - HEAP].atom = a
+    a
+}
+
+pub fn Vm.same_text(mut vm: Vm, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a < HEAP && b < HEAP { return false }
+    vm.flat(a)
+    vm.flat(b)
+    vm.text(a) == vm.text(b)
+}
+
+/// The array index some text spells, if any.
+pub fn index_of_text(s: str) -> u32 {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 10 || !float.html.is_digit(b[0]) || (b[0] == '0' && b.len() > 1) { return NIL }
+    let v: u64 = 0
+    for c in b {
+        if !float.html.is_digit(c) { return NIL }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v < 0xffff_ffff { v.to_u32() } else { NIL }
+}
+
+pub fn Vm.key_of_atom(vm: Vm, a: u32) -> Key {
+    let i = index_of_text(vm.atoms.names[a])
+    if i == NIL { .Name(a) } else { .At(i) }
+}
