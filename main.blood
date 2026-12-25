@@ -74,8 +74,9 @@ priv fn address(target: str) -> str needs { std.sys.Fs, std.sys.Env } {
     "file://$here/$target"
 }
 
-/// Shows a window, if the arguments ask for one. Answers whether they did.
-priv fn window(o: Options, args: Vec<str>) -> bool needs { float.host.Safe, float.host.Cage, float.net.Ssl, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+/// Shows a window, if the arguments ask for one. Answers whether they did. On macOS the process that
+/// is started has nothing but the window, and an inner one is the browser.
+priv fn window(o: Options, args: Vec<str>, inner: bool) -> bool needs { float.ui.Desk, float.host.Safe, float.host.Cage, float.net.Ssl, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     if !o.png.is_empty() || o.rects || o.text { return false }
     let user = std.sys.Env.var("HOME") ?? "/tmp"
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"
@@ -87,7 +88,14 @@ priv fn window(o: Options, args: Vec<str>) -> bool needs { float.host.Safe, floa
         home = "$run/float-private-"
         for b in std.sys.Random.bytes(12) ?? [] { home.push("${b.to_u64()}") }
     }
-    float.host.renew(home, o.private_, args)
+    if !inner {
+        float.host.renew(home, o.private_, args)
+        if float.ui.on_mac() {
+            float.host.hide_memory()
+            if float.ui.front(args, o.w, o.h) != 0 { std.sys.Process.exit(1) }
+            return true
+        }
+    }
     let bad = ""
     float.ui.browse(float.ui.Browsing { url, w: o.w, h: o.h, home: home.clone(), saves: "$user/Downloads", user, scale: o.scale, private_: o.private_ }) catch { float.ui.NoDisplay { why } => { bad = why.clone() } }
     if o.private_ { std.sys.Fs.remove_tree(home) ?? () }
@@ -135,11 +143,13 @@ pub fn main() fails { std.sys.IoError } {
         }
         return
     }
+    let inner = args.len() > 0 && args[0] == "--shell-process"
+    if inner { args = args[1..].to_vec() }
     let .Some(o) = read_options(args) else {
         provide { std.sys.Host } { std.sys.Stdio.eprintln(USAGE); std.sys.Process.exit(2) }
         return
     }
-    provide { std.sys.Host, float.host.Cage, float.host.Safe, float.net.Ssl, float.page.Files } { if window(o, args) { return } }
+    provide { std.sys.Host, float.host.Cage, float.host.Safe, float.net.Ssl, float.page.Files, float.ui.Desk } { if window(o, args, inner) { return } }
     provide { std.sys.Host, float.net.Ssl } { float.net.use_lists("", std.sys.Env.var("FLOAT_LISTS") ?? "") }
     provide { std.sys.Host, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
         let url = address(o.target)

@@ -1,0 +1,213 @@
+/// A window on macOS. A process of its own has it, `native/desk.m`; this end sends it pictures and hears what the mouse and the keys do.
+///
+/// Every message is eight numbers of four bytes, the last of which says how many bytes follow.
+namespace float.ui
+
+/// The window's own process: all of it is there.
+pub extern service Desk {
+    fn run(@ptr path: [u8], w: i64, h: i64) -> i32 = "float_desk"
+}
+
+/// Is the window on macOS, where the process that is started has to be the one with the window: the
+/// browser runs in another, which says on its first line where it can be reached. Answers how that ended.
+pub fn front(args: Vec<str>, w: u64, h: u64) -> i32 needs { Desk, std.sys.Process } {
+    let c = std.sys.command(std.sys.Process.self_path() ?? "float")
+    c.args = ["--shell-process"]
+    for a in args { c.args.push(a.clone()) }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return 1 }
+    let said = std.bytes.Bytes.new()
+    loop {
+        if std.text.from_utf8_lossy(said.view_of()).contains("\n") { break }
+        if (child.read_stdout_some(mut said) ?? 0) == 0 { break }
+    }
+    let path = std.text.from_utf8_lossy(said.view_of())
+    if path.ends_with("\n") { let _ = Desk.run("${path.trim()}\0", w.to_i64(), h.to_i64()) }
+    match (try child.wait()).ok() { .Some(.Code(0)) => 0, _ => 1 }
+}
+
+/// Whether windows are macOS's here, rather than X11's.
+pub fn on_mac() -> bool { std.os.target() is .MacOs }
+
+/// Says where the window can reach the browser, and waits for it to say how large it is.
+fn open_desk(listener: std.os.Fd, path: str, w: u64, h: u64) -> Window needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { NoDisplay } {
+    std.sys.Stdio.write_out("$path\n") ?? ()
+    let poller = std.sys.Poll.open() catch { _ => { fail NoDisplay { why: "the system won't let Float wait for the window" } } }
+    // Should it end before it calls, nobody ever does.
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let seen: Vec<std.sys.PollEvent> = []
+    for _ in 0..100 {
+        let _ = std.sys.Poll.wait(mut poller, mut seen, .Some(200_000_000)) ?? 0
+        if !seen.is_empty() { break }
+    }
+    std.sys.Poll.deregister_fd(mut poller, listener.borrow()) ?? ()
+    if seen.is_empty() { std.sys.Poll.close(mut poller) ?? (); fail NoDisplay { why: "the window's process doesn't answer" } }
+    let fd = std.sys.Unix.accept(listener) catch { _ => { std.sys.Poll.close(mut poller) ?? (); fail NoDisplay { why: "the window's process doesn't answer" } } }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let win = Window { fd: move fd, poller: move poller, desk: true, next_id: 0, root: 0, depth: 24, w, h, first_key: 8 }
+    let why = "the window's process ended"
+    if win.fill(32) && win.fill(32 + get32(win.buf, 28).to_u64()) {
+        if get32(win.buf, 0) == SIZE {
+            win.hear_all()
+            win.seen = []
+            return win
+        }
+        why = std.text.from_utf8_lossy(win.buf[32..])
+    }
+    win.close()
+    fail NoDisplay { why }
+}
+
+priv const SIZE: u32 = 1
+
+/// Sends the window's process something: what it is, four numbers and bytes.
+fn Window.tell(mut w: Window, kind: u64, x: u64, y: u64, a: u64, b: u64, more: [u8]) needs { std.sys.Net } {
+    let head = Vec.with_capacity<u8>(32)
+    for v in [kind, 0, x, y, a, b, 0, more.len()] { put32(mut head, v) }
+    w.send(head)
+    if !more.is_empty() { w.send(more) }
+}
+
+/// Takes in every whole message that is here.
+fn Window.hear_all(mut w: Window) needs { std.sys.Net } {
+    let at: u64 = 0
+    let all = std.mem.take(mut w.buf)
+    while at + 32 <= all.len() {
+        let n = 32 + get32(all, at + 28).to_u64()
+        if at + n > all.len() { break }
+        w.hear(all[at..at + n])
+        at += n
+    }
+    w.buf = all[at..].to_vec()
+}
+
+priv fn signed(b: [u8], i: u64) -> f64 { let v = get32(b, i).to_f64(); if v >= 2147483648.0 { v - 4294967296.0 } else { v } }
+
+fn Window.hear(mut w: Window, b: [u8]) {
+    let raw = get32(b, 4)
+    let (x, y) = (signed(b, 8), signed(b, 12))
+    let a = get32(b, 16)
+    let held = held_on_mac(raw)
+    match get32(b, 0) {
+        1 => {
+            w.w = a.to_u64()
+            w.h = get32(b, 20).to_u64()
+            w.dense = std.num.clamp(get32(b, 24).to_f64() / 256.0, 0.5, 8.0)
+            // Only the last of several sizes in a row matters, as with places of the mouse.
+            if w.seen.len() > 0 && w.seen[w.seen.len() - 1] is .Size { .. } { let _ = w.seen.pop() ?? .Bare }
+            w.seen.push(.Size { w: w.w, h: w.h })
+        },
+        2 => {
+            if w.seen.len() > 0 && w.seen[w.seen.len() - 1] is .Move { .. } { let _ = w.seen.pop() ?? .Bare }
+            w.seen.push(.Move { x, y, buttons: a, held })
+        },
+        3 => w.seen.push(.Down { x, y, button: a, held }),
+        4 => w.seen.push(.Up { x, y, button: a, held }),
+        5 => {
+            let (dx, dy) = (signed(b, 16) / 16.0, signed(b, 20) / 16.0)
+            // A pad says so many times a second, and all of that is one way to go.
+            if w.seen.len() > 0 && w.seen[w.seen.len() - 1] is .Wheel { dx: px, dy: py, held: was, .. } && was == held {
+                let _ = w.seen.pop() ?? .Bare
+                w.seen.push(.Wheel { x, y, dx: px + dx, dy: py + dy, held })
+            } else { w.seen.push(.Wheel { x, y, dx, dy, held }) }
+        },
+        6 | 7 => {
+            let text = b[32..]
+            let cut: u64 = 0
+            while cut < text.len() && text[cut] != 0 { cut += 1 }
+            let k = mac_key(a, raw, std.text.from_utf8_lossy(text[..cut]), std.text.from_utf8_lossy(text[std.num.min(cut + 1, text.len())..]))
+            if get32(b, 0) == 6 { w.seen.push(.Key { key: k.key, code: mac_code(a), text: k.text, held: k.held, again: get32(b, 20) != 0 }) } else { w.seen.push(.KeyUp { key: k.key, code: mac_code(a), held: k.held }) }
+        },
+        8 => w.seen.push(.Paste { text: std.text.from_utf8_lossy(b[32..]) }),
+        9 => w.seen.push(.Close),
+        11 => w.seen.push(.Open { url: std.text.from_utf8_lossy(b[32..]) }),
+        _ => {},
+    }
+}
+
+/// On a Mac the command key does what the control key does elsewhere, and that is what Float and the
+/// pages hear of: they are told of a system like Linux. The control key counts as the system's key.
+priv fn held_on_mac(raw: u32) -> u32 { raw & 9 | (if raw & 64 != 0 { 4u32 } else { 0 }) | (if raw & 4 != 0 { 64u32 } else { 0 }) }
+
+priv struct Pressed { key: str, text: str, held: u32 }
+
+/// What a key means: `typed` is what it types, and `plain` what it would with only shift held.
+priv fn mac_key(k: u32, raw: u32, typed: str, plain: str) -> Pressed {
+    let held = held_on_mac(raw)
+    let command = held & 4 != 0
+    let control = held & 64 != 0
+    let option = held & 8 != 0
+    let shift = held & 1
+    let name = mac_name(k)
+    if !name.is_empty() {
+        if name == "Tab" && control { return Pressed { key: name, text: "", held: held & ~64 | 4 } }
+        if name.starts_with("Arrow") && command {
+            // To the ends of a line, or of everything.
+            return match name { "ArrowLeft" => Pressed { key: "Home", text: "", held: shift }, "ArrowRight" => Pressed { key: "End", text: "", held: shift }, "ArrowUp" => Pressed { key: "Home", text: "", held: shift | 4 }, _ => Pressed { key: "End", text: "", held: shift | 4 } }
+        }
+        // By words.
+        if name is "ArrowLeft" | "ArrowRight" | "Backspace" | "Delete" && option { return Pressed { key: name, text: "", held: held & ~8 | 4 } }
+        return Pressed { key: name.clone(), text: if name == "Enter" { "\n" } else { "" }, held }
+    }
+    if command {
+        match (plain, shift) {
+            ("[", _) => return Pressed { key: "ArrowLeft", text: "", held: 8 },
+            ("]", _) => return Pressed { key: "ArrowRight", text: "", held: 8 },
+            ("{", _) => return Pressed { key: "PageUp", text: "", held: 4 },
+            ("}", _) => return Pressed { key: "PageDown", text: "", held: 4 },
+            ("y", 0) => return Pressed { key: "h", text: "h", held: 4 },
+            _ => {},
+        }
+        return Pressed { key: plain.clone(), text: plain.clone(), held }
+    }
+    if control {
+        // Ways to move that every field on a Mac knows.
+        let to = match plain { "a" => "Home", "e" => "End", "b" => "ArrowLeft", "f" => "ArrowRight", "p" => "ArrowUp", "n" => "ArrowDown", "h" => "Backspace", "d" => "Delete", _ => "" }
+        if !to.is_empty() { return Pressed { key: to, text: "", held: shift } }
+        return Pressed { key: plain.clone(), text: plain.clone(), held }
+    }
+    // The option key is how a letter is made, not something held besides.
+    if !typed.is_empty() { return Pressed { key: typed.clone(), text: typed.clone(), held: held & ~8 } }
+    Pressed { key: if plain.is_empty() { "Unidentified" } else { plain.clone() }, text: "", held }
+}
+
+/// The name of a key that types nothing.
+priv fn mac_name(k: u32) -> str {
+    match k {
+        36 | 76 => "Enter", 48 => "Tab", 51 => "Backspace", 53 => "Escape", 117 => "Delete", 114 => "Insert", 115 => "Home", 119 => "End", 116 => "PageUp", 121 => "PageDown",
+        123 => "ArrowLeft", 124 => "ArrowRight", 125 => "ArrowDown", 126 => "ArrowUp", 54 | 55 => "Control", 59 | 62 => "Meta", 56 | 60 => "Shift", 58 | 61 => "Alt", 57 => "CapsLock", 71 => "Clear", 110 => "ContextMenu",
+        122 => "F1", 120 => "F2", 99 => "F3", 118 => "F4", 96 => "F5", 97 => "F6", 98 => "F7", 100 => "F8", 101 => "F9", 109 => "F10", 103 => "F11", 111 => "F12", 105 => "F13", 107 => "F14", 113 => "F15",
+        _ => "",
+    }
+}
+
+priv const LETTERS: str = "ASDFHGZXCV BQWERYT"
+
+/// Where a key sits, whatever it types.
+priv fn mac_code(k: u32) -> str {
+    if k < 18 && k != 10 { let i = k.to_u64(); return "Key${LETTERS[i..i + 1]}" }
+    if k >= 82 && k <= 92 && k != 90 { return "Numpad${if k > 90 { k - 83 } else { k - 82 }}" }
+    match k {
+        10 => "IntlBackslash", 18 => "Digit1", 19 => "Digit2", 20 => "Digit3", 21 => "Digit4", 22 => "Digit6", 23 => "Digit5", 24 => "Equal", 25 => "Digit9", 26 => "Digit7", 27 => "Minus", 28 => "Digit8", 29 => "Digit0",
+        30 => "BracketRight", 31 => "KeyO", 32 => "KeyU", 33 => "BracketLeft", 34 => "KeyI", 35 => "KeyP", 37 => "KeyL", 38 => "KeyJ", 39 => "Quote", 40 => "KeyK", 41 => "Semicolon", 42 => "Backslash", 43 => "Comma",
+        44 => "Slash", 45 => "KeyN", 46 => "KeyM", 47 => "Period", 49 => "Space", 50 => "Backquote", 76 => "NumpadEnter", 65 => "NumpadDecimal", 67 => "NumpadMultiply", 69 => "NumpadAdd", 75 => "NumpadDivide", 78 => "NumpadSubtract", 81 => "NumpadEqual",
+        55 => "ControlLeft", 54 => "ControlRight", 59 => "MetaLeft", 62 => "MetaRight", 56 => "ShiftLeft", 60 => "ShiftRight", 58 => "AltLeft", 61 => "AltRight", 71 => "NumLock",
+        _ => mac_name(k),
+    }
+}
+
+test "a Mac's keys" {
+    assert mac_code(0) == "KeyA" && mac_code(9) == "KeyV" && mac_code(11) == "KeyB" && mac_code(17) == "KeyT" && mac_code(82) == "Numpad0" && mac_code(92) == "Numpad9" && mac_code(36) == "Enter" && mac_code(255) == ""
+    let copy = mac_key(8, 64, "c", "c")
+    assert copy.key == "c" && copy.held == 4
+    let accent = mac_key(14, 8, "é", "e")
+    assert accent.key == "é" && accent.text == "é" && accent.held == 0
+    let start = mac_key(123, 65, "", "")
+    assert start.key == "Home" && start.held == 1
+    let word = mac_key(124, 8, "", "")
+    assert word.key == "ArrowRight" && word.held == 4
+    let tab = mac_key(48, 5, "\t", "\t")
+    assert tab.key == "Tab" && tab.held == 5
+    let back = mac_key(33, 64, "[", "[")
+    assert back.key == "ArrowLeft" && back.held == 8
+    assert mac_key(36, 0, "\r", "\r").text == "\n" && mac_key(0, 0, "a", "a").text == "a" && mac_key(55, 64, "", "").key == "Control"
+}
