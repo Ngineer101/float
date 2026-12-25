@@ -675,7 +675,7 @@ priv fn Painter.text(p: Painter, mut c: Canvas, faces: Faces, s: float.css.Style
     while i < to {
         let (code, n) = decode(b, i)
         let g = faces.look(face, code)
-        if i > from && s.letter_spacing == 0.0 { pen += faces.kerning(last, g) * s.font_size }
+        if i > from { pen += faces.kerning(last, g) * s.font_size }
         last = g
         if code > 32 && code != 0xa0 && pen < at.clip.x + at.clip.w { c.glyph(faces, g.face, g.glyph, s.font_size, pen, y, at.clip, col) }
         pen += g.advance * s.font_size + s.letter_spacing

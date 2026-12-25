@@ -2,9 +2,9 @@
 namespace float.paint
 
 /// A line made of straight pieces, and whether it ends where it began.
-struct Trail {
-    dots: Vec<Point> = []
-    closed: bool = false
+pub struct Trail {
+    pub dots: Vec<Point> = []
+    pub closed: bool = false
 }
 
 priv struct Reader {
@@ -257,7 +257,7 @@ priv fn piece(mut out: Vec<Vec<Point>>, move ring: Vec<Point>) {
 }
 
 priv fn disc(mut out: Vec<Vec<Point>>, p: Point, r: f64, scale: f64) {
-    let n = std.num.clamp(std.f64.ceil(std.f64.sqrt(r * scale) * 6.0), 8.0, 64.0)
+    let n = std.num.clamp(std.f64.ceil(std.f64.sqrt(r * scale) * 12.0), 8.0, 256.0)
     let ring: Vec<Point> = []
     let i: f64 = 0.0
     while i < n {
@@ -294,7 +294,6 @@ fn stroke_of(list: Vec<Trail>, v: float.css.Vector, wide: f64, dash: Vec<f64>, f
             if v.cap is .Square { piece(mut out, [Point { x: p.x - r, y: p.y - r }, Point { x: p.x + r, y: p.y - r }, Point { x: p.x + r, y: p.y + r }, Point { x: p.x - r, y: p.y + r }]) }
             continue
         }
-        if n == 2 { closed = false }
         let last = if closed { n } else { n - 1 }
         for i in 0..last {
             let a = dots[i]

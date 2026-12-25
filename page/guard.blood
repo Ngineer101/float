@@ -326,6 +326,7 @@ pub fn Page.may_eval(mut p: Page, doc: u32, text: str, wasm: bool = false) -> bo
 
 /// What `want` does, for a script that waits to hear how it went even when that is known.
 pub fn Page.want_again(mut p: Page, url: str, what: What, node: u32) {
+    if what is .Picture && p.dozes(node) { return }
     let had = p.asked.contains("${if what is .Sheet { "s" } else { "p" }}$url")
     p.want(url, what, node)
     if had && p.lost.contains(url) { p.refused.push(Want { url: url.clone(), what }) }

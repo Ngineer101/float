@@ -203,8 +203,15 @@ pub struct Page {
     pub scene: float.css.Scene = float.css.Scene {}
     pub styles: float.css.Styles = float.css.Styles.empty()
     pub pics: float.paint.Pictures = float.paint.Pictures {}
+    /// What drawings are held to, by the numbers scripts know them by.
+    clips: Map<u32, float.paint.Mask> = Map.new()
+    next_clip: u32 = 0
     pub engine: Option<float.layout.Engine> = .None
     pub rects: Vec<float.paint.Rect> = []
+    /// Whether scripts run, which lazy pictures need. Those not sent for yet, and those that came near.
+    pub scripted: bool = false
+    lazy: Vec<u32> = []
+    awake: Set<u32> = Set.new()
     pub tall: f64 = 0.0
     pub wide: f64 = 0.0
     pub stale: Vec<u32> = []
@@ -228,7 +235,7 @@ pub struct Page {
     pub registered: Vec<float.css.Property> = []
     priv nameless: u64 = 0
     /// The size of what is seen in each frame.
-    priv views: Map<u32, float.layout.Extent> = Map.new()
+    views: Map<u32, float.layout.Extent> = Map.new()
     pub scroll_x: f64 = 0.0
     pub scroll_y: f64 = 0.0
     /// Elements scrolled within themselves.
@@ -241,6 +248,10 @@ pub struct Page {
     pub chosen: Option<Chosen> = .None
     /// Fonts that came in and wait for the layout to be over.
     priv fonts: Vec<(str, Option<Vec<u8>>)> = []
+    /// The font files that have come, or didn't. Those on their way aren't here but in `asked`.
+    priv font_files: Map<str, Option<Vec<u8>>> = Map.new()
+    /// The fonts that scripts brought along.
+    pub own_faces: Vec<float.css.FontFace> = []
     priv faces: float.paint.Faces = float.paint.Faces.fixed()
     priv stylist: float.css.Stylist
     priv sizes: Map<u32, float.layout.Extent> = Map.new()
@@ -422,6 +433,7 @@ pub fn Page.refresh(mut p: Page) {
         p.dirty = SHEETS
     }
     p.dirty = CLEAN
+    p.wake()
 }
 
 /// Moves transitions and animations to another moment on the page's clock.
@@ -496,12 +508,15 @@ priv fn Page.settle(mut p: Page) {
     }
     if std.mem.take(mut p.engine) is .Some(e) { p.faces = (move e).into_faces() }
     let faces = std.mem.replace(mut p.faces, float.paint.Faces.fixed())
-    faces.declare(p.stylist.all_fonts())
+    let all = p.stylist.all_fonts()
+    for x in p.own_faces { all.push(x.clone()) }
+    faces.declare(all)
     for f in std.mem.replace(mut p.fonts, []) { faces.give(f.0, f.1) }
     faces.use_stacks(p.styles.extras.stacks)
     let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, p.screen.width, p.screen.height)
     p.tall = e.run()
-    for url in std.mem.replace(mut e.faces.wanted, []) { p.want(url, .Font, float.dom.ROOT) }
+    let again = false
+    for url in std.mem.replace(mut e.faces.wanted, []) { if p.want_font(url) { again = true } }
     e.index(p.doc.nodes.len())
     for node in p.scrolls.keys() {
         let at = p.scrolls.lookup(node) ?? float.layout.Extent { w: 0.0, h: 0.0 }
@@ -517,7 +532,35 @@ priv fn Page.settle(mut p: Page) {
     p.engine = .Some(move e)
     p.dirty = CLEAN
     p.looks += 1
+    if again { p.dirty = LAYOUT; p.settle() }
 }
+
+/// Sends for a font, or says that it is here already.
+fn Page.want_font(mut p: Page, url: str) -> bool {
+    if p.font_files.get_view(url) is .Some(b) { p.fonts.push((url.clone(), b.to_owned())); return true }
+    p.want(url, .Font, float.dom.ROOT)
+    false
+}
+
+/// What became of a font file: 0 when nobody asked, 1 on its way, 2 here, 3 lost.
+pub fn Page.font_state(p: Page, url: str) -> u8 {
+    if url.starts_with("local:") { return if float.css.local_font(url) is .Some(_) { 2 } else { 3 } }
+    if p.font_files.get_view(url) is .Some(b) { return if b is .Some(_) { 2 } else { 3 } }
+    if p.asked.contains("f$url") { 1 } else { 0 }
+}
+
+/// Sends for a font that a script asks for.
+pub fn Page.load_font(mut p: Page, url: str) { if p.font_state(url) == 0 { p.want(url, .Font, float.dom.ROOT); if !p.asked.contains("f$url") { let _ = p.font_files.insert(url.clone(), .None) } } }
+
+/// Takes in a font that a script has made, answering whether it is one.
+pub fn Page.put_font(mut p: Page, name: str, data: Vec<u8>) -> bool {
+    let fine = float.paint.is_font(data)
+    let _ = p.font_files.insert(name.clone(), if fine { .Some(data.clone()) } else { .None })
+    fine
+}
+
+/// The fonts on their way.
+pub fn Page.fonts_due(p: Page) -> Vec<str> { [k[1..].clone() for k in p.asked.keys() if k.starts_with("f") && !p.font_files.contains(k[1..])] }
 
 /// Gives the page another size, and room for its media queries to change their minds.
 pub fn Page.resize(mut p: Page, w: f64, h: f64, zoom: f64, dark: bool) {
@@ -529,6 +572,7 @@ pub fn Page.scroll_to(mut p: Page, x: f64, y: f64) {
     p.scroll_x = std.num.clamp(x, 0.0, std.num.max(p.wide - p.screen.width, 0.0))
     p.scroll_y = std.num.clamp(std.f64.round(y), 0.0, std.num.max(std.f64.ceil(p.tall) - p.screen.height, 0.0))
     p.hold()
+    p.wake()
 }
 
 /// Keeps what is fixed or sticky in its place.
@@ -569,9 +613,11 @@ fn part_of(what: What) -> str { match what { .Sheet => "style-src-elem", .Font =
 /// Takes in a file the page wanted, answering whether it was of any use.
 pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
     if w.what is .Font {
-        p.fonts.push((w.url.clone(), if got.ok() { .Some(got.body.clone()) } else { .None }))
+        let fine = got.ok() && float.paint.is_font(got.body)
+        p.fonts.push((w.url.clone(), if fine { .Some(got.body.clone()) } else { .None }))
+        let _ = p.font_files.insert(w.url.clone(), if fine { .Some(got.body.clone()) } else { .None })
         p.touch(LAYOUT)
-        return got.ok()
+        return fine
     }
     if !got.ok() {
         p.lost.insert(w.url.clone(), true)
@@ -829,7 +875,7 @@ pub fn picture(a: Answer, faces: float.paint.Faces) -> Option<float.paint.Shot> 
     let head = std.text.from_utf8_lossy(a.body[0..std.num.min(a.body.len(), 512)])
     if a.kind.contains("svg") || head.contains("<svg") { return svg_shot(a.body, faces) }
     let img = image.decode(a.body, image.Caps.default()) catch { _ => return .None }
-    .Some(float.paint.shot(img))
+    .Some(float.paint.shot(upright(img, way_up(a.body))))
 }
 
 /// An SVG file, drawn larger than it says when it is small, since backgrounds stretch them.
@@ -867,14 +913,16 @@ priv fn svg_shot(data: Vec<u8>, faces: float.paint.Faces) -> Option<float.paint.
 
 /// Finds the pictures the page shows: `<img>`, inline SVGs and backgrounds.
 priv fn Page.find_pictures(mut p: Page) {
+    p.lazy = []
     let base = p.base()
     let at = p.doc.next_shown(float.dom.ROOT)
     while at != float.dom.NIL {
         if p.doc.nodes[at].kind is .Element && !(p.styles.list[p.styles.of[at]].display is .None) {
             match p.doc.nodes[at].name {
                 "img" | "input" => {
-                    let src = p.source_of(at)
-                    if !src.is_empty() { p.show_picture(at, absolute(if p.doc.nodes[at].owner == float.dom.ROOT { base.clone() } else { p.base_of(p.doc.nodes[at].owner) }, src)) }
+                    let c = p.choose(at)
+                    if p.dozes(at) { p.lazy.push(at) }
+                    if !c.url.trim().is_empty() { p.show_picture(at, absolute(if p.doc.nodes[at].owner == float.dom.ROOT { base.clone() } else { p.base_of(p.doc.nodes[at].owner) }, c.url), c.density) }
                 },
                 "svg" => { if !(p.doc.nodes[p.doc.nodes[at].parent].ns is .Svg) { p.inline_svg(at) } },
                 _ => {},
@@ -893,27 +941,16 @@ priv fn Page.find_pictures(mut p: Page) {
     }
 }
 
-priv fn Page.show_picture(mut p: Page, id: u32, url: str) {
+priv fn Page.show_picture(mut p: Page, id: u32, url: str, density: f64) {
     if p.has_rules() && !p.may_want(id, url, "img-src") { let _ = p.sizes.remove(id); let _ = p.pics.of.remove(id); return }
     if p.pics.by_url.get_view(url) is .Some(img) {
-        p.sizes.insert(id, float.layout.Extent { w: if img.w > 0.0 { img.w } else { 300.0 }, h: if img.h > 0.0 { img.h } else if img.ratio > 0.0 { 300.0 / img.ratio } else { 150.0 } })
+        p.sizes.insert(id, float.layout.Extent { w: if img.w > 0.0 { img.w / density } else if img.h > 0.0 && img.ratio > 0.0 { img.h / density * img.ratio } else { 300.0 }, h: if img.h > 0.0 { img.h / density } else if img.ratio > 0.0 { (if img.w > 0.0 { img.w / density } else { 300.0 }) / img.ratio } else { 150.0 } })
         p.pics.of.insert(id, url.clone())
     } else {
         let _ = p.sizes.remove(id)
         let _ = p.pics.of.remove(id)
-        p.want(url, .Picture, id)
+        if !p.dozes(id) { p.want(url, .Picture, id) }
     }
-}
-
-/// The address an `<img>` shows, taking the first of `srcset` when there is no `src`.
-priv fn Page.source_of(p: Page, id: u32) -> str {
-    if p.doc.is_html(id, "input") && !(p.doc.attr(id, "type") is .Some(t) && t == "image") { return "" }
-    if p.doc.attr(id, "src") is .Some(v) { return v.to_owned() }
-    if p.doc.attr(id, "srcset") is .Some(v) {
-        let set: str = v.to_owned()
-        for w in set.trim().split(" ") { return w.replace(",", "") }
-    }
-    ""
 }
 
 /// Notes the size an `<svg>` in the page would have. A negative width stands for all there is.

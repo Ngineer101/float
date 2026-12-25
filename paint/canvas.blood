@@ -199,7 +199,7 @@ priv fn mix(under: u8, over: u8, a: u32) -> u8 {
     ((under.to_u32() * (255 - a) + over.to_u32() * a + 127) / 255).to_u8()
 }
 
-priv fn Canvas.blend(mut c: Canvas, i: u64, col: float.css.Rgba, cover: u32) {
+fn Canvas.blend(mut c: Canvas, i: u64, col: float.css.Rgba, cover: u32) {
     let a = (col.a.to_u32() * cover + 127) / 255
     if a == 0 { return }
     let under = c.px[i + 3].to_u32()
@@ -476,7 +476,7 @@ priv fn Canvas.recolor(mut c: Canvas, m: [f64; 12]) {
 }
 
 /// A Gaussian blur, or three box blurs that come close to one.
-priv fn Canvas.blur(mut c: Canvas, sigma: f64) {
+fn Canvas.blur(mut c: Canvas, sigma: f64) {
     if sigma < 0.3 || c.w == 0 || c.h == 0 { return }
     let half = std.num.max(std.f64.round(sigma * 0.94).to_u64(), 1)
     let n = c.w * c.h

@@ -96,13 +96,29 @@ pub fn Faces.give(mut f: Faces, url: str, file: Option<Vec<u8>>) {
     for i in 0..f.web.len() {
         let w: view Web = f.web[i]
         if w.font != NO_FACE || w.turn >= w.face.urls.len() || w.face.urls[w.turn] != url { continue }
-        f.web[i].font = at
+        f.web[i].font = f.fitted(at, f.web[i].face.clone())
         if at == NO_FACE {
             f.web[i].turn += 1
             f.web[i].asked = false
+            f.adopt(i)
         }
     }
     f.other = Map.new()
+}
+
+/// Notes a font this machine has under the name a web font goes by.
+priv fn Faces.adopt(mut f: Faces, i: u64) {
+    while f.web[i].font == NO_FACE && f.web[i].turn < f.web[i].face.urls.len() && f.web[i].face.urls[f.web[i].turn].starts_with("local:") {
+        if float.css.local_font(f.web[i].face.urls[f.web[i].turn]) is .Some(n) && n < f.slot.len() { f.web[i].font = f.fitted(f.slot[n], f.web[i].face.clone()); return }
+        f.web[i].turn += 1
+    }
+}
+
+/// A font with the measures a stylesheet gives it.
+priv fn Faces.fitted(mut f: Faces, at: u32, w: float.css.FontFace) -> u32 {
+    if at == NO_FACE || w.ascent < 0.0 && w.descent < 0.0 && w.gap < 0.0 && w.size == 1.0 { return at }
+    if f.fonts[at.to_u64()].measured(w.ascent, w.descent, w.gap, w.size) is .Some(font) { f.fonts.push(font); return (f.fonts.len() - 1).to_u32() }
+    at
 }
 
 priv fn read_web(move data: Vec<u8>) -> Option<Font> {
@@ -160,6 +176,9 @@ priv fn try_font(path: str) -> Option<Font> needs { std.sys.Fs } {
     let f = Font.read(move data) catch { NotAFont {} => return .None }
     .Some(move f)
 }
+
+/// Whether a file holds a font.
+pub fn is_font(data: Vec<u8>) -> bool { read_web(data.clone()) is .Some(_) }
 
 /// Loads the fonts this machine has.
 pub fn Faces.load() -> Faces needs { std.sys.Fs } {
@@ -229,6 +248,7 @@ priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
     for i in f.tries(face) {
         let at = i.to_u64()
         if !covers(f.web[at].face, c) { continue }
+        f.adopt(at)
         if f.web[at].font != NO_FACE {
             let look = (face - NAMED) % 2048
             let weight = look % 1024
@@ -293,6 +313,14 @@ pub fn Faces.metrics(f: Faces, face: u32, size: f64) -> Metrics {
     Metrics { ascent, descent, line: ascent + descent + std.f64.round(font.gap * size) }
 }
 
+/// Shares of the font size: the top of the em square, and the hanging and ideographic baselines.
+pub fn Faces.lines(f: Faces, face: u32) -> [f64; 3] {
+    if f.fonts.len() == 0 { return [0.8, 0.64, -0.2] }
+    let at = f.slot[f.base(face).to_u64()]
+    for i in f.tries(face) { if f.web[i].font != NO_FACE && covers(f.web[i].face, 32) { at = f.web[i].font; break } }
+    [f.fonts[at.to_u64()].em_top, f.fonts[at.to_u64()].hanging, f.fonts[at.to_u64()].standing]
+}
+
 /// Kerning between two picks, which only applies within a face.
 fn Faces.kerning(f: Faces, a: Pick, b: Pick) -> f64 {
     if a.face != b.face || f.fonts.len() == 0 { return 0.0 }
@@ -310,7 +338,7 @@ pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u
         let (c, n) = decode(b, i)
         let g = f.pick(face, c)
         w += g.advance * s.font_size
-        if i > from && s.letter_spacing == 0.0 { w += f.kerning(last, g) * s.font_size }
+        if i > from { w += f.kerning(last, g) * s.font_size }
         last = g
         if !is_invisible(c) { w += s.letter_spacing }
         if c == 32 || c == 0xa0 { w += s.word_spacing }

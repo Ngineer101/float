@@ -46,6 +46,7 @@ const tick = (paint) => {
     nesting = 0;
   }
   if (paint) {
+    sizeFrames();
     moveOn();
     const list = frames;
     frames = [];
@@ -280,15 +281,6 @@ const streamComing = (c) => {
 };
 // Scripts, pictures and other files
 
-const pictures = new Map();
-const loadImage = (e) => {
-  const u = e.localName === "input" ? e.src : e.currentSrc; if (!u) { pictures.delete(e); return; }
-  if (pictures.get(e) === u && $.pictureSize(u)) return;
-  if (rules()) { const ok = $.guard("want", docOf(e), "img-src", u, e, !!of(e).was); of(e).was = true; breached(); if (!ok) { pictures.delete(e); queueTask(() => fire(e, "error")); return; } }
-  pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u, e);
-};
-/** Tells every element showing a picture how it went. */
-const settlePicture = (url, ok) => { for (const [e, u] of [...pictures]) if (u === url) { pictures.delete(e); if (ok) of(e).broken = false; fire(e, ok ? "load" : "error"); } };
 const loadLink = (e) => {
   const href = e.href, rel = lower(e.rel);
   if (!href || of(e).got === href || e.hasAttribute("disabled") && /(^|\s)stylesheet(\s|$)/.test(rel)) return;
@@ -476,6 +468,18 @@ class IntersectionObserver {
 expose(ResizeObserver, ResizeObserverEntry, IntersectionObserver, IntersectionObserverEntry);
 const wake = () => { if (!frames.some((f) => f.f === nothing)) frames.push({ id: ++frameId, f: nothing }); };
 const nothing = () => { };
+/** Tells the windows of frames that they have another size. */
+const sizeFrames = () => {
+  let any = false;
+  for (const e of [...framesHere]) {
+    const s = of(e); if (!e.isConnected || !s.frame || s.frame.away) continue;
+    const w = e.clientWidth, h = e.clientHeight, was = s.sized; s.sized = [w, h];
+    if (was && (was[0] !== w || was[1] !== h)) { any = true; guard(() => fire(s.frame.window, "resize"), window); $.jobs(); }
+  }
+  if (any) { choosePictures(); askMedia(); }
+};
+/** Tells media lists that they have another answer. */
+const askMedia = () => { for (const q of mediaLists) { const now = q.matches; if (of(q).was !== now) { of(q).was = now; fire(q, "change", { media: q.media, matches: now }, MediaQueryListEvent); } } };
 /** Tells the observers what has changed since they last looked. */
 const look = () => {
   for (const o of sizers) {
@@ -504,7 +508,7 @@ const look = () => {
     const list = s.records.splice(0);
     if (list.length) { guard(s.f, o, list, o); $.jobs(); }
   }
-  for (const q of mediaLists) { const now = q.matches; if (of(q).was !== now) { of(q).was = now; fire(q, "change", { media: q.media, matches: now }, MediaQueryListEvent); } }
+  askMedia();
 };
 
 // Odds and ends
@@ -538,8 +542,6 @@ const subtle = { async digest(how, data) { const n = str(isObj(how) ? how.name :
 const crypto = Object.create(Crypto.prototype);
 class Screen { get width() { return $.screen()[0]; } get height() { return $.screen()[1]; } get availWidth() { return this.width; } get availHeight() { return this.height; } get availTop() { return 0; } get availLeft() { return 0; } get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return { type: "landscape-primary", angle: 0, addEventListener() { }, removeEventListener() { } }; } }
 const screen = Object.create(Screen.prototype);
-const fontSet = { ready: Promise.resolve(), status: "loaded", size: 0, check() { return true; }, load() { return Promise.resolve([]); }, add() { return this; }, delete() { return false; }, has() { return false; }, forEach() { }, addEventListener() { }, removeEventListener() { }, [Symbol.iterator]() { return [][Symbol.iterator](); } };
-$.hide(window, "FontFace", class FontFace { constructor(family) { this.family = family; this.status = "loaded"; this.loaded = Promise.resolve(this); } load() { return this.loaded; } }, 5);
 const sockets = new Map();
 class WebSocket extends EventTarget {
   constructor(u, names = []) {
@@ -783,7 +785,7 @@ const hooks = {
   piece(id, b) { asks.get(id)?.piece(b); }, ended(id, why) { const x = asks.get(id); asks.delete(id); x?.over(why); },
   opened(id, name) { sockets.get(id)?.opened(name); }, said(id, v) { sockets.get(id)?.said(v); }, hungUp(id, code, why, clean) { const x = sockets.get(id); sockets.delete(id); x?.shut(code, why, clean); },
   halt() { for (const [id, x] of [...asks]) { dropAsk(id); if (x.stop) x.stop(); else x.over("stopped"); } },
-  picture(url, ok) { settlePicture(url, ok); }, sheet(url, ok) { const l = sheets.get(url); sheets.delete(url); for (const f of l ?? []) f(ok); },
+  picture(url, ok) { settlePicture(url, ok); }, font() { tallyFonts(); }, sheet(url, ok) { const l = sheets.get(url); sheets.delete(url); for (const f of l ?? []) f(ok); },
   heardFrom, becomeWorker,
   work, workModule,
   workerLost(id) { const x = workers.get(id); workers.delete(id); x?.lost(); },
@@ -803,10 +805,10 @@ const hooks = {
   parsed() { of(document).parser.over = true; $.call($.pEnd, document); settleIn(document); for (const e of $.call($.queryAll, document, "[autofocus]")) { setFocus(e); break; } },
   stage(s) { setStageOf(document, s); },
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
-  loaded() { stage = "complete"; fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
+  loaded() { stage = "complete"; queueTask(tallyFonts); fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
   leave() { for (const w of windowsHere()) { fire(w, "pagehide", { persisted: false }, PageTransitionEvent); fire(w, "unload"); } areas.local.save(); areas.session.save(); saveBases(); },
   unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) ? v.stack || show(v, 0, []) : str(v))); },
-  resized() { fire(window, "resize"); }, scrolled,
+  resized() { fire(window, "resize"); choosePictures(); }, scrolled,
   /** Goes through the part of the history that this page made itself; answers whether that got there. */
   travelled(n) {
     if (place_ + n < 0 || place_ + n >= entries.length) return false;

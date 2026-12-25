@@ -1,0 +1,152 @@
+/// The page's canvases, which scripts draw on. Each is a picture named `canvas:` and a number.
+namespace float.page
+
+/// Makes an empty canvas, or empties the one there is.
+pub fn Page.board(mut p: Page, key: str, w: u64, h: u64) {
+    let shot = float.paint.Shot { img: image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.filled<u8>(w * h * 4, 0) }, w: w.to_f64(), h: h.to_f64(), ratio: if h > 0 { w.to_f64() / h.to_f64() } else { 0.0 } }
+    let _ = p.pics.by_url.insert(key.clone(), move shot)
+    p.looks += 1
+}
+
+pub fn Page.drop_board(mut p: Page, key: str) { let _ = p.pics.by_url.remove(key) }
+
+/// Has an element show a canvas, or nothing.
+pub fn Page.show_board(mut p: Page, node: u32, key: str) {
+    if key.is_empty() { let _ = p.pics.of.remove(node) } else { let _ = p.pics.of.insert(node, key.clone()) }
+    p.looks += 1
+}
+
+/// Gives a canvas another's picture.
+pub fn Page.move_board(mut p: Page, from: str, to: str) {
+    if p.pics.by_url.remove(from) is .Some(shot) { let _ = p.pics.by_url.insert(to.clone(), move shot) }
+    p.looks += 1
+}
+
+/// The numbers of a size in the way CSS writes it.
+pub fn Page.reach(mut p: Page, prop: str, text: str, em: f64, rem: f64) -> f64 {
+    let up = float.css.Style { font_size: em }
+    let st = float.css.Style.inherit(up)
+    let u = float.css.Units { em, rem, vw: p.screen.width, vh: p.screen.height, ch: em / 2.0 }
+    let t = float.css.trimmed(float.css.tokenize(text))
+    if !st.apply_font(prop, t, up, u, mut p.styles.extras) { st.apply(prop, t, up, u, mut p.styles.extras) }
+    match prop { "font-size" => st.font_size, "font-weight" => st.weight, "word-spacing" => st.word_spacing, _ => st.letter_spacing }
+}
+
+/// How words are drawn: their font's names, and size, weight, slant, spacing and squeeze.
+pub struct Pen {
+    pub family: str
+    pub size: f64
+    pub weight: f64
+    pub italic: bool
+    pub letters: f64
+    pub words: f64
+    pub squeeze: f64
+    pub kern: bool
+}
+
+/// The outlines of a line of words, how long it is, and how far its font reaches up and down.
+pub fn Page.words(mut p: Page, text: str, x: f64, y: f64, pen: Pen, scale: f64) -> (Vec<Vec<float.paint.Point>>, f64, f64, f64, [f64; 3]) {
+    if p.engine is .None { p.refresh() }
+    let st = float.css.Style { font_size: pen.size, weight: pen.weight, italic: pen.italic, letter_spacing: pen.letters, word_spacing: pen.words }
+    let u = float.css.Units {}
+    let plain = float.css.Style {}
+    st.apply("font-family", float.css.trimmed(float.css.tokenize(pen.family)), plain, u, mut p.styles.extras)
+    let .Some(engine) = std.mem.take(mut p.engine) else { return ([], 0.0, 0.0, 0.0, [0.8, 0.64, -0.2]) }
+    let e = move engine
+    e.faces.use_stacks(p.styles.extras.stacks)
+    let (shape, wide) = float.paint.word_shapes(mut e.faces, st, text, x, y, pen.squeeze, scale, pen.kern)
+    let m = e.faces.metrics(e.faces.face_of(st), pen.size)
+    let lines = e.faces.lines(e.faces.face_of(st))
+    let wanted = std.mem.replace(mut e.faces.wanted, [])
+    p.engine = .Some(move e)
+    for url in wanted { if p.want_font(url) { p.dirty = std.num.max(p.dirty, LAYOUT) } }
+    (move shape, wide, m.ascent, m.descent, lines)
+}
+
+/// Lays a shape on a canvas. `with` names the picture its dye takes from.
+pub fn Page.lay(mut p: Page, key: str, shape: Vec<Vec<float.paint.Point>>, even: bool, dye: float.paint.Dye, with: str, look: float.paint.Look) {
+    let .Some(shot) = p.pics.by_url.remove(key) else { return }
+    let float.paint.Shot { img, w, h, ratio } = move shot
+    let c = float.paint.blank(0, 0)
+    c.w = img.w.to_u64()
+    c.h = img.h.to_u64()
+    let own = if with == key { image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() } } else { image.Image { w: 0, h: 0, pixels: [] } }
+    let image.Image { pixels, .. } = move img
+    c.px = move pixels
+    let clip = p.clips.get_view(look.clip)
+    if with != key && p.pics.by_url.get_view(with) is .Some(other) { c.lay(shape, even, dye, other.img, look, clip) } else { c.lay(shape, even, dye, own, look, clip) }
+    let (cw, ch) = (c.w.to_u32(), c.h.to_u32())
+    let px = std.mem.replace(mut c.px, [])
+    let _ = p.pics.by_url.insert(key.clone(), float.paint.Shot { img: image.Image { w: cw, h: ch, pixels: move px }, w, h, ratio })
+    p.looks += 1
+}
+
+/// Notes a shape that drawing is to stay in, within an earlier one.
+pub fn Page.clip(mut p: Page, key: str, shape: Vec<Vec<float.paint.Point>>, even: bool, inside: u32) -> u32 {
+    let (w, h) = if p.pics.by_url.get_view(key) is .Some(s) { (s.img.w.to_u64(), s.img.h.to_u64()) } else { return 0 }
+    let m = float.paint.clip_of(shape, even, w, h, p.clips.get_view(inside))
+    p.next_clip += 1
+    let _ = p.clips.insert(p.next_clip, move m)
+    p.next_clip
+}
+
+pub fn Page.unclip(mut p: Page, id: u32) { let _ = p.clips.remove(id) }
+
+/// Part of a canvas's pixels, with nothing beyond its edges.
+pub fn Page.pixels(p: Page, key: str, x: i64, y: i64, w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(w * h * 4, 0)
+    let .Some(s) = p.pics.by_url.get_view(key) else { return out }
+    let (cw, ch) = (s.img.w.to_i64(), s.img.h.to_i64())
+    for row in 0..h {
+        let from = y + row.to_i64()
+        if from < 0 || from >= ch { continue }
+        for col in 0..w {
+            let at = x + col.to_i64()
+            if at < 0 || at >= cw { continue }
+            let i = (from * cw + at).to_u64() * 4
+            let o = (row * w + col) * 4
+            if s.img.pixels[i + 3] == 0 { continue }
+            for k in 0..4u64 { out[o + k] = s.img.pixels[i + k] }
+        }
+    }
+    out
+}
+
+/// Writes pixels as they are. `part` is the piece of them to write: x, y, width and height.
+pub fn Page.put_pixels(mut p: Page, key: str, px: Vec<u8>, w: u64, x: i64, y: i64, part: [i64; 4]) {
+    let .Some(shot) = p.pics.by_url.remove(key) else { return }
+    let s = move shot
+    let (cw, ch) = (s.img.w.to_i64(), s.img.h.to_i64())
+    for row in part[1]..part[1] + part[3] {
+        let to = y + row
+        if to < 0 || to >= ch { continue }
+        for col in part[0]..part[0] + part[2] {
+            let at = x + col
+            if at < 0 || at >= cw { continue }
+            let i = (row.to_u64() * w + col.to_u64()) * 4
+            let o = (to * cw + at).to_u64() * 4
+            if i + 3 >= px.len() { continue }
+            for k in 0..4u64 { s.img.pixels[o + k] = px[i + k] }
+        }
+    }
+    let _ = p.pics.by_url.insert(key.clone(), move s)
+    p.looks += 1
+}
+
+/// A canvas as a PNG file, or nothing when it has no pixels.
+pub fn Page.png(p: Page, key: str) -> Vec<u8> {
+    let .Some(s) = p.pics.by_url.get_view(key) else { return [] }
+    if s.img.w == 0 || s.img.h == 0 { return [] }
+    let out = image.png.encode(s.img) catch { _ => return [] }
+    out
+}
+
+/// Takes in a picture's file under a name, answering its size.
+pub fn Page.unpack(mut p: Page, key: str, kind: str, move data: Vec<u8>) -> Option<(f64, f64)> {
+    let faces = float.paint.Faces.fixed()
+    let got = picture(Answer { url: "", kind: kind.clone(), body: move data }, faces)
+    let .Some(shot) = got else { return .None }
+    let size = (shot.w, shot.h)
+    let _ = p.pics.by_url.insert(key.clone(), move shot)
+    .Some(size)
+}

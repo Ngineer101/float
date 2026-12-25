@@ -30,6 +30,10 @@ pub struct Font {
     pub ascent: f64
     pub descent: f64
     pub gap: f64
+    /// Where the em square's top is over the baseline, and the lines that hang and stand scripts keep to.
+    pub em_top: f64 = 0.8
+    pub hanging: f64 = 0.8
+    pub standing: f64 = -0.2
 }
 
 struct NotAFont {}
@@ -79,7 +83,20 @@ pub fn Font.read(move data: Vec<u8>) -> Font fails { NotAFont } {
     let (sub, kind) = pick_cmap(data, off[1])
     let units = u16_at(data, off[2] + 18).to_f64()
     if units == 0.0 { fail NotAFont {} }
+    // The heights to go by: those of `hhea`, unless the font asks for its typographic ones.
+    let (up, down, gap) = (i16_at(data, off[3] + 4).to_f64() / units, -i16_at(data, off[3] + 6).to_f64() / units, i16_at(data, off[3] + 8).to_f64() / units)
+    let os = found.get(0x4f532f32) ?? 0
+    let em_top = if up + down > 0.0 { up / (up + down) } else { 0.8 }
+    if os != 0 {
+        let (tu, td, tg) = (i16_at(data, os + 68).to_f64() / units, -i16_at(data, os + 70).to_f64() / units, i16_at(data, os + 72).to_f64() / units)
+        if u16_at(data, os + 62) & 0x80 != 0 || up == 0.0 && down == 0.0 { up = tu; down = td; gap = tg }
+        if tu > 0.0 && tu + td > 0.0 { em_top = tu / (tu + td) }
+    }
+    let base = base_lines(data, found.get(0x42415345) ?? 0)
     Font {
+        em_top
+        hanging: if base.0 is .Some(n) { n / units } else { up * 0.8 }
+        standing: if base.1 is .Some(n) { n / units } else { -down }
         glyf
         loca: found.get(0x6c6f6361) ?? 0
         hmtx: off[0]
@@ -96,11 +113,32 @@ pub fn Font.read(move data: Vec<u8>) -> Font fails { NotAFont } {
         kern: if has_kern { kern + 18 } else { 0 }
         pairs: if has_kern { u16_at(data, kern + 10).to_u64() } else { 0 }
         units
-        ascent: i16_at(data, off[3] + 4).to_f64() / units
-        descent: -i16_at(data, off[3] + 6).to_f64() / units
-        gap: i16_at(data, off[3] + 8).to_f64() / units
+        ascent: up
+        descent: down
+        gap
         data: move data
     }
+}
+
+/// The hanging and the ideographic baselines in a `BASE` table.
+priv fn base_lines(b: [u8], at: u64) -> (Option<f64>, Option<f64>) {
+    let out: (Option<f64>, Option<f64>) = (.None, .None)
+    if at == 0 || u16_at(b, at + 4) == 0 { return out }
+    let axis = at + u16_at(b, at + 4).to_u64()
+    let tags = axis + u16_at(b, axis).to_u64()
+    let list = axis + u16_at(b, axis + 2).to_u64()
+    if u16_at(b, axis) == 0 || u16_at(b, list) == 0 { return out }
+    let script = list + u16_at(b, list + 6).to_u64()
+    let values = script + u16_at(b, script).to_u64()
+    if values == script { return out }
+    for i in 0..u16_at(b, tags).to_u64() {
+        if i >= u16_at(b, values + 2).to_u64() { break }
+        let n = i16_at(b, values + u16_at(b, values + 4 + 2 * i).to_u64() + 2).to_f64()
+        let tag = u32_at(b, tags + 2 + 4 * i)
+        if tag == 0x68616e67 { out.0 = .Some(n) }
+        if tag == 0x6964656f { out.1 = .Some(n) }
+    }
+    out
 }
 
 /// Finds the widest Unicode mapping: its offset, and its format, zero when there is none.
@@ -169,13 +207,33 @@ pub fn Font.at_weight(f: Font, weight: f64) -> Option<Font> {
     if axes.len() == 0 || f.gvar == 0 { return .None }
     let made = Font.read(f.data.clone()) catch { _ => return .None }
     made.axes = move axes
+    made.as_large_as(f)
     .Some(made)
+}
+
+/// The same font with other measures: shares of the size it is drawn at, unless below zero, and how much larger it is.
+pub fn Font.measured(f: Font, up: f64, down: f64, gap: f64, size: f64) -> Option<Font> {
+    let made = Font.read(f.data.clone()) catch { _ => return .None }
+    made.axes = f.axes.clone()
+    made.units = f.units / std.num.max(size, 0.0001)
+    made.ascent = if up >= 0.0 { up * size } else { f.ascent * size }
+    made.descent = if down >= 0.0 { down * size } else { f.descent * size }
+    made.gap = if gap >= 0.0 { gap * size } else { f.gap * size }
+    .Some(made)
+}
+
+priv fn Font.as_large_as(mut made: Font, f: Font) {
+    made.units = f.units
+    made.ascent = f.ascent
+    made.descent = f.descent
+    made.gap = f.gap
 }
 
 /// The same font made to look bold or slanted.
 pub fn Font.faked(f: Font, heavy: bool, lean: bool) -> Option<Font> {
     let made = Font.read(f.data.clone()) catch { _ => return .None }
     made.axes = f.axes.clone()
+    made.as_large_as(f)
     made.heavy = heavy
     made.lean = lean
     .Some(made)

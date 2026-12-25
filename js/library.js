@@ -1346,7 +1346,7 @@ const infoT = (o) => $.typedInfo(o) ?? fail("this is not a typed array.");
 const validT = (o) => { const i = infoT(o); if (i[4] || isGone(i[1])) fail("Cannot perform this method on a detached or out-of-bounds ArrayBuffer"); return i; };
 const typedCtors = [];
 const makeTyped = (C, args, least) => { const o = new C(...args), i = validT(o); if (least !== undefined && i[3] < least) fail("The new typed array is too short"); return o; };
-const typedSpecies = (o, args, least) => { const i = $.typedInfo(o), C = speciesOf(o, typedCtors[i[0]]), n = makeTyped(C, args, least); if ($.typedInfo(n)[0] >= 9 !== i[0] >= 9) fail("Content type mismatch"); return n; };
+const typedSpecies = (o, args, least) => { const i = $.typedInfo(o), C = speciesOf(o, typedCtors[i[0]]), n = makeTyped(C, args, least); if (bigKind($.typedInfo(n)[0]) !== bigKind(i[0])) fail("Content type mismatch"); return n; };
 $.methods(TypedArray, {
   from(items, f = undefined, self = undefined) {
     const C = this; if (!$.isCtor(C)) fail("this is not a constructor"); if (f !== undefined) needFn(f);
@@ -1359,7 +1359,7 @@ $.methods(TypedArray, {
   of() { if (!$.isCtor(this)) fail("this is not a constructor"); const n = arguments.length, a = makeTyped(this, [n], n); for (let i = 0; i < n; i++) a[i] = arguments[i]; return a; },
 });
 speciesGetter(TypedArray);
-const numeric = (i, v) => i[0] >= 9 ? $.bigOf(isObj(v) ? $.toPrimitive(v, 1) : typeof v === "number" ? fail("Cannot convert " + v + " to a BigInt") : v) : $.toNum(v);
+const numeric = (i, v) => bigKind(i[0]) ? $.bigOf(isObj(v) ? $.toPrimitive(v, 1) : typeof v === "number" ? fail("Cannot convert " + v + " to a BigInt") : v) : $.toNum(v);
 $.methods(TypedArrayPrototype, {
   get buffer() { return infoT(this)[1]; },
   get byteLength() { const i = infoT(this); return i[4] ? 0 : i[3] * i[5]; },
@@ -1394,7 +1394,7 @@ $.methods(TypedArrayPrototype, {
     const t = infoT(this), at = $.toInt(arguments.length > 1 ? arguments[1] : 0); if (at < 0) throw $.range("offset is out of bounds");
     if (t[4] || isGone(t[1])) fail("Cannot perform set on a detached ArrayBuffer");
     const s = $.typedInfo(from); let list = from, n;
-    if (s !== undefined) { if (s[4] || isGone(s[1])) fail("Cannot perform set on a detached ArrayBuffer"); n = s[3]; if (s[0] >= 9 !== t[0] >= 9) fail("Cannot mix BigInt and other types"); if (s[1] === t[1]) { list = []; for (let i = 0; i < n; i++) $.put(list, i, from[i]); } }
+    if (s !== undefined) { if (s[4] || isGone(s[1])) fail("Cannot perform set on a detached ArrayBuffer"); n = s[3]; if (bigKind(s[0]) !== bigKind(t[0])) fail("Cannot mix BigInt and other types"); if (s[1] === t[1]) { list = []; for (let i = 0; i < n; i++) $.put(list, i, from[i]); } }
     else { list = $.toObject(from); n = $.len(list); }
     if (at + n > t[3]) throw $.range("offset is out of bounds");
     for (let i = 0; i < n; i++) this[at + i] = list[i];
@@ -1413,10 +1413,11 @@ $.methods(TypedArrayPrototype, {
   values() { validT(this); return $.arrayIter(this, 1); },
   with(at, v) { const i = validT(this), n = i[3]; let k = $.toInt(at); if (k < 0) k += n; v = numeric(i, v); if (!(k in this) || k < 0 || k >= $.typedInfo(this)[3]) throw $.range("Invalid typed array index"); const a = new typedCtors[i[0]](n); for (let j = 0; j < n; j++) a[j] = j === k ? v : this[j]; return a; },
 });
+const bigKind = (t) => t === 9 || t === 10;
 const sortTyped = (o, n, by) => { const l = []; for (let i = 0; i < n; i++) $.put(l, i, o[i]); return by === undefined ? mergeSort(l, (a, b) => a < b || (a === b ? a === 0 && 1 / a < 1 / b : b !== b && a === a)) : mergeSort(l, (a, b) => $.toNum($.call(by, undefined, a, b)) < 0); };
 define(TypedArrayPrototype, "toString", ArrayPrototype.toString); define(TypedArrayPrototype, iterator, TypedArrayPrototype.values);
 {
-  const names = [["Int8Array", 1], ["Uint8Array", 1], ["Uint8ClampedArray", 1], ["Int16Array", 2], ["Uint16Array", 2], ["Int32Array", 4], ["Uint32Array", 4], ["Float32Array", 4], ["Float64Array", 8], ["BigInt64Array", 8], ["BigUint64Array", 8]];
+  const names = [["Int8Array", 1], ["Uint8Array", 1], ["Uint8ClampedArray", 1], ["Int16Array", 2], ["Uint16Array", 2], ["Int32Array", 4], ["Uint32Array", 4], ["Float32Array", 4], ["Float64Array", 8], ["BigInt64Array", 8], ["BigUint64Array", 8], ["Float16Array", 2]];
   for (let t = 0; t < names.length; t++) {
     const name = names[t][0], size = names[t][1], proto = $.create(TypedArrayPrototype);
     const C = {
@@ -1434,7 +1435,7 @@ define(TypedArrayPrototype, "toString", ArrayPrototype.toString); define(TypedAr
           return $.typed(o, t, v, at, n);
         }
         let list = v;
-        if (kind === "Typed") { const s = validT(v); if (s[0] >= 9 !== t >= 9) fail("Cannot mix BigInt and other types"); }
+        if (kind === "Typed") { const s = validT(v); if (bigKind(s[0]) !== bigKind(t)) fail("Cannot mix BigInt and other types"); }
         else { const using = method(v, iterator); if (using !== undefined && !(using === ArrayPrototype.values && $.dense(v) && ArrayIteratorPrototype.next === $["ArrayIterator.next"])) { list = []; const u = direct($.call(using, v)); for (let r; !(r = step(u)).done;) $.put(list, list.length, r.value); } }
         const n = $.len(list); if (n * size > 1073741824) throw $.range("Invalid typed array length: " + n);
         $.typed(o, t, newBuffer(n * size), 0, n);
@@ -1461,7 +1462,7 @@ define(TypedArrayPrototype, "toString", ArrayPrototype.toString); define(TypedAr
     get byteLength() { at(this); return span(this); }
     get byteOffset() { at(this); span(this); return $.inner(this)[1]; }
   };
-  const kinds = [["Int8", 0, 1], ["Uint8", 1, 1], ["Int16", 3, 2], ["Uint16", 4, 2], ["Int32", 5, 4], ["Uint32", 6, 4], ["Float32", 7, 4], ["Float64", 8, 8], ["BigInt64", 9, 8], ["BigUint64", 10, 8]];
+  const kinds = [["Int8", 0, 1], ["Uint8", 1, 1], ["Int16", 3, 2], ["Uint16", 4, 2], ["Int32", 5, 4], ["Uint32", 6, 4], ["Float32", 7, 4], ["Float64", 8, 8], ["BigInt64", 9, 8], ["BigUint64", 10, 8], ["Float16", 11, 2]];
   for (let i = 0; i < kinds.length; i++) {
     const [name, t, size] = kinds[i];
     $.methods(DataView.prototype, {

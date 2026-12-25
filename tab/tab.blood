@@ -101,6 +101,7 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
     }
     let hooks = vm.boot_web()
     vm.hold(hooks)
+    vm.world[0].page.scripted = true
     let xml = ""
     if a.status != 0 && is_xml(a.kind) {
         vm.world[0].page.doc.nodes[0].data = float.page.plain_kind(a.kind)
@@ -286,6 +287,9 @@ priv fn Tab.need_sheets(mut t: Tab) needs { float.page.Web } {
     }
 }
 
+/// Whom to tell how a file did.
+priv fn hook_of(what: float.page.What) -> str { match what { .Sheet => "sheet", .Font => "font", _ => "picture" } }
+
 priv fn sent_for(w: float.page.Want, from: str) -> float.page.Ask { float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] } }
 
 /// Fetches files, some of which the page may have made itself.
@@ -322,7 +326,7 @@ priv fn Tab.hand(mut t: Tab, w: float.page.Want, a: float.page.Answer) needs { f
     t.vm.world[0].page.told(a)
     let fine = t.vm.world[0].page.give(w, a)
     let url = t.vm.str(w.url.clone())
-    let _ = t.call(if w.what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(fine)])
+    let _ = t.call(hook_of(w.what), [url, .Bool(fine)])
 }
 
 /// Sends for files that can come when they like, where that can be done.
@@ -331,6 +335,7 @@ priv fn Tab.send_for(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.
     let from = t.vm.world[0].page.url.clone()
     for w in list {
         if t.vm.world[0].blobs.get_view(w.url) is .Some(_) { t.give([w.clone()]); continue }
+        if w.what is .Font { let url = t.vm.str(w.url.clone()); let _ = t.call("font", [url, .Null]) }
         t.next += 1
         let _ = t.flying.insert(t.next, (w.clone(), float.page.failed(w.url, "")))
         let _ = { let a = t.sent_as(w, from); float.page.Web.begin(t.next, a) }
@@ -508,7 +513,7 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
         for w in std.mem.take(mut t.vm.world[0].page.refused) {
             busy = true
             let url = t.vm.str(w.url.clone())
-            let _ = t.call(if w.what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(false)])
+            let _ = t.call(hook_of(w.what), [url, .Bool(false)])
         }
         if t.vm.world[0].page.breaches.len() > 0 { busy = true; let _ = t.call("breached", []) }
         let list = std.mem.take(mut t.vm.world[0].requests)

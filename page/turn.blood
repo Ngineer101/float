@@ -1,0 +1,64 @@
+/// Photos that say they were taken with the camera on its side.
+namespace float.page
+
+priv fn word_at(b: [u8], i: u64, little: bool) -> u64 {
+    if i + 2 > b.len() { return 0 }
+    if little { b[i].to_u64() | (b[i + 1].to_u64() << 8) } else { (b[i].to_u64() << 8) | b[i + 1].to_u64() }
+}
+
+priv fn long_at(b: [u8], i: u64, little: bool) -> u64 { if little { word_at(b, i, true) | (word_at(b, i + 2, true) << 16) } else { (word_at(b, i, false) << 16) | word_at(b, i + 2, false) } }
+
+/// Which way up a photo is, from 1 to 8 as cameras number it.
+fn way_up(b: [u8]) -> u64 {
+    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 { return 1 }
+    let i: u64 = 2
+    while i + 4 <= b.len() && b[i] == 0xff {
+        let kind = b[i + 1]
+        if kind == 0xda || kind == 0xd9 { return 1 }
+        let size = word_at(b, i + 2, false)
+        if kind == 0xe1 && i + 18 < b.len() && b[i + 4] == 'E' && b[i + 5] == 'x' && b[i + 6] == 'i' && b[i + 7] == 'f' {
+            let t = i + 10
+            let little = b[t] == 'I'
+            let dir = t + long_at(b, t + 4, little)
+            for n in 0..std.num.min(word_at(b, dir, little), 256) {
+                let at = dir + 2 + 12 * n
+                if word_at(b, at, little) == 0x112 { let v = word_at(b, at + 8, little); return if v >= 1 && v <= 8 { v } else { 1 } }
+            }
+            return 1
+        }
+        if size < 2 { return 1 }
+        i += 2 + size
+    }
+    1
+}
+
+/// Turns a picture the right way up.
+fn upright(move img: image.Image, way: u64) -> image.Image {
+    if way < 2 || way > 8 { return img }
+    let (w, h) = (img.w.to_u64(), img.h.to_u64())
+    let side = way >= 5
+    let (nw, nh) = if side { (h, w) } else { (w, h) }
+    let out = Vec.filled<u8>(nw * nh * 4, 0)
+    for y in 0..nh { for x in 0..nw {
+        let (sx, sy) = match way {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (y, h - 1 - x),
+            7 => (w - 1 - y, h - 1 - x),
+            _ => (w - 1 - y, x),
+        }
+        let from = (sy * w + sx) * 4
+        let to = (y * nw + x) * 4
+        for k in 0..4u64 { out[to + k] = img.pixels[from + k] }
+    } }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
+}
+
+test "a photo is turned upright" {
+    let img = image.Image { w: 2, h: 1, pixels: [1, 1, 1, 1, 2, 2, 2, 2] }
+    let t = upright(move img, 6)
+    assert t.w == 1 && t.h == 2
+    assert t.pixels[0] == 1 && t.pixels[4] == 2
+}

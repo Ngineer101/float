@@ -10,7 +10,28 @@ pub struct Desc {
     pub mask: u8 = 0
 }
 
-pub fn elem_size(n: Num) -> u32 { match n { .I8 | .U8 | .C8 => 1, .I16 | .U16 => 2, .I32 | .U32 | .F32 => 4, _ => 8 } }
+pub fn elem_size(n: Num) -> u32 { match n { .I8 | .U8 | .C8 => 1, .I16 | .U16 | .F16 => 2, .I32 | .U32 | .F32 => 4, _ => 8 } }
+
+/// The nearest number in sixteen bits.
+pub fn half_bits(n: f64) -> u64 {
+    if n != n { return 0x7e00 }
+    let sign: u64 = (std.f64.to_bits(n) >> 63) << 15
+    let a = std.f64.abs(n)
+    if a >= 65520.0 { return sign | 0x7c00 }
+    if a < 0.00006103515625 { return sign | std.f64.round_ties_even(a * 16777216.0).to_u64() }
+    let e = (std.f64.to_bits(a) >> 52) & 0x7ff
+    let part = std.f64.from_bits((std.f64.to_bits(a) & 0xf_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
+    sign | (((e - 1008) << 10) + std.f64.round_ties_even(part * 1024.0).to_u64() - 1024)
+}
+
+pub fn from_half(b: u64) -> f64 {
+    let e = (b >> 10) & 31
+    let m = (b & 1023).to_f64()
+    let sign = if b & 0x8000 != 0 { -1.0 } else { 1.0 }
+    if e == 31 { return if m == 0.0 { sign * infinity() } else { nan() } }
+    if e == 0 { return sign * m / 16777216.0 }
+    sign * (1.0 + m / 1024.0) * std.f64.from_bits((e + 1008) << 52)
+}
 
 /// Reads one element out of a buffer's bytes.
 pub fn Vm.read_elem(mut vm: Vm, buffer: u32, at: u64, of: Num, big: bool) -> Val {
@@ -27,6 +48,7 @@ pub fn Vm.read_elem(mut vm: Vm, buffer: u32, at: u64, of: Num, big: bool) -> Val
         .U16 | .U32 => .Num(bits.to_f64()),
         .I32 => .Num(bits.to_i32().to_f64()),
         .F32 => .Num(std.f32.from_bits(bits.to_u32()).to_f64()),
+        .F16 => .Num(from_half(bits)),
         .F64 => .Num(std.f64.from_bits(bits)),
         .I64 => vm.big(std.bigint.BigInt.from_i64(bits.to_i64())),
         .U64 => vm.big(std.bigint.BigInt.from_u64(bits)),
@@ -40,6 +62,7 @@ pub fn Vm.elem_bits(mut vm: Vm, of: Num, v: Val) -> u64 fails { Thrown } {
     match of {
         .F64 => std.f64.to_bits(n),
         .F32 => std.f32.to_bits(n.to_f32()).to_u64(),
+        .F16 => half_bits(n),
         .C8 => if n >= 255.0 { 255 } else if n > 0.0 { std.f64.round_ties_even(n).to_u64() } else { 0 },
         _ => to_uint32(n).to_u64(),
     }
@@ -59,8 +82,20 @@ fn Vm.exotic(vm: Vm, o: u32) -> bool { vm.objs[o].kind is .Proxy { .. } | .Typed
 /// Whether an object may answer for names that aren't its own.
 fn Vm.asks(vm: Vm, o: u32) -> bool { if vm.objs[o].kind is .Host { what, b, .. } { what == NODE && b == 1 } else { false } }
 
+/// A key for a typed array: names that are numbers but no index stand for a place beyond its end.
+fn Vm.laned(vm: Vm, o: u32, key: Key) -> Key {
+    let .Name(n) = key else { return key }
+    if !(vm.objs[o].kind is .Typed { .. }) || n >= vm.atoms.names.len().to_u32() { return key }
+    let t: view str = vm.atoms.names[n]
+    let b: [u8] = t
+    if b.len() == 0 || !(b[0] == '-' || b[0] == 'I' || b[0] == 'N' || b[0] >= 48 && b[0] <= 57) { return key }
+    if t == "-0" || t == "NaN" || t == "Infinity" || t == "-Infinity" { return .At(0xffff_fffe) }
+    if number_text(number_of(t.to_owned())) == t { .At(0xffff_fffe) } else { key }
+}
+
 /// An object's own property.
-pub fn Vm.own_slot(mut vm: Vm, o: u32, key: Key) -> Option<Slot> fails { Thrown } {
+pub fn Vm.own_slot(mut vm: Vm, o: u32, asked: Key) -> Option<Slot> fails { Thrown } {
+    let key = if vm.exotic(o) { vm.laned(o, asked) } else { asked }
     if vm.objs[o].lazy { if key is .Name(n) && (n == A_NAME || n == A_LENGTH || n == A_PROTOTYPE) { vm.thaw(o) } }
     if vm.exotic(o) {
         match vm.objs[o].kind {
@@ -139,6 +174,7 @@ pub fn Vm.get_from(mut vm: Vm, o: u32, key: Key, this: Val) -> Val fails { Throw
     let at = o
     while at != NIL {
         if vm.objs[at].kind is .Proxy { .. } { return vm.proxy_get(at, key, this)? }
+        if vm.exotic(at) && vm.objs[at].kind is .Typed { .. } { let k = vm.laned(at, key); if k is .At(_) && !(key is .At(_)) { return .Undef } }
         if vm.own_slot(at, key)? is .Some(s) { return vm.slot_value(s, this)? }
         if key is .At(_) && vm.objs[at].kind is .Typed { .. } { return .Undef }
         at = vm.proto_of(at)
@@ -265,7 +301,7 @@ pub fn Vm.set_on(mut vm: Vm, o: u32, key: Key, v: Val, this: Val) -> bool fails 
         match vm.objs[at].kind {
             .Proxy { .. } => return vm.proxy_set(at, key, v, this)?,
             .Typed { of, buffer, from, .. } => {
-                if key is .At(i) {
+                if vm.laned(at, key) is .At(i) {
                     let (t, b, start) = (of, buffer, from)
                     let bits = vm.elem_bits(t, v)?
                     if i.to_f64() < vm.length_of(at)? { vm.write_elem(b, start.to_u64() + i.to_u64() * elem_size(t).to_u64(), t, bits, false) }
@@ -395,7 +431,8 @@ pub fn Vm.set_length(mut vm: Vm, o: u32, v: Val) -> bool fails { Thrown } {
 }
 
 /// Defines or redefines an own property, unless what is there forbids it.
-pub fn Vm.define_own(mut vm: Vm, o: u32, key: Key, d: Desc) -> bool fails { Thrown } {
+pub fn Vm.define_own(mut vm: Vm, o: u32, asked: Key, d: Desc) -> bool fails { Thrown } {
+    let key = if vm.exotic(o) { vm.laned(o, asked) } else { asked }
     match vm.objs[o].kind {
         .Proxy { .. } => return vm.proxy_define(o, key, d)?,
         .Typed { .. } => {
@@ -505,7 +542,8 @@ fn Vm.define_length(mut vm: Vm, o: u32, d: Desc) -> bool fails { Thrown } {
 }
 
 /// Deletes an own property, answering whether it is gone.
-pub fn Vm.remove(mut vm: Vm, o: u32, key: Key) -> bool fails { Thrown } {
+pub fn Vm.remove(mut vm: Vm, o: u32, asked: Key) -> bool fails { Thrown } {
+    let key = if vm.exotic(o) { vm.laned(o, asked) } else { asked }
     if vm.objs[o].kind is .Proxy { .. } { return vm.proxy_remove(o, key)? }
     let .Some(s) = vm.own_slot(o, key)? else { return true }
     if s.flags & CONFIGURABLE == 0 { return false }
@@ -528,7 +566,7 @@ pub fn Vm.has(mut vm: Vm, o: u32, key: Key) -> bool fails { Thrown } {
     while at != NIL {
         if vm.objs[at].kind is .Proxy { .. } { return vm.proxy_has(at, key)? }
         if vm.own_slot(at, key)? is .Some(_) { return true }
-        if key is .At(_) && vm.objs[at].kind is .Typed { .. } { return false }
+        if vm.objs[at].kind is .Typed { .. } && vm.laned(at, key) is .At(_) { return false }
         at = vm.proto_of(at)
     }
     false

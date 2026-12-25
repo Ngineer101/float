@@ -1,0 +1,461 @@
+/// Drawing on a `<canvas>`: shapes, pictures and words laid down with a color, a gradient or a pattern.
+namespace float.paint
+
+/// A color on the way of a gradient, whose parts are blended one by one.
+pub struct Dot {
+    pub at: f64
+    pub c: [f64; 4]
+}
+
+/// What a shape is filled with. `back` leads from the canvas to where it was described.
+pub enum Dye {
+    Nothing
+    Plain(float.css.Rgba)
+    Line { back: [f64; 6], x0: f64, y0: f64, x1: f64, y1: f64, dots: Vec<Dot> }
+    /// Between two circles, which need not lie in each other.
+    Cone { back: [f64; 6], x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64, dots: Vec<Dot> }
+    Turn { back: [f64; 6], x: f64, y: f64, from: f64, dots: Vec<Dot> }
+    /// Part of a picture, once or over and over.
+    Tile { back: [f64; 6], x: f64, y: f64, w: f64, h: f64, across: bool, down: bool, once: bool, smooth: bool }
+}
+
+/// How something is laid on a canvas.
+pub struct Look {
+    pub alpha: f64 = 1.0
+    /// The place of its name in the script's list of ways to blend.
+    pub op: u32 = 0
+    pub clip: u32 = 0
+    pub shade: float.css.Rgba = float.css.CLEAR
+    pub sx: f64 = 0.0
+    pub sy: f64 = 0.0
+    pub blur: f64 = 0.0
+    pub filters: Vec<float.css.Filter> = []
+}
+
+priv const WIPE: u32 = 26
+
+/// A see-through canvas.
+pub fn blank(w: u64, h: u64) -> Canvas { Canvas { w, h, px: Vec.filled<u8>(w * h * 4, 0) } }
+
+/// Straight pieces for a path of moves (0), lines (1), curves (2) and closings (3).
+/// `ends` has curves set out in just the direction they have, which the ends of a wide line show.
+pub fn trails_of(n: Vec<f64>, back: [f64; 6], scale: f64, ends: bool) -> Vec<Trail> {
+    let out: Vec<Trail> = []
+    let line: Vec<Point> = []
+    let i: u64 = 0
+    while i < n.len() {
+        let op = n[i]
+        if op == 3.0 {
+            i += 1
+            if line.len() > 0 { let first = line[0]; out.push(Trail { dots: std.mem.replace(mut line, [first]), closed: true }) }
+            continue
+        }
+        if op == 0.0 && line.len() > 0 { out.push(Trail { dots: std.mem.replace(mut line, []) }) }
+        if op == 2.0 {
+            let a = line[line.len() - 1]
+            let b = put(back, Point { x: n[i + 1], y: n[i + 2] })
+            let c = put(back, Point { x: n[i + 3], y: n[i + 4] })
+            let d = put(back, Point { x: n[i + 5], y: n[i + 6] })
+            if ends { line.push(Point { x: a.x + (b.x - a.x) * 0.001, y: a.y + (b.y - a.y) * 0.001 }) }
+            let first = line.len()
+            line.push(a)
+            bend(mut line, b, c, d, scale)
+            let _ = line.remove(first) ?? a
+            if ends { line[line.len() - 1] = Point { x: d.x + (c.x - d.x) * 0.001, y: d.y + (c.y - d.y) * 0.001 }; line.push(d) }
+            i += 7
+        } else {
+            line.push(put(back, Point { x: n[i + 1], y: n[i + 2] }))
+            i += 3
+        }
+    }
+    if line.len() > 0 { out.push(Trail { dots: move line }) }
+    out
+}
+
+/// How a line is drawn: its width, ends (0 flat, 1 round, 2 square), corners (0 pointed, 1 round, 2 cut),
+/// how far a point may go, and its dashes.
+pub struct Pencil {
+    pub wide: f64 = 1.0
+    pub cap: f64 = 0.0
+    pub join: f64 = 0.0
+    pub miter: f64 = 10.0
+    pub from: f64 = 0.0
+    pub dash: Vec<f64> = []
+}
+
+/// The outline a pencil leaves along lines, which are measured before `m`.
+pub fn Pencil.along(p: Pencil, list: Vec<Trail>, m: [f64; 6]) -> Vec<Vec<Point>> {
+    let v = float.css.Vector { cap: if p.cap == 1.0 { .Round } else if p.cap == 2.0 { .Square } else { .Butt }, join: if p.join == 1.0 { .Round } else if p.join == 2.0 { .Bevel } else { .Miter }, miter: p.miter }
+    let long: Vec<Trail> = []
+    for t in list {
+        // What goes nowhere leaves no mark.
+        let goes = false
+        for q in t.dots { if std.f64.abs(q.x - t.dots[0].x) + std.f64.abs(q.y - t.dots[0].y) > 1.0e-7 { goes = true; break } }
+        if goes { long.push(Trail { dots: t.dots.clone(), closed: t.closed }) }
+    }
+    [[put(m, q) for q in ring] for ring in stroke_of(long, v, p.wide, p.dash, p.from, scale_of(m))]
+}
+
+/// The outlines of a line of words that starts at `x`, `y`, and where it ends.
+pub fn word_shapes(mut faces: Faces, s: float.css.Style, text: str, x: f64, y: f64, squeeze: f64, scale: f64, kern: bool) -> (Vec<Vec<Point>>, f64) {
+    let face = faces.face_of(s)
+    let b: [u8] = text
+    let out: Vec<Vec<Point>> = []
+    let pen: f64 = 0.0
+    let last = Pick { face: 0, glyph: 0, advance: 0.0 }
+    let i: u64 = 0
+    let k = std.num.clamp(scale, 0.25, 64.0)
+    while i < b.len() {
+        let (code, n) = decode(b, i)
+        let g = faces.pick(face, code)
+        if i > 0 && kern { pen += faces.kerning(last, g) * s.font_size }
+        last = g
+        if code > 32 && code != 0xa0 && faces.fonts.len() > 0 {
+            for ring in faces.fonts[g.face.to_u64()].outline(g.glyph, s.font_size * k) { out.push([Point { x: x + (pen + p.x / k) * squeeze, y: y + p.y / k } for p in ring]) }
+        }
+        pen += g.advance * s.font_size
+        if !is_invisible(code) { pen += s.letter_spacing }
+        if code == 32 || code == 0xa0 { pen += s.word_spacing }
+        i += n
+    }
+    (move out, pen)
+}
+
+/// Whether a point is in a shape or on its edge.
+pub fn covers_point(shape: Vec<Vec<Point>>, x: f64, y: f64, even: bool) -> bool {
+    let turns: i64 = 0
+    for ring in shape {
+        if ring.len() == 0 { continue }
+        let a = ring[ring.len() - 1]
+        for b in ring {
+            let cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+            let len = std.f64.abs(b.x - a.x) + std.f64.abs(b.y - a.y)
+            if std.f64.abs(cross) <= 1.0e-9 * std.num.max(len, 1.0e-9) * 100.0 && x >= std.num.min(a.x, b.x) - 1.0e-9 && x <= std.num.max(a.x, b.x) + 1.0e-9 && y >= std.num.min(a.y, b.y) - 1.0e-9 && y <= std.num.max(a.y, b.y) + 1.0e-9 { return true }
+            if (a.y <= y) != (b.y <= y) { if (cross > 0.0) == (b.y > a.y) { turns += if b.y > a.y { 1 } else { -1 } } }
+            a = b
+        }
+    }
+    if even { turns % 2 != 0 } else { turns != 0 }
+}
+
+priv fn between_dots(dots: Vec<Dot>, t: f64) -> float.css.Rgba {
+    if dots.len() == 0 { return float.css.CLEAR }
+    let c = dots[0].c
+    if t > dots[0].at {
+        c = dots[dots.len() - 1].c
+        for i in 1..dots.len() {
+            if t < dots[i].at {
+                let (a, b) = (dots[i - 1], dots[i])
+                let k = (t - a.at) / (b.at - a.at)
+                for n in 0..4u64 { c[n] = a.c[n] + (b.c[n] - a.c[n]) * k }
+                break
+            }
+        }
+    }
+    float.css.Rgba { r: std.f64.round(c[0]).to_u8(), g: std.f64.round(c[1]).to_u8(), b: std.f64.round(c[2]).to_u8(), a: std.f64.round(c[3]).to_u8() }
+}
+
+/// The color at a point of the canvas.
+priv fn Dye.at(d: Dye, img: image.Image, px: f64, py: f64) -> float.css.Rgba {
+    match d {
+        .Nothing => float.css.CLEAR,
+        .Plain(c) => c,
+        .Line { back, x0, y0, x1, y1, dots } => {
+            let p = put(back, Point { x: px, y: py })
+            let dx = x1 - x0
+            let dy = y1 - y0
+            between_dots(dots, ((p.x - x0) * dx + (p.y - y0) * dy) / (dx * dx + dy * dy))
+        },
+        .Turn { back, x, y, from, dots } => {
+            let p = put(back, Point { x: px, y: py })
+            let t = (std.f64.atan2(p.y - y, p.x - x) - from) / 6.283185307179586
+            between_dots(dots, t - std.f64.floor(t))
+        },
+        .Cone { back, x0, y0, r0, x1, y1, r1, dots } => {
+            let p = put(back, Point { x: px, y: py })
+            let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0)
+            let (ex, ey) = (p.x - x0, p.y - y0)
+            let a = dx * dx + dy * dy - dr * dr
+            let b = ex * dx + ey * dy + r0 * dr
+            let c = ex * ex + ey * ey - r0 * r0
+            // The last of the circles between the two that goes through the point.
+            let t: f64 = 0.0
+            if std.f64.abs(a) < 1.0e-9 {
+                if std.f64.abs(b) < 1.0e-12 { return float.css.CLEAR }
+                t = c / (2.0 * b)
+                if r0 + t * dr < 0.0 { return float.css.CLEAR }
+            } else {
+                let in_ = b * b - a * c
+                if in_ < 0.0 { return float.css.CLEAR }
+                let root = std.f64.sqrt(in_)
+                let one = (b + root) / a
+                let two = (b - root) / a
+                t = std.num.max(one, two)
+                if r0 + t * dr < 0.0 { t = std.num.min(one, two) }
+                if r0 + t * dr < 0.0 { return float.css.CLEAR }
+            }
+            between_dots(dots, t)
+        },
+        .Tile { back, x, y, w, h, across, down, once, smooth } => {
+            let wide = std.f64.abs(back[0]) + std.f64.abs(back[2])
+            let tall = std.f64.abs(back[1]) + std.f64.abs(back[3])
+            if !smooth || (back[1] == 0.0 && back[2] == 0.0 && back[0] == 1.0 && back[3] == 1.0 && back[4] == std.f64.floor(back[4]) && back[5] == std.f64.floor(back[5])) {
+                let u = std.f64.floor(back[0] * px + back[2] * py + back[4] + 1.0e-9)
+                let v = std.f64.floor(back[1] * px + back[3] * py + back[5] + 1.0e-9)
+                return tile_pixel(img, u, v, x, y, w, h, across, down, once)
+            }
+            // Averages what shrinks and smooths what grows.
+            let nx = std.num.clamp(std.f64.ceil(wide - 0.01), 1.0, 8.0)
+            let ny = std.num.clamp(std.f64.ceil(tall - 0.01), 1.0, 8.0)
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let j: f64 = 0.0
+            while j < ny {
+                let i: f64 = 0.0
+                while i < nx {
+                    let qx = px - 0.5 + (i + 0.5) / nx
+                    let qy = py - 0.5 + (j + 0.5) / ny
+                    let u = back[0] * qx + back[2] * qy + back[4] - 0.5
+                    let v = back[1] * qx + back[3] * qy + back[5] - 0.5
+                    let iu = std.f64.floor(u)
+                    let iv = std.f64.floor(v)
+                    for k in 0..4u64 {
+                        let part = (if k & 1 == 1 { u - iu } else { 1.0 - u + iu }) * (if k >> 1 == 1 { v - iv } else { 1.0 - v + iv })
+                        if part <= 0.0 { continue }
+                        let c = tile_pixel(img, iu + (k & 1).to_f64(), iv + (k >> 1).to_f64(), x, y, w, h, across, down, once)
+                        let a = c.a.to_f64() * part
+                        sum[0] += c.r.to_f64() * a
+                        sum[1] += c.g.to_f64() * a
+                        sum[2] += c.b.to_f64() * a
+                        sum[3] += a
+                    }
+                    i += 1.0
+                }
+                j += 1.0
+            }
+            if sum[3] <= 0.0 { return float.css.CLEAR }
+            float.css.Rgba { r: std.num.min(std.f64.round(sum[0] / sum[3]), 255.0).to_u8(), g: std.num.min(std.f64.round(sum[1] / sum[3]), 255.0).to_u8(), b: std.num.min(std.f64.round(sum[2] / sum[3]), 255.0).to_u8(), a: std.num.min(std.f64.round(sum[3] / (nx * ny)), 255.0).to_u8() }
+        },
+    }
+}
+
+priv fn tile_pixel(img: image.Image, u_: f64, v_: f64, x: f64, y: f64, w: f64, h: f64, across: bool, down: bool, once: bool) -> float.css.Rgba {
+    let u = u_
+    let v = v_
+    if once {
+        let (lu, hu) = (std.f64.floor(x), std.num.max(std.f64.ceil(x + w) - 1.0, std.f64.floor(x)))
+        let (lv, hv) = (std.f64.floor(y), std.num.max(std.f64.ceil(y + h) - 1.0, std.f64.floor(y)))
+        u = std.num.clamp(u, lu, hu)
+        v = std.num.clamp(v, lv, hv)
+    } else {
+        if across { u -= std.f64.floor(u / w) * w }
+        if down { v -= std.f64.floor(v / h) * h }
+    }
+    if !(u >= 0.0) || !(v >= 0.0) || u >= img.w.to_f64() || v >= img.h.to_f64() { return float.css.CLEAR }
+    let i = (v.to_u64() * img.w.to_u64() + u.to_u64()) * 4
+    float.css.Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+}
+
+/// How much a clip lets through at a pixel.
+priv fn passes(m: Mask, x: u64, y: u64) -> u32 {
+    let col = x.to_i64() - m.x
+    let row = y.to_i64() - m.y
+    if col < 0 || row < 0 || col >= m.w.to_i64() || row >= m.h.to_i64() { return 0 }
+    m.cover[row.to_u64() * m.w + col.to_u64()].to_u32()
+}
+
+/// The box a shape is when it is one whose edges lie between pixels.
+priv fn whole_box(shape: Vec<Vec<Point>>) -> Option<(i64, i64, i64, i64)> {
+    if shape.len() != 1 || shape[0].len() < 4 || shape[0].len() > 5 { return .None }
+    let r = shape[0].clone()
+    if r.len() == 5 && r[4] != r[0] { return .None }
+    for p in r { if p.x != std.f64.floor(p.x) || p.y != std.f64.floor(p.y) { return .None } }
+    let one = r[0].y == r[1].y && r[1].x == r[2].x && r[2].y == r[3].y && r[3].x == r[0].x
+    let two = r[0].x == r[1].x && r[1].y == r[2].y && r[2].x == r[3].x && r[3].y == r[0].y
+    if !one && !two { return .None }
+    .Some((std.num.min(r[0].x, r[2].x).to_i64(), std.num.min(r[0].y, r[2].y).to_i64(), std.num.max(r[0].x, r[2].x).to_i64(), std.num.max(r[0].y, r[2].y).to_i64()))
+}
+
+/// Fills a shape, moved by `dx`, `dy`. `wipe` takes away what is there instead.
+priv fn Canvas.pour(mut c: Canvas, shape: Vec<Vec<Point>>, even: bool, d: Dye, img: image.Image, alpha: f64, dx: f64, dy: f64, clip: Option<view Mask>, wipe: bool) {
+    let moved: Vec<Vec<Point>> = if dx == 0.0 && dy == 0.0 { shape.clone() } else { [[Point { x: p.x + dx, y: p.y + dy } for p in ring] for ring in shape] }
+    let cut = cut_to(moved, Rect { x: 0.0, y: 0.0, w: c.w.to_f64(), h: c.h.to_f64() })
+    let box = whole_box(cut)
+    let m = if box is .Some(b) { Mask { x: b.0, y: b.1, w: std.num.max(b.2 - b.0, 0).to_u64(), h: std.num.max(b.3 - b.1, 0).to_u64(), cover: [] } } else { rasterize_as(cut, even) }
+    let full = box is .Some
+    let flat: Option<float.css.Rgba> = if d is .Plain(v) { .Some(fade(v, alpha)) } else { .None }
+    for row in 0..m.h {
+        let y = m.y + row.to_i64()
+        if y < 0 || y >= c.h.to_i64() { continue }
+        for i in 0..m.w {
+            let v: u32 = if full { 255 } else { m.cover[row * m.w + i].to_u32() }
+            if v == 0 { continue }
+            let x = m.x + i.to_i64()
+            if x < 0 || x >= c.w.to_i64() { continue }
+            if clip is .Some(k) { v = (v * passes(k, x.to_u64(), y.to_u64()) + 127) / 255; if v == 0 { continue } }
+            let at = (y.to_u64() * c.w + x.to_u64()) * 4
+            if wipe {
+                c.px[at + 3] = ((c.px[at + 3].to_u32() * (255 - v) + 127) / 255).to_u8()
+                if c.px[at + 3] == 0 { c.px[at] = 0; c.px[at + 1] = 0; c.px[at + 2] = 0 }
+                continue
+            }
+            let col = flat ?? fade(d.at(img, x.to_f64() + 0.5 - dx, y.to_f64() + 0.5 - dy), alpha)
+            c.blend(at, col, v)
+        }
+    }
+}
+
+/// Lays a shape on the canvas with its shadow, its filters and its way of blending.
+pub fn Canvas.lay(mut c: Canvas, shape: Vec<Vec<Point>>, even: bool, d: Dye, img: image.Image, look: Look, clip: Option<view Mask>) {
+    if d is .Nothing { if look.op == 0 { return } }
+    if look.op == WIPE { c.pour(shape, even, .Plain(float.css.BLACK), img, 1.0, 0.0, 0.0, clip, true); return }
+    let shadow = look.shade.a > 0 && (look.blur > 0.0 || look.sx != 0.0 || look.sy != 0.0)
+    if !shadow && look.filters.is_empty() && look.op == 0 { c.pour(shape, even, d, img, look.alpha, 0.0, 0.0, clip, false); return }
+    let room = std.num.min(std.f64.ceil(spill(look.filters)), 512.0)
+    if shadow {
+        let more = std.num.min(std.f64.ceil(room + look.blur * 1.6), 512.0)
+        let r = more.to_u64()
+        let g = blank(c.w + 2 * r, c.h + 2 * r)
+        g.pour(shape, even, d, img, 1.0, more + look.sx, more + look.sy, .None, false)
+        for f in look.filters { g.filter(f) }
+        g.blur(look.blur / 2.0)
+        let own = fade(look.shade, look.alpha)
+        for i in 0..g.w * g.h {
+            let a = g.px[i * 4 + 3].to_u32()
+            if a == 0 { continue }
+            g.px[i * 4] = own.r
+            g.px[i * 4 + 1] = own.g
+            g.px[i * 4 + 2] = own.b
+            g.px[i * 4 + 3] = ((a * own.a.to_u32() + 127) / 255).to_u8()
+        }
+        c.unite(g, r, look.op, clip)
+    }
+    let r = room.to_u64()
+    let g = blank(c.w + 2 * r, c.h + 2 * r)
+    g.pour(shape, even, d, img, if r == 0 && look.filters.is_empty() { look.alpha } else { 1.0 }, room, room, .None, false)
+    if !look.filters.is_empty() {
+        for f in look.filters { g.filter(f) }
+        if look.alpha < 1.0 { g.filter(.Fade(look.alpha)) }
+    }
+    c.unite(g, r, look.op, clip)
+}
+
+/// Blends a layer into the canvas. `r` is how far the layer reaches beyond it on each side.
+fn Canvas.unite(mut c: Canvas, g: Canvas, r: u64, op: u32, clip: Option<view Mask>) {
+    // What these do changes the canvas where the layer is empty too.
+    let wide = op == 27 || op == 1 || op == 2 || op == 5 || op == 7 || op == 9
+    for y in 0..c.h {
+        for x in 0..c.w {
+            let from = ((y + r) * g.w + x + r) * 4
+            if g.px[from + 3] == 0 && !wide { continue }
+            let v: f64 = if clip is .Some(k) { passes(k, x, y).to_f64() / 255.0 } else { 1.0 }
+            if v == 0.0 { continue }
+            let at = (y * c.w + x) * 4
+            if op == 0 && v == 1.0 { c.blend(at, float.css.Rgba { r: g.px[from], g: g.px[from + 1], b: g.px[from + 2], a: g.px[from + 3] }, 255); continue }
+            let sa = g.px[from + 3].to_f64() / 255.0
+            let da = c.px[at + 3].to_f64() / 255.0
+            let s: [f64; 3] = [g.px[from].to_f64() / 255.0, g.px[from + 1].to_f64() / 255.0, g.px[from + 2].to_f64() / 255.0]
+            let d: [f64; 3] = [c.px[at].to_f64() / 255.0, c.px[at + 1].to_f64() / 255.0, c.px[at + 2].to_f64() / 255.0]
+            let (fs, fd): (f64, f64) = match op {
+                1 => (da, 0.0), 2 => (1.0 - da, 0.0), 3 => (da, 1.0 - sa), 4 => (1.0 - da, 1.0), 5 => (0.0, sa), 6 => (0.0, 1.0 - sa),
+                7 => (1.0 - da, sa), 8 => (1.0, 1.0), 9 => (1.0, 0.0), 10 => (1.0 - da, 1.0 - sa), 27 => (0.0, 0.0), _ => (1.0, 1.0 - sa),
+            }
+            if op > 10 && op != 27 {
+                let mixed = blend_two(op, d, s)
+                for k in 0..3u64 { s[k] = (1.0 - da) * s[k] + da * mixed[k] }
+            }
+            let a = std.num.min(sa * fs + da * fd, 1.0)
+            let all = a * v + da * (1.0 - v)
+            for k in 0..3u64 {
+                let one = std.num.min(sa * fs * s[k] + da * fd * d[k], 1.0) * v + da * d[k] * (1.0 - v)
+                c.px[at + k] = if all <= 0.0 { 0 } else { std.num.clamp(std.f64.round(one / all * 255.0), 0.0, 255.0).to_u8() }
+            }
+            c.px[at + 3] = std.f64.round(all * 255.0).to_u8()
+        }
+    }
+}
+
+priv fn light_of(c: [f64; 3]) -> f64 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+priv fn with_light(c: [f64; 3], l: f64) -> [f64; 3] {
+    let d = l - light_of(c)
+    let o: [f64; 3] = [c[0] + d, c[1] + d, c[2] + d]
+    let own = light_of(o)
+    let low = std.num.min(std.num.min(o[0], o[1]), o[2])
+    let high = std.num.max(std.num.max(o[0], o[1]), o[2])
+    for k in 0..3u64 {
+        if low < 0.0 { o[k] = own + (o[k] - own) * own / (own - low) }
+        if high > 1.0 { o[k] = own + (o[k] - own) * (1.0 - own) / (high - own) }
+    }
+    o
+}
+
+priv fn strength(c: [f64; 3]) -> f64 { std.num.max(std.num.max(c[0], c[1]), c[2]) - std.num.min(std.num.min(c[0], c[1]), c[2]) }
+
+priv fn with_strength(c: [f64; 3], s: f64) -> [f64; 3] {
+    let low = std.num.min(std.num.min(c[0], c[1]), c[2])
+    let span = strength(c)
+    if span <= 0.0 { return [0.0, 0.0, 0.0] }
+    [(c[0] - low) * s / span, (c[1] - low) * s / span, (c[2] - low) * s / span]
+}
+
+/// One color over another, `b` being the one below.
+priv fn blend_two(op: u32, b: [f64; 3], s: [f64; 3]) -> [f64; 3] {
+    match op {
+        22 => return with_light(with_strength(s, strength(b)), light_of(b)),
+        23 => return with_light(with_strength(b, strength(s)), light_of(b)),
+        24 => return with_light(s, light_of(b)),
+        25 => return with_light(b, light_of(s)),
+        _ => {},
+    }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3u64 {
+        let (x, y) = (b[k], s[k])
+        out[k] = match op {
+            11 => x * y,
+            12 => x + y - x * y,
+            13 => if x <= 0.5 { 2.0 * x * y } else { 1.0 - 2.0 * (1.0 - x) * (1.0 - y) },
+            14 => std.num.min(x, y),
+            15 => std.num.max(x, y),
+            16 => if x <= 0.0 { 0.0 } else if y >= 1.0 { 1.0 } else { std.num.min(1.0, x / (1.0 - y)) },
+            17 => if x >= 1.0 { 1.0 } else if y <= 0.0 { 0.0 } else { 1.0 - std.num.min(1.0, (1.0 - x) / y) },
+            18 => if y <= 0.5 { 2.0 * x * y } else { 1.0 - 2.0 * (1.0 - x) * (1.0 - y) },
+            19 => {
+                if y <= 0.5 { x - (1.0 - 2.0 * y) * x * (1.0 - x) } else {
+                    let d = if x <= 0.25 { ((16.0 * x - 12.0) * x + 4.0) * x } else { std.f64.sqrt(x) }
+                    x + (2.0 * y - 1.0) * (d - x)
+                }
+            },
+            20 => std.f64.abs(x - y),
+            _ => x + y - 2.0 * x * y,
+        }
+    }
+    out
+}
+
+/// A shape's part of a canvas, within an earlier one.
+pub fn clip_of(shape: Vec<Vec<Point>>, even: bool, w: u64, h: u64, inside: Option<view Mask>) -> Mask {
+    let m = rasterize_as(cut_to(shape, Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }), even)
+    if inside is .Some(k) {
+        for row in 0..m.h {
+            for col in 0..m.w {
+                let i = row * m.w + col
+                if m.cover[i] == 0 { continue }
+                let (x, y) = (m.x + col.to_i64(), m.y + row.to_i64())
+                m.cover[i] = if x < 0 || y < 0 { 0 } else { ((m.cover[i].to_u32() * passes(k, x.to_u64(), y.to_u64()) + 127) / 255).to_u8() }
+            }
+        }
+    }
+    m
+}
+
+test "canvas drawing" {
+    let c = blank(4, 4)
+    let img = image.Image { w: 0, h: 0, pixels: [] }
+    let box = trails_of([0.0, 1.0, 1.0, 1.0, 3.0, 1.0, 1.0, 3.0, 3.0, 1.0, 1.0, 3.0, 3.0], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0, false)
+    let shape: Vec<Vec<Point>> = [t.dots.clone() for t in box if t.dots.len() > 2]
+    c.lay(shape, false, .Plain(float.css.Rgba { r: 255 }), img, Look {}, .None)
+    assert c.px[(1 * 4 + 1) * 4 + 3] == 255 && c.px[3] == 0 && c.px[(3 * 4 + 3) * 4 + 3] == 0
+    c.lay([[Point { x: 0.0, y: 0.0 }, Point { x: 4.0, y: 0.0 }, Point { x: 4.0, y: 4.0 }, Point { x: 0.0, y: 4.0 }]], false, .Plain(float.css.Rgba { b: 255 }), img, Look { op: 4 }, .None)
+    assert c.px[(1 * 4 + 1) * 4] == 255 && c.px[2] == 255
+    assert covers_point(shape, 2.0, 2.0, false) && covers_point(shape, 1.0, 2.0, false) && !covers_point(shape, 0.5, 2.0, false)
+}

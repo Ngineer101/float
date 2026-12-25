@@ -516,7 +516,7 @@ priv fn amount(w: Vec<Tok>, u: Units, fallback: f64) -> f64 {
     parse_number(w, u) ?? fallback
 }
 
-priv fn parse_filters(t: Vec<Tok>, current: Rgba, u: Units) -> Vec<Filter> {
+pub fn parse_filters(t: Vec<Tok>, current: Rgba, u: Units) -> Vec<Filter> {
     let out: Vec<Filter> = []
     for w in words(t) {
         let .Func(f) = w[0] else { continue }

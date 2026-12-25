@@ -1,0 +1,200 @@
+/// Which file a picture shows, out of those its page offers.
+namespace float.page
+
+pub struct Choice {
+    pub url: str = ""
+    /// How many of its pixels go into one of the page's.
+    pub density: f64 = 1.0
+}
+
+struct Candidate {
+    url: str
+    /// Zero when the page doesn't say.
+    wide: f64 = 0.0
+    dense: f64 = 0.0
+}
+
+priv fn blank_at(b: [u8], i: u64) -> bool { i < b.len() && (b[i] == 32 || b[i] >= 9 && b[i] <= 13 && b[i] != 11) }
+
+/// A number as HTML writes it, or nothing.
+priv fn plain_number(t: str) -> Option<f64> {
+    let b: [u8] = t
+    if b.len() == 0 { return .None }
+    let digits = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 48 && c <= 57 { digits = true; continue }
+        if c == '-' && (i == 0 || b[i - 1] == 'e' || b[i - 1] == 'E') || c == '+' && i > 0 && (b[i - 1] == 'e' || b[i - 1] == 'E') || c == '.' && i + 1 < b.len() && b[i + 1] >= 48 && b[i + 1] <= 57 || (c == 'e' || c == 'E') && digits { continue }
+        return .None
+    }
+    let full = if t.starts_with(".") { "0$t" } else if t.starts_with("-.") { "-0${t[1..]}" } else { t.clone() }
+    let n = std.num.parse_f64(full) catch { _ => return .None }
+    .Some(n)
+}
+
+/// Reads a `srcset`, leaving out what makes no sense.
+fn read_srcset(text: str) -> Vec<Candidate> {
+    let b: [u8] = text
+    let out: Vec<Candidate> = []
+    let i: u64 = 0
+    loop {
+        while blank_at(b, i) || i < b.len() && b[i] == ',' { i += 1 }
+        if i >= b.len() { return out }
+        let from = i
+        while i < b.len() && !blank_at(b, i) { i += 1 }
+        let to = i
+        while to > from && b[to - 1] == ',' { to -= 1 }
+        let url = std.text.from_utf8_lossy(b[from..to])
+        let says: Vec<str> = []
+        if to == i {
+            // The descriptors go on to a comma that isn't in parentheses.
+            let word = i
+            let deep = false
+            loop {
+                let c: u8 = if i < b.len() { b[i] } else { 0 }
+                let ends = i >= b.len() || c == ',' && !deep
+                if ends || blank_at(b, i) && !deep {
+                    if i > word { says.push(std.text.from_utf8_lossy(b[word..i])) }
+                    word = i + 1
+                }
+                if c == '(' { deep = true }
+                if c == ')' { deep = false }
+                if ends { break }
+                i += 1
+            }
+        }
+        let x = Candidate { url }
+        let fine = true
+        let tall = false
+        for w in says {
+            let kind = w[w.len() - 1..].clone()
+            let n = w[..w.len() - 1].clone()
+            let whole = true
+            let nb: [u8] = n
+            for c in nb { if c < 48 || c > 57 { whole = false } }
+            match kind {
+                "w" => { let v = plain_number(n) ?? 0.0; if !whole || v == 0.0 || x.wide != 0.0 || x.dense != 0.0 { fine = false }; x.wide = v },
+                "h" => { let v = plain_number(n) ?? 0.0; if !whole || v == 0.0 || tall || x.dense != 0.0 { fine = false }; tall = true },
+                "x" => { let v = plain_number(n) ?? -1.0; if v < 0.0 || x.wide != 0.0 || x.dense != 0.0 || tall { fine = false }; x.dense = if v == 0.0 { 1.0e-9 } else { v } },
+                _ => { fine = false },
+            }
+        }
+        if tall && x.wide == 0.0 { fine = false }
+        if fine { out.push(move x) }
+    }
+}
+
+/// How wide a picture will be, going by its `sizes`.
+priv fn Page.width_said(p: Page, screen: float.css.Screen, text: str, own: f64) -> f64 {
+    let u = float.css.Units { em: 16.0, rem: 16.0, vw: screen.width, vh: screen.height }
+    for part in float.css.split_commas(float.css.tokenize(text)) {
+        let w = float.css.words(part)
+        if w.len() == 0 { continue }
+        let last = w[w.len() - 1].clone()
+        let size: f64 = 0.0
+        if float.css.keyword(last) == "auto" { if own <= 0.0 { continue }; size = own } else {
+            let .Some(.Len { px, pct }) = float.css.parse_length(last, u) else { continue }
+            if pct != 0.0 || last[0] is .Pct(_) || px < 0.0 && !(last[0] is .Func(_)) { continue }
+            size = std.num.max(px, 0.0)
+        }
+        if w.len() == 1 { return size }
+        let ask: Vec<float.css.Tok> = []
+        for i in 0..w.len() - 1 { if i > 0 { ask.push(.Space) }; for t in w[i] { ask.push(t.clone()) } }
+        if ask[0] is .Ident(k) && k != "not" { continue }
+        if float.css.media_matches(ask, screen) { return size }
+    }
+    screen.width
+}
+
+/// The kinds of pictures Float can show.
+priv fn shows_kind(text: str) -> bool {
+    let k = std.text.ascii_lower_str(text.split(";")[0]).trim().clone()
+    k is "" | "image/png" | "image/apng" | "image/x-png" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-ms-bmp"
+}
+
+/// The best of what a `srcset` offers for this screen.
+priv fn Page.best(p: Page, screen: float.css.Screen, list: Vec<Candidate>, sizes: str, own: f64) -> Choice {
+    let out = Choice {}
+    let size: f64 = -1.0
+    for x in list {
+        let dense = x.dense
+        if x.wide > 0.0 {
+            if size < 0.0 { size = p.width_said(screen, sizes, own) }
+            dense = x.wide / std.num.max(size, 1.0e-9)
+        } else if dense == 0.0 { dense = 1.0 }
+        let first = out.url.is_empty()
+        if first || (if out.density < p.screen.zoom { dense > out.density } else { dense < out.density && dense >= p.screen.zoom }) { out = Choice { url: x.url.clone(), density: dense } }
+    }
+    out
+}
+
+/// The address an `<img>` shows as the page writes it, or nothing.
+pub fn Page.choose(p: Page, id: u32) -> Choice {
+    if p.doc.is_html(id, "input") {
+        if !(p.doc.attr(id, "type") is .Some(t) && std.text.ascii_lower_str(t.to_owned()) == "image") { return Choice {} }
+        return Choice { url: word_of(p.doc, id, "src") }
+    }
+    let screen = p.screen
+    let doc = p.doc.nodes[id].owner
+    if doc != float.dom.ROOT {
+        for frame in p.doc.frames.keys() { if p.doc.frames.lookup(frame) is .Some(d) && d == doc { let v = p.views.lookup(frame) ?? float.layout.Extent { w: 300.0, h: 150.0 }; screen.width = v.w; screen.height = v.h } }
+    }
+    let own: f64 = if p.views_of(id) is .Some(w) { w } else { 0.0 }
+    let up = p.doc.nodes[id].parent
+    if up != float.dom.NIL && p.doc.is_html(up, "picture") {
+        let at = p.doc.nodes[up].first
+        while at != float.dom.NIL && at != id {
+            if p.doc.is_html(at, "source") && p.doc.has_attr(at, "srcset") && shows_kind(word_of(p.doc, at, "type")) {
+                let list = read_srcset(word_of(p.doc, at, "srcset"))
+                if list.len() > 0 && float.css.media_matches(float.css.trimmed(float.css.tokenize(word_of(p.doc, at, "media"))), screen) { return p.best(screen, list, word_of(p.doc, at, "sizes"), own) }
+            }
+            at = p.doc.nodes[at].next
+        }
+    }
+    let list = read_srcset(word_of(p.doc, id, "srcset"))
+    let src = word_of(p.doc, id, "src")
+    let spare = !src.trim().is_empty()
+    for x in list { if x.wide > 0.0 || x.dense == 1.0 || x.dense == 0.0 { spare = false } }
+    if spare { list.push(Candidate { url: move src }) }
+    p.best(screen, list, word_of(p.doc, id, "sizes"), own)
+}
+
+/// How wide a picture that sizes itself was drawn last.
+priv fn Page.views_of(p: Page, id: u32) -> Option<f64> {
+    if id.to_u64() < p.rects.len() && p.rects[id].w > 0.0 { .Some(p.rects[id].w) } else { .None }
+}
+
+/// Whether a picture is only wanted once it is near what the window shows.
+fn Page.dozes(p: Page, id: u32) -> bool {
+    p.scripted && !p.awake.contains(id) && p.doc.is_html(id, "img") && p.doc.attr(id, "loading") is .Some(v) && std.text.eq_ignore_ascii_case(v, "lazy")
+}
+
+/// The same, for scripts.
+pub fn Page.dozes_at(p: Page, id: u32) -> bool { p.dozes(id) }
+
+/// How far from the window a lazy picture is sent for.
+priv const NEAR: f64 = 1500.0
+
+/// Wakes the lazy pictures that have come near.
+fn Page.wake(mut p: Page) {
+    if p.lazy.len() == 0 { return }
+    let any = false
+    for id in p.lazy.clone() {
+        if id.to_u64() >= p.rects.len() || !p.dozes(id) { continue }
+        let r = p.rects[id]
+        if !p.has_box(id) || r.y > p.scroll_y + p.screen.height + NEAR || r.y + r.h < p.scroll_y - NEAR || r.x > p.screen.width + NEAR || r.x + r.w < -NEAR { continue }
+        let _ = p.awake.insert(id)
+        any = true
+    }
+    if any { p.touch(STYLE) }
+}
+
+priv fn Page.has_box(p: Page, id: u32) -> bool { if p.engine is .Some(e) { e.box_of(id) != float.layout.NIL } else { false } }
+
+test "a srcset is read" {
+    let l = read_srcset(" a.png 1x, b.png 2x,c.png 300w , d,e.png 1q, f.png 2x 3x")
+    assert l.len() == 3
+    assert l[0].url == "a.png" && l[0].dense == 1.0
+    assert l[1].url == "b.png" && l[1].dense == 2.0
+    assert l[2].wide == 300.0
+}

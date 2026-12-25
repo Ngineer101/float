@@ -101,6 +101,8 @@ pub enum Dom {
     FormFor
     Judging
     ColorText
+    Board
+    Fonts
     Checked
     SetChecked
     Focus
@@ -164,6 +166,7 @@ pub enum Dom {
     Stored
     KeepBlob
     PictureSize
+    Chosen
     Want
     WantSheet
     SheetText
@@ -275,12 +278,12 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("table", 0, .Table), ("block", 1, .Block), ("one", 2, .One), ("gather", 2, .Gather), ("queries", 1, .Queries), ("selector", 3, .SelectorText), ("outline", 2, .Outlines), ("keyText", 1, .KeyText), ("pageText", 1, .PageText), ("told", 2, .Told), ("holds", 1, .Holds), ("register", 4, .Register), ("varNames", 0, .VarNames), ("sheetOrigin", 1, .SheetOrigin),
         ("sheetSet", 5, .SheetSet), ("enable", 0, .Enable), ("sheetPut", 3, .SheetPut), ("sheetDrop", 2, .SheetDrop), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
-        ("value", 0, .Value), ("setValue", 1, .SetValue), ("draft", 1, .Draft), ("formFor", 0, .FormFor), ("judging", 0, .Judging), ("color", 2, .ColorText), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
+        ("value", 0, .Value), ("setValue", 1, .SetValue), ("draft", 1, .Draft), ("formFor", 0, .FormFor), ("judging", 0, .Judging), ("board", 1, .Board), ("fonts", 1, .Fonts), ("color", 2, .ColorText), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
         ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 7, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 2, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
-        ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
+        ("chosen", 0, .Chosen), ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
         ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("textRects", 3, .TextRects), ("textAt", 4, .TextAt), ("textShown", 3, .TextShown), ("pieces", 1, .Pieces), ("choose", 4, .Choose), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
         ("ease", 1, .Ease), ("place", 4, .Place), ("advance", 1, .Advance), ("motionWait", 0, .MotionWait), ("motions", 2, .Motions), ("motion", 1, .Motion), ("motionKeys", 1, .MotionKeys), ("motionPut", 5, .MotionPut), ("motionTime", 4, .MotionTime), ("motionDrop", 1, .MotionDrop),
     ]
@@ -580,6 +583,8 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .Version => return .Num(w.version.to_f64()),
         .Judging => { w.page.doc.judged = true; return .Bool(w.page.judging()) },
+        .Fonts => { let what = vm.str_arg(a, 0); return vm.fonts(mut w, what, a)? },
+        .Board => { let what = vm.str_arg(a, 0); return vm.board(mut w, what, a)? },
         .ColorText => {
             // A color the way fields keep one: as `#rrggbb`, or with its space and alpha.
             let text = vm.str_arg(a, 0)
@@ -588,7 +593,16 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let found = float.css.read_color(toks)
             if toks.len() == 0 { return .Null }
             let .Some(tint) = found else { return .Null }
-            let c = tint.solve(float.css.Ground { current: float.css.BLACK.color() })
+            let ground = float.css.BLACK
+            if vm.arg(a, 2) is .Str(_) { ground = float.css.parse_color(float.css.trimmed(float.css.tokenize(vm.str_arg(a, 2))), ground) ?? ground }
+            let c = tint.solve(float.css.Ground { current: ground.color(), dark: vm.arg(a, 3) is .Bool(on) && on })
+            if how == "ink" {
+                // For drawing: as text, and as four numbers.
+                let r = c.rgba()
+                let shown = if r.a == 255 && c.model is .Rgb && c.old { "" } else { float.css.show_toks(c.toks()) }
+                let shown = vm.str(shown)
+                return vm.array([shown, .Num(r.r.to_f64()), .Num(r.g.to_f64()), .Num(r.b.to_f64()), .Num(r.a.to_f64())])
+            }
             if how.starts_with("hex") {
                 let r = c.rgba()
                 let out = "#"
@@ -996,11 +1010,12 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.blobs.insert(url.clone(), float.page.Answer { url: url.clone(), kind: vm.str_arg(a, 2), body: vm.bytes_arg(a, 1) })
             return .Undef
         },
+        .Chosen => { let c = w.page.choose(id); return vm.array([vm.str(c.url), .Num(c.density), .Bool(w.page.dozes_at(id))]) },
         .PictureSize => {
             let url = vm.str_arg(a, 0)
-            let size: Option<(f64, f64)> = .None
-            if w.page.pics.by_url.get_view(url) is .Some(img) { size = .Some((img.w, img.h)) }
-            return if size is .Some(x) { vm.array([.Num(x.0), .Num(x.1)]) } else { .Null }
+            let size: Option<(f64, f64, f64)> = .None
+            if w.page.pics.by_url.get_view(url) is .Some(img) { size = .Some((img.w, img.h, img.ratio)) }
+            return if size is .Some(x) { vm.array([.Num(x.0), .Num(x.1), .Num(x.2)]) } else { .Null }
         },
         .Want => { let url = vm.str_arg(a, 0); w.page.want_again(url, .Picture, vm.node_of(vm.arg(a, 1))); return .Undef },
         .WantSheet => { let url = vm.str_arg(a, 0); w.page.want_again(url, .Sheet, vm.node_of(vm.arg(a, 1))); return .Undef },
@@ -1438,7 +1453,7 @@ fn Vm.outlines(mut vm: Vm, l: Vec<float.css.Outline>) -> Val {
 
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
     vm.web_from = vm.codes.len().to_u32()
-    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), forms_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), forms_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), fonts_text(), pictures_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.web_to = vm.codes.len().to_u32()
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {

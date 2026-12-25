@@ -245,25 +245,33 @@ element("iframe", class HTMLIFrameElement extends HTMLElement {
   getSVGDocument() { return null; }
 }, { link: "src", text: "srcdoc name width height allow referrerPolicy loading align scrolling frameBorder marginHeight marginWidth", flag: "allowFullscreen", tokens: "sandbox" });
 element("canvas", class HTMLCanvasElement extends HTMLElement {
-  get width() { return sizeOf(this, "width", 300); } set width(v) { this.setAttribute("width", v >>> 0); of(this).paint?.reset(); }
-  get height() { return sizeOf(this, "height", 150); } set height(v) { this.setAttribute("height", v >>> 0); of(this).paint?.reset(); }
-  getContext(kind) { if (str(kind) !== "2d") return null; return of(this).paint ??= canvasContext(this); }
-  toDataURL() { return $.call($.canvasUrl, this); }
-  toBlob(f) { const d = this.toDataURL(); queueTask(() => guard(f, undefined, new Blob([base64Bytes(d.slice(d.indexOf(",") + 1))], { type: "image/png" }))); }
+  get width() { return sizeOf(this, "width", 300); } set width(v) { this.setAttribute("width", sizeText(v, 300)); }
+  get height() { return sizeOf(this, "height", 150); } set height(v) { this.setAttribute("height", sizeText(v, 150)); }
+  getContext(kind, how = null) { need(arguments, 1, "getContext"); if (of(this).away) oops("InvalidStateError", "The canvas is drawn on from elsewhere."); return contextOf(this, kind, how, CanvasRenderingContext2D); }
+  toDataURL() { cleanCanvas(this); const d = pngOf(this); return d ? "data:image/png;base64," + $.base64(d) : "data:,"; }
+  toBlob(f) { need(arguments, 1, "toBlob"); if (typeof f !== "function") throw new TypeError("toBlob takes a function."); cleanCanvas(this); const d = pngOf(this); queueTask(() => guard(f, undefined, d ? new Blob([d], { type: "image/png" }) : null)); }
+  transferControlToOffscreen() { const s = of(this); if (s.paint || s.away) oops("InvalidStateError", "The canvas is in use."); const o = s.away = new OffscreenCanvas(this.width, this.height); of(o).shownBy = this; return o; }
 });
+const sizeText = (v, or) => { v = v >>> 0; return String(v > 2147483647 ? or : v); };
 const sizeOf = (e, k, other) => { const m = /^\s*\+?(\d+)/.exec(e.getAttribute(k) ?? ""); return m ? +m[1] : other; };
 element("img", class HTMLImageElement extends HTMLElement {
-  get width() { return $.call($.metrics, this)[6] ? Math.round($.call($.rects, this)[2]) : sizeOf(this, "width", this.naturalWidth); } set width(v) { this.setAttribute("width", v >>> 0); }
-  get height() { return $.call($.metrics, this)[6] ? Math.round($.call($.rects, this)[3]) : sizeOf(this, "height", this.naturalHeight); } set height(v) { this.setAttribute("height", v >>> 0); }
-  get naturalWidth() { return $.pictureSize(this.currentSrc)?.[0] ?? 0; }
-  get naturalHeight() { return $.pictureSize(this.currentSrc)?.[1] ?? 0; }
-  get complete() { return !pictures.has(this) || !this.currentSrc; }
-  get currentSrc() { const v = this.getAttribute("src") ?? /^\s*(\S+)/.exec(this.getAttribute("srcset") ?? "")?.[1]; return v ? $.url(v, baseOf(this.ownerDocument), this.ownerDocument.characterSet)?.[0] ?? "" : ""; }
+  get width() { return $.call($.metrics, this)[6] ? innerSize(this, 0) : sizeOf(this, "width", this.naturalWidth); } set width(v) { this.setAttribute("width", sizeText(v, 0)); }
+  get height() { return $.call($.metrics, this)[6] ? innerSize(this, 1) : sizeOf(this, "height", this.naturalHeight); } set height(v) { this.setAttribute("height", sizeText(v, 0)); }
+  get naturalWidth() { return pictureSizeOf(this, 0); }
+  get naturalHeight() { return pictureSizeOf(this, 1); }
+  get complete() {
+    const src = this.getAttribute("src"), set = usesSet(this); if (!src && (!set || src === null && this.getAttribute("srcset") === null && this.parentNode?.localName !== "picture")) return true;
+    const p = of(this).pic; if (!p) { loadImage(this); return !isLive(docOf(this)); }
+    return !p.due && !p.next && !dozing.has(this) && p.state !== "none" || !p.due && !p.next && !dozing.has(this) && p.url === "";
+  }
+  get currentSrc() { const p = of(this).pic; if (!p) loadImage(this); return p?.url ?? ""; }
+  get fetchPriority() { const v = lower(this.getAttribute("fetchpriority") ?? ""); return v === "high" || v === "low" ? v : "auto"; } set fetchPriority(v) { this.setAttribute("fetchpriority", v); }
+  get loading() { return lower(this.getAttribute("loading") ?? "") === "lazy" ? "lazy" : "eager"; } set loading(v) { this.setAttribute("loading", v); }
   get x() { return Math.round($.call($.rects, this)[0]); } get y() { return Math.round($.call($.rects, this)[1]); }
-  decode() { return this.complete ? (this.naturalWidth ? Promise.resolve() : Promise.reject(new DOMException("The picture can't be decoded.", "EncodingError"))) : new Promise((ok, no) => { this.addEventListener("load", () => ok()); this.addEventListener("error", () => no(new DOMException("The picture can't be decoded.", "EncodingError"))); }); }
-}, { link: "src lowsrc longDesc", text: "alt srcset sizes crossOrigin useMap referrerPolicy decoding loading fetchPriority name align border", flag: "isMap", number: "hspace vspace" });
+  decode() { return decodePicture(this); }
+}, { link: "src lowsrc longDesc", text: "alt srcset sizes crossOrigin useMap referrerPolicy decoding name align border", flag: "isMap", number: "hspace vspace" });
 const Image = function Image(w, h) { const e = document.createElement("img"); if (w !== undefined) e.width = w; if (h !== undefined) e.height = h; return e; };
-Image.prototype = HTMLImageElement.prototype; $.hide(window, "Image", Image, 5);
+Image.prototype = HTMLImageElement.prototype; Object.defineProperty(Image, "prototype", { writable: false }); $.hide(window, "Image", Image, 5);
 
 const mediaMembers = { text: "preload crossOrigin", flag: "autoplay loop controls defaultMuted=muted", link: "src" };
 class HTMLMediaElement extends HTMLElement {

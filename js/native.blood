@@ -162,6 +162,7 @@ pub enum MathOp {
     Expm1
     Floor
     Fround
+    F16round
     Hypot
     Imul
     Log
@@ -194,7 +195,7 @@ priv fn natives() -> Vec<(str, u8, Native)> {
         ("makeFunction", 3, .MakeFunction), ("fnText", 1, .FnText), ("bind", 3, .Bind), ("construct", 3, .Construct), ("proxy", 2, .Proxy),
         ("symbol", 1, .Symbol), ("Symbol.for", 1, .SymFor), ("Symbol.keyFor", 1, .SymKey), ("symDesc", 1, .SymDesc), ("wellKnown", 1, .WellKnown), ("primitive", 2, .Primitive),
         ("numText", 2, .NumText), ("fixedText", 3, .Fixed_), ("Global.parseInt", 2, .ParseInt), ("Global.parseFloat", 1, .ParseFloat),
-        ("Math.abs", 1, .Math(.Abs)), ("Math.acos", 1, .Math(.Acos)), ("Math.acosh", 1, .Math(.Acosh)), ("Math.asin", 1, .Math(.Asin)), ("Math.asinh", 1, .Math(.Asinh)), ("Math.atan", 1, .Math(.Atan)), ("Math.atanh", 1, .Math(.Atanh)), ("Math.atan2", 2, .Math(.Atan2)), ("Math.cbrt", 1, .Math(.Cbrt)), ("Math.ceil", 1, .Math(.Ceil)), ("Math.clz32", 1, .Math(.Clz32)), ("Math.cos", 1, .Math(.Cos)), ("Math.cosh", 1, .Math(.Cosh)), ("Math.exp", 1, .Math(.Exp)), ("Math.expm1", 1, .Math(.Expm1)), ("Math.floor", 1, .Math(.Floor)), ("Math.fround", 1, .Math(.Fround)), ("Math.hypot", 2, .Math(.Hypot)), ("Math.imul", 2, .Math(.Imul)), ("Math.log", 1, .Math(.Log)), ("Math.log1p", 1, .Math(.Log1p)), ("Math.log10", 1, .Math(.Log10)), ("Math.log2", 1, .Math(.Log2)), ("Math.max", 2, .Math(.Max)), ("Math.min", 2, .Math(.Min)), ("Math.pow", 2, .Math(.Pow)), ("Math.random", 0, .Math(.Random)), ("Math.round", 1, .Math(.Round)), ("Math.sign", 1, .Math(.Sign)), ("Math.sin", 1, .Math(.Sin)), ("Math.sinh", 1, .Math(.Sinh)), ("Math.sqrt", 1, .Math(.Sqrt)), ("Math.tan", 1, .Math(.Tan)), ("Math.tanh", 1, .Math(.Tanh)), ("Math.trunc", 1, .Math(.Trunc)),
+        ("Math.abs", 1, .Math(.Abs)), ("Math.acos", 1, .Math(.Acos)), ("Math.acosh", 1, .Math(.Acosh)), ("Math.asin", 1, .Math(.Asin)), ("Math.asinh", 1, .Math(.Asinh)), ("Math.atan", 1, .Math(.Atan)), ("Math.atanh", 1, .Math(.Atanh)), ("Math.atan2", 2, .Math(.Atan2)), ("Math.cbrt", 1, .Math(.Cbrt)), ("Math.ceil", 1, .Math(.Ceil)), ("Math.clz32", 1, .Math(.Clz32)), ("Math.cos", 1, .Math(.Cos)), ("Math.cosh", 1, .Math(.Cosh)), ("Math.exp", 1, .Math(.Exp)), ("Math.expm1", 1, .Math(.Expm1)), ("Math.floor", 1, .Math(.Floor)), ("Math.fround", 1, .Math(.Fround)), ("Math.f16round", 1, .Math(.F16round)), ("Math.hypot", 2, .Math(.Hypot)), ("Math.imul", 2, .Math(.Imul)), ("Math.log", 1, .Math(.Log)), ("Math.log1p", 1, .Math(.Log1p)), ("Math.log10", 1, .Math(.Log10)), ("Math.log2", 1, .Math(.Log2)), ("Math.max", 2, .Math(.Max)), ("Math.min", 2, .Math(.Min)), ("Math.pow", 2, .Math(.Pow)), ("Math.random", 0, .Math(.Random)), ("Math.round", 1, .Math(.Round)), ("Math.sign", 1, .Math(.Sign)), ("Math.sin", 1, .Math(.Sin)), ("Math.sinh", 1, .Math(.Sinh)), ("Math.sqrt", 1, .Math(.Sqrt)), ("Math.tan", 1, .Math(.Tan)), ("Math.tanh", 1, .Math(.Tanh)), ("Math.trunc", 1, .Math(.Trunc)),
         ("bigOf", 1, .BigOf), ("bigText", 2, .BigText), ("bigAs", 3, .BigAs),
         ("String.charCodeAt", 1, .CharCodeAt), ("String.codePointAt", 1, .CodePointAt), ("String.charAt", 1, .CharAt), ("StringStatic.fromCharCode", 1, .FromCharCode), ("StringStatic.fromCodePoint", 1, .FromCodePoint), ("strFind", 3, .StrFind), ("strFindLast", 3, .StrFindLast), ("cut", 3, .Cut), ("String.toLowerCase", 0, .Lower), ("String.toUpperCase", 0, .Upper), ("trim", 3, .Trim), ("repeat", 2, .Repeat), ("strSplit", 3, .StrSplit), ("strLess", 2, .StrLess), ("wellFormed", 2, .WellFormed), ("textIter", 1, .TextIter), ("StringIterator.next", 0, .TextNext),
         ("regexMake", 3, .RegexMake), ("regexRun", 3, .RegexRun), ("regexFlag", 2, .RegexFlag), ("regexSource", 2, .RegexSource),
@@ -374,9 +375,9 @@ fn Vm.table_of(mut vm: Vm, v: Val, what: str) -> u32 fails { Thrown } {
     fail vm.wrong("Method $what.prototype called on incompatible receiver ${vm.show_key(v)}")
 }
 
-fn elem_kind(n: f64) -> Num { match n.to_u8() { 0 => .I8, 1 => .U8, 2 => .C8, 3 => .I16, 4 => .U16, 5 => .I32, 6 => .U32, 7 => .F32, 8 => .F64, 9 => .I64, _ => .U64 } }
+fn elem_kind(n: f64) -> Num { match n.to_u8() { 0 => .I8, 1 => .U8, 2 => .C8, 3 => .I16, 4 => .U16, 5 => .I32, 6 => .U32, 7 => .F32, 8 => .F64, 9 => .I64, 11 => .F16, _ => .U64 } }
 
-fn elem_number(n: Num) -> f64 { match n { .I8 => 0.0, .U8 => 1.0, .C8 => 2.0, .I16 => 3.0, .U16 => 4.0, .I32 => 5.0, .U32 => 6.0, .F32 => 7.0, .F64 => 8.0, .I64 => 9.0, .U64 => 10.0 } }
+fn elem_number(n: Num) -> f64 { match n { .I8 => 0.0, .U8 => 1.0, .C8 => 2.0, .I16 => 3.0, .U16 => 4.0, .I32 => 5.0, .U32 => 6.0, .F32 => 7.0, .F64 => 8.0, .I64 => 9.0, .U64 => 10.0, .F16 => 11.0 } }
 
 fn Vm.str_arg(mut vm: Vm, a: Args, i: u64) -> str { if vm.arg(a, i) is .Str(s) { vm.own(s) } else { "" } }
 
@@ -1409,6 +1410,7 @@ fn Vm.math(mut vm: Vm, op: MathOp, a: Args) -> Val fails { Thrown } {
         .Expm1 => if x == 0.0 { x } else { std.f64.expm1(x) },
         .Floor => std.f64.floor(x),
         .Fround => x.to_f32().to_f64(),
+        .F16round => from_half(half_bits(x)),
         .Imul => { let y = vm.to_number(vm.arg(a, 1))?; (to_uint32(x).to_u64() * to_uint32(y).to_u64()).to_i32().to_f64() },
         .Log => std.f64.ln(x),
         .Log1p => if x == 0.0 { x } else { std.f64.log1p(x) },

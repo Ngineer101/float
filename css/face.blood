@@ -1,0 +1,88 @@
+/// What `@font-face` says about a font, read one part at a time.
+namespace float.css
+
+/// A font as scripts describe it, or nothing when it has no name or no source.
+pub fn face_of_text(text: str, base: str) -> Option<FontFace> {
+    let .Some(f) = font_face(descriptors(tokenize(text))) else { return .None }
+    let s = Sheet { fonts: [(f, NONE)] }
+    s.rebase(base)
+    .Some(s.fonts[0].0.clone())
+}
+
+/// The addresses in a `src`, or nothing when it can't be read.
+pub fn sources_of(text: str, base: str) -> Option<Vec<str>> {
+    let t = trimmed(tokenize(text))
+    if t.len() == 0 { return .None }
+    for part in split_commas(t) {
+        let w = words(part)
+        if w.len() == 0 || !(w[0][0] is .Url(_)) && !(w[0][0] is .Func(n) && n is "url" | "local" | "src") { return .None }
+    }
+    let f = FontFace {}
+    read_sources(mut f, t)
+    let s = Sheet { fonts: [(f, NONE)] }
+    s.rebase(base)
+    .Some(s.fonts[0].0.urls.clone())
+}
+
+/// One descriptor the way it is written back, or nothing when it is wrong.
+pub fn face_value(name: str, text: str) -> Option<str> {
+    let t = trimmed(tokenize(text))
+    let w = words(t)
+    if w.len() == 0 { return .None }
+    let one = if w.len() == 1 { keyword(w[0]) } else { "" }
+    let fine = match name {
+        "font-style" => one is "normal" | "italic" | "auto" | "left" | "right" || keyword(w[0]) == "oblique" && w.len() < 4 && slants(w),
+        "font-weight" => one is "normal" | "bold" | "auto" || w.len() < 3 && weighs(w),
+        "font-stretch" => one == "auto" || w.len() < 3 && stretches(w),
+        "font-display" => one is "auto" | "block" | "swap" | "fallback" | "optional",
+        "ascent-override" | "descent-override" | "line-gap-override" => one == "normal" || w.len() == 1 && w[0].len() == 1 && w[0][0] is .Pct(n) && n >= 0.0,
+        "size-adjust" => w.len() == 1 && w[0].len() == 1 && w[0][0] is .Pct(n) && n >= 0.0,
+        "unicode-range" => return ranges_text(t),
+        _ => false,
+    }
+    if !fine { return .None }
+    .Some(show_toks(t))
+}
+
+priv fn slants(w: Vec<Vec<Tok>>) -> bool {
+    for i in 1..w.len() { if !(w[i].len() == 1 && w[i][0] is .Dim { unit, .. } && unit is "deg" | "grad" | "rad" | "turn") { return false } }
+    true
+}
+
+priv fn weighs(w: Vec<Vec<Tok>>) -> bool {
+    for x in w { if !(keyword(x) is "normal" | "bold") && !(x.len() == 1 && x[0] is .Num(n) && n >= 1.0 && n <= 1000.0) { return false } }
+    true
+}
+
+priv fn stretches(w: Vec<Vec<Tok>>) -> bool {
+    for x in w {
+        if keyword(x) is "normal" | "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" { continue }
+        if !(x.len() == 1 && x[0] is .Pct(n) && n >= 0.0) { return false }
+    }
+    true
+}
+
+priv fn hex_text(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let left = n
+    loop {
+        let d = (left % 16).to_u64()
+        out = "${digits[d..d + 1]}$out"
+        left = left / 16
+        if left == 0 { return out }
+    }
+}
+
+priv fn ranges_text(t: Vec<Tok>) -> Option<str> {
+    let out: Vec<str> = []
+    for part in split_commas(t) {
+        let x = trimmed(part)
+        if x.len() != 1 { return .None }
+        let .Ident(r) = x[0] else { return .None }
+        let .Some(v) = ranges_of(r) else { return .None }
+        if v.0 > v.1 || v.1 > 0x10ffff { return .None }
+        out.push(if v.0 == v.1 { "U+${hex_text(v.0)}" } else { "U+${hex_text(v.0)}-${hex_text(v.1)}" })
+    }
+    if out.len() == 0 { .None } else { .Some(std.text.join(out, ", ")) }
+}

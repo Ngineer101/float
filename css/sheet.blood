@@ -556,6 +556,26 @@ pub struct FontFace {
     pub italic: bool = false
     /// The characters it is for, or every one when empty.
     pub ranges: Vec<(u32, u32)> = []
+    /// Shares of the font size that stand in for the font's own measures, unless below zero.
+    pub ascent: f64 = -1.0
+    pub descent: f64 = -1.0
+    pub gap: f64 = -1.0
+    /// How much larger than asked for it is drawn.
+    pub size: f64 = 1.0
+}
+
+/// The first font this machine has under a name: serif, sans or mono, and bold and italic. Or nothing.
+pub fn local_font(url: str) -> Option<u64> {
+    let low = std.text.ascii_lower_str(url)
+    let name = low[6..].trim().clone()
+    let look: u64 = 0
+    for w in [(" regular", 0u64), (" bold italic", 3), (" bold", 1), (" italic", 2), ("-boldmt", 1), ("mt", 0), ("-bold", 1), ("-regular", 0)] { if name.ends_with(w.0) { name = name[..name.len() - w.0.len()].clone(); look = w.1; break } }
+    match name {
+        "liberation serif" | "times new roman" | "times" | "timesnewroman" | "timesnewromanps" => .Some(look),
+        "liberation sans" | "arial" | "helvetica" | "helvetica neue" => .Some(4 + look),
+        "liberation mono" | "courier new" | "courier" | "couriernew" | "couriernewps" => .Some(8 + look),
+        _ => .None,
+    }
 }
 
 /// An animation by name, its steps in order.
@@ -576,26 +596,34 @@ pub struct Property {
     pub layer: u32 = NONE
 }
 
-priv fn font_face(list: Vec<Decl>) -> Option<FontFace> {
+/// A percentage as a share of one, or -1.
+priv fn share(t: Vec<Tok>) -> f64 { let x = trimmed(t); if x.len() == 1 && x[0] is .Pct(n) && n >= 0.0 { n / 100.0 } else { -1.0 } }
+
+/// Reads a `src` into addresses, where a font of this machine is `local:` and its name.
+fn read_sources(mut f: FontFace, t: Vec<Tok>) {
+    for part in split_commas(t) {
+        let url = ""
+        let fine = true
+        for w in words(part) {
+            if w[0] is .Url(u) { url = u.clone() }
+            if w[0] is .Func(n) {
+                let a = inside(w)
+                if a.len() == 0 { continue }
+                let word = if a[0] is .Str(v) { v.clone() } else if n == "local" { show_toks(trimmed(a)) } else { keyword(a) }
+                if n == "local" { url = "local:$word" } else if n == "url" || n == "src" { url = move word } else if n == "format" { fine = !(word == "svg" || word == "embedded-opentype") }
+            }
+        }
+        if fine && !url.is_empty() { f.urls.push(move url) }
+    }
+}
+
+fn font_face(list: Vec<Decl>) -> Option<FontFace> {
     let f = FontFace {}
     for d in list {
         match d.prop {
             "font-family" => { for x in d.value { if x is .Str(n) { f.family = std.text.ascii_lower_str(n) } else if x is .Ident(n) { f.family = "${f.family} ${std.text.ascii_lower_str(n)}".trim().clone() } } },
             "src" => {
-                for part in split_commas(d.value) {
-                    let url = ""
-                    let fine = true
-                    for w in words(part) {
-                        if w[0] is .Url(u) { url = u.clone() }
-                        if w[0] is .Func(n) {
-                            let a = inside(w)
-                            if a.len() == 0 { continue }
-                            let word = if a[0] is .Str(v) { v.clone() } else { keyword(a) }
-                            if n == "url" { url = move word } else if n == "format" { fine = !(word == "svg" || word == "embedded-opentype") }
-                        }
-                    }
-                    if fine && !url.is_empty() { f.urls.push(move url) }
-                }
+                read_sources(mut f, d.value)
             },
             "font-weight" => {
                 let n: Vec<f64> = []
@@ -605,6 +633,10 @@ priv fn font_face(list: Vec<Decl>) -> Option<FontFace> {
                     f.heavy = n[n.len() - 1]
                 }
             },
+            "ascent-override" => { f.ascent = share(d.value) },
+            "descent-override" => { f.descent = share(d.value) },
+            "line-gap-override" => { f.gap = share(d.value) },
+            "size-adjust" => { let k = share(d.value); if k >= 0.0 { f.size = k } },
             "font-style" => { let k = words(d.value); f.italic = k.len() > 0 && keyword(k[0]) != "normal" },
             "unicode-range" => {
                 for x in d.value { if x is .Ident(r) && ranges_of(r) is .Some(v) { f.ranges.push(v) } }
@@ -616,7 +648,7 @@ priv fn font_face(list: Vec<Decl>) -> Option<FontFace> {
 }
 
 /// Reads `U+20-7F` or `U+4??`.
-priv fn ranges_of(r: str) -> Option<(u32, u32)> {
+fn ranges_of(r: str) -> Option<(u32, u32)> {
     let b: [u8] = r
     let from: u32 = 0
     let to: u32 = 0
@@ -680,7 +712,7 @@ priv fn rebase_toks(mut t: Vec<Tok>, base: str) {
 pub fn Sheet.rebase(mut s: Sheet, base: str) {
     for f in 0..s.fonts.len() {
         for i in 0..s.fonts[f].0.urls.len() {
-            if s.fonts[f].0.urls[i].starts_with("data:") { continue }
+            if s.fonts[f].0.urls[i].starts_with("data:") || s.fonts[f].0.urls[i].starts_with("local:") || s.fonts[f].0.urls[i].starts_with("font:") { continue }
             let full = std.url.resolve(base, s.fonts[f].0.urls[i]) catch { _ => continue }
             s.fonts[f].0.urls[i] = full.href()
         }

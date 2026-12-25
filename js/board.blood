@@ -1,0 +1,189 @@
+/// What scripts draw with: the native side of `web/canvas.js`.
+namespace float.js
+
+/// The numbers in an array.
+priv fn Vm.nums(vm: Vm, v: Val) -> Vec<f64> {
+    let .Obj(o) = v else { return [] }
+    let out = Vec.with_capacity<f64>(vm.objs[o].items.len())
+    for x in vm.objs[o].items { out.push(if x is .Num(n) { n } else { 0.0 }) }
+    out
+}
+
+priv fn byte(n: f64) -> u8 { std.num.clamp(n, 0.0, 255.0).to_u8() }
+
+priv fn tint(n: Vec<f64>, i: u64) -> float.css.Rgba { float.css.Rgba { r: byte(n[i]), g: byte(n[i + 1]), b: byte(n[i + 2]), a: byte(n[i + 3]) } }
+
+priv fn turn_of(n: Vec<f64>, i: u64) -> [f64; 6] { [n[i], n[i + 1], n[i + 2], n[i + 3], n[i + 4], n[i + 5]] }
+
+/// Reads what to fill with: a kind and its numbers.
+priv fn dye_of(n: Vec<f64>, m: [f64; 6]) -> float.paint.Dye {
+    if n.len() == 0 { return .Nothing }
+    if n[0] == 0.0 { return .Plain(tint(n, 1)) }
+    let to = m
+    if n[0] == 4.0 { to = float.css.multiply(m, turn_of(n, 4)) }
+    let .Some(back) = float.css.inverse(to) else { return .Nothing }
+    if n[0] == 4.0 { return .Tile { back, x: 0.0, y: 0.0, w: n[10], h: n[11], across: n[1] == 1.0, down: n[2] == 1.0, once: false, smooth: n[3] == 1.0 } }
+    let at: u64 = if n[0] == 1.0 { 5 } else if n[0] == 2.0 { 7 } else { 4 }
+    let dots: Vec<float.paint.Dot> = []
+    while at + 4 < n.len() {
+        dots.push(float.paint.Dot { at: n[at], c: [n[at + 1], n[at + 2], n[at + 3], n[at + 4]] })
+        at += 5
+    }
+    if n[0] == 1.0 {
+        if n[1] == n[3] && n[2] == n[4] { return .Nothing }
+        return .Line { back, x0: n[1], y0: n[2], x1: n[3], y1: n[4], dots }
+    }
+    if n[0] == 2.0 {
+        if n[1] == n[4] && n[2] == n[5] && n[3] == n[6] { return .Nothing }
+        return .Cone { back, x0: n[1], y0: n[2], r0: n[3], x1: n[4], y1: n[5], r1: n[6], dots }
+    }
+    .Turn { back, x: n[2], y: n[3], from: n[1], dots }
+}
+
+/// How to lay it: after the transform come alpha, blending, clip, and the shadow.
+priv fn look_of(n: Vec<f64>, filter: str) -> float.paint.Look {
+    if n.len() < 16 { return float.paint.Look {} }
+    let filters: Vec<float.css.Filter> = if filter.is_empty() { [] } else { float.css.parse_filters(float.css.trimmed(float.css.tokenize(filter)), float.css.BLACK, float.css.Units { em: n[16], rem: n[16] }) }
+    float.paint.Look { alpha: n[6], op: n[7].to_u32(), clip: n[8].to_u32(), shade: tint(n, 9), sx: n[13], sy: n[14], blur: n[15], filters }
+}
+
+priv fn pencil_of(n: Vec<f64>) -> float.paint.Pencil {
+    let dash: Vec<f64> = []
+    for i in 5..n.len() { dash.push(n[i]) }
+    float.paint.Pencil { wide: n[0], cap: n[1], join: n[2], miter: n[3], from: n[4], dash }
+}
+
+priv const STILL: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+/// The rings of a path, or of the line a pencil draws along it.
+priv fn rings_of(path: Vec<f64>, m: [f64; 6], pencil: Vec<f64>) -> Vec<Vec<float.paint.Point>> {
+    if pencil.len() < 5 { return [t.dots.clone() for t in float.paint.trails_of(path, STILL, 1.0, false) if t.dots.len() > 1] }
+    let .Some(back) = float.css.inverse(m) else { return [] }
+    let k = std.f64.sqrt(std.f64.abs(m[0] * m[3] - m[1] * m[2]))
+    pencil_of(pencil).along(float.paint.trails_of(path, back, k * std.num.max(1.0, pencil[0]), true), m)
+}
+
+priv fn Vm.whole_arg(vm: Vm, a: Args, i: u64) -> u64 { std.num.clamp(vm.num_arg(a, i), 0.0, 32767.0).to_u64() }
+
+fn Vm.board(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown } {
+    let key = vm.str_arg(a, 1)
+    match what {
+        "make" => { w.page.board(key, vm.whole_arg(a, 2), vm.whole_arg(a, 3)); .Undef },
+        "drop" => { w.page.drop_board(key); .Undef },
+        "show" => { w.page.show_board(vm.node_of(vm.arg(a, 2)), key); .Undef },
+        "move" => { let to = vm.str_arg(a, 2); w.page.move_board(key, to); .Undef },
+        "reach" => { let text = vm.str_arg(a, 2); let rem = if vm.arg(a, 4) is .Num(n) { n } else { 16.0 }; .Num(w.page.reach(key, text, vm.num_arg(a, 3), rem)) },
+        // key, path, even, pencil, dye, picture, look, filter
+        "lay" => {
+            let look = vm.nums(vm.arg(a, 7))
+            let m = turn_of(look, 0)
+            let pencil = vm.nums(vm.arg(a, 4))
+            let shape = rings_of(vm.nums(vm.arg(a, 2)), m, pencil)
+            let with = vm.str_arg(a, 6)
+            w.page.lay(key, shape, vm.arg(a, 3) is .Bool(on) && on, dye_of(vm.nums(vm.arg(a, 5)), m), with, look_of(look, vm.str_arg(a, 8)))
+            .Undef
+        },
+        // key, path of the box it goes to, numbers, picture, look, filter
+        "picture" => {
+            let look = vm.nums(vm.arg(a, 5))
+            let n = vm.nums(vm.arg(a, 3))
+            let with = vm.str_arg(a, 4)
+            let shape = rings_of(vm.nums(vm.arg(a, 2)), STILL, [])
+            let to = float.css.multiply(turn_of(look, 0), [n[6] / n[2], 0.0, 0.0, n[7] / n[3], n[4] - n[0] * n[6] / n[2], n[5] - n[1] * n[7] / n[3]])
+            let dye: float.paint.Dye = if float.css.inverse(to) is .Some(back) { .Tile { back, x: n[0], y: n[1], w: n[2], h: n[3], across: false, down: false, once: true, smooth: n[8] == 1.0 } } else { .Nothing }
+            w.page.lay(key, shape, false, dye, with, look_of(look, vm.str_arg(a, 6)))
+            .Undef
+        },
+        // key, words, family, numbers, pencil, dye, picture, look, filter
+        "words" => {
+            let text = vm.str_arg(a, 2)
+            let n = vm.nums(vm.arg(a, 4))
+            let look = vm.nums(vm.arg(a, 8))
+            let pencil = vm.nums(vm.arg(a, 5))
+            let m = if look.len() < 6 { STILL } else { turn_of(look, 0) }
+            let pen = float.page.Pen { family: vm.str_arg(a, 3), size: n[0], weight: n[1], italic: n[2] == 1.0, letters: n[3], words: n[4], squeeze: n[5], kern: n[8] == 1.0 }
+            let k = std.f64.sqrt(std.f64.abs(m[0] * m[3] - m[1] * m[2]))
+            let (shape, wide, up, down, lines) = w.page.words(text, n[6], n[7], pen, k)
+            if key.is_empty() {
+                let (x0, y0, x1, y1): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+                let first = true
+                for ring in shape { for p in ring {
+                    if first { x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; first = false }
+                    x0 = std.num.min(x0, p.x)
+                    x1 = std.num.max(x1, p.x)
+                    y0 = std.num.min(y0, p.y)
+                    y1 = std.num.max(y1, p.y)
+                } }
+                return vm.array([.Num(wide), .Num(up), .Num(down), .Num(x0), .Num(y0), .Num(x1), .Num(y1), .Num(lines[0]), .Num(lines[1]), .Num(lines[2])])
+            }
+            let rings = if pencil.len() < 5 { [[float.paint.Point { x: m[0] * p.x + m[2] * p.y + m[4], y: m[1] * p.x + m[3] * p.y + m[5] } for p in ring] for ring in shape] } else {
+                pencil_of(pencil).along([float.paint.Trail { dots: ring.clone(), closed: true } for ring in shape], m)
+            }
+            let with = vm.str_arg(a, 7)
+            w.page.lay(key, rings, false, dye_of(vm.nums(vm.arg(a, 6)), m), with, look_of(look, vm.str_arg(a, 9)))
+            .Undef
+        },
+        "clip" => .Num(w.page.clip(key, rings_of(vm.nums(vm.arg(a, 2)), STILL, []), vm.arg(a, 3) is .Bool(on) && on, vm.num_arg(a, 4).to_u32()).to_f64()),
+        "unclip" => { w.page.unclip(vm.num_arg(a, 2).to_u32()); .Undef },
+        // path, even, pencil, transform, x, y
+        "hit" => {
+            let m = turn_of(vm.nums(vm.arg(a, 5)), 0)
+            let pencil = vm.nums(vm.arg(a, 4))
+            let even = pencil.len() < 5 && vm.arg(a, 3) is .Bool(on) && on
+            .Bool(float.paint.covers_point(rings_of(vm.nums(vm.arg(a, 2)), m, pencil), vm.num_arg(a, 6), vm.num_arg(a, 7), even))
+        },
+        "trace" => {
+            // A path as SVG writes it, in moves and lines.
+            let out: Vec<Val> = []
+            for t in float.paint.read_path(key, 8.0) {
+                for i in 0..t.dots.len() { out.push(.Num(if i == 0 { 0.0 } else { 1.0 })); out.push(.Num(t.dots[i].x)); out.push(.Num(t.dots[i].y)) }
+                if t.closed { out.push(.Num(3.0)) }
+            }
+            vm.array(out)
+        },
+        "get" => vm.bytes_value(w.page.pixels(key, vm.num_arg(a, 2).to_i64(), vm.num_arg(a, 3).to_i64(), vm.num_arg(a, 4).to_u64(), vm.num_arg(a, 5).to_u64())),
+        // key, bytes, their width, x, y, and the piece of them
+        "put" => {
+            let px = vm.bytes_arg(a, 2)
+            let n = vm.nums(vm.arg(a, 6))
+            w.page.put_pixels(key, px, vm.num_arg(a, 3).to_u64(), vm.num_arg(a, 4).to_i64(), vm.num_arg(a, 5).to_i64(), [n[0].to_i64(), n[1].to_i64(), n[2].to_i64(), n[3].to_i64()])
+            .Undef
+        },
+        "png" => { let b = w.page.png(key); if b.len() == 0 { .Null } else { vm.bytes_value(b) } },
+        "unpack" => {
+            let kind = vm.str_arg(a, 2)
+            let size = w.page.unpack(key, kind, vm.bytes_arg(a, 3))
+            if size is .Some(s) { vm.array([.Num(s.0), .Num(s.1)]) } else { .Null }
+        },
+        // The address of the picture an element shows, its size, and that of its pixels.
+        "source" => {
+            let node = vm.node_of(vm.arg(a, 2))
+            let name = if key.is_empty() { w.page.pics.of.lookup(node) ?? "" } else { key }
+            let size: Option<[f64; 4]> = if w.page.pics.by_url.get_view(name) is .Some(s) { .Some([s.w, s.h, s.img.w.to_f64(), s.img.h.to_f64()]) } else { .None }
+            let .Some(n) = size else { return .Null }
+            let name = vm.str(name)
+            vm.array([name, .Num(n[0]), .Num(n[1]), .Num(n[2]), .Num(n[3])])
+        },
+        _ => .Undef,
+    }
+}
+
+/// Fonts that scripts bring along or ask about: the native side of `web/fonts.js`.
+fn Vm.fonts(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown } {
+    let key = vm.str_arg(a, 1)
+    match what {
+        "state" => .Num(w.page.font_state(key).to_f64()),
+        "load" => { w.page.load_font(key); .Undef },
+        "put" => .Bool({ let b = vm.bytes_arg(a, 2); w.page.put_font(key, b) }),
+        "due" => { w.page.refresh(); vm.strings(w.page.fonts_due()) },
+        "src" => if float.css.sources_of(key, vm.str_arg(a, 2)) is .Some(l) { vm.strings(l) } else { .Null },
+        "value" => if float.css.face_value(key, vm.str_arg(a, 2)) is .Some(t) { vm.str(t) } else { .Null },
+        "own" => {
+            w.page.own_faces = []
+            for x in vm.list_of(vm.arg(a, 1))? { if float.css.face_of_text(vm.to_text(x)?, vm.str_arg(a, 2)) is .Some(f) { w.page.own_faces.push(f) } }
+            w.page.touch(float.page.LAYOUT)
+            .Undef
+        },
+        _ => .Undef,
+    }
+}

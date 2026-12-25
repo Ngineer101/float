@@ -382,6 +382,7 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
         let size = sizes.get(node) catch {
             NotFound {} => match name {
                 "img" | "object" | "embed" => Extent { w: 0.0, h: 0.0 },
+                "canvas" => Extent { w: leading(attr_or(d, node, "width", ""), 300.0), h: leading(attr_or(d, node, "height", ""), 150.0) },
                 _ => Extent { w: 300.0, h: 150.0 },
             },
         }
@@ -916,6 +917,18 @@ test "lists count" {
     assert marker_text(.LowerRoman, 1994) == "mcmxciv."
     assert marker_text(.UpperAlpha, 28) == "AB."
     assert marker_text(.Decimal, 7) == "7."
+}
+
+/// The whole number that a text starts with.
+priv fn leading(text: str, or: f64) -> f64 {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13 && b[i] != 11)) { i += 1 }
+    if i < b.len() && b[i] == 43 { i += 1 }
+    let out: f64 = 0.0
+    let any = false
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 { out = out * 10.0 + (b[i] - 48).to_f64(); any = true; i += 1 }
+    if any { out } else { or }
 }
 
 priv fn same_kind(d: float.dom.Doc, node: u32, kind: str) -> bool { std.text.ascii_lower_str(attr_or(d, node, "type", "")) == kind }

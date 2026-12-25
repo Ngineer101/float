@@ -1403,7 +1403,7 @@ priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
             "width" | "height" => {
                 match name {
                     "input" => { if pictured(d, id) { let v = dimension(a.value); if !v.is_empty() { add_hint(mut out, a.name, v) } } },
-                    "img" | "table" | "td" | "th" | "video" | "canvas" | "iframe" | "embed" | "object" | "hr" | "col" | "tr" => {
+                    "img" | "table" | "td" | "th" | "video" | "iframe" | "embed" | "object" | "hr" | "col" | "tr" => {
                         let v = dimension(a.value)
                         if !v.is_empty() { add_hint(mut out, a.name, v) }
                     },
@@ -1447,7 +1447,7 @@ priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
                     if !v.is_empty() { add_hint(mut out, "list-style-type", v) }
                 }
             },
-            "dir" => { if std.text.ascii_lower_str(a.value) == "rtl" { add_hint(mut out, "text-align", "right") } },
+            "dir" => { let way = std.text.ascii_lower_str(a.value); if way == "rtl" { add_hint(mut out, "direction", "rtl"); add_hint(mut out, "text-align", "right") } else if way == "ltr" { add_hint(mut out, "direction", "ltr") } },
             _ => {},
         }
     }

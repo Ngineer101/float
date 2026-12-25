@@ -618,9 +618,13 @@ const link = (parent, n, before, quiet) => {
   for (const k of nodes) if ($.call($.nInsert, parent, k, before)) lively = true;
   if (!quiet) note(parent, { type: "childList", addedNodes: nodeList(nodes), previousSibling: prev, nextSibling: before });
   if (lively || defs.n || ruled) for (const k of nodes) arrive(k);
+  if (parent.localName === "picture") for (const k of nodes) if (k.localName === "source") chooseAgain(parent, k); else if (k.localName === "img") loadImage(k);
+  if (many && !lively) for (const k of nodes) if ($.call($.nType, k) === 1) freshPictures(k);
   if (defs.formed) { for (const k of nodes) facesIn(k); formsMove(); }
   if (parent.localName === "script" && !of(parent).started && parent.isConnected) runScript(parent);
 };
+/** Sends for the pictures in what was read outside the page. */
+const freshPictures = (k) => { for (const e of k.localName === "img" ? [k] : $.call($.queryAll, k, "img")) if (!own.get(e)?.pic) loadImage(e); };
 const insert = (parent, n, before) => defs.n ? reacting(() => insertNow(parent, n, before)) : insertNow(parent, n, before);
 const insertNow = (parent, n, before) => {
   check(parent, n, before, false);
@@ -640,6 +644,7 @@ const unlink = (n, quiet) => {
   if (!quiet) note(parent, { type: "childList", removedNodes: nodeList([n]), previousSibling: prev, nextSibling: next });
   if (joined) for (const e of customIn(n)) react(e, "disconnectedCallback");
   if (defs.formed) formsMove();
+  if (parent.localName === "picture") if (n.localName === "source") { if (next) chooseAgain(parent, null); } else if (n.localName === "img") loadImage(n);
   if (focused !== null && !focused.isConnected) focused = null, $.focus(null);
 };
 const replaceAll = (parent, n) => defs.n ? reacting(() => refill(parent, n)) : refill(parent, n);
@@ -658,7 +663,7 @@ const copyNow = (n, deep, doc) => {
   if (doc) $.call($.nSetOwner, c, doc);
   if (deep || $.call($.nType, n) === 1) {
     const from = [n, ...($.call($.nType, n) === 1 || deep ? $.call($.queryAll, n, "*") : [])], to = [c, ...$.call($.queryAll, c, "*")];
-    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.mixed) to[i].indeterminate = true; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
+    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.pic) loadImage(to[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.mixed) to[i].indeterminate = true; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
   }
   return c;
 };
@@ -849,7 +854,10 @@ const attrChanged = (e, name, space, old, value) => {
   if (space !== null) return;
   if (name === "nonce" && !isXml(docOf(e))) $.guard("nonce", e, value ?? "");
   if (s?.refs?.[name]) delete s.refs[name];
-  if (name === "src" || name === "srcset") { if (e.localName === "img" || e.localName === "input" && e.type === "image") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
+  if ((name === "width" || name === "height") && e.localName === "canvas") resizeCanvas(e);
+  if (e.localName === "source" && /^(srcset|sizes|media|type)$/.test(name)) { if (e.parentNode?.localName === "picture") chooseAgain(e.parentNode, e); }
+  else if (e.localName === "img" && e.namespaceURI === HTML && /^(src|srcset|sizes|loading|crossorigin|referrerpolicy)$/.test(name)) imageChanged(e, name, old, value);
+  else if (name === "src" || name === "srcset") { if (e.localName === "input" && e.type === "image") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
   else if (name === "href" && e.isConnected && e.localName === "link") loadLink(e);
   else if (name === "href" && ruled && e.isConnected && e.localName === "base") checkBase(e);
   else if (name === "checked" && value !== null && e.type === "radio") quietRadios(e);
@@ -1246,6 +1254,7 @@ const enliven = (d) => {
   if (rules()) for (const e of $.call($.queryAll, d, "base[href]")) checkBase(e);
   if (d === document ? $.guard("hides", d) : of(d).hides) for (const e of $.call($.queryAll, d, `[nonce]:not([nonce=""])`)) hideNonce(e);
   rootTemplates();
+  if (d === document) for (const e of $.call($.queryAll, d, "img")) if (!own.get(e)?.pic) loadImage(e);
   const r = defs.n ? registryOf(d)?.names : null;
   if (!r?.size) return;
   const sel = [...r.values()].map((d) => d.local === d.name ? d.name : `${d.local}[is="${d.name}"]`).join();
@@ -1265,7 +1274,7 @@ const arrive = (n) => {
       case "link": loadLink(e); break;
       case "base": if (ruled) checkBase(e); break;
       case "style": { const ok = !rules() || $.guard("style", e); breached(); queueTask(() => fire(e, ok ? "load" : "error")); break; }
-      case "img": loadImage(e); break;
+      case "img": if (!s?.pic || dozing.has(e)) loadImage(e); break;
       case "input": if (e.type === "image") loadImage(e); else if (e.type === "radio" && e.checked) quietRadios(e); break;
       case "iframe": loadFrame(e); break;
     }

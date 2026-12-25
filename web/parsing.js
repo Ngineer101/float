@@ -40,7 +40,7 @@ const drive = (d) => {
   }
 };
 /** Gives the pictures and frames in a document that was read what they need. */
-const settleIn = (d) => { for (const e of $.call($.queryAll, d, "img")) if (!pictures.has(e) && !of(e).asked_) { of(e).asked_ = true; loadImage(e); } if (d === document) for (const e of $.call($.queryAll, d, "link[rel~=stylesheet]")) if (!of(e).got) loadLink(e); for (const e of $.call($.queryAll, d, "iframe")) if (of(e).turn === undefined) loadFrame(e); };
+const settleIn = (d) => { for (const e of $.call($.queryAll, d, "img")) if (!of(e).pic) loadImage(e); if (d === document) for (const e of $.call($.queryAll, d, "link[rel~=stylesheet]")) if (!of(e).got) loadLink(e); for (const e of $.call($.queryAll, d, "iframe")) if (of(e).turn === undefined) loadFrame(e); };
 /** Runs what waited for the end of the markup, then tells that the document is there. */
 const finishReading = (d, p) => {
   const w = viewOf(d), current = () => of(d).parser === p && (d === document || of(d).view);
