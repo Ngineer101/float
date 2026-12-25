@@ -61,10 +61,114 @@ priv fn Engine.kid_rects(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.
 /// Notes which box belongs to each node. Call it after `run`.
 pub fn Engine.index(mut e: Engine, nodes: u64) {
     e.boxes_of = Vec.filled<u32>(nodes, NIL)
+    e.held = []
+    e.find_held(0)
     for i in 0..e.t.boxes.len() {
         let n = e.t.boxes[i].node
         if n != NIL && n.to_u64() < nodes && e.boxes_of[n] == NIL && !(e.t.boxes[i].kind is .Text) { e.boxes_of[n] = i.to_u32() }
     }
+}
+
+priv fn Engine.find_held(mut e: Engine, id: u32) {
+    for k in e.t.kids(id) {
+        if e.t.boxes[k].kind is .Text | .Break { continue }
+        if e.t.style(k).position is .Fixed | .Sticky && !(e.t.boxes[k].kind is .Inline) { e.held.push(k) }
+        e.find_held(k)
+    }
+}
+
+/// Puts what is fixed or sticky where it belongs once the page has scrolled this far, answering
+/// whether anything has moved.
+pub fn Engine.hold(mut e: Engine, sx: f64, sy: f64) -> bool {
+    let moved = false
+    for i in 0..e.held.len() {
+        let k = e.held[i]
+        let old = e.t.boxes[k].held
+        let now = if e.t.style(k).position is .Fixed { e.pinned(k, sx, sy) } else { e.stuck(k, sx, sy) }
+        if std.f64.abs(now.w - old.w) < 0.01 && std.f64.abs(now.h - old.h) < 0.01 { continue }
+        e.t.boxes[k].dx += now.w - old.w
+        e.t.boxes[k].dy += now.h - old.h
+        e.t.boxes[k].held = now
+        moved = true
+    }
+    moved
+}
+
+/// How far a fixed box has to move against all that moves around it.
+priv fn Engine.pinned(e: Engine, id: u32, sx: f64, sy: f64) -> Extent {
+    let out = Extent { w: sx, h: sy }
+    let at = e.t.boxes[id].parent
+    while at != NIL {
+        let b: view Box = e.t.boxes[at]
+        out.w += b.scrolled.w - b.held.w
+        out.h += b.scrolled.h - b.held.h
+        at = b.parent
+    }
+    out
+}
+
+/// One direction of a sticky box: the place it has, its size, what is seen and what it may not leave.
+priv fn held_back(at: f64, size: f64, from: f64, to: f64, near: Option<f64>, far: Option<f64>, lo: f64, hi: f64) -> f64 {
+    let out: f64 = 0.0
+    if far is .Some(v) {
+        // Where both edges can't be kept, the near one counts.
+        let end = if near is .Some(n) { std.num.max(to - v, from + n + size) } else { to - v }
+        if at + size > end { out = std.num.max(end - size - at, std.num.min(lo - at, 0.0)) }
+    }
+    if near is .Some(v) && at + out < from + v { out = std.num.min(from + v - at, std.num.max(hi - size - at, 0.0)) }
+    out
+}
+
+priv fn Engine.stuck(e: Engine, id: u32, sx: f64, sy: f64) -> Extent {
+    let s = e.t.style(id)
+    let b: view Box = e.t.boxes[id]
+    // Its containing block, and what scrolls around it.
+    let block = b.parent
+    while block != 0 && (e.t.boxes[block].kind is .Inline || e.t.style(block).display is .TableRow | .TableGroup) { block = e.t.boxes[block].parent }
+    let x = b.x + b.dx - b.held.w
+    let y = b.y + b.dy - b.held.h
+    let bx: f64 = 0.0
+    let by: f64 = 0.0
+    let inside = false
+    let at = b.parent
+    while at != NIL {
+        let c: view Box = e.t.boxes[at]
+        if at == block { bx = 0.0; by = 0.0; inside = true }
+        let o = e.t.style(at)
+        if at == 0 || c.parent == 0 || (o.overflow_hidden && o.over[0] != 4 && o.over[1] != 4) { if at == 0 || c.parent != 0 { break } }
+        x += c.x + c.dx
+        y += c.y + c.dy
+        if inside { bx += c.x + c.dx; by += c.y + c.dy }
+        at = c.parent
+    }
+    let view = float.paint.Rect { x: sx, y: sy, w: e.vw, h: e.vh }
+    if at != 0 && at != NIL {
+        let c: view Box = e.t.boxes[at]
+        view = float.paint.Rect { x: c.border[3], y: c.border[0], w: c.w - c.border[1] - c.border[3], h: c.h - c.border[0] - c.border[2] }
+    }
+    let k: view Box = e.t.boxes[block]
+    // Where the block itself scrolls, what holds it is all of its contents.
+    let (kw, kh) = if at == block && at != 0 { let (w, h) = e.content_size(block); (std.num.max(w, view.w) - k.scrolled.w + k.border[3] + k.border[1], std.num.max(h, view.h) - k.scrolled.h + k.border[0] + k.border[2]) } else { (k.w, k.h) }
+    Extent {
+        w: held_back(x, b.w, view.x, view.x + view.w, s.inset[3].of(view.w), s.inset[1].of(view.w), bx + k.border[3] + k.pad[3] + b.margin[3], bx + kw - k.border[1] - k.pad[1] - b.margin[1]),
+        h: held_back(y, b.h, view.y, view.y + view.h, s.inset[0].of(view.h), s.inset[2].of(view.h), by + k.border[0] + k.pad[0] + b.margin[0], by + kh - k.border[2] - k.pad[2] - b.margin[2]),
+    }
+}
+
+/// How far the page reaches to the right.
+pub fn Engine.breadth(e: Engine) -> f64 { e.reach_right(0, 0.0) }
+
+priv fn Engine.reach_right(e: Engine, id: u32, left: f64) -> f64 {
+    let b: view Box = e.t.boxes[id]
+    let out = left + b.w
+    let s = e.t.style(id)
+    if s.overflow_hidden && b.parent != 0 { return out }
+    for f in b.frags { out = std.num.max(out, left + f.x + f.w) }
+    for k in e.t.kids(id) {
+        if e.t.boxes[k].kind is .Text | .Break | .Inline || e.t.style(k).position is .Fixed { continue }
+        out = std.num.max(out, e.reach_right(k, left + e.t.boxes[k].x + e.t.boxes[k].dx))
+    }
+    out
 }
 
 /// Moves what is inside a box, answering how far that went once kept within its contents.
@@ -90,26 +194,43 @@ pub fn Engine.box_of(e: Engine, node: u32) -> u32 {
 /// How far a box's contents reach, from its padding edge.
 pub fn Engine.content_size(e: Engine, id: u32) -> (f64, f64) {
     let b: view Box = e.t.boxes[id]
+    let over = e.t.style(id).over
+    let padded = e.t.style(id).overflow_hidden && over[0] != 4 && over[1] != 4
     let w: f64 = 0.0
     let h: f64 = 0.0
+    // What is in the flow keeps the padding after it.
+    let fw: f64 = 0.0
+    let fh: f64 = 0.0
     for f in b.frags {
-        w = std.num.max(w, f.x + f.w)
-        h = std.num.max(h, f.y + f.h)
+        fw = std.num.max(fw, f.x + f.w)
+        fh = std.num.max(fh, f.y + f.h)
     }
     for k in e.t.kids(id) {
         let c: view Box = e.t.boxes[k]
-        if c.kind is .Text | .Break | .Inline || e.t.style(k).position is .Fixed { continue }
-        let (cw, ch) = if e.t.style(k).overflow_hidden { (c.w, c.h) } else { e.content_size(k) }
-        w = std.num.max(w, c.x + c.dx + std.num.max(c.w, cw + c.border[3]))
-        h = std.num.max(h, c.y + c.dy + std.num.max(c.h, ch + c.border[0]) + (if b.lines { 0.0 } else { std.num.max(c.margin[2], 0.0) }))
+        let s = e.t.style(k)
+        if c.kind is .Text | .Break | .Inline || s.position is .Fixed { continue }
+        let (cw, ch) = if s.overflow_hidden { (c.w, c.h) } else { let (a, z) = e.content_size(k); (std.num.max(c.w, a + c.border[3]), std.num.max(c.h, z + c.border[0])) }
+        let left = c.x + c.dx - c.held.w + b.scrolled.w
+        let top = c.y + c.dy - c.held.h + b.scrolled.h
+        if left + c.w > b.border[3] && top + c.h > b.border[0] {
+            w = std.num.max(w, left + cw)
+            h = std.num.max(h, top + ch)
+        }
+        if e.t.in_flow(k) && !b.lines {
+            fw = std.num.max(fw, c.x + c.w + c.margin[1])
+            fh = std.num.max(fh, c.y + c.h + c.margin[2])
+        }
     }
-    (w - b.border[3] + (if w > 0.0 { b.pad[1] } else { 0.0 }), h - b.border[0] + (if h > 0.0 { b.pad[2] } else { 0.0 }))
+    if padded { fw += b.pad[1]; fh += b.pad[2] }
+    w = std.num.max(w, fw)
+    h = std.num.max(h, fh)
+    (w - b.border[3], h - b.border[0])
 }
 
 /// The node whose box or text is on top at a point of the page.
-pub fn Engine.hit(e: Engine, x: f64, y: f64, sx: f64, sy: f64) -> u32 {
+pub fn Engine.hit(e: Engine, x: f64, y: f64) -> u32 {
     let best = Found {}
-    e.hit_in(0, x, y, sx, sy, 0, mut best)
+    e.hit_in(0, x, y, 0, mut best)
     best.node
 }
 
@@ -126,7 +247,7 @@ priv fn Found.offer(mut f: Found, node: u32, z: i64) {
 }
 
 /// Later and higher boxes win. `x` and `y` are relative to the box.
-priv fn Engine.hit_in(e: Engine, id: u32, x: f64, y: f64, sx: f64, sy: f64, z: i64, mut best: Found) {
+priv fn Engine.hit_in(e: Engine, id: u32, x: f64, y: f64, z: i64, mut best: Found) {
     let b: view Box = e.t.boxes[id]
     let s = e.t.style(id)
     let inside = x >= 0.0 && y >= 0.0 && x < b.w && y < b.h
@@ -138,10 +259,10 @@ priv fn Engine.hit_in(e: Engine, id: u32, x: f64, y: f64, sx: f64, sy: f64, z: i
         let fs = e.t.style(f.box)
         if x >= f.x + nx && y >= f.y + ny && x < f.x + nx + f.w && y < f.y + ny + f.h && fs.visible && !fs.no_pointer { best.offer(e.t.boxes[f.box].node, z) }
     }
-    e.hit_kids(id, x, y, sx, sy, z, mut best)
+    e.hit_kids(id, x, y, z, mut best)
 }
 
-priv fn Engine.hit_kids(e: Engine, id: u32, x: f64, y: f64, sx: f64, sy: f64, z: i64, mut best: Found) {
+priv fn Engine.hit_kids(e: Engine, id: u32, x: f64, y: f64, z: i64, mut best: Found) {
     for k in e.t.kids(id) {
         let b: view Box = e.t.boxes[k]
         let st = e.t.style(k)
@@ -149,11 +270,8 @@ priv fn Engine.hit_kids(e: Engine, id: u32, x: f64, y: f64, sx: f64, sy: f64, z:
         if !(b.kind is .Text) && !(st.position is .Static) { depth = z + 1 + (st.z ?? 0) * 100 }
         match b.kind {
             .Text | .Break => {},
-            .Inline => e.hit_kids(k, x - b.dx, y - b.dy, sx, sy, depth, mut best),
-            _ => {
-                let (fx, fy): (f64, f64) = if st.position is .Fixed { (sx, sy) } else { (0.0, 0.0) }
-                e.hit_in(k, x - b.x - b.dx - fx, y - b.y - b.dy - fy, sx, sy, depth, mut best)
-            },
+            .Inline => e.hit_kids(k, x - b.dx, y - b.dy, depth, mut best),
+            _ => e.hit_in(k, x - b.x - b.dx, y - b.y - b.dy, depth, mut best),
         }
     }
 }

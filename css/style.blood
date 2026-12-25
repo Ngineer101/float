@@ -71,8 +71,8 @@ pub struct Style {
     pub fit_x: Size = .Len { px: 0.0, pct: 50.0 }
     pub fit_y: Size = .Len { px: 0.0, pct: 50.0 }
     pub overflow_hidden: bool = false
-    /// Whether people can scroll it.
-    pub scrolls: bool = false
+    /// `overflow` across and down: visible, hidden, scroll, auto or clip.
+    pub over: [u8; 2] = [0, 0]
     pub opacity: f64 = 1.0
     pub z: Option<i64> = .None
     pub outline: f64 = 0.0
@@ -656,7 +656,7 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style, mut x: Extra
         "visibility" => { s.visible = f.visible },
         "list-style" | "list-style-type" => { s.marker = f.marker },
         "text-transform" => { s.transform = f.transform },
-        "overflow" => { s.overflow_hidden = f.overflow_hidden; s.scrolls = f.scrolls },
+        "overflow" => { s.overflow_hidden = f.overflow_hidden; s.over = f.over },
         "box-shadow" => { s.shadow = f.shadow },
         _ => {
             for m in movings(prop, all_moving()) {
@@ -762,9 +762,13 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             }
         },
         "overflow" | "overflow-x" | "overflow-y" => {
-            s.overflow_hidden = !(t.len() > 0 && t[0] is .Ident(w) && w == "visible")
-            s.scrolls = false
-            for w in words(t) { if keyword(w) == "auto" || keyword(w) == "scroll" { s.scrolls = true } }
+            let list: Vec<u8> = []
+            for w in words(t) { list.push(match keyword(w) { "visible" => 0, "hidden" => 1, "scroll" => 2, "auto" | "overlay" => 3, "clip" => 4, _ => return }) }
+            if list.len() == 0 { return }
+            let last = list[list.len() - 1]
+            if prop != "overflow-y" { s.over[0] = list[0] }
+            if prop != "overflow-x" { s.over[1] = last }
+            s.overflow_hidden = s.over[0] != 0 || s.over[1] != 0
         },
         "pointer-events" => { s.no_pointer = k == "none" },
         "cursor" => { s.hand = k == "pointer" },

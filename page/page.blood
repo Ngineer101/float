@@ -354,12 +354,15 @@ priv fn Page.settle(mut p: Page) {
         let b = e.box_of(node)
         if b != float.layout.NIL { let _ = e.scroll_box(b, at.w, at.h) }
     }
+    p.wide = if p.stays(0) { p.screen.width } else { e.breadth() }
+    p.scroll_x = std.num.clamp(p.scroll_x, 0.0, std.num.max(p.wide - p.screen.width, 0.0))
+    p.scroll_y = std.num.clamp(p.scroll_y, 0.0, std.num.max(std.f64.ceil(p.tall) - p.screen.height, 0.0))
+    let _ = e.hold(p.scroll_x, p.scroll_y)
     p.rects = e.rects(p.doc.nodes.len())
     p.draw_vectors(e)
     p.engine = .Some(move e)
     p.dirty = CLEAN
     p.looks += 1
-    p.scroll_to(p.scroll_x, p.scroll_y)
 }
 
 /// Gives the page another size, and room for its media queries to change their minds.
@@ -371,6 +374,30 @@ pub fn Page.resize(mut p: Page, w: f64, h: f64) {
 pub fn Page.scroll_to(mut p: Page, x: f64, y: f64) {
     p.scroll_x = std.num.clamp(x, 0.0, std.num.max(p.wide - p.screen.width, 0.0))
     p.scroll_y = std.num.clamp(std.f64.round(y), 0.0, std.num.max(std.f64.ceil(p.tall) - p.screen.height, 0.0))
+    p.hold()
+}
+
+/// Keeps what is fixed or sticky in its place.
+priv fn Page.hold(mut p: Page) {
+    if std.mem.take(mut p.engine) is .Some(e) {
+        let engine = move e
+        if engine.hold(p.scroll_x, p.scroll_y) {
+            p.rects = engine.rects(p.doc.nodes.len())
+            p.draw_vectors(engine)
+        }
+        p.engine = .Some(move engine)
+    }
+}
+
+/// Whether the page says that it doesn't scroll sideways (0) or down (1).
+pub fn Page.stays(p: Page, way: u64) -> bool {
+    for name in ["html", "body"] {
+        let at = p.doc.find(name)
+        if at == float.dom.NIL || p.styles.of[at] == 0 { continue }
+        let over = p.styles.list[p.styles.of[at]].over
+        if over[0] != 0 || over[1] != 0 { return over[way] == 1 || over[way] == 4 }
+    }
+    false
 }
 
 pub fn Page.want(mut p: Page, url: str, what: What) {
@@ -428,6 +455,7 @@ pub fn Page.scroll_box(mut p: Page, node: u32, x: f64, y: f64) {
         if b != float.layout.NIL {
             let (w, h) = engine.scroll_box(b, x, y)
             p.scrolls.insert(node, float.layout.Extent { w, h })
+            let _ = engine.hold(p.scroll_x, p.scroll_y)
             p.rects = engine.rects(p.doc.nodes.len())
         }
         p.engine = .Some(move engine)

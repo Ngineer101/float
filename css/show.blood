@@ -179,7 +179,11 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         "background-image" => if st.back == NONE { "none" } else { shown_pictures(s.extras.backs[st.back]) },
         "opacity" => show_number(st.opacity),
         "z-index" => if st.z is .Some(z) { "$z" } else { "auto" },
-        "overflow" | "overflow-x" | "overflow-y" => if st.scrolls { "auto" } else if st.overflow_hidden { "hidden" } else { "visible" },
+        "overflow-x" | "overflow-y" => {
+            let i: u64 = if prop == "overflow-y" { 1 } else { 0 }
+            // What is visible one way can't be cut off or scrolled the other.
+            match st.over[i] { 0 => if st.over[1 - i] == 0 || st.over[1 - i] == 4 { "visible" } else { "auto" }, 1 => "hidden", 2 => "scroll", 3 => "auto", _ => if st.over[1 - i] == 0 || st.over[1 - i] == 4 { "clip" } else { "hidden" } }
+        },
         "font-size" => show_px(st.font_size),
         "font-weight" => show_number(st.weight),
         "font-style" => if st.italic { "italic" } else { "normal" },

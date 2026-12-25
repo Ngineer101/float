@@ -1048,7 +1048,7 @@ const adjacent = (e, w, n) => {
 const scrollBox = (e, x, y) => { const a = $.call($.scrolled, e); $.call($.scrollBox, e, x, y); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => fire(e, "scroll")); };
 const reveal = (e, block) => {
   for (let p = above(e); p; p = above(p)) {
-    if (isRoot(p) || !/auto|scroll|hidden/.test($.call($.style, p, "overflow"))) continue;
+    if (isRoot(p) || !/auto|scroll|hidden/.test($.call($.style, p, "overflow-y"))) continue;
     const [x, y, w, h] = $.call($.rect, e), [u, v, k, l] = $.call($.rect, p), a = new DOMRect(x, y, w, h), b = new DOMRect(u, v, k, l);
     if (a.top < b.top || a.bottom > b.bottom) scrollBox(p, p.scrollLeft, p.scrollTop + (block === "end" ? a.bottom - b.bottom : block === "center" ? (a.top + a.bottom - b.top - b.bottom) / 2 : a.top - b.top));
   }

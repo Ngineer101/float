@@ -717,7 +717,7 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
         if st.width is .Auto { st.width = px(300.0) }
         if st.height is .Auto { st.height = px(150.0) }
         st.overflow_hidden = true
-        st.scrolls = true
+        st.over = [3, 3]
     }
     // The body's overflow belongs to the window when the root element sets none.
     if d.nodes[id].name == "body" && d.nodes[d.nodes[id].parent].name == "html" && !parent.overflow_hidden { st.overflow_hidden = false }

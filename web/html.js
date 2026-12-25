@@ -158,6 +158,14 @@ constants(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE:
 
 // HTML elements
 
+/** How far down (1) or across (0) an element is from what it counts from, as if nothing in between were scrolled. */
+const offsetOf = (e, way) => {
+  const d = docOf(e); if (e === d.body) return 0;
+  const p = e.offsetParent, from = p && p !== d.body ? $.call($.rects, p)[way] + $.call($.metrics, p)[way ? 0 : 1] : startOf(d)[way];
+  let n = $.call($.rects, e)[way] - from;
+  for (let q = above(e); q && !isRoot(q) && q !== d.body; q = q === p ? null : above(q)) n += $.call($.scrolled, q)[way];
+  return Math.round(n);
+};
 /** Where a document in a frame begins on the page, scrolling included. */
 const startOf = (d) => { if (d === document) return [0, 0]; const [x, y] = originOf(d), s = $.scroll(), v = of(d).view, f = v && of(v).frameOf, t = f ? $.call($.scrolled, f) : [0, 0]; return [x + s[0] - t[0], y + s[1] - t[1]]; };
 class HTMLElement extends Element {
@@ -184,8 +192,8 @@ class HTMLElement extends Element {
   set innerText(v) { const f = document.createDocumentFragment(); str(v === null ? "" : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) f.append(document.createElement("br")); if (line) f.append(line); }); replaceAll(this, f); }
   get outerText() { return this.innerText; }
   get offsetParent() { const m = $.call($.metrics, this); return this === document.body || this === document.documentElement || !m[6] || $.call($.style, this, "position") === "fixed" ? null : m[7]; }
-  get offsetTop() { if (this === docOf(this).body) return 0; const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[1] - $.call($.rects, p)[1] - $.call($.metrics, p)[0] : r[1] - startOf(d)[1]); }
-  get offsetLeft() { if (this === docOf(this).body) return 0; const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[0] - $.call($.rects, p)[0] - $.call($.metrics, p)[1] : r[0] - startOf(d)[0]); }
+  get offsetTop() { return offsetOf(this, 1); }
+  get offsetLeft() { return offsetOf(this, 0); }
   get offsetWidth() { return Math.round($.call($.rects, this)[2]); }
   get offsetHeight() { return Math.round($.call($.rects, this)[3]); }
   get hidden() { return this.hasAttribute("hidden"); }

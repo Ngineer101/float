@@ -2689,7 +2689,7 @@ const adjacent = (e, w, n) => {
 const scrollBox = (e, x, y) => { const a = $.call($.scrolled, e); $.call($.scrollBox, e, x, y); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => fire(e, "scroll")); };
 const reveal = (e, block) => {
   for (let p = above(e); p; p = above(p)) {
-    if (isRoot(p) || !/auto|scroll|hidden/.test($.call($.style, p, "overflow"))) continue;
+    if (isRoot(p) || !/auto|scroll|hidden/.test($.call($.style, p, "overflow-y"))) continue;
     const [x, y, w, h] = $.call($.rect, e), [u, v, k, l] = $.call($.rect, p), a = new DOMRect(x, y, w, h), b = new DOMRect(u, v, k, l);
     if (a.top < b.top || a.bottom > b.bottom) scrollBox(p, p.scrollLeft, p.scrollTop + (block === "end" ? a.bottom - b.bottom : block === "center" ? (a.top + a.bottom - b.top - b.bottom) / 2 : a.top - b.top));
   }
@@ -3040,6 +3040,14 @@ constants(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE:
 
 // HTML elements
 
+/** How far down (1) or across (0) an element is from what it counts from, as if nothing in between were scrolled. */
+const offsetOf = (e, way) => {
+  const d = docOf(e); if (e === d.body) return 0;
+  const p = e.offsetParent, from = p && p !== d.body ? $.call($.rects, p)[way] + $.call($.metrics, p)[way ? 0 : 1] : startOf(d)[way];
+  let n = $.call($.rects, e)[way] - from;
+  for (let q = above(e); q && !isRoot(q) && q !== d.body; q = q === p ? null : above(q)) n += $.call($.scrolled, q)[way];
+  return Math.round(n);
+};
 /** Where a document in a frame begins on the page, scrolling included. */
 const startOf = (d) => { if (d === document) return [0, 0]; const [x, y] = originOf(d), s = $.scroll(), v = of(d).view, f = v && of(v).frameOf, t = f ? $.call($.scrolled, f) : [0, 0]; return [x + s[0] - t[0], y + s[1] - t[1]]; };
 class HTMLElement extends Element {
@@ -3066,8 +3074,8 @@ class HTMLElement extends Element {
   set innerText(v) { const f = document.createDocumentFragment(); str(v === null ? "" : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) f.append(document.createElement("br")); if (line) f.append(line); }); replaceAll(this, f); }
   get outerText() { return this.innerText; }
   get offsetParent() { const m = $.call($.metrics, this); return this === document.body || this === document.documentElement || !m[6] || $.call($.style, this, "position") === "fixed" ? null : m[7]; }
-  get offsetTop() { if (this === docOf(this).body) return 0; const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[1] - $.call($.rects, p)[1] - $.call($.metrics, p)[0] : r[1] - startOf(d)[1]); }
-  get offsetLeft() { if (this === docOf(this).body) return 0; const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[0] - $.call($.rects, p)[0] - $.call($.metrics, p)[1] : r[0] - startOf(d)[0]); }
+  get offsetTop() { return offsetOf(this, 1); }
+  get offsetLeft() { return offsetOf(this, 0); }
   get offsetWidth() { return Math.round($.call($.rects, this)[2]); }
   get offsetHeight() { return Math.round($.call($.rects, this)[3]); }
   get hidden() { return this.hasAttribute("hidden"); }
@@ -5671,6 +5679,19 @@ const functions = {
   postMessage(v, to = "/", _ = undefined) { v = structuredClone(v); if (isObj(to)) to = to.targetOrigin ?? "/"; if (to !== "*" && to !== "/" && $.url(str(to))?.[10] !== location.origin) return; queueTask(() => fire(window, "message", { data: v, origin: location.origin, source: window }, MessageEvent)); },
   open(u = "", name = "_blank") { if (u) navigate(document.documentElement, name || "_blank", $.url(str(u), baseOf(document))?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`)); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
+/** Scrolls as someone would: the innermost thing that can still go that way, then the page unless it says not to. */
+const scrollFrom = (t, dx, dy) => {
+  const goes = (e, way) => /auto|scroll/.test($.call($.style, e, `overflow-${way}`));
+  for (let e = t; e && !isRoot(e); e = above(e)) {
+    const x = goes(e, "x") ? dx : 0, y = goes(e, "y") ? dy : 0;
+    if (!x && !y) continue;
+    const a = $.call($.scrolled, e); scrollBox(e, a[0] + x, a[1] + y); const b = $.call($.scrolled, e);
+    if (a[0] !== b[0] || a[1] !== b[1]) return;
+    if (/contain|none/.test(getComputedStyle(e).getPropertyValue("overscroll-behavior-y"))) return;
+  }
+  const h = document.documentElement, shut = (way) => { const v = $.call($.style, h, `overflow-${way}`); return /hidden|clip/.test(v === "visible" && document.body ? $.call($.style, document.body, `overflow-${way}`) : v); };
+  window.scrollBy(shut("x") ? 0 : dx, shut("y") ? 0 : dy);
+};
 let scrollQueued = false;
 const scrolled = () => { if (scrollQueued) return; scrollQueued = true; frames.push({ id: ++frameId, f: () => { scrollQueued = false; fire(document, "scroll", { bubbles: true }); fire(document, "scrollend", { bubbles: true }); } }); };
 for (const k in functions) Object.defineProperty(window, k, { value: functions[k], writable: true, enumerable: true, configurable: true });
@@ -5793,8 +5814,7 @@ const hooks = {
   wheel(x, y, dx, dy, held) {
     const t = $.at(x, y) ?? document.documentElement;
     if (!fire(t, "wheel", { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held }, WheelEvent)) return;
-    for (let e = t; e && !isRoot(e); e = above(e)) { if (!/auto|scroll/.test($.call($.style, e, "overflow"))) continue; const a = $.call($.scrolled, e); scrollBox(e, a[0] + dx, a[1] + dy); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) return; }
-    window.scrollBy(dx, dy);
+    scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
   input(what, a) {
@@ -5802,6 +5822,7 @@ const hooks = {
     Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
     const held = { ...keysHeld };
     switch (what) {
+      case "pull": window.scrollTo(a[0] < 0 ? pageXOffset : a[0], a[1] < 0 ? pageYOffset : a[1]); return true;
       case "move": h.move(a[0], a[1], a[2], held); return true; case "down": h.down(a[0], a[1], a[2], held); return true; case "up": h.up(a[0], a[1], a[2], held); return true;
       case "wheel": h.wheel(a[0], a[1], a[2], a[3], held); return true; case "leave": $.hover(null); return true;
       case "key": return h.key(a[2], a[3], a[4], held, !!a[1]); case "keyUp": h.keyUp(a[2], a[3], held); return true; case "paste": h.paste(a[0]); return true;
@@ -5849,7 +5870,8 @@ const hooks = {
     if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
     const page = innerHeight * 0.875, by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": held.shiftKey ? -page : page, Home: -1e9, End: 1e9 }[key];
-    if (by && !held.ctrlKey && !held.altKey) { window.scrollBy(0, by); return true; }
+    const aside = { ArrowLeft: -40, ArrowRight: 40 }[key];
+    if ((by || aside) && !held.ctrlKey && !held.altKey && !held.metaKey) { scrollFrom(focused ?? mouse.over ?? document.documentElement, aside ?? 0, by ?? 0); return true; }
     return false;
   },
   keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; if (t) fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); },

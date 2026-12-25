@@ -597,6 +597,19 @@ const functions = {
   postMessage(v, to = "/", _ = undefined) { v = structuredClone(v); if (isObj(to)) to = to.targetOrigin ?? "/"; if (to !== "*" && to !== "/" && $.url(str(to))?.[10] !== location.origin) return; queueTask(() => fire(window, "message", { data: v, origin: location.origin, source: window }, MessageEvent)); },
   open(u = "", name = "_blank") { if (u) navigate(document.documentElement, name || "_blank", $.url(str(u), baseOf(document))?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`)); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
+/** Scrolls as someone would: the innermost thing that can still go that way, then the page unless it says not to. */
+const scrollFrom = (t, dx, dy) => {
+  const goes = (e, way) => /auto|scroll/.test($.call($.style, e, `overflow-${way}`));
+  for (let e = t; e && !isRoot(e); e = above(e)) {
+    const x = goes(e, "x") ? dx : 0, y = goes(e, "y") ? dy : 0;
+    if (!x && !y) continue;
+    const a = $.call($.scrolled, e); scrollBox(e, a[0] + x, a[1] + y); const b = $.call($.scrolled, e);
+    if (a[0] !== b[0] || a[1] !== b[1]) return;
+    if (/contain|none/.test(getComputedStyle(e).getPropertyValue("overscroll-behavior-y"))) return;
+  }
+  const h = document.documentElement, shut = (way) => { const v = $.call($.style, h, `overflow-${way}`); return /hidden|clip/.test(v === "visible" && document.body ? $.call($.style, document.body, `overflow-${way}`) : v); };
+  window.scrollBy(shut("x") ? 0 : dx, shut("y") ? 0 : dy);
+};
 let scrollQueued = false;
 const scrolled = () => { if (scrollQueued) return; scrollQueued = true; frames.push({ id: ++frameId, f: () => { scrollQueued = false; fire(document, "scroll", { bubbles: true }); fire(document, "scrollend", { bubbles: true }); } }); };
 for (const k in functions) Object.defineProperty(window, k, { value: functions[k], writable: true, enumerable: true, configurable: true });
@@ -719,8 +732,7 @@ const hooks = {
   wheel(x, y, dx, dy, held) {
     const t = $.at(x, y) ?? document.documentElement;
     if (!fire(t, "wheel", { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held }, WheelEvent)) return;
-    for (let e = t; e && !isRoot(e); e = above(e)) { if (!/auto|scroll/.test($.call($.style, e, "overflow"))) continue; const a = $.call($.scrolled, e); scrollBox(e, a[0] + dx, a[1] + dy); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) return; }
-    window.scrollBy(dx, dy);
+    scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
   input(what, a) {
@@ -728,6 +740,7 @@ const hooks = {
     Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
     const held = { ...keysHeld };
     switch (what) {
+      case "pull": window.scrollTo(a[0] < 0 ? pageXOffset : a[0], a[1] < 0 ? pageYOffset : a[1]); return true;
       case "move": h.move(a[0], a[1], a[2], held); return true; case "down": h.down(a[0], a[1], a[2], held); return true; case "up": h.up(a[0], a[1], a[2], held); return true;
       case "wheel": h.wheel(a[0], a[1], a[2], a[3], held); return true; case "leave": $.hover(null); return true;
       case "key": return h.key(a[2], a[3], a[4], held, !!a[1]); case "keyUp": h.keyUp(a[2], a[3], held); return true; case "paste": h.paste(a[0]); return true;
@@ -775,7 +788,8 @@ const hooks = {
     if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
     const page = innerHeight * 0.875, by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": held.shiftKey ? -page : page, Home: -1e9, End: 1e9 }[key];
-    if (by && !held.ctrlKey && !held.altKey) { window.scrollBy(0, by); return true; }
+    const aside = { ArrowLeft: -40, ArrowRight: 40 }[key];
+    if ((by || aside) && !held.ctrlKey && !held.altKey && !held.metaKey) { scrollFrom(focused ?? mouse.over ?? document.documentElement, aside ?? 0, by ?? 0); return true; }
     return false;
   },
   keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; if (t) fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); },

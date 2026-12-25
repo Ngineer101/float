@@ -26,6 +26,8 @@ priv struct Pane {
     px: Vec<u8> = []
     y: f64 = 0.0
     tall: f64 = 0.0
+    x: f64 = 0.0
+    wide: f64 = 0.0
     fresh: bool = false
 }
 
@@ -218,6 +220,8 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
             let h = g.whole()
             s.panes[i].y = g.num()
             s.panes[i].tall = g.num()
+            s.panes[i].x = g.num()
+            s.panes[i].wide = g.num()
             let px = g.bytes()
             if w > 0 && w <= 16384 && h <= 16384 && px.len() == w * h * 4 { s.panes[i].w = w; s.panes[i].h = h; s.panes[i].px = move px; s.panes[i].fresh = true }
             s.panes[i].wire.queue(float.host.msg('R'))
@@ -288,6 +292,17 @@ fn Shell.point(mut s: Shell, shape: str) needs { std.sys.Net } {
 }
 
 /// Tells the page in front what the user did.
+/// Moves the page to where its scroll mark is pulled.
+fn Shell.pull(mut s: Shell, x: f64, y: f64) needs { std.sys.Net } {
+    let p: view Pane = s.panes[s.at]
+    let down = s.drag == 3
+    let room = if down { s.below() } else { s.win.w.to_f64() }
+    let all = if down { p.tall } else { p.wide }
+    let long = std.num.max(room * room / std.num.max(all, 1.0), 24.0)
+    let to = std.num.clamp(((if down { y } else { x }) - long / 2.0) / std.num.max(room - long, 1.0), 0.0, 1.0) * (all - room)
+    s.send("pull", if down { [-1.0, to] } else { [to, -1.0] }, [])
+}
+
 fn Shell.send(mut s: Shell, what: str, nums: Vec<f64>, words: Vec<str>) needs { std.sys.Net } {
     let m = float.host.msg('E')
     m.text(what)
@@ -320,6 +335,7 @@ fn Shell.handle(mut s: Shell, e: Event) needs { float.page.Web, std.sys.Fs, std.
         .Move { x, y, buttons, held } => {
             let was_up = s.mouse.1 < top
             s.mouse = (x, y)
+            if s.drag >= 3 { s.pull(x, y - top); return }
             let up = if s.drag == 0 { y < top } else { s.drag == 1 }
             if up {
                 if !was_up { s.send("leave", [], []) }
@@ -336,6 +352,11 @@ fn Shell.handle(mut s: Shell, e: Event) needs { float.page.Web, std.sys.Fs, std.
             if button == 4 { s.travel(1.0); return }
             s.on_bar = y < top
             s.drag = if s.on_bar { 1 } else { 2 }
+            if !s.on_bar && button == 0 {
+                let p: view Pane = s.panes[s.at]
+                if p.tall > s.below() && x >= s.win.w.to_f64() - 9.0 { s.drag = 3 } else if p.wide > s.win.w.to_f64() && y - top >= s.below() - 9.0 { s.drag = 4 }
+                if s.drag >= 3 { s.pull(x, y - top); return }
+            }
             if s.on_bar { let _ = s.bar.tell("down", [x, y, button.to_f64(), held.to_f64()], []) } else {
                 s.bar.run("document.activeElement?.blur()")
                 s.send("down", [x, y - top, button.to_f64(), held.to_f64()], [])
@@ -520,7 +541,13 @@ fn Shell.paint(mut s: Shell) needs { std.sys.Net } {
         if p.w == c.w && p.h <= c.h { for i in 0..p.px.len() { c.px[i] = p.px[i] } } else {
             for y in 0..std.num.min(p.h, c.h) { for x in 0..std.num.min(p.w, c.w) * 4 { c.px[y * c.w * 4 + x] = p.px[y * p.w * 4 + x] } }
         }
-        // A thin mark of how far down the page is.
+        // Thin marks of how far down and across the page is.
+        let across = c.w.to_f64()
+        if p.wide > across {
+            let long = std.num.max(across * across / p.wide, 24.0)
+            let r = float.paint.Rect { x: p.x / (p.wide - across) * (across - long), y: h - 7.0, w: long, h: 5.0 }
+            c.fill(r, r, float.css.Rgba { r: 90, g: 95, b: 105, a: 110 })
+        }
         if p.tall > h {
             let long = std.num.max(h * h / p.tall, 24.0)
             let r = float.paint.Rect { x: s.win.w.to_f64() - 7.0, y: p.y / (p.tall - h) * (h - long), w: 5.0, h: long }

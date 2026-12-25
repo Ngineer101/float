@@ -4,7 +4,7 @@ namespace float.page
 /// The deepest element at a point of the page, or `NIL`.
 pub fn Page.at(p: Page, x: f64, y: f64) -> u32 {
     let .Some(e) = p.engine else { return float.dom.NIL }
-    let best = e.hit(x, y, p.scroll_x, p.scroll_y)
+    let best = e.hit(x, y)
     let at = best
     while at != float.dom.NIL && !(p.doc.nodes[at].kind is .Element) { at = p.doc.nodes[at].parent }
     if at == float.dom.NIL { p.doc.find("html") } else { at }
@@ -138,7 +138,7 @@ priv fn Page.place_of(p: Page, e: float.layout.Engine, node: u32, units: u64) ->
 pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
     p.refresh()
     let .Some(e) = p.engine else { return }
-    float.paint.draw(mut c, e, p.styles.extras, p.pics, x, y)
+    float.paint.draw(mut c, e, p.styles.extras, p.pics, x, y, p.watched)
     let .Some(at) = p.caret else { return }
     if p.scene.focus != at.node || at.node == float.dom.NIL || p.rects[at.node].is_empty() { return }
     let r = p.rects[at.node]

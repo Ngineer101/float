@@ -117,7 +117,8 @@ pub fn main() fails { std.sys.IoError } {
             let h = if o.full { std.num.clamp(std.f64.ceil(tab.page().tall), 1.0, 20000.0).to_u64() } else { o.h }
             let c = float.paint.Canvas.new(o.w, h)
             let y = if o.full { 0.0 } else { tab.page().scroll_y }
-            tab.vm.world[0].page.draw(mut c, 0.0, y)
+            let x = if o.full { 0.0 } else { tab.page().scroll_x }
+            tab.vm.world[0].page.draw(mut c, x, y)
             let png = image.png_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: c.px.clone() }) catch {
                 _ => {
                     std.sys.Stdio.eprintln("float: the page can't be written as a PNG")

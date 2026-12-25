@@ -70,6 +70,8 @@ pub struct Box {
     /// Moved by `position: relative` or a transform.
     pub dx: f64 = 0.0
     pub dy: f64 = 0.0
+    /// The part of that which keeps it in place while the page or something around it scrolls.
+    pub held: Extent = Extent { w: 0.0, h: 0.0 }
     pub margin: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
     pub border: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
     pub pad: [f64; 4] = [0.0, 0.0, 0.0, 0.0]

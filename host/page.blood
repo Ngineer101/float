@@ -183,6 +183,7 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
             let x = msg('W')
             x.num(w.to_f64()); x.num(h.to_f64())
             x.num(tab.page().scroll_y); x.num(std.f64.ceil(tab.page().tall))
+            x.num(tab.page().scroll_x); x.num(std.f64.ceil(tab.page().wide))
             x.bytes(c.px)
             list.push(move x)
         }

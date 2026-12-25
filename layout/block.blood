@@ -10,6 +10,8 @@ pub struct Engine {
     abs: Vec<u32> = []
     /// The main box of each node.
     boxes_of: Vec<u32> = []
+    /// Boxes that keep their place while something scrolls around them, outer ones first.
+    held: Vec<u32> = []
 }
 
 pub fn Engine.new(move t: Tree, move faces: float.paint.Faces, vw: f64, vh: f64) -> Engine {
