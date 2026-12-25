@@ -21,7 +21,8 @@ same user are trusted.
   Float's folder and to downloads, and to nothing else of the user's. Only a tab that shows the user's
   own files can read all of them; such a tab never opens a page from the web.
 - On Linux there are two layers, seccomp and Landlock. On macOS it is the system's sandbox, with
-  everything forbidden that isn't listed.
+  everything forbidden that isn't listed. There a keeper can't start programs at all: the window's
+  process starts the pages, since one that is shut in can't shut in another any further.
 - Those processes are started with an almost empty environment.
 - Blood checks bounds and lifetimes, which rules out most of what browsers are attacked with. The code
   that turns JavaScript into results is an interpreter; no memory is ever both writable and executable.
@@ -118,6 +119,7 @@ Most important first:
     blood build float.tools.keychain.main -o keychain && ./keychain   # the system's keyring
     python3 tools/badtls.py ./float                # bad, revoked and unlogged certificates, old protocols
     python3 tools/updates.py                       # forged, old and broken updates
+    python3 tools/window.py ./float                # on macOS: types into a page in the window
     python3 tools/fuzz.py ./float <folder> 60 7    # broken answers of all kinds; 7 is the seed
 
 `tools/fuzz.py` spoils the files of a folder, such as a part of web-platform-tests, and prints a number

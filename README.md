@@ -11,13 +11,16 @@ protects you and what doesn't yet.
 ## Build and run
 
 With Blood 0.0.22 and OpenSSL 3 (`apt install libssl-dev`, or `brew install openssl@3`), on Linux with
-X11, or on macOS without a window:
+X11 or on a Mac:
 
     blood build -o float
     ./float https://example.com
     ./float --private
     ./float --png page.png --full https://example.com
     ./float --text https://example.com
+
+On a Mac, `tools/app.sh` makes a `Float.app` of it, and in the keys below ⌘ takes the place of Ctrl
+(back and forward are ⌘[ and ⌘]).
 
 `./float --help` lists the rest. What it remembers is in `~/.local/share/float`,
 and passwords are in `~/.local/share/float-keys`.
@@ -45,7 +48,8 @@ frames from other sites:
 Pages run in a sandbox: the kernel lets them compute and talk to their keeper, and nothing else. The
 keeper alone reaches the network and its folder on the disk, in a wider sandbox. The window holds the
 passwords and passkeys. It knows which site each process belongs to, and goes
-by that instead of by what the page claims.
+by that instead of by what the page claims. On a Mac, what is on the screen is drawn by one more
+process (`native/desk.m`), which only shows pictures and passes on keys.
 
 | | |
 | --- | --- |
@@ -101,14 +105,14 @@ and tests that stop early count only what they reported. It is no score for all 
 ## What is missing
 
 - **Security**: no audit, updates that wait for keys, and more in [SECURITY.md](SECURITY.md).
-- **macOS**: it builds, passes its tests and has its sandbox there, but no window of its own yet: only
-  `--png` and `--text` are tried on it.
+- **macOS**: its window is new and has been tried on Apple silicon only. Sites take it for a browser on
+  Linux, and text being composed (Chinese, Japanese, accents) shows only when it is done.
 - **Media**: no audio, video, AVIF or WebGL.
 - **Network**: HTTP/1.1 only; no service workers or WebRTC.
 - **Layout**: no vertical writing, 3D transforms or printing; tables and some of grid differ from
   other browsers in places.
 - **JavaScript**: compiled to its own instructions, not to the processor's, so heavy pages are slow.
-- **Window**: X11 only; no extensions, drag and drop, developer tools or screen reader support.
+- **Window**: on Linux X11 only; no extensions, drag and drop, developer tools or screen reader support.
 
 ## Taken from elsewhere
 

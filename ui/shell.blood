@@ -14,6 +14,8 @@ priv struct Pane {
     id: u64
     wire: float.host.Wire
     child: std.sys.IoChild
+    /// On macOS, the processes of its pages, by the numbers its keeper has for them.
+    pages: Vec<(u64, std.sys.IoChild)> = []
     title: str = ""
     cursor: str = ""
     url: str = ""
@@ -168,6 +170,9 @@ pub struct Shell {
     menu_seen: str = ""
     told: str = ""
     mouse: (f64, f64)
+    /// Whether the user said how large everything is to be, rather than the screen.
+    fixed: bool = false
+    surroundings: Vec<str>
 }
 
 pub const BLANK: str = "about:blank"
@@ -184,19 +189,27 @@ pub struct Browsing {
     pub scale: f64
     /// Whether everything is forgotten in the end.
     pub private_: bool
+    /// All that a page's process is told of its surroundings.
+    pub told: Vec<str>
 }
 
 /// Runs the browser until its window closes.
 pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Random, float.host.Cage, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { NoDisplay } {
     let home = b.home.clone()
-    let win = open(b.w, b.h, if b.private_ { "Float (private)" } else { "Float" })?
-    let scale = if b.scale > 0.0 { b.scale } else { win.density() }
     if (try home.rfind("/")).ok() is .Some(i) { std.sys.Fs.make_dir_all(home[..i]) ?? () }
     float.host.write_privately()
     // A folder that is there already may be somebody's trap.
-    if b.private_ { std.sys.Fs.create_dir_mode(home, 0o700) catch { _ => { win.close(); fail NoDisplay { why: "$home can't be made" } } } }
+    if b.private_ { std.sys.Fs.create_dir_mode(home, 0o700) catch { _ => fail NoDisplay { why: "$home can't be made" } } }
     for dir in [home.clone(), "$home/sites", "$home/run", "$home/new"] { float.host.close_folder(dir) }
     tidy("$home/run")
+    let path = "$home/run/${std.sys.Process.pid()}"
+    std.sys.Fs.remove(path) ?? ()
+    let listener = std.sys.Unix.listen_with_mode(path, 4, 0o600) catch { _ => fail NoDisplay { why: "$path can't be made" } }
+    let program = std.sys.Process.self_path() ?? "float"
+    let win = open(b.w, b.h, if b.private_ { "Float (private)" } else { "Float" }, listener, path) catch {
+        NoDisplay { why } => { std.sys.Net.close(move listener) ?? (); std.sys.Fs.remove(path) ?? (); fail NoDisplay { why: why.clone() } },
+    }
+    let scale = if b.scale > 0.0 { b.scale } else { win.density() }
     float.host.note_fonts()
     float.host.hide_memory()
     let key = float.host.open_key(home, b.private_)
@@ -208,19 +221,15 @@ pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Rando
     if b.private_ { passkeys = float.host.passkeys(home, []) }
     logins.refresh()
     forget("$home/cookies", tabs_key)
-    let path = "$home/run/${std.sys.Process.pid()}"
-    std.sys.Fs.remove(path) ?? ()
-    let listener = std.sys.Unix.listen_with_mode(path, 4, 0o600) catch { _ => { win.close(); fail NoDisplay { why: "$path can't be made" } } }
     let memory = float.host.recall(home)
     let dark = memory.setting("scheme") == "dark"
-    let bar = own_page(bar_text(), float.css.Screen { width: b.w.to_f64() / scale, height: ROW, zoom: scale, dark })
+    let bar = own_page(bar_text(), float.css.Screen { width: win.w.to_f64() / scale, height: ROW, zoom: scale, dark })
     if b.private_ { bar.run("document.body.className = 'private'") }
     let menu = own_page(menu_text(), float.css.Screen { width: 200.0, height: 200.0, zoom: scale, dark })
     let tip = own_page(tip_text(), float.css.Screen { width: 200.0, height: 22.0, zoom: scale, dark })
-    let program = std.sys.Process.self_path() ?? "float"
     let folder = memory.setting("folder")
     if folder.is_empty() { folder = b.user.clone() }
-    let s = Shell { win: move win, bar: move bar, menu: move menu, tip: move tip, scale, dark, memory: move memory, private_: b.private_, folder, listener: move listener, path: path.clone(), program, key: move tabs_key, logins: move logins, passkeys: move passkeys, home: home.clone(), saves: b.saves.clone(), mouse: (0.0, 0.0) }
+    let s = Shell { win: move win, bar: move bar, menu: move menu, tip: move tip, scale, fixed: b.scale > 0.0, surroundings: b.told.clone(), dark, memory: move memory, private_: b.private_, folder, listener: move listener, path: path.clone(), program, key: move tabs_key, logins: move logins, passkeys: move passkeys, home: home.clone(), saves: b.saves.clone(), mouse: (0.0, 0.0) }
     // What was open the last time can be had back, one by one.
     let before = std.sys.Fs.read_text("$home/open") ?? ""
     for line in before.split("\n") { if !line.is_empty() { s.closed.push(line.clone()) } }
@@ -230,7 +239,7 @@ pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Rando
     if url == BLANK { s.edit("where") }
     while s.step() {}
     let Shell { win: x, panes, others, listener: l, .. } = move s
-    for p in move panes { let Pane { wire, child, .. } = move p; finish(move wire, move child) }
+    for p in move panes { let Pane { wire, child, pages, .. } = move p; finish(move wire, move child, move pages) }
     for k in move others { let c = move k; match c.detach() { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort() } } }
     std.sys.Net.close(move l) ?? ()
     std.sys.Fs.remove(path) ?? ()
@@ -238,11 +247,21 @@ pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Rando
 }
 
 /// Lets a tab's process write down what it has to, and ends it.
-priv fn finish(move wire: float.host.Wire, move child: std.sys.IoChild) needs { std.sys.Net, std.sys.Process } {
+priv fn finish(move wire: float.host.Wire, move child: std.sys.IoChild, move pages: Vec<(u64, std.sys.IoChild)>) needs { std.sys.Net, std.sys.Process } {
     wire.queue(float.host.msg('X'))
     let _ = child.wait_within(400_000_000) ?? .None
     wire.close()
     child.abort()
+    for p in move pages { let (_, c) = move p; c.abort() }
+}
+
+/// Starts a page's process for a tab's keeper, where keepers can't. It can call at that keeper alone.
+fn Shell.lend_page(mut s: Shell, i: u64, n: u64) needs { std.sys.Process } {
+    if !on_mac() || s.panes[i].pages.len() >= 200 { return }
+    let c = std.sys.command(s.program)
+    c.args = ["--page-process", "${s.path}-${s.panes[i].child.pid()}"]
+    c.env = .Some(s.surroundings.clone())
+    if (try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })).ok() is .Some(child) { s.panes[i].pages.push((n, move child)) }
 }
 
 /// Clears away what browsers that ended suddenly have left.
@@ -489,6 +508,7 @@ fn Shell.step(mut s: Shell) -> bool needs { float.host.Safe, std.sys.Random, flo
     }
     for e in events {
         if e is .Close { s.leave(); continue }
+        if e is .Open { url } { s.act(.Go(url.clone())); continue }
         s.handle(e)
         s.obey()
         if s.panes.is_empty() { return false }
@@ -581,6 +601,8 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.host.S
             s.panes[i].asks.push(Question { id: 0, kind: "passkey", host: "", text: "" })
         },
         'n' => s.drop_wish(i),
+        'g' => s.lend_page(i, g.whole()),
+        'e' => { let n = g.whole(); let at = 0u64; while at < s.panes[i].pages.len() { if s.panes[i].pages[at].0 == n { if (try s.panes[i].pages.remove(at)).ok() is .Some(p) { let (_, c) = move p; c.abort() } } else { at += 1 } } },
         'b' => { s.panes[i].wary = g.flag() },
         'L' => { s.panes[i].busy = g.flag() },
         'N' => { if i == s.at { s.count = g.text() } },
@@ -887,7 +909,11 @@ fn Shell.handle(mut s: Shell, what: Event) needs { float.host.Safe, std.sys.Rand
     let top = s.top()
     if s.handle_popup(e) { return }
     match e {
-        .Size { .. } => s.fit(),
+        .Size { .. } => {
+            // It may be on another screen now.
+            if !s.fixed && s.win.dense > 0.0 { s.scale = s.win.dense }
+            s.fit()
+        },
         .Bare => { s.bar_seen = ""; s.menu_seen = ""; s.panes[s.at].fresh = true },
         .Move { x, y, buttons, held } => {
             let was_up = s.mouse.1 < top
@@ -935,7 +961,7 @@ fn Shell.handle(mut s: Shell, what: Event) needs { float.host.Safe, std.sys.Rand
         },
         .KeyUp { key, code, held } => { if s.on_bar { let _ = s.bar.tell("keyUp", [held.to_f64(), 0.0], [key.clone(), code.clone()]) } else { s.send("keyUp", [held.to_f64(), 0.0], [key.clone(), code.clone()]) } },
         .Paste { text } => { if s.on_bar { let _ = s.bar.tell("paste", [], [text.clone()]) } else { s.send("paste", [], [text.clone()]) } },
-        .Close => {},
+        .Open { .. } | .Close => {},
     }
 }
 
@@ -972,6 +998,7 @@ fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.host.
         "f" => s.act(.Find),
         "g" => { if !s.finding { return false }; s.look(s.word.clone(), if held & 1 != 0 { -1.0 } else { 1.0 }) },
         "v" => s.win.paste(),
+        "," => s.act(.Go("about:settings")),
         "tab" | "pagedown" => s.turn_to((s.at + (if held & 1 != 0 { s.panes.len() - 1 } else { 1 })) % s.panes.len()),
         "pageup" => s.turn_to((s.at + s.panes.len() - 1) % s.panes.len()),
         _ => return false,
@@ -1022,7 +1049,7 @@ fn Shell.main_menu(mut s: Shell) needs { float.page.Web } {
     ]
     let items: Vec<str> = []
     let acts: Vec<Act> = []
-    for x in list { items.push(x.0.clone()); acts.push(x.1.clone()) }
+    for x in list { items.push(if on_mac() { x.0.replace("Ctrl+Shift+", "⇧⌘").replace("Ctrl+", "⌘") } else { x.0.clone() }); acts.push(x.1.clone()) }
     s.pop(s.across() - 246.0, s.top() - (if s.finding { FIND } else { 0.0 }), 240.0, -1.0, items, move Use.Menu(move acts))
 }
 
@@ -1076,11 +1103,11 @@ fn Shell.part(mut s: Shell) needs { float.page.Web, std.sys.Net, std.sys.Poll, s
 fn Shell.shut(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if i >= s.panes.len() { return }
     let .Some(p) = (try s.panes.remove(i)).ok() else { return }
-    let Pane { wire, child, name, url, .. } = move p
+    let Pane { wire, child, name, url, pages, .. } = move p
     if url != BLANK && !url.is_empty() { s.closed.push(url) }
     for k in 0..s.panes.len() { s.panes[k].wire.queue(float.host.kin("closed", [name.clone()], [], [])) }
     wire.forget(mut s.win.poller)
-    finish(move wire, move child)
+    finish(move wire, move child, move pages)
     if s.panes.is_empty() { return }
     if s.at == i { s.on_bar = false; s.bar.run("document.activeElement?.blur()") }
     if s.at > i || s.at == s.panes.len() { s.at -= 1 }

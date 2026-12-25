@@ -88,6 +88,10 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
           python3 tools/badtls.py ./float
 
+      - name: Use the window
+        if: (success() || failure()) && matrix.what == 'float' && runner.os == 'macOS'
+        run: python3 tools/window.py ./float
+
       - name: Show a page from the web
         if: (success() || failure()) && matrix.what == 'float'
         run: |

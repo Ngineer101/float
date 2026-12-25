@@ -213,7 +213,7 @@ pub fn own_page(url: str, home: str, inside: bool) -> Option<float.page.Answer> 
             body.push("<title>Bookmarks</title><h1>Bookmarks</h1><ul>")
             for x in m.marks { body.push("<li><a href=\"${safe(x.0)}\">${safe(x.1)}</a><span>${safe(x.0)}</span><a class=x title=Remove href=\"about:bookmarks?forget=${float.url.encode(x.0, "&#+%=\"'")}\">&times;</a></li>") }
             body.push("</ul>")
-            if m.marks.is_empty() { body.push("<p>Press Ctrl+D on a page to keep it here.</p>") }
+            if m.marks.is_empty() { body.push("<p>Press ${if std.os.target() is .MacOs { "⌘D" } else { "Ctrl+D" }} on a page to keep it here.</p>") }
         },
         _ => {
             if inside { for a in asks { if a.0 is "search" | "start" | "scheme" { m.change(a.0, a.1.trim().clone()) } } }

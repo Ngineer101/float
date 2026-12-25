@@ -349,14 +349,16 @@ static const char *keeper(const char *own, const char *seen, const char *program
     static char names[32][8], paths[32][1024];
     int n = 0, at = 0;
     size_t len = (size_t)snprintf(profile, sizeof profile,
-        "(version 1)\n(deny default)\n(allow sysctl-read)\n(allow signal (target children))\n(allow process-fork)\n"
+        "(version 1)\n(deny default)\n(allow sysctl-read)\n"
         "(allow process-info* (target same-sandbox))\n(allow file-read-metadata)\n(allow file-map-executable)\n"
         "(allow file-read* (subpath \"/System\") (subpath \"/usr\") (subpath \"/Library\") (subpath \"/opt\") (subpath \"/private/etc\") (subpath \"/private/var/db\") (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/\"))\n"
         "(allow file-read* file-write* (literal \"/dev/null\"))\n(allow system-socket)\n(allow network-outbound)\n(allow network-inbound (local unix))\n(allow network-bind (local unix))\n"
         "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.trustd\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.logd\"))\n"
         "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))\n");
-    for (int k = 0; k < 3; k++) {
-        char *all = strdup(k == 0 ? own : k == 1 ? seen : program), *rest = all;
+    /* It starts nothing: a process in here could not be shut in any further. */
+    (void)program;
+    for (int k = 0; k < 2; k++) {
+        char *all = strdup(k == 0 ? own : seen), *rest = all;
         for (char *p; all && (p = strsep(&rest, "\n"));) {
             if (!*p || n >= 32) continue;
             char real[1024];
@@ -364,7 +366,7 @@ static const char *keeper(const char *own, const char *seen, const char *program
             snprintf(names[n], sizeof names[n], "P%d", n);
             params[at++] = names[n];
             params[at++] = paths[n];
-            len += (size_t)snprintf(profile + len, sizeof profile - len, k == 0 ? "(allow file-read* file-write* (subpath (param \"%s\")))\n" : k == 1 ? "(allow file-read* (subpath (param \"%s\")))\n" : "(allow file-read* process-exec (literal (param \"%s\")))\n", names[n]);
+            len += (size_t)snprintf(profile + len, sizeof profile - len, k == 0 ? "(allow file-read* file-write* (subpath (param \"%s\")))\n" : "(allow file-read* (subpath (param \"%s\")))\n", names[n]);
             n++;
         }
         free(all);
