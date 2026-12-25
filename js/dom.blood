@@ -1260,7 +1260,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), kin_text(), guard_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

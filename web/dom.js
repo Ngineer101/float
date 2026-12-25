@@ -30,7 +30,10 @@ const expose = (...list) => {
 const constants = (c, list) => { for (const k in list) for (const o of [c, c.prototype]) Object.defineProperty(o, k, { value: list[k], enumerable: true }); };
 /** Reports an error nobody caught, first to the page; what goes wrong meanwhile is only noted. */
 let telling = false;
+/** Set when something goes wrong, for those who have to know whether their listeners did well. */
+let brokeAt = null;
 const report = (e, w = window) => {
+  brokeAt = true;
   if (telling) { $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e))); return; }
   telling = true;
   try {

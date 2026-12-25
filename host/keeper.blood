@@ -276,6 +276,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
         'l' => {
             let n = number(mut g)
             let a = fair(g.ask(), page, k.rooms[r].cross)
+            if a.url.starts_with("kept:") { k.shelf(r, n, a); return }
             k.cookies(o)
             // What is sent for good outlives its page, and nobody hears of its answer.
             for h in a.headers { if h.0 == "float-parting" { k.next += 1; o.order(float.net.Order { room: 0, id: k.next - 1, work: .Fetch { asks: [a.clone()] } }, false); return } }
@@ -1000,6 +1001,46 @@ fn Keeper.keep(k: Keeper, site: str, list: Vec<str>) needs { std.sys.Fs } {
     // Sites get ten megabytes each.
     if b.len() > 10 * 1024 * 1024 { return }
     write_down("${k.home}/sites/${file_for(site)}", b.view_of()[5..].to_vec())
+}
+
+/// Gets, writes or drops one of the databases a site keeps. `n` is the page's number for the answer.
+fn Keeper.shelf(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { std.sys.Fs, std.sys.Net } {
+    let vault = k.vault(r)
+    let out = float.page.Answer { url: a.url.clone(), status: 404, kind: "application/octet-stream" }
+    let left = ""
+    if !vault.is_empty() {
+        let dir = "${k.home}/sites/${file_for(vault)}.kept"
+        let path = "$dir/${file_for(a.url)}"
+        match a.method {
+            "PUT" => {
+                for d in ["${k.home}/sites", dir.clone()] { std.sys.Fs.create_dir_mode(d, 0o700) ?? () }
+                // Sites get so much for each, and so many.
+                let many = std.sys.Fs.list(dir) ?? []
+                if a.body.len() > 256 * 1024 * 1024 || many.len() > 4000 { out.status = 507 } else { write_down(path, a.body.clone()); out.status = 200 }
+            },
+            "DELETE" => { std.sys.Fs.remove(path) ?? (); out.status = 200 },
+            _ => { try { out.body = std.sys.Fs.read(path)?; out.status = 200 } catch { _ => {} } },
+        }
+    } else { left = "this page belongs to no site" }
+    let whole = std.mem.take(mut out.body)
+    let id = n.to_f64()
+    let m = msg('h')
+    m.num(id)
+    m.answer(out)
+    k.rooms[r].wire.queue(move m)
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(at + 1024 * 1024, whole.len())
+        let m = msg('p')
+        m.num(id)
+        m.bytes(whole[at..end].to_vec())
+        k.rooms[r].wire.queue(move m)
+        at = end
+    }
+    let m = msg('e')
+    m.num(id)
+    m.text(left)
+    k.rooms[r].wire.queue(move m)
 }
 
 /// Fetches something only to save it.

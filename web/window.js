@@ -3,7 +3,12 @@
 let stage = "loading", running = null, timeOrigin = $.clock();
 const document = $.document();
 of(document).parser = { sync: true, held: 0, closed: true, blocked: null, late: [], over: false };
-const queueTask = (f, ms = 0) => { startTimer(f, ms, [], false); };
+const queueTask = (f, ms = 0) => { if (ms > 0) startTimer(f, ms, [], false); else tasks.push({ id: ++timerId, f, at: $.clock() }); };
+const tasks = [];
+const byTurn = (a, b) => a.at - b.at || a.id - b.id;
+/** The timers whose time has come. A new one waits for the next turn when it was set in this one with no delay. */
+const dueTimers = () => { const now = $.clock(); return [...timers.values()].filter((t) => t.at <= now).sort(byTurn); };
+let newTimer = false;
 
 // Timers
 
@@ -14,7 +19,7 @@ const startTimer = (f, ms, args, again) => {
   ms = Math.max(0, Number(ms) || 0);
   if (nesting > 4 && ms < 4) ms = 4;
   const id = ++timerId;
-  timers.set(id, { id, f, args, at: $.clock() + ms, every: again ? Math.max(ms, 1) : -1, level: nesting + 1 });
+  timers.set(id, { id, f, args, at: $.clock() + ms, every: again ? Math.max(ms, 1) : -1, level: nesting + 1 }); if (tasks.length) newTimer = true;
   return id;
 };
 const timed = (f) => { if (typeof f === "function") return f; f = str(f); const w = $.caller(), d = docAtWork(); if (rules()) { const ok = $.guard("eval", d, f); breached(); if (!ok) return null; } return () => { $.run(f, "", own.get(w)?.frameOf ? w : window); }; };
@@ -23,10 +28,18 @@ const idle = [];
 /** Runs what is due, answering how many milliseconds remain until the next, or -1 for never. */
 const tick = (paint) => {
   if (closing) return -1;
-  const now = $.clock(), due = [...timers.values()].filter((t) => t.at <= now).sort((a, b) => a.at - b.at || a.id - b.id);
-  for (const t of due) {
+  const until = $.clock() + 8;
+  let due = dueTimers(), at = 0;
+  // What the browser itself has put off goes in turn with the page's timers, but as much of it as
+  // there is time for: a chain of small steps shouldn't take a turn for each.
+  while ($.clock() <= until || at < due.length) {
+    if (newTimer) { newTimer = false; due = due.slice(at).concat(dueTimers().filter((t) => !due.includes(t))).sort(byTurn); at = 0; }
+    const x = tasks[0], t = due[at];
+    if (x && (!t || byTurn(x, t) < 0)) { tasks.shift(); nesting = 0; guard(x.f, window); $.jobs(); if (closing) return -1; continue; }
+    if (!t) break;
+    at++;
     if (!timers.has(t.id)) continue;
-    if (t.every < 0) timers.delete(t.id); else t.at = Math.max(now, t.at) + t.every;
+    if (t.every < 0) timers.delete(t.id); else t.at = Math.max($.clock(), t.at) + t.every;
     nesting = t.level;
     guard(t.f, window, ...t.args);
     $.jobs();
@@ -39,7 +52,8 @@ const tick = (paint) => {
     for (const x of list) if (!x.gone) { guard(x.f, window, frameTime); $.jobs(); }
     look();
   }
-  if (timers.size === 0 && idle.length) { const x = idle.shift(); guard(x.f, window, { didTimeout: false, timeRemaining: () => 40 }); $.jobs(); }
+  if (timers.size === 0 && !tasks.length && idle.length) { const x = idle.shift(); guard(x.f, window, { didTimeout: false, timeRemaining: () => 40 }); $.jobs(); }
+  if (tasks.length) return -5;
   if (frames.length || idle.length) return 0;
   let next = motionWait();
   for (const t of timers.values()) { const d = Math.max(0, t.at - $.clock()); if (next < 0 || d < next) next = d; }
@@ -643,6 +657,7 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
+  Object.defineProperty(window, "indexedDB", { get() { return indexedDB; }, enumerable: true, configurable: true });
   for (const [k, which] of [["localStorage", "local"], ["sessionStorage", "session"]]) Object.defineProperty(window, k, { get() { return nobody ? oops("SecurityError", "This page belongs to no site, so nothing can be kept for it.") : storageOf(window, which); }, set: undefined, enumerable: true, configurable: true });
   Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: $.worker() > 0 });
 }
@@ -695,7 +710,7 @@ const hooks = {
   stage(s) { setStageOf(document, s); },
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
   loaded() { stage = "complete"; fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
-  leave() { for (const w of windowsHere()) { fire(w, "pagehide", { persisted: false }, PageTransitionEvent); fire(w, "unload"); } areas.local.save(); areas.session.save(); },
+  leave() { for (const w of windowsHere()) { fire(w, "pagehide", { persisted: false }, PageTransitionEvent); fire(w, "unload"); } areas.local.save(); areas.session.save(); saveBases(); },
   unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) ? v.stack || show(v, 0, []) : str(v))); },
   resized() { fire(window, "resize"); }, scrolled,
   /** Goes through the part of the history that this page made itself; answers whether that got there. */
