@@ -51,6 +51,7 @@ pub enum Dom {
     Parse
     ParseDoc
     Charset
+    Manners
     Query
     QueryAll
     Matches
@@ -231,12 +232,12 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("eParent", 0, .ParentElement), ("eFirst", 0, .FirstElement), ("eLast", 0, .LastElement), ("ePrev", 0, .PrevElement), ("eNext", 0, .NextElement),
         ("nRoot", 0, .Root), ("nOwner", 0, .Owner), ("nSetOwner", 1, .SetOwner), ("nInsert", 2, .Insert), ("nDetach", 0, .Detach), ("nContains", 1, .Contains), ("nOrder", 1, .Order),
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
-        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset),
+        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset), ("manners", 1, .Manners),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 7, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
@@ -623,6 +624,12 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let made: Option<Vec<u8>> = if vm.num_arg(a, 0) == 1.0 { .Some(pack(kind, b)) } else { unpack(kind, b) }
             return if made is .Some(out) { vm.bytes_value(out.clone()) } else { .Null }
         },
+        // The way a page goes about referrers, and the page it came from.
+        .Manners => {
+            if vm.arg(a, 0) is .Str(_) { w.page.policy = float.page.policy_in(vm.str_arg(a, 0)) }
+            let out: Vec<Val> = [vm.str(w.page.manners()), vm.str(w.page.referrer.clone())]
+            return vm.array(move out)
+        },
         .Charset => {
             let name = vm.str_arg(a, 1)
             match vm.str_arg(a, 0) {
@@ -646,14 +653,14 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                 let list = vm.list_of(.Obj(o))?
                 for i in 0..list.len() / 2 { heads.push((vm.to_text(list[i * 2])?, vm.to_text(list[i * 2 + 1])?)) }
             }
-            w.requests.push(Request { id: vm.num_arg(a, 0).to_u32(), ask: float.page.Ask { method: vm.str_arg(a, 1), url: vm.str_arg(a, 2), headers: move heads, body: move body, from: w.page.url.clone(), script: vm.arg(a, 5) is .Bool(on) && on } })
+            w.requests.push(Request { id: vm.num_arg(a, 0).to_u32(), ask: w.page.minded(float.page.Ask { method: vm.str_arg(a, 1), url: vm.str_arg(a, 2), headers: move heads, body: move body, from: w.page.url.clone(), script: vm.arg(a, 5) is .Bool(on) && on }) })
             return .Undef
         },
         .AskNow => {
             let heads: Vec<(str, str)> = []
             let list = vm.list_of(vm.arg(a, 2))?
             for i in 0..list.len() / 2 { heads.push((vm.to_text(list[i * 2])?, vm.to_text(list[i * 2 + 1])?)) }
-            let ask = float.page.Ask { method: vm.str_arg(a, 0), url: vm.str_arg(a, 1), headers: move heads, body: vm.bytes_arg(a, 3), from: w.page.url.clone(), script: true }
+            let ask = w.page.minded(float.page.Ask { method: vm.str_arg(a, 0), url: vm.str_arg(a, 1), headers: move heads, body: vm.bytes_arg(a, 3), from: w.page.url.clone(), script: true })
             if !vm.wait_for(ask) { return .Null }
             fail Thrown { v: .Undef }
         },
@@ -687,7 +694,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         .HangUp => { w.wishes.push(.HangUp { id: vm.num_arg(a, 0).to_u32(), code: vm.num_arg(a, 1), reason: vm.str_arg(a, 2) }); return .Undef },
         .Go => {
             if vm.arg(a, 5) is .Bool(on) && on { let to = vm.str_arg(a, 0); w.opens.push(to); return .Undef }
-            w.going = .Some(float.page.Ask { url: vm.str_arg(a, 0), method: if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { "GET" }, body: vm.bytes_arg(a, 2), kind: vm.str_arg(a, 3), from: w.page.url.clone() })
+            w.going = .Some(w.page.minded(float.page.Ask { url: vm.str_arg(a, 0), method: if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { "GET" }, body: vm.bytes_arg(a, 2), kind: vm.str_arg(a, 3), headers: if vm.arg(a, 6) is .Str(_) && vm.str_arg(a, 6) != "" { [("float-policy", vm.str_arg(a, 6))] } else { [] }, from: w.page.url.clone() }))
             w.replacing = vm.arg(a, 4) is .Bool(on) && on
             return .Undef
         },
@@ -1144,7 +1151,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

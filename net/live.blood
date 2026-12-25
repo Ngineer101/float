@@ -1,18 +1,12 @@
 /// The network itself, over HTTP and TLS.
 namespace float.net
 
-/// Files side by side, no more than this many at a time.
-priv const AT_ONCE: u64 = 12
-
 /// What a site may send in one go.
 priv const LARGEST: u64 = 128 * 1024 * 1024
 
-/// How connections are made. What a page may reach is decided in `why_not`, not down here.
-pub fn wires() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_conns_per_host: 6 } }
-
-/// Fetches from the web, and reads local files.
-pub layer Live: float.page.Web needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { fetch_all(asks) }
+/// Fetches from the web, and reads local files. What a page may reach is decided in `why_not`.
+pub layer Live(p: std.sync.Shared<std.sync.Mutex<Lines>>): float.page.Web needs { std.tasks.Tasks, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { fetch_all(p, asks) }
     fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
     fn pause(ms: f64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
     fn secret() -> Vec<u8> { std.sys.Random.bytes(32) ?? [] }
@@ -20,125 +14,23 @@ pub layer Live: float.page.Web needs { http.Client, std.sys.Fs, std.sys.Clock, s
 
 fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
 
-fn fetch_all(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.Client, std.sys.Fs } {
-    let reqs: Vec<http.ClientRequest> = []
-    for a in asks { if is_web(a.url) { reqs.push(request(a)) } }
-    let got = if reqs.is_empty() { [] } else { http.Client.execute_all(reqs, AT_ONCE) }
-    let again: Map<u64, float.page.Answer> = Map.new()
-    for k in 0..got.len() { if got[k] is .Err(e) && worth_another(reqs[k], e) { let _ = again.insert(k, once_more(reqs[k])) } }
+/// Files side by side.
+fn fetch_all(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { std.tasks.Tasks, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    if asks.len() == 1 { return [one(p, asks[0])] }
+    let done = std.sync.Mutex.new<Map<u64, float.page.Answer>>(Map.new())
+    // Waiting takes no processor, so there are more of these than there are processors.
+    std.tasks.parallel_for(asks.len(), |i: u64| one_of(p, asks, i, done))
+    let map = std.sync.Mutex.into_inner(move done)
     let out: Vec<float.page.Answer> = []
-    let i: u64 = 0
-    for a in asks {
-        if !is_web(a.url) { out.push(float.page.read_file(a.url)); continue }
-        if again.remove(i) is .Some(x) { x.url = a.url.clone(); out.push(x) } else { out.push(answer(a.url, got[i])) }
-        i += 1
-    }
+    for i in 0..asks.len() { out.push(map.remove(i) ?? float.page.failed(asks[i].url, "nothing came")) }
     out
 }
 
-fn request(a: float.page.Ask) -> http.ClientRequest {
-    let end = (try a.url.find("#")).ok() ?? a.url.len()
-    let r = http.ClientRequest.new(method_of(a.method), a.url[..end].clone())
-    r.max_response_bytes = LARGEST
-    if !a.body.is_empty() || a.method == "POST" || a.method == "PUT" { r.body = .Bytes { data: a.body.clone() } }
-    let named = false
-    for h in a.headers {
-        let k = std.text.ascii_lower_str(h.0)
-        // Marks for the browser itself, and what the connection sees to.
-        if k.starts_with("float-") || k == "host" || k == "content-length" || k == "connection" || k == "accept-encoding" { continue }
-        if k == "user-agent" { named = true }
-        r.headers.append(h.0, h.1) catch { _ => () }
-    }
-    if !named { r.headers.append("User-Agent", AGENT) catch { _ => () } }
-    r
+priv fn one(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> float.page.Answer needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    if is_web(a.url) { whole(p, a) } else { float.page.read_file(a.url) }
 }
 
-/// Whether the end of a connection is also the end of what came over it: that is so where the site
-/// hasn't said how much there would be.
-fn ends_so(heads: http.ClientHeaders, e: http.ClientError) -> bool {
-    e is .Request { kind: .Tls { kind: .Closed | .Protocol | .Handshake, .. } | .BodyRead { .. } | .Transport { .. }, .. } && heads.get("content-length") is .None && heads.get("transfer-encoding") is .None
-}
-
-/// Sends a request again, and takes what comes until the connection ends.
-fn once_more(r: http.ClientRequest) -> float.page.Answer needs { http.Client } {
-    let opened = http.Client.open(r.clone()) catch { e => return float.page.failed(r.url, reason(e)) }
-    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
-    let out = head_of(r.url, status.to_u64(), headers)
-    loop {
-        let c = http.Client.read_body(mut body, 256 * 1024) catch { e => { if !ends_so(headers, e) { out = float.page.failed(r.url, reason(e)) }; break } }
-        out.body.append_copy(c.data)
-        if out.body.len() > LARGEST { out = float.page.failed(r.url, "This is too large"); break }
-        if c.done { break }
-    }
-    http.Client.close_body(move body) ?? ()
-    out
-}
-
-/// Whether a request just met a connection that the site was closing, and can go out once more.
-fn worth_another(r: http.ClientRequest, e: http.ClientError) -> bool {
-    let .Request { kind, .. } = e else { return false }
-    let lost = match kind {
-        .Tls { kind: k, .. } => !(k is .Expired | .HostnameMismatch | .UnknownCa | .BadCert | .Disabled),
-        .Dns { .. } | .Connect { .. } | .Timeout { .. } | .Cancelled => false,
-        _ => true,
-    }
-    lost && r.method.is_idempotent()
-}
-
-fn method_of(m: str) -> http.Method {
-    match m {
-        "POST" => .Post,
-        "PUT" => .Put,
-        "PATCH" => .Patch,
-        "DELETE" => .Delete,
-        "HEAD" => .Head,
-        "OPTIONS" => .Options,
-        _ => .Get,
-    }
-}
-
-fn answer(url: str, got: Result<http.ClientResponse, http.ClientError>) -> float.page.Answer {
-    match got {
-        .Ok(r) => {
-            let out = head_of(url, r.status.to_u64(), r.headers)
-            out.body = r.body.clone()
-            out
-        },
-        .Err(e) => float.page.failed(url, reason(e)),
-    }
-}
-
-/// An answer without its body.
-fn head_of(url: str, status: u64, heads: http.ClientHeaders) -> float.page.Answer {
-    let out = float.page.Answer { url: url.clone(), status }
-    for h in heads.entries() {
-        let v = std.text.from_utf8_lossy(h.value)
-        if std.text.ascii_lower_str(h.name) == "content-type" { out.kind = v.clone() }
-        out.headers.push((h.name.clone(), v))
-    }
-    out
-}
-
-/// What went wrong, in words for whoever waits for the page.
-fn reason(e: http.ClientError) -> str {
-    let .Request { kind, .. } = e else { return "The site's answer makes no sense" }
-    match kind {
-        .Dns { host, .. } => "There is no site called $host",
-        .Connect { .. } => "The site can't be reached",
-        .Timeout { .. } => "The site took too long to answer",
-        .Tls { kind, detail } => match kind {
-            .Expired => "The site's certificate has expired",
-            .HostnameMismatch => "The certificate belongs to another site",
-            .UnknownCa => "Nobody trusted vouches for the site's certificate",
-            _ => "There is no secure connection to the site: $detail",
-        },
-        _ => http.ClientError.describe(e),
-    }
-}
-
-test "requests leave out what is only for the browser" {
-    let r = request(float.page.Ask { url: "https://a.test/x?y#z", headers: [("float-kind", "script"), ("Accept", "*/*")] })
-    assert r.url == "https://a.test/x?y"
-    assert r.headers.get("accept") == .Some("*/*")
-    assert r.headers.get("float-kind") is .None
+priv fn one_of(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask>, i: u64, done: std.sync.Mutex<Map<u64, float.page.Answer>>) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    let got = one(p, asks[i])
+    done.with { mut d => { d.insert(i, got.clone()) } }
 }

@@ -292,7 +292,7 @@ const eventClass = (name, Base, members) => {
       for (const k in members) s.more[k] = init?.[k] === undefined ? (typeof members[k] === "function" ? members[k]() : members[k]) : typeof members[k] === "number" ? Number(init[k]) || 0 : typeof members[k] === "boolean" ? !!init[k] : typeof members[k] === "string" ? str(init[k]) : init[k];
     }
   } }[name];
-  for (const k in members) Object.defineProperty(made.prototype, k, { get() { return of(this).more?.[k]; }, enumerable: true, configurable: true });
+  for (const k in members) Object.defineProperty(made.prototype, k, { get() { if (!own.has(this)) throw new TypeError("Illegal invocation"); return of(this).more?.[k]; }, enumerable: true, configurable: true });
   return made;
 };
 const CustomEvent = eventClass("CustomEvent", Event, { detail: null });

@@ -32,9 +32,14 @@ pub fn failed(url: str, why: str) -> Answer { Answer { url: url.clone(), status:
 
 /// The first header of a name, which has to be in lower case.
 pub fn Answer.header(a: Answer, name: str) -> str {
-    for h in a.headers { if std.text.ascii_lower_str(h.0) == name { return h.1.clone() } }
-    ""
+    // A header that comes more than once counts as one with a list.
+    let out = ""
+    let any = false
+    for h in a.headers { if std.text.ascii_lower_str(h.0) == name { if any { out.push(", ") }; out.push(h.1); any = true } }
+    out
 }
+
+pub fn Answer.has(a: Answer, name: str) -> bool { for h in a.headers { if std.text.ascii_lower_str(h.0) == name { return true } }; false }
 
 /// The world outside the browser: files, the network and the time.
 pub service Web {
@@ -127,6 +132,10 @@ pub struct Page {
     pub url: str
     /// The name of the encoding the page came in.
     pub charset: str = "UTF-8"
+    /// How much to tell other sites, as the page's headers have it.
+    pub policy: str = ""
+    /// The page that led here.
+    pub referrer: str = ""
     pub doc: float.dom.Doc
     pub screen: float.css.Screen
     pub scene: float.css.Scene = float.css.Scene {}
@@ -433,6 +442,11 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
     }
     match w.what {
         .Sheet => {
+            let kind = plain_kind(got.kind)
+            if kind != "text/css" && !kind.is_empty() && (!(p.doc.quirks is .Yes) || std.text.ascii_lower_str(got.header("x-content-type-options")).trim().starts_with("nosniff")) {
+                p.missing.push("${short(w.url)} says it is $kind, not a style sheet")
+                return false
+            }
             p.texts.insert(w.url.clone(), Text { url: got.url.clone(), text: text_of(got.body, got.kind, p.charset) })
             p.touch(SHEETS)
         },
@@ -455,6 +469,58 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
 }
 
 priv fn short(url: str) -> str { if url.len() > 80 { "${std.text.from_utf8_lossy(url[..80])}..." } else { url.clone() } }
+
+/// The last of these words that is a way to go about referrers.
+pub fn policy_in(v: str) -> str {
+    let out = ""
+    for w in v.split(",") {
+        let p = std.text.ascii_lower_str(w.trim())
+        match p {
+            "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin" | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url" => { out = p },
+            "never" => { out = "no-referrer" },
+            "default" => { out = "strict-origin-when-cross-origin" },
+            "always" => { out = "unsafe-url" },
+            "origin-when-crossorigin" => { out = "origin-when-cross-origin" },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn word_of(d: float.dom.Doc, id: u32, name: str) -> str { let v = d.attr(id, name) ?? ""; v.to_owned() }
+
+priv fn child_of(d: float.dom.Doc, of: u32, name: str) -> u32 {
+    let at = d.nodes[of].first
+    while at != float.dom.NIL { if d.is_html(at, name) { return at }; at = d.nodes[at].next }
+    at
+}
+
+/// How much to tell other sites just now: what the markup says last counts.
+pub fn Page.manners(p: Page) -> str {
+    let out = p.policy.clone()
+    let html = child_of(p.doc, float.dom.ROOT, "html")
+    if html == float.dom.NIL { return out }
+    let head = child_of(p.doc, html, "head")
+    if head == float.dom.NIL { return out }
+    let at = p.doc.nodes[head].first
+    while at != float.dom.NIL {
+        if p.doc.is_html(at, "meta") && std.text.ascii_lower_str(word_of(p.doc, at, "name")) == "referrer" {
+            let word = policy_in(word_of(p.doc, at, "content").replace(",", " "))
+            if !word.is_empty() { out = word }
+        }
+        at = p.doc.nodes[at].next
+    }
+    out
+}
+
+/// Has a request tell no more than the page wants told, unless whoever makes it says otherwise.
+pub fn Page.minded(p: Page, a: Ask) -> Ask {
+    for h in a.headers { if h.0 == "float-policy" { return a.clone() } }
+    let word = p.manners()
+    let out = a.clone()
+    if !word.is_empty() { out.headers.push(("float-policy", word)) }
+    out
+}
 
 pub fn Page.sheet_text(p: Page, url: str) -> Option<str> {
     if p.texts.get_view(url) is .Some(t) { .Some(t.text.clone()) } else { .None }

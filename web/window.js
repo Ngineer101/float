@@ -86,13 +86,6 @@ class URLSearchParams {
   toString() { return of(this).list.map(([k, v]) => `${formText(k)}=${formText(v)}`).join("&"); }
 }
 const this_ = (q) => { const u = of(q).url; if (u) { const t = q.toString(); change(u, 8, t ? "?" + t : ""); } };
-/** `forEach`, `keys`, `values` and `entries` over pairs. */
-const pairs = (c, list) => {
-  const p = c.prototype, walk = (name, pick) => { $.hide(p, name, { *[name]() { for (let i = 0; i < list(this).length; i++) yield pick(list(this)[i]); } }[name], 7); };
-  walk("entries", (x) => [x[0], x[1]]); walk("keys", (x) => x[0]); walk("values", (x) => x[1]);
-  $.hide(p, Symbol.iterator, p.entries, 5);
-  $.hide(p, "forEach", function forEach(f, self = undefined) { if (typeof f !== "function") throw new TypeError("The callback is not a function"); for (let i = 0; i < list(this).length; i++) { const x = list(this)[i]; Reflect.apply(f, self, [x[1], x[0], this]); } }, 7);
-};
 pairs(URLSearchParams, (o) => of(o).list);
 expose(URL, URLSearchParams);
 $.hide(window, "webkitURL", URL, 5);
@@ -111,7 +104,10 @@ const location = Object.create(Location.prototype), here = () => new URL($.pageU
     toString: { value: function toString() { return $.pageUrl(); }, enumerable: true }, ancestorOrigins: { value: Object.assign([], { contains() { return false; } }), enumerable: true },
   });
 }
-const goTo = (to, replacing) => {
+/** What an element says about referrers, if it makes sense. */
+const policyOf = (e) => { const v = lower(e.getAttribute("referrerpolicy") ?? ""); return CHOICES.referrerPolicy.includes(v) ? v : ""; };
+const markFrom = (e) => { const v = policyOf(e); return v ? ["float-policy", v] : []; };
+const goTo = (to, replacing, policy = "") => {
   const p = $.url(str(to), baseOf(document), document.characterSet);
   if (!p) oops("SyntaxError", `'${to}' is not a valid address.`);
   if (p[1] === "javascript:") { try { (0, eval)(decodeURIComponent(p[0].slice(11))); } catch (x) { report(x); } return; }
@@ -126,7 +122,7 @@ const goTo = (to, replacing) => {
     queueTask(() => { fire(window, "popstate", { state: null }, PopStateEvent); fire(window, "hashchange", { oldURL: now, newURL: p[0] }, HashChangeEvent); });
     return;
   }
-  $.go(p[0], "GET", "", "", !!replacing);
+  $.go(p[0], "GET", "", "", !!replacing, false, policy);
 };
 /** Brings the fragment's element into view. */
 const toFragment = () => {
@@ -211,13 +207,23 @@ const readFile = (r, b, f) => { if (!(b instanceof Blob)) throw new TypeError("T
 constants(FileReader, { EMPTY: 0, LOADING: 1, DONE: 2 });
 handlers(FileReader.prototype, ["loadstart", "progress", "load", "abort", "error", "loadend"]);
 class FormData {
-  constructor(form = undefined, by = undefined) { of(this).list = form === undefined ? [] : entriesOf(form, by).map(([k, v]) => [k, v instanceof Blob ? v : str(v)]); if (form !== undefined) fire(form, "formdata", { bubbles: true, formData: this }, FormDataEvent); }
+  constructor(form = undefined, by = undefined) {
+    of(this).list = []; if (form === undefined) return; if (!(form instanceof HTMLFormElement)) throw new TypeError("The argument is not a form");
+    if (by !== undefined && by !== null) { if (!(by instanceof HTMLElement)) throw new TypeError("The submitter is not an element"); if (!submits(by)) throw new TypeError("The submitter doesn't submit anything"); if (by.form !== form) oops("NotFoundError", "The submitter belongs to another form."); }
+    const l = formEntries(form, by ?? undefined); if (l === null) oops("InvalidStateError", "The form is being read already."); of(this).list = l;
+  }
   append(k, v, name = undefined) { of(this).list.push([str(k), entry(v, name)]); } delete(k) { of(this).list = of(this).list.filter((p) => p[0] !== str(k)); }
   get(k) { return of(this).list.find((p) => p[0] === str(k))?.[1] ?? null; } getAll(k) { return of(this).list.filter((p) => p[0] === str(k)).map((p) => p[1]); } has(k) { return of(this).list.some((p) => p[0] === str(k)); }
   set(k, v, name = undefined) { k = str(k); const l = of(this).list, i = l.findIndex((p) => p[0] === k); if (i < 0) l.push([k, entry(v, name)]); else { l[i] = [k, entry(v, name)]; of(this).list = l.filter((p, j) => j <= i || p[0] !== k); } }
 }
-const entry = (v, name) => v instanceof Blob ? (v instanceof File && name === undefined ? v : new File([v], name ?? "blob", { type: v.type })) : str(v);
+const entry = (v, name) => { if (v instanceof Blob) return v instanceof File && name === undefined ? v : new File([v], name === undefined ? "blob" : str(name).toWellFormed(), { type: v.type, ...(v instanceof File ? { lastModified: v.lastModified } : {}) }); if (name !== undefined) throw new TypeError("Only a file has a name"); return str(v).toWellFormed(); };
 pairs(FormData, (o) => of(o).list);
+const submits = (e) => e.localName === "button" ? e.type === "submit" : e.localName === "input" && (e.type === "submit" || e.type === "image");
+/** What a form holds, once its page has had a say; nothing while that is already going on. */
+const formEntries = (form, by) => {
+  const s = of(form); if (s.reading) return null; s.reading = true;
+  try { const d = new FormData(); of(d).list = entriesOf(form, by).map(([k, v]) => [str(k).toWellFormed(), v instanceof Blob ? v : str(v).toWellFormed()]); fire(form, "formdata", { bubbles: true, formData: d }, FormDataEvent); return [...of(d).list]; } finally { s.reading = false; }
+};
 /** Line ends as forms send them. */
 const crlf = (v) => typeof v === "string" ? v.replace(/\r\n?|\n/g, "\r\n") : v;
 const multipart = (data) => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r?\n/g, "%0D%0A"); for (let [k, v] of data) { k = crlf(k); v = crlf(v); out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
@@ -243,120 +249,11 @@ const comes = (c, b) => { if (b) c.list.push(new Uint8Array(b)); const l = c.wak
 const endComing = (c, why) => { if (c.done) return; c.done = true; c.why = why; comes(c); };
 const moreOf = (c) => new Promise((f) => c.wake.push(f));
 const allOf = async (c) => { while (!c.done) await moreOf(c); if (c.why) throw c.why; return c.list.length === 1 ? c.list[0].slice().buffer : whole_(joinBytes(c.list)); };
-const streamComing = (c) => { let i = 0; return new ReadableStream({ type: "bytes", async pull(k) { while (i >= c.list.length && !c.done) await moreOf(c); if (i < c.list.length) { k.enqueue(c.list[i++].slice()); return; } if (c.why) { k.error(c.why); return; } k.close(); k.byobRequest?.respond(0); }, cancel() { if (!c.done) dropAsk(c.id); } }); };
-const header = (k) => { k = lower(str(k)); if (!/^[!#$%&'*+\-.^_`|~\da-z]+$/.test(k)) throw new TypeError(`'${k}' is not a valid header name`); return k; };
-class Headers {
-  constructor(init = undefined) { of(this).list = []; if (init === undefined || init === null) return; if (init instanceof Headers) of(this).list = of(init).list.map((x) => [...x]); else if (init[Symbol.iterator]) for (const p of init) { const l = [...p]; if (l.length !== 2) throw new TypeError("Each header must be a pair"); this.append(l[0], l[1]); } else for (const k of Object.keys(init)) this.append(k, init[k]); }
-  append(k, v) { k = header(k); v = str(v).trim(); if (/[\0\r\n]/.test(v)) throw new TypeError("The value is not valid"); const x = of(this).list.find((p) => p[0] === k); if (x && k !== "set-cookie") x[1] += ", " + v; else { of(this).list.push([k, v]); of(this).list.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); } }
-  delete(k) { k = header(k); of(this).list = of(this).list.filter((p) => p[0] !== k); } get(k) { k = header(k); return of(this).list.find((p) => p[0] === k)?.[1] ?? null; } has(k) { k = header(k); return of(this).list.some((p) => p[0] === k); }
-  set(k, v) { this.delete(k); this.append(k, v); } getSetCookie() { return of(this).list.filter((p) => p[0] === "set-cookie").map((p) => p[1]); }
-}
-pairs(Headers, (o) => of(o).list);
-/** A body's bytes, and the type they have unless told otherwise. */
-const bodyOf = (v) => v === null || v === undefined ? [null, null] : v instanceof Blob ? [of(v).bytes, v.type || null] : v instanceof URLSearchParams ? [$.bytes(v.toString()), "application/x-www-form-urlencoded;charset=UTF-8"] : v instanceof FormData ? (() => { const [b, m] = multipart(v); return [b, `multipart/form-data; boundary=${m}`]; })() : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? [whole_(bytesOf(v)), null] : v instanceof ReadableStream ? [v, null] : [$.bytes(str(v).toWellFormed()), "text/plain;charset=UTF-8"];
-const body = {
-  get body() { const s = of(this); if (s.body === null) return null; return s.stream ??= s.body instanceof ReadableStream ? s.body : s.body instanceof Coming ? streamComing(s.body) : streamOf(() => new Uint8Array(s.body.slice(0))); }, get bodyUsed() { const s = of(this); return !!(s.used || s.stream && own.get(s.stream).disturbed); },
-  async arrayBuffer() { const s = of(this); if (s.used || s.stream && (own.get(s.stream).reader || own.get(s.stream).disturbed)) throw new TypeError("The body has already been read"); if (s.body === null) return new ArrayBuffer(0); s.used = true; if (s.body instanceof ReadableStream) { const l = []; for await (const c of s.body) l.push(typeof c === "string" ? bytesOf(c) : c); return whole_(joinBytes(l)); } return s.body instanceof Coming ? allOf(s.body) : s.body.slice(0); },
-  async text() { const t = $.bytes(await this.arrayBuffer()); return t[0] === "\ufeff" ? t.slice(1) : t; }, async json() { return JSON.parse(await this.text()); }, async blob() { return new Blob([await this.arrayBuffer()], { type: this.headers.get("content-type") ?? "" }); }, async bytes() { return new Uint8Array(await this.arrayBuffer()); },
-  async formData() { const t = await this.text(), f = new FormData(); const m = /boundary=("?)([^";]+)\1/.exec(this.headers.get("content-type") ?? ""); if (!m) { for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; } for (const part of t.split("--" + m[2]).slice(1, -1)) { const i = part.indexOf("\r\n\r\n"), n = /name="([^"]*)"/.exec(part), file = /filename="([^"]*)"/.exec(part.slice(0, i)), v = part.slice(i + 4, -2); f.append(n?.[1] ?? "", file ? new File([v], file[1]) : v); } return f; },
+const streamComing = (c) => {
+  let i = 0; const f = (v) => fine(v);
+  const rs = makeByteReadable(() => { }, async () => { const k = rs.control; while (i >= c.list.length && !c.done) await moreOf(c); if (i < c.list.length) { bcEnqueue(k, c.list[i++].slice()); return; } if (c.why) { bcError(k, c.why); return; } bcClose(k); if (k.pending.length) bcRespond(k, 0); }, () => { if (!c.done) dropAsk(c.id); return f(); });
+  return rs.self;
 };
-class Request {
-  constructor(to, init = {}) {
-    need(arguments, 1, "Request");
-    const s = of(this), from = to instanceof Request ? of(to) : null, p = from ? null : $.url(str(isObj(to) ? to.href ?? to : to), baseOf(document), document.characterSet);
-    if (!from && !p) throw new TypeError(`Failed to parse URL from ${to}`);
-    if (p && (p[2] || p[3])) throw new TypeError("The address holds a password");
-    s.url = from ? from.url : p[0]; const m = init.method === undefined ? from?.method ?? "GET" : str(init.method);
-    if (!/^[!#$%&'*+\-.^_`|~\w]+$/.test(m)) throw new TypeError(`'${m}' is not a valid method`); if (/^(connect|trace|track)$/i.test(m)) throw new TypeError(`'${m}' is not allowed`);
-    s.method = /^(get|head|post|put|delete|options)$/i.test(m) ? upper(m) : m; s.headers = new Headers(init.headers ?? from?.headers);
-    if (init.body !== undefined && init.body !== null && /^(GET|HEAD)$/.test(s.method)) throw new TypeError("This method can't have a body");
-    const [b, type] = init.body === undefined && from ? [from.body, null] : bodyOf(init.body); s.body = b; if (type && !s.headers.has("content-type")) s.headers.append("content-type", type);
-    s.signal = init.signal ?? from?.signal ?? new AbortSignal(own); for (const [k, v] of [["mode", "cors"], ["credentials", "same-origin"], ["cache", "default"], ["redirect", "follow"], ["referrer", "about:client"], ["referrerPolicy", ""], ["integrity", ""], ["keepalive", false]]) s[k] = init[k] ?? from?.[k] ?? v;
-  }
-  clone() { if (this.bodyUsed) throw new TypeError("The body has already been read"); return new Request(this); } get destination() { return ""; } get duplex() { return "half"; }
-}
-for (const k of ["url", "method", "headers", "signal", "mode", "credentials", "cache", "redirect", "referrer", "referrerPolicy", "integrity", "keepalive"]) Object.defineProperty(Request.prototype, k, { get() { return of(this)[k]; }, enumerable: true, configurable: true });
-mix(Request, body);
-class Response {
-  constructor(b = null, init = {}) { const s = of(this), n = init?.status ?? 200; if (n < 200 || n > 599) throw new RangeError("The status is out of range"); const [x, type] = bodyOf(b); if (x !== null && [101, 204, 205, 304].includes(n)) throw new TypeError("This status can't have a body"); Object.assign(s, { status: n, statusText: str(init?.statusText ?? ""), headers: new Headers(init?.headers), body: x, type: "default", url: "", redirected: false }); if (type && !s.headers.has("content-type")) s.headers.append("content-type", type); }
-  get ok() { const n = of(this).status; return n >= 200 && n < 300; }
-  clone() { if (this.bodyUsed) throw new TypeError("The body has already been read"); const s = of(this), r = new Response(); Object.assign(of(r), s, { headers: new Headers(s.headers), stream: undefined }); if (s.body instanceof ReadableStream) { const [a, b] = teeOf(own.get(s.body)).map((x) => x.self); s.body = a; s.stream = undefined; of(r).body = b; } return r; }
-  static error() { const r = new Response(); Object.assign(of(r), { status: 0, type: "error" }); return r; } static json(v, init = {}) { const h = new Headers(init.headers); if (!h.has("content-type")) h.set("content-type", "application/json"); return new Response(JSON.stringify(v), { ...init, headers: h }); } static redirect(u, n = 302) { return new Response(null, { status: 200, headers: { location: $.url(str(u), baseOf(document), document.characterSet)[0] } }); }
-}
-for (const k of ["status", "statusText", "headers", "type", "url", "redirected"]) Object.defineProperty(Response.prototype, k, { get() { return of(this)[k]; }, enumerable: true, configurable: true });
-mix(Response, body);
-/** Fetches `data:` and `blob:` addresses without the network. */
-const local = (url) => { if (url.startsWith("blob:")) { const b = blobs.get(url.replace(/#.*/, "")); return b ? { ok: true, status: 200, text: "OK", url, headers: ["content-type", b.type], bytes: of(b).bytes } : { ok: false, why: "The blob is gone" }; } return null; };
-const request = (method, url, headers, body_, f) => { const l = local(url); if (l) { queueTask(() => f(l)); return 0; } return ask(method, url, headers, body_, f); };
-const requestParts = (method, url, headers, body_, x) => { const l = local(url); if (l) { queueTask(() => { x.head(l); if (!l.ok) return; if (l.bytes.byteLength) x.piece(l.bytes); x.over(""); }); return 0; } return askParts(method, url, headers, body_, x); };
-const fetch = function fetch(to, init = undefined) {
-  return new Promise((ok, no) => {
-    const r = new Request(to, init), s = of(r);
-    if (s.signal.aborted) { no(s.signal.reason); return; }
-    let over = false, id = 0, coming = null;
-    s.signal.addEventListener("abort", () => { if (over) return; over = true; dropAsk(id); no(s.signal.reason); if (coming) endComing(coming, s.signal.reason); });
-    const x = {
-      head(a) {
-        if (over) return;
-        if (!a.ok) { over = true; no(new TypeError("Failed to fetch")); return; }
-        const res = new Response(), t = of(res); const h = new Headers(); for (let i = 0; i < a.headers.length; i += 2) { try { h.append(a.headers[i], a.headers[i + 1]); } catch { } }
-        coming = new Coming(); coming.id = id;
-        Object.assign(t, { status: a.status, statusText: a.text, headers: h, url: a.url.replace(/#.*/, ""), redirected: a.url.replace(/#.*/, "") !== s.url.replace(/#.*/, ""), body: [204, 304].includes(a.status) ? null : coming, type: $.url(a.url)?.[10] === here().origin ? "basic" : "cors" });
-        ok(res);
-      },
-      piece(b) { if (!over) comes(coming, b); }, over(why) { if (over) return; over = true; if (!coming) { no(new TypeError("Failed to fetch")); return; } endComing(coming, why ? new TypeError("The connection was lost") : null); },
-    };
-    const send = (b) => { id = requestParts(s.method, s.url, [...s.headers].flat().concat(s.credentials === "omit" ? ["float-credentials", "omit"] : s.credentials === "include" ? ["float-credentials", "include"] : []), b ?? "", x); };
-    if (s.body instanceof ReadableStream || s.body instanceof Coming) new Response(s.body instanceof Coming ? streamComing(s.body) : s.body).arrayBuffer().then(send, no); else send(s.body);
-  });
-};
-class XMLHttpRequestEventTarget extends EventTarget { }
-handlers(XMLHttpRequestEventTarget.prototype, ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"]);
-class XMLHttpRequestUpload extends XMLHttpRequestEventTarget { }
-class XMLHttpRequest extends XMLHttpRequestEventTarget {
-  constructor() { super(); Object.assign(of(this), { state: 0, headers: [], got: null, kind: "", ms: 0, creds: false }); }
-  get readyState() { return of(this).state; } get status() { return of(this).got?.status ?? 0; } get statusText() { return of(this).got?.text ?? ""; } get responseURL() { return of(this).got?.url.replace(/#.*/, "") ?? ""; } get upload() { return of(this).up ??= new XMLHttpRequestUpload(); }
-  get responseType() { return of(this).kind; } set responseType(v) { if (["", "text", "json", "blob", "arraybuffer", "document"].includes(v)) of(this).kind = v; } get timeout() { return of(this).ms; } set timeout(v) { of(this).ms = +v || 0; } get withCredentials() { return of(this).creds; } set withCredentials(v) { of(this).creds = !!v; }
-  get responseText() { const s = of(this); if (s.kind !== "" && s.kind !== "text") oops("InvalidStateError", "The response is not text."); s.fresh?.(); s.fresh = null; return s.got && s.state > 2 ? s.words ??= textIn(s.got.bytes, this.getResponseHeader("content-type") ?? "") : ""; }
-  get responseXML() { return this.responseText ? new DOMParser().parseFromString(this.responseText, /html/.test(this.getResponseHeader("content-type") ?? "") ? "text/html" : "text/xml") : null; }
-  get response() { const s = of(this); if (s.kind === "" || s.kind === "text") return this.responseText; if (s.state !== 4 || !s.got) return null; if (s.value !== undefined) return s.value; try { return s.value = s.kind === "json" ? JSON.parse($.bytes(s.got.bytes)) : s.kind === "blob" ? new Blob([s.got.bytes], { type: this.getResponseHeader("content-type") ?? "" }) : s.kind === "arraybuffer" ? s.got.bytes : new DOMParser().parseFromString($.bytes(s.got.bytes), "text/html"); } catch { return null; } }
-  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); if (!_async && arguments.length > 2 && !$.worker() && (s.ms || s.kind)) oops("InvalidAccessError", "A page can't wait for a request like this."); dropAsk(s.id); Object.assign(s, { sync: arguments.length > 2 && !_async, turn: null, up: s.up, method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
-  setRequestHeader(k, v) { const s = of(this); if (s.state !== 1 || s.sent) oops("InvalidStateError", "The request is not open."); k = header(k); const x = s.headers.find((h) => h[0] === k); if (x) x[1] += ", " + v; else s.headers.push([k, str(v).trim()]); }
-  overrideMimeType(v) { of(this).mime = v; }
-  getResponseHeader(k) { const h = of(this).got?.headers ?? []; k = lower(str(k)); const out = []; for (let i = 0; i < h.length; i += 2) if (lower(h[i]) === k) out.push(h[i + 1]); return out.length ? out.join(", ") : null; }
-  getAllResponseHeaders() { const h = of(this).got?.headers ?? [], out = []; for (let i = 0; i < h.length; i += 2) out.push(`${lower(h[i])}: ${h[i + 1]}\r\n`); return out.sort().join(""); }
-  send(v = null) {
-    const s = of(this);
-    if (s.state !== 1 || s.sent) oops("InvalidStateError", "The request is not open.");
-    const [b, type] = /^(GET|HEAD)$/.test(s.method) ? [null, null] : bodyOf(v);
-    if (type && !s.headers.some((h) => h[0] === "content-type")) s.headers.push(["content-type", type]);
-    s.sent = true;
-    if (s.sync) {
-      const a = local(s.url) ?? askNow(s.method, s.url, s.headers.flat().concat(s.creds ? ["float-credentials", "include"] : []), b ?? "");
-      s.over = true; if (!a.ok) { s.got = null; s.state = 4; oops("NetworkError", `'${s.url}' could not be loaded.`); }
-      s.got = a; s.words = undefined; setStage(this, 4); const init = { lengthComputable: true, loaded: a.bytes.byteLength, total: a.bytes.byteLength }; fire(this, "load", init, ProgressEvent); fire(this, "loadend", init, ProgressEvent); return;
-    }
-    fire(this, "loadstart", {}, ProgressEvent);
-    let last = 0; const list = [], turn = s.turn = {};
-    const size = () => { const n = list.reduce((n, b) => n + b.length, 0), all = +this.getResponseHeader("content-length") || 0; return { lengthComputable: all > 0 && !this.getResponseHeader("content-encoding"), loaded: n, total: this.getResponseHeader("content-encoding") ? 0 : all }; };
-    const gather = () => { if (s.got) { s.got.bytes = whole_(joinBytes(list)); s.words = undefined; } };
-    const end = (type_) => { if (s.over) return; s.over = true; const init = type_ === "load" ? size() : { loaded: 0, total: 0 }; if (type_ !== "load") s.got = null; else gather(); s.fresh = null; setStage(this, 4); if (s.turn !== turn) return; if (type_ !== "load" && s.up) { fire(s.up, type_, init, ProgressEvent); fire(s.up, "loadend", init, ProgressEvent); } fire(this, type_, init, ProgressEvent); if (s.turn === turn) fire(this, "loadend", init, ProgressEvent); };
-    s.end = end;
-    if (s.ms > 0) queueTask(() => { if (!s.over && s.turn === turn) { dropAsk(s.id); end("timeout"); } }, s.ms);
-    if (b !== null && s.up) { const n = b.byteLength ?? b.length ?? 0; fire(s.up, "loadstart", { lengthComputable: true, loaded: 0, total: n }, ProgressEvent); s.sentUp = () => { const i = { lengthComputable: true, loaded: n, total: n }; for (const t of ["progress", "load", "loadend"]) fire(s.up, t, i, ProgressEvent); }; }
-    s.id = requestParts(s.method, s.url, s.headers.flat().concat(s.creds ? ["float-credentials", "include"] : []), b ?? "", {
-      head: (a) => { if (s.over || s.turn !== turn) return; if (!a.ok) { end("error"); return; } s.sentUp?.(); s.sentUp = null; s.got = a; a.bytes = new ArrayBuffer(0); setStage(this, 2); },
-      piece: (p) => { if (s.over || s.turn !== turn) return; list.push(new Uint8Array(p)); s.fresh = gather; const t = performance.now(); if (s.state < 3 || t - last > 50) { last = t; setStage(this, 3); if (s.turn === turn) fire(this, "progress", size(), ProgressEvent); } },
-      over: (why) => { if (s.over || s.turn !== turn) return; if (why) { end("error"); return; } if (s.state < 3) setStage(this, 3); if (s.turn === turn) { fire(this, "progress", size(), ProgressEvent); end("load"); } },
-    });
-  }
-  abort() { const s = of(this); dropAsk(s.id); if (s.sent && !s.over) s.end("abort"); if (s.state === 4) s.state = 0; s.got = null; }
-}
-const setStage = (x, n) => { of(x).state = n; fire(x, "readystatechange"); };
-handlers(XMLHttpRequest.prototype, ["readystatechange"]);
-for (const [i, k] of ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"].entries()) constants(XMLHttpRequest, { [k]: i });
-expose(Headers, Request, Response, XMLHttpRequestEventTarget, XMLHttpRequestUpload, XMLHttpRequest);
-
 // Scripts, pictures and other files
 
 const pictures = new Map();
@@ -390,14 +287,27 @@ const runScript = (e) => {
   loadScript(e, !e.async);
 };
 let ordered = [];
+/** Sends for a script's file, and hands it over if it may run. */
+const askScript = (e, url, f) => {
+  const how = e.getAttribute("crossorigin"), cors = how !== null && /^https?:/.test(url);
+  ask("GET", url, ["float-kind", "script", ...markFrom(e), ...(cors ? ["float-mode", "cors", "float-credentials", lower(how) === "use-credentials" ? "include" : "same-origin"] : [])], "", (a) => f(vetScript(e, a, cors)), cors);
+};
+const vetScript = (e, a, cors) => {
+  if (!a.ok) return a;
+  const kind = essence(headerIn(a, "content-type")), no = (why) => { $.log(`${a.url} was not run: ${why}`); return { ...a, ok: false }; };
+  if (/^(audio|image|video)\//.test(kind) || kind === "text/csv") return no(`it is ${kind}`);
+  if (/^\s*nosniff\s*(,|$)/i.test(headerIn(a, "x-content-type-options")) && !/^(text|application)\/(x-)?(java|ecma|j|live)script(1\.\d)?$/.test(kind)) return no(`it says it is ${kind || "nothing"}`);
+  const sum = e.getAttribute("integrity"); if (sum && (/^https?:/.test(a.url) && !cors && $.url(a.url)?.[10] !== here().origin || !intact(whole_(bytesOf(a.bytes)), sum))) return no("it is not the file that was meant");
+  return a;
+};
 const loadScript = (e, inOrder) => {
   const x = { e, got: null };
   if (inOrder) ordered.push(x);
-  ask("GET", e.src, ["float-kind", "script"], "", (a) => {
+  askScript(e, e.src, (a) => {
     x.got = a;
     if (!inOrder) { finishScript(x); return; }
     while (ordered.length && ordered[0].got) finishScript(ordered.shift());
-  }, false);
+  });
 };
 const finishScript = ({ e, got }) => { if (!got.ok || got.status >= 400) { fire(e, "error"); return; } execute(e, textIn(got.bytes, headerIn(got, "content-type"), e.getAttribute("charset") && $.charset("named", e.getAttribute("charset")) || docOf(e).characterSet), got.url); fire(e, "load"); };
 const headerIn = (a, k) => { for (let i = 0; i < a.headers.length; i += 2) if (lower(a.headers[i]) === k) return a.headers[i + 1]; return ""; };
@@ -439,12 +349,12 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   if (f.url !== "about:blank") of(f.window).registry = freshRegistry(f);
   f.url = url;
   const xml = /[\/+]xml\b/.test(kind), d = f.document = xml ? $.parseDoc(text, kind) : $.nMake(9, "", "", false, null), scripts = !e.sandbox?.length || e.sandbox.contains("allow-scripts");
-  Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset });
+  Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset, referrer: of(e).cameFrom ?? "" }); of(e).cameFrom = "";
   $.call($.setFrame, e, d, /^about:/.test(url) ? document.URL : url);
   const p = startParser(d, false, done, scripts);
   if (xml) {
     const list = [...$.call($.queryAll, d, "script")];
-    const next = () => { if (of(d).parser !== p) return; const s = list.shift(); if (!s) { finishReading(d, p); return; } p.over = true; if (scripts && !of(s).started && scriptKind(s) === "classic") { of(s).started = true; const src = s.getAttribute("src") ?? s.getAttributeNS("http://www.w3.org/1999/xlink", "href"); if (src !== null) { ask("GET", $.url(src, d.baseURI)?.[0] ?? src, ["float-kind", "script"], "", (a) => { finishScript({ e: s, got: a }); next(); }, false); return; } execute(s, s.text, url); } next(); };
+    const next = () => { if (of(d).parser !== p) return; const s = list.shift(); if (!s) { finishReading(d, p); return; } p.over = true; if (scripts && !of(s).started && scriptKind(s) === "classic") { of(s).started = true; const src = s.getAttribute("src") ?? s.getAttributeNS("http://www.w3.org/1999/xlink", "href"); if (src !== null) { askScript(s, $.url(src, d.baseURI)?.[0] ?? src, (a) => { finishScript({ e: s, got: a }); next(); }); return; } execute(s, s.text, url); } next(); };
     next();
     return;
   }
@@ -457,15 +367,15 @@ const goFrame = (e, url, method = "GET", body = "", type = "") => {
   if (/^javascript:/.test(url)) { frameOf(e); queueTask(done); return; }
   if (/^about:/.test(url)) { const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
-  ask(method, url, ["float-kind", "frame", ...(type ? ["content-type", type] : [])], body, (a) => {
+  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, (a) => {
     if (s.turn !== turn || !e.isConnected) return;
     const to = a.ok ? $.url(a.url) : null;
-    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), headerIn(a, "content-type") || "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), headerIn(a, "content-type") || "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
     done();
   }, false);
 };
 /** Takes the page, or the frame that a target names, to an address. */
-const navigate = (from, target, url, method = "GET", body = "", type = "") => {
+const navigate = (from, target, url, method = "GET", body = "", type = "", policy = "") => {
   const view = viewOf(from), own_ = of(view).frameOf, name = lower(target ?? "");
   let frame = own_;
   if (name === "_top") frame = undefined; else if (name === "_parent") frame = own_ && of(viewOf(own_)).frameOf;
@@ -473,7 +383,7 @@ const navigate = (from, target, url, method = "GET", body = "", type = "") => {
   if (frame) { goFrame(frame, url, method, body, type); return; }
   if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
   if (name === "_blank" || frame === null) { if (method === "GET") { $.go(url, "GET", "", "", false, true); return; } }
-  else if (method === "GET") { goTo(url, false); return; }
+  else if (method === "GET") { goTo(url, false, policy); return; }
   $.go(url, method, body, type, false);
 };
 /** Whether frames in a document are still on their way, and who wants to know when they aren't. */

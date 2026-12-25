@@ -67,7 +67,7 @@ priv enum Errand {
 }
 
 /// Runs a tab for the window listening at `path`.
-pub fn keeper_main(path: str, home: str, saves: str) needs { float.page.Web, http.Client, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
+pub fn keeper_main(path: str, home: str, saves: str) needs { float.page.Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
     die_with_parent()
     let o = float.net.office()
     scope {

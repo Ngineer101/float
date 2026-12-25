@@ -25,7 +25,7 @@ const reach = (d, e) => {
   if (e.hasAttribute("async")) { loadScript(e, false); return 3; }
   if (e.hasAttribute("defer")) { p.late.push(e); return 2; }
   p.blocked = e;
-  if (!p.sync) ask("GET", e.src, ["float-kind", "script"], "", (a) => { if (of(d).parser !== p) return; p.blocked = null; during(d, () => finishScript({ e, got: a })); drive(d); }, false);
+  if (!p.sync) askScript(e, e.src, (a) => { if (of(d).parser !== p) return; p.blocked = null; during(d, () => finishScript({ e, got: a })); drive(d); });
   return 1;
 };
 /** Reads on until a script has to be fetched or the text ends. */
@@ -49,7 +49,7 @@ const finishReading = (d, p) => {
     if (!current()) return;
     const e = p.late.shift();
     if (e && scriptKind(e) === "module") { runModule(e, e.text).then(next); return; }
-    if (e) { ask("GET", e.src, ["float-kind", "script"], "", (a) => { if (!current()) return; finishScript({ e, got: a }); next(); }, false); return; }
+    if (e) { askScript(e, e.src, (a) => { if (!current()) return; finishScript({ e, got: a }); next(); }); return; }
     fire(d, "DOMContentLoaded", { bubbles: true });
     settleIn(d);
     queueTask(() => afterFrames(d, () => { if (!current()) return; setStageOf(d, "complete"); fire(w, "load"); p.done?.(); }));

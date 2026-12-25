@@ -78,6 +78,8 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
     let charset = if a.status == 0 { "UTF-8" } else { float.page.charset_of(a.body, a.kind, if float.page.plain_kind(a.kind).ends_with("html") { "windows-1252" } else { "UTF-8" }) }
     let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a, charset) }
     vm.world[0].page.charset = move charset
+    vm.world[0].page.policy = float.page.policy_in(a.header("referrer-policy"))
+    vm.world[0].page.referrer = a.header("float-referrer")
     let hooks = vm.boot_web()
     vm.hold(hooks)
     let xml = ""
@@ -149,7 +151,7 @@ fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val need
         if t.vm.world[0].net.far { t.crumbs = true }
         if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
         let list: Vec<float.js.Val> = [.Bool(a.status != 0), .Num(a.status.to_f64())]
-        list.push(t.vm.str(reason(a.status)))
+        list.push(t.vm.str(reason(a)))
         list.push(t.vm.str(a.url.clone()))
         list.push(t.heads_of(a))
         list.push(t.vm.bytes(a.body.clone()))
@@ -242,7 +244,7 @@ priv fn Tab.run_file(mut t: Tab, script: u32) needs { float.page.Web } {
     let src = ""
     if t.call("src", [e]) is .Str(s) { src = t.vm.own(s) }
     let from = t.vm.world[0].page.url.clone()
-    let a = t.vm.world[0].net.load([float.page.Ask { url: src, from, headers: [("float-kind", "script")] }])[0].clone()
+    let a = t.vm.world[0].net.load([t.vm.world[0].page.minded(float.page.Ask { url: src, from, headers: [("float-kind", "script")] })])[0].clone()
     let text = t.vm.str(if a.ok() { float.page.text_of(a.body, a.kind, t.vm.world[0].page.charset) } else { "" })
     let url = t.vm.str(a.url.clone())
     if !a.ok() { t.vm.console.push("${a.url} ${if a.status == 0 { a.why.clone() } else { "answered ${a.status}" }}") }
@@ -279,7 +281,7 @@ priv fn Tab.load(mut t: Tab, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer
 priv fn Tab.give(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.Web } {
     let from = t.vm.world[0].page.url.clone()
     let asks: Vec<float.page.Ask> = []
-    for w in list { asks.push(sent_for(w, from)) }
+    for w in list { asks.push(t.vm.world[0].page.minded(sent_for(w, from))) }
     let got = t.load(asks)
     for i in 0..list.len() { t.hand(list[i], got[i]) }
 }
@@ -298,7 +300,7 @@ priv fn Tab.send_for(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.
         if t.vm.world[0].blobs.get_view(w.url) is .Some(_) { t.give([w.clone()]); continue }
         t.next += 1
         let _ = t.flying.insert(t.next, (w.clone(), float.page.failed(w.url, "")))
-        let _ = float.page.Web.begin(t.next, sent_for(w, from))
+        let _ = float.page.Web.begin(t.next, t.vm.world[0].page.minded(sent_for(w, from)))
     }
 }
 
@@ -309,7 +311,7 @@ priv fn Tab.serve_modules(mut t: Tab) needs { float.page.Web } {
         let from = t.vm.world[0].page.url.clone()
         let local = from.starts_with("file:")
         let asks: Vec<float.page.Ask> = []
-        for u in urls { asks.push(float.page.Ask { url: u.clone(), from: from.clone(), script: !local, headers: [("float-kind", "script")] }) }
+        for u in urls { asks.push(t.vm.world[0].page.minded(float.page.Ask { url: u.clone(), from: from.clone(), script: !local, headers: [("float-kind", "script")] })) }
         let got = t.load(asks)
         for i in 0..urls.len() {
             let m = t.vm.module_at(urls[i])
@@ -350,7 +352,7 @@ pub fn Tab.begun(mut t: Tab, id: u32, a: float.page.Answer) needs { float.page.W
     t.crumbs = true
     if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
     let args: Vec<float.js.Val> = [.Num(id.to_f64()), .Bool(a.status != 0), .Num(a.status.to_f64())]
-    args.push(t.vm.str(reason(a.status)))
+    args.push(t.vm.str(reason(a)))
     args.push(t.vm.str(a.url.clone()))
     args.push(t.heads_of(a))
     let _ = t.call("answer", args)
@@ -415,8 +417,10 @@ priv fn Tab.grant(mut t: Tab, list: Vec<float.js.Wish>) needs { float.page.Web }
 /// Whether nothing is left that the page has to wait for before it has loaded.
 priv fn Tab.settled(mut t: Tab) -> bool needs { float.page.Web } { t.vm.world[0].requests.len() == 0 && t.vm.world[0].page.wanted.len() == 0 && t.flying.len() == 0 && t.call("settled", []) is .Bool(true) }
 
-priv fn reason(status: u64) -> str {
-    match status { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
+/// How an answer calls its status, or how it is usually called when it came some other way.
+priv fn reason(a: float.page.Answer) -> str {
+    for h in a.headers { if h.0 == "float-text" { return h.1.clone() } }
+    match a.status { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
 }
 
 /// Trades cookies with whoever keeps them, when that is another process.

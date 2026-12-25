@@ -635,6 +635,7 @@ mix(HTMLInputElement, selection); mix(HTMLTextAreaElement, selection);
 for (const c of [HTMLProgressElement, HTMLMeterElement]) Object.defineProperty(c.prototype, "labels", Object.getOwnPropertyDescriptor(control, "labels"));
 
 /** The names and values a form sends. */
+const dirOf = (e) => e.matches(":dir(rtl)") ? "rtl" : "ltr";
 const entriesOf = (form, by) => {
   const out = [];
   for (const e of controlsOf(form)) {
@@ -642,10 +643,10 @@ const entriesOf = (form, by) => {
     const name = e.getAttribute("name") ?? "", t = e.type;
     if (own.get(e)?.custom?.formed) { const v = own.get(e).formValue; if (v instanceof FormData) for (const p of v) out.push(p); else if (name && v !== undefined && v !== null) out.push([name, v]); continue; }
     if (/^(submit|reset|button)$/.test(t) && e !== by || t === "image" && e !== by || (t === "checkbox" || t === "radio") && !e.checked) continue;
-    if (t === "image") { const p = name ? name + "." : ""; out.push([p + "x", "0"], [p + "y", "0"]); continue; }
+    if (t === "image") { const p = name ? name + "." : ""; const [x, y] = own.get(e).hitAt ?? [0, 0]; out.push([p + "x", String(x)], [p + "y", String(y)]); continue; }
     if (!name || e.localName === "object" || e.localName === "output" || e.localName === "fieldset") continue;
     if (e.localName === "select") { for (const o of optionsOf(e)) if (o.selected && !o.disabled) out.push([name, o.value]); } else if (t === "file") { if (e.files.length === 0) out.push([name, new File([], "", { type: "application/octet-stream" })]); for (const f of e.files) out.push([name, f]); } else if (t === "hidden" && name === "_charset_") out.push([name, "UTF-8"]);
-    else out.push([name, e.value]);
+    else { out.push([name, e.value]); const dir = e.getAttribute("dirname"); if (dir && (e.localName === "textarea" || /^(hidden|text|search|tel|url|email|password|submit|reset|button)$/.test(t))) out.push([dir, dirOf(e)]); }
   }
   return out;
 };
@@ -660,7 +661,7 @@ const sendForm = (form, by) => {
   const pick = (a, own_) => by?.hasAttribute("form" + a) ? by.getAttribute("form" + a) : own_;
   const method = lower(pick("method", form.getAttribute("method") ?? "get"));
   if (method === "dialog") { form.closest("dialog")?.close(by?.getAttribute("value") ?? undefined); return; }
-  const data = new FormData(form, by ?? undefined), list = [...data].map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : v.name]);
+  const data = formEntries(form, by ?? undefined); if (data === null) return; const list = data.map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : v.name]);
   const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document), document.characterSet);
   if (!action) return;
   const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? docOf(form).characterSet, text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&"), type = lower(pick("enctype", form.enctype));
@@ -706,7 +707,7 @@ const follow = (a, ev) => {
   if (p[1] === "javascript:") { try { const r = (0, eval)(decodeURIComponent(p[0].slice(11))); if (typeof r === "string") document.body.innerHTML = r; } catch (x) { report(x); } return; }
   if (a.hasAttribute("download")) { $.go("download:" + p[0], "GET", "", "", false, true); return; }
   if (ev.ctrlKey || ev.metaKey) { $.go(p[0], "GET", "", "", false, true); return; }
-  navigate(a, a.getAttribute("target") ?? $.call($.query, docOf(a), "base[target]")?.getAttribute("target") ?? "", p[0]);
+  navigate(a, a.getAttribute("target") ?? $.call($.query, docOf(a), "base[target]")?.getAttribute("target") ?? "", p[0], "GET", "", "", /(^|\s)noreferrer(\s|$)/i.test(a.getAttribute("rel") ?? "") ? "no-referrer" : policyOf(a));
 };
 
 // Focus
@@ -1037,7 +1038,7 @@ class Document extends Node {
   get dir() { return this.documentElement?.dir ?? ""; } set dir(v) { if (this.documentElement) this.documentElement.dir = v; }
   get lastModified() { const d = new Date(), p = (n) => str(n).padStart(2, "0"); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }
   get cookie() { return this === document ? $.cookie() : ""; } set cookie(v) { if (this === document) $.cookie(str(v)); }
-  get referrer() { return ""; } get domain() { return location.hostname; } set domain(v) { }
+  get referrer() { return of(this).referrer ?? (this === document ? $.manners()[1] : ""); } get domain() { return location.hostname; } set domain(v) { }
   get readyState() { return this === document ? stage : of(this).stage ?? "complete"; } get hidden() { return false; } get visibilityState() { return "visible"; } get defaultView() { return this === document ? window : of(this).view ?? null; }
   get currentScript() { return this === document ? running : null; } get activeElement() { return (focused && seenFrom(this, focused)) ?? this.body ?? this.documentElement; } get scrollingElement() { return this.compatMode === "BackCompat" ? this.body : this.documentElement; }
   get styleSheets() { return of(this).sheets ??= sheetList(this); }

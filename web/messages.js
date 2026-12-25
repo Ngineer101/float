@@ -191,16 +191,16 @@ const hire = (url, options, shared, x) => {
   if (kind !== "classic" && kind !== "module") throw new TypeError(`'${kind}' is not a type of worker`);
   workers.set(id, x); x.early = [];
   // What is said to it before it is there has to wait.
-  const start = (at, name, mode, source) => {
+  const start = (at, name, mode, source, policy = undefined) => {
     const seeds = new Map(); for (const [u, b] of blobs) if (b instanceof Blob && b.size < 32 << 20) seeds.set(u, b);
-    const m = packUp([source, seeds]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+    const m = packUp([source, seeds, policy ?? $.manners()[0]]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
   if (kind === "module") { start(url, str(options.name ?? ""), 2 + shared, ""); return id; }
   const from = $.url(url), here_ = here().origin;
   if (from[5] !== "data:" && !url.startsWith("data:") && !url.startsWith("blob:") && from[10] !== here_) { queueTask(() => x.lost()); return id; }
-  askWhole("GET", url, ["float-kind", "script", "sec-fetch-dest", shared ? "sharedworker" : "worker"], "", (a) => {
+  askWhole("GET", url, ["float-kind", "script", "float-dest", shared ? "sharedworker" : "worker"], "", (a) => {
     if (!workers.has(id)) return;
     if (!a.ok || a.status >= 400 || !url.startsWith("blob:") && !url.startsWith("data:") && ($.url(a.url)[10] !== here_ || !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim()))) { workers.delete(id); x.lost(); return; }
-    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"));
+    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"));
   });
   return id;
 };
@@ -263,7 +263,7 @@ const work = (url) => { let f; try { f = $.script(workText, url, window); } catc
 const workModule = (url) => { $.module(url).then(() => { }, (e) => { if (e instanceof SyntaxError || e instanceof TypeError && /^Failed to fetch/.test(e.message)) { $.log(e.message); failUp({ lost: true }); } else report(e); }); };
 /** Makes the global a worker's instead of a window's. */
 const becomeWorker = (mode, name, text, parts) => {
-  const [source, seeds] = unpack(comeIn(0, text, parts)).data; workText = source;
+  const [source, seeds, policy] = unpack(comeIn(0, text, parts)).data; workText = source; $.manners(policy);
   for (const [u, b] of seeds) { blobs.set(u, b); $.keepBlob(u, of(b).bytes, b.type); }
   const keep = new Set([...beforeWeb, ...IN_WORKERS]), shared = $.worker() === 1;
   for (const k of Object.getOwnPropertyNames(window)) if (!keep.has(k)) delete window[k];

@@ -72,9 +72,10 @@ pub struct Office {
     orders: std.sync.Channel<Order>
     /// What a page waits for, or the user: some hands do nothing else, lest others keep them all.
     urgent: std.sync.Channel<Order>
+    pool: std.sync.Shared<std.sync.Mutex<Lines>>
 }
 
-pub fn office() -> Office { Office { desk: std.sync.Mutex.new<Desk>(Desk {}), orders: std.sync.Channel.unbounded<Order>(), urgent: std.sync.Channel.unbounded<Order>() } }
+pub fn office() -> Office { Office { desk: std.sync.Mutex.new<Desk>(Desk {}), orders: std.sync.Channel.unbounded<Order>(), urgent: std.sync.Channel.unbounded<Order>(), pool: lines() } }
 
 /// What the bell rings with.
 pub const BELL: u64 = 0xffff_0000
@@ -98,8 +99,9 @@ pub fn Office.stop(o: Office) {
     std.sync.Channel.close<Order>(o.urgent)
 }
 
-pub fn Office.close(move o: Office) {
-    let Office { desk, orders, urgent } = move o
+pub fn Office.close(move o: Office) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Office { desk, orders, urgent, pool } = move o
+    hang_up(move pool)
     let Desk { bell, .. } = std.sync.Mutex.into_inner(move desk)
     silence(move bell)
     std.sync.Channel.release<Order>(move orders)
@@ -136,19 +138,19 @@ priv fn Office.report(o: Office, room: u64, id: u64, move news: News) {
 }
 
 /// Does what is ordered until the office stops.
-pub fn Office.work(o: Office) needs { std.tasks.Tasks, http.Client, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn Office.work(o: Office) needs { std.tasks.Tasks, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     std.tasks.parallel_for(HANDS, |i: u64| o.hand(i < QUICK))
 }
 
-priv fn Office.hand(o: Office, quick: bool) needs { http.Client, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn Office.hand(o: Office, quick: bool) needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if quick { o.serve_all(o.urgent) } else { o.serve_all(o.orders) }
 }
 
-priv fn Office.serve_all(o: Office, orders: std.sync.Channel<Order>) needs { http.Client, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn Office.serve_all(o: Office, orders: std.sync.Channel<Order>) needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
         let x = std.sync.Channel.recv<Order>(orders) catch { _ => return }
         let Order { room, id, work } = move x
-        if !o.wanted(room, id) { continue }
+        if !o.wanted(room, id) && !outlives(work) { continue }
         match move work {
             .Fetch { asks } => { let answers = o.fetch(asks); o.report(room, id, .Fetched { answers }) },
             .Stream { ask } => o.stream(room, id, ask),
@@ -162,10 +164,13 @@ priv fn Office.serve_all(o: Office, orders: std.sync.Channel<Order>) needs { htt
     }
 }
 
+/// Whether an order holds even when the page that gave it is gone.
+priv fn outlives(w: Work) -> bool { if w is .Stream { ask } { for h in ask.headers { if h.0 == "float-lasting" { return true } } }; false }
+
 priv fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
 
 /// `Net.load`, holding on to what is shared only between the steps.
-priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let trips: Vec<Trip> = []
     for a in asks { trips.push(start(a)) }
     loop {
@@ -179,15 +184,17 @@ priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Ans
             }
         }
         if batch.len() == 0 { if waiting(trips) { continue } else { break } }
-        let got = fetch_all(batch)
+        let got: Vec<float.page.Answer> = []
+        for a in batch { got.push(one(o.pool, a)) }
         o.desk.with { mut d => for k in 0..of.len() { d.net.arrived(mut trips[of[k]], batch[k], got[k].clone(), now, true) } }
     }
     results(trips)
 }
 
 /// Fetches one file and hands it on piece by piece.
-priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let t = start(ask)
+    let lasts_on = t.how.lasting
     loop {
         let now = now_ms()
         let next = o.desk.with { mut d => d.net.ready(mut t, now) }
@@ -196,41 +203,46 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
             continue
         }
         if !is_web(a.url) {
-            let got = fetch_all([a.clone()])[0].clone()
+            let got = one(o.pool, a)
             o.desk.with { mut d => d.net.arrived(mut t, a, got.clone(), now, true) }
             continue
         }
-        let r = request(a)
-        r.timeout = http.ClientTimeout { connect_ms: 20_000, headers_ms: 300_000, total_ms: 0, idle_ms: 600_000 }
-        r.max_response_bytes = 4 * 1024 * 1024 * 1024
-        let opened = http.Client.open(r) catch { e => {
-            let last = e
-            if worth_another(r, e) {
-                http.Client.open(r) catch { again => { o.whole(room, id, float.page.failed(a.url, reason(again))); return } }
-            } else { o.whole(room, id, float.page.failed(a.url, reason(last))); return }
-        } }
-        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
-        let got = head_of(a.url, status.to_u64(), headers)
-        o.desk.with { mut d => d.net.arrived(mut t, a, got.clone(), now, false) }
-        let .Some(d) = t.done else { http.Client.close_body(move body) ?? (); continue }
-        if d.status == 0 || (got.status == 304 && d.status != 304) { http.Client.close_body(move body) ?? (); o.whole(room, id, d); return }
+        let r = open(o.pool, a) catch { e => { o.whole(room, id, float.page.failed(a.url, e.why)); return } }
+        let got = r.head(a.url)
+        o.desk.with { mut d => { d.net.arrived(mut t, a, got.clone(), now, false); if got.status is 301 | 302 | 303 | 307 | 308 && a.method == "GET" { d.net.keep(a, got, now) } } }
+        let .Some(d) = t.done else { o.rest(move r); continue }
+        if d.status == 0 || is_blank(d) || (got.status == 304 && d.status != 304) { finished(o.pool, move r); o.whole(room, id, d); return }
         o.report(room, id, .Head { answer: d.clone() })
         let keep: Vec<u8> = []
         let small = true
         let why = ""
+        let quiet: u64 = 0
         loop {
-            if !o.wanted(room, id) { http.Client.close_body(move body) ?? (); return }
-            let c = http.Client.read_body(mut body, 64 * 1024) catch { e => { if !ends_so(headers, e) { why = reason(e) }; break } }
-            if small && a.method == "GET" { if keep.len() + c.data.len() > WORTH_KEEPING { small = false; keep = [] } else { for b in c.data { keep.push(b) } } }
-            let last = c.done
-            if c.data.len() > 0 { o.report(room, id, .Piece { data: c.data.clone() }) }
-            if last { break }
+            if !lasts_on && !o.wanted(room, id) { break }
+            let m = r.more(200) catch { e => { why = e.why; break } }
+            match move m {
+                .Piece { data } => {
+                    quiet = 0
+                    if small && a.method == "GET" { if keep.len() + data.len() > WORTH_KEEPING { small = false; keep = [] } else { for b in data { keep.push(b) } } }
+                    if data.len() > 0 { o.report(room, id, .Piece { data }) }
+                },
+                .End => {
+                    if small && a.method == "GET" && got.status == 200 && t.how.cache != "no-store" { got.body = move keep; keep = []; o.desk.with { mut d => d.net.keep(a, got, now) } }
+                    break
+                },
+                .Wait => { quiet += 1; if quiet > 3000 { why = "The site took too long to answer"; break } },
+            }
         }
-        http.Client.close_body(move body) ?? ()
-        if why.is_empty() && small && a.method == "GET" && got.status == 200 { got.body = move keep; o.desk.with { mut d => d.net.keep(a, got, now) } }
+        finished(o.pool, move r)
         o.report(room, id, .End { why })
         return
     }
+}
+
+/// Reads what little may be left of an answer nobody needs, so that its connection can be used again.
+priv fn Office.rest(o: Office, move r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..8 { let m = r.more(100) catch { _ => break }; if m is .End | .Wait { break } }
+    finished(o.pool, move r)
 }
 
 /// An answer that is all there already.

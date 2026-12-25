@@ -94,6 +94,12 @@ pub layer Roads(r: std.sync.Shared<std.sync.Mutex<Road>>): std.sys.Net needs { s
         let (p, host) = std.sync.Shared.with_mutex<Road, (Proxy, str)>(r, |mut x: Road| (x.proxy.clone(), if i.to_u64() < x.names.len() { x.names[i.to_u64()].clone() } else { "" }))
         std.os.TcpConnectStart.Connected { fd: tunnel(p, host, addr.port())? }
     }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let i = stand_in(addr)
+        if i < 0 { return std.sys.Net.connect(addr, timeout)? }
+        let (p, host) = std.sync.Shared.with_mutex<Road, (Proxy, str)>(r, |mut x: Road| (x.proxy.clone(), if i.to_u64() < x.names.len() { x.names[i.to_u64()].clone() } else { "" }))
+        tunnel(p, host, addr.port())?
+    }
     ..
 }
 
