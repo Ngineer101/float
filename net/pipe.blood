@@ -46,6 +46,7 @@ pub shareable extern service Ssl {
     fn forget() = "ERR_clear_error"
     // Float's own, in native/lists.c and native/trust.c.
     fn signed(@ptr key: [u8], nkey: i64, @ptr data: [u8], n: i64, @ptr sig: [u8], nsig: i64) -> i32 = "float_signed"
+    fn sha256(@ptr data: [u8], n: i64, @ptr mut out: [u8]) = "float_sha256"
     fn lists_use(@ptr data: [u8], n: i64) -> i32 = "float_lists_use"
     fn lists_made() -> i64 = "float_lists_made"
     fn is_safe(@ptr host: [u8]) -> i32 = "float_lists_safe"

@@ -29,6 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
+        what: [float, updates]
+    name: ${{ matrix.what }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -53,38 +55,53 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check
+        if: matrix.what == 'float'
         run: |
           blood pkg fetch
           blood check
 
       - name: Build
+        if: matrix.what == 'float'
         run: |
           blood build -o float
           blood build float.tools.cage.main -o cage
 
       - name: Try to break out of the sandboxes
-        if: success() || failure()
+        if: (success() || failure()) && matrix.what == 'float'
         run: ./cage
 
       - name: Test
-        if: success() || failure()
+        if: (success() || failure()) && matrix.what == 'float'
         run: blood test
 
       - name: Connect to servers that can't be trusted
-        if: success() || failure()
+        if: (success() || failure()) && matrix.what == 'float'
         run: |
           if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
           python3 tools/badtls.py ./float
 
       - name: Show a page from the web
-        if: success() || failure()
+        if: (success() || failure()) && matrix.what == 'float'
         run: |
-          ./float --text https://example.com | tee page.txt
-          grep -q "documentation examples" page.txt
+          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
           # Sites with certificates of different authorities, all of which are to be in enough logs.
-          for u in https://github.com/robots.txt https://www.wikipedia.org https://www.google.com/robots.txt https://letsencrypt.org https://www.python.org; do
+          bad=0
+          for u in https://example.com https://github.com/robots.txt https://www.wikipedia.org https://www.google.com/robots.txt https://letsencrypt.org https://www.python.org; do
             ./float --text "$u" > page.txt
-            if grep -q "This page can't be opened" page.txt; then echo "$u:"; cat page.txt; exit 1; fi
+            if grep -q "This page can't be opened" page.txt; then
+              bad=1; h=${u#https://}; h=${h%%/*}
+              echo "$u:"; cat page.txt
+              openssl s_client -connect "$h:443" -servername "$h" < /dev/null 2> /dev/null | openssl x509 -noout -text | grep -A2 "Issuer:\|Not Before\|Log ID\|Timestamp" || true
+            else echo "$u is fine"; fi
           done
+          ./float --text https://example.com | grep -q "documentation examples"
           ./float --png page.png https://example.com
           test -s page.png
+          [ $bad = 0 ]
+
+      - name: Act out updates
+        if: matrix.what == 'updates'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
+          blood pkg fetch
+          python3 tools/updates.py

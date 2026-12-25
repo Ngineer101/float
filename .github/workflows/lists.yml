@@ -59,7 +59,8 @@ jobs:
             printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
             openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in lists.dat -out lists.sig
             rm "$RUNNER_TEMP/key.pem"
-            files+=(lists.sig)
+            cat lists.sig lists.dat > lists.signed
+            files+=(lists.signed)
           else
             echo "::warning::There is no key to sign with yet, so no Float will use these. See SECURITY.md."
           fi

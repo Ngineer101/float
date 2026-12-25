@@ -1,0 +1,125 @@
+/// Newer lists and newer versions of Float.
+///
+/// A process of its own, shut in like a tab's, fetches them into the folder `new`. When Float is started
+/// the next time, it checks once more who has signed them and takes them over. A tab that has been
+/// broken into can thus put nothing in Float's place, and neither can whoever serves the files.
+namespace float.host
+
+priv const PLACE: str = "https://github.com/ngineer101/float/releases"
+
+/// More than any program or list is ever going to have.
+priv const TOO_MUCH: u64 = 256 * 1024 * 1024
+
+/// Whether there is anybody whose news would be believed.
+pub fn has_news() -> bool { !float.net.LISTS_KEY.is_empty() || (!float.net.RELEASE_KEY.is_empty() && float.net.VERSION > 0) }
+
+/// A program that can be had.
+priv struct Build { version: u64, sum: str, size: u64 }
+
+/// What the signed text says about programs for `kind` of machine. Its lines are `float <version>` and
+/// `<kind> <SHA-256> <size>`.
+priv fn read_builds(text: str, kind: str) -> Option<Build> {
+    let version = 0u64
+    let first = true
+    for l in text.split("\n") {
+        let p = [x.clone() for x in l.split(" ")]
+        if first { if p.len() != 2 || p[0] != "float" { return .None }; version = std.num.parse_u64(p[1]) ?? (return .None); first = false; continue }
+        if p.len() == 3 && p[0] == kind { return .Some(Build { version, sum: p[1].clone(), size: std.num.parse_u64(p[2]) ?? (return .None) }) }
+    }
+    .None
+}
+
+priv fn kind() -> str needs { Cage } { let b = [0u8; 32]; Cage.kind(mut b); said(b) }
+
+/// The program that `file` has signed for this machine, if it is newer than this one.
+priv fn newer(file: [u8]) -> Option<Build> needs { Cage, float.net.Ssl } {
+    if float.net.VERSION == 0 { return .None }
+    let .Some(b) = float.net.signed_text(float.net.RELEASE_KEY, file) else { return .None }
+    let .Some(x) = read_builds(std.text.from_utf8_lossy(b), kind()) else { return .None }
+    if x.version > float.net.VERSION && x.size < TOO_MUCH { .Some(x) } else { .None }
+}
+
+/// Whether this is the very program that was signed for.
+priv fn is_that(b: Build, data: [u8]) -> bool needs { float.net.Ssl } {
+    if data.len() != b.size { return false }
+    let sum = [0u8; 32]
+    float.net.Ssl.sha256(data, data.len().to_i64(), mut sum)
+    let given = float.net.unhex(b.sum)
+    if given.len() != 32 { return false }
+    for i in 0..32 { if sum[i] != given[i] { return false } }
+    true
+}
+
+/// Writes a file in one go, so that nobody ever sees half of it.
+priv fn put_whole(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.write("$path.part", data) catch { _ => return }
+    std.sys.Fs.rename("$path.part", path) ?? ()
+}
+
+priv fn get(mut n: float.net.Net, url: str) -> Vec<u8> needs { float.page.Web } {
+    let a = n.load([float.page.Ask { url: url.clone() }])[0].clone()
+    if a.ok() && a.body.len() < TOO_MUCH { a.body.clone() } else { [] }
+}
+
+/// Fetches what is new into `dir`, for the next start.
+pub fn look_for_news(dir: str) needs { Cage, float.page.Web, float.net.Ssl, std.sys.Env, std.sys.Fs } {
+    let place = std.sys.Env.var("FLOAT_UPDATES") ?? PLACE
+    if place == "off" || !place.starts_with("https://") { return }
+    // Once every few hours will do, however often Float is started.
+    let last = std.num.parse_f64(std.sys.Fs.read_text("$dir/looked") ?? "") ?? 0.0
+    let now = float.page.Web.now()
+    if last <= now && now - last < 21000000.0 { return }
+    std.sys.Fs.write("$dir/looked", std.bytes.of_str("$now")) ?? ()
+    let net = float.net.Net {}
+    if !float.net.LISTS_KEY.is_empty() {
+        let _ = float.net.take_lists(std.sys.Fs.read("$dir/lists.signed") ?? [])
+        let b = get(mut net, "$place/download/lists/lists.signed")
+        if float.net.take_lists(b) { put_whole("$dir/lists.signed", b) }
+    }
+    if float.net.RELEASE_KEY.is_empty() || float.net.VERSION == 0 { return }
+    let said = get(mut net, "$place/latest/download/float.signed")
+    let .Some(b) = newer(said) else { return }
+    // One that was fetched before is only replaced by a newer one still.
+    let had = newer(std.sys.Fs.read("$dir/float.signed") ?? [])
+    if had is .Some(h) && (h.version > b.version || (h.version == b.version && is_that(h, std.sys.Fs.read("$dir/float") ?? []))) { return }
+    let data = get(mut net, "$place/latest/download/float-${kind()}")
+    if !is_that(b, data) { return }
+    put_whole("$dir/float", data)
+    put_whole("$dir/float.signed", said)
+}
+
+/// Puts a newer Float that has been fetched in the place of this one, and goes on as that. Does
+/// nothing while another window is open. To be called before anything else is started.
+pub fn renew(home: str, private_: bool, args: Vec<str>) needs { Cage, float.net.Ssl, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if float.net.VERSION == 0 { return }
+    let program = std.sys.Process.self_path() ?? (return)
+    let given = ""
+    for a in args { given.push(a); given.push("\0") }
+    if !private_ && (std.sys.Env.var("FLOAT_UPDATES") ?? "") != "off" {
+        if newer(std.sys.Fs.read("$home/new/float.signed") ?? []) is .Some(b) {
+            let data = std.sys.Fs.read("$home/new/float") ?? []
+            let next = "$program.new"
+            if is_that(b, data) && Cage.hold("$program\0", 1) == 1 && Cage.put("$next\0", data, data.len().to_i64()) == 1 {
+                // It may need something that this machine doesn't have.
+                let c = std.sys.command(next)
+                c.args = ["--version"]
+                let word = ""
+                if (try std.sys.Process.run(c)).ok() is .Some(out) { word = std.text.from_utf8_lossy(out.stdout) }
+                if word.trim() == "float ${b.version}" && (try std.sys.Fs.rename(next, program)).ok() is .Some(_) {
+                    std.sys.Fs.remove("$home/new/float") ?? ()
+                    Cage.become("$program\0", given, given.len().to_i64())
+                }
+                std.sys.Fs.remove(next) ?? ()
+            }
+        }
+    }
+    if Cage.hold("$program\0", 0) < 0 { Cage.become("$program\0", given, given.len().to_i64()) }
+}
+
+test "builds" {
+    let text = "float 12\nlinux-x86_64 00ff 10\nmacos-arm64 aa 20\n"
+    assert read_builds(text, "macos-arm64") is .Some(b) && b.version == 12 && b.size == 20 && b.sum == "aa"
+    assert read_builds(text, "linux-arm64") is .None
+    assert read_builds("flat 12\nmacos-arm64 aa 20", "macos-arm64") is .None
+    assert read_builds("float x\nmacos-arm64 aa 20", "macos-arm64") is .None
+}

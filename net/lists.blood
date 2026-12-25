@@ -20,14 +20,24 @@ pub fn is_signed(key: str, data: [u8], sig: [u8]) -> bool needs { Ssl } {
     k.len() == 32 && sig.len() == 64 && Ssl.signed(k, 32, data, data.len().to_i64(), sig, 64) == 1
 }
 
+/// What is in a file that starts with its signature, or nothing if that isn't by the holder of `key`.
+pub fn signed_text(key: str, file: [u8]) -> Option<Vec<u8>> needs { Ssl } {
+    if file.len() < 64 || !is_signed(key, file[64..], file[..64]) { return .None }
+    .Some(file[64..].to_vec())
+}
+
+/// Uses signed lists if they are newer than those in use.
+pub fn take_lists(file: [u8]) -> bool needs { Ssl } {
+    let .Some(b) = signed_text(LISTS_KEY, file) else { return false }
+    Ssl.lists_use(b, b.len().to_i64()) == 1
+}
+
 /// Takes the lists that were fetched the last time, if those who make Float have signed them. `given` is
 /// a file whoever runs this program has named, which needs no signature. To be called before all else.
 pub fn use_lists(home: str, given: str) needs { Ssl, std.sys.Fs } {
     if !given.is_empty() { let b = std.sys.Fs.read(given) ?? []; let _ = Ssl.lists_use(b, b.len().to_i64()); return }
     if home.is_empty() { return }
-    let b = std.sys.Fs.read("$home/new/lists.dat") catch { _ => return }
-    let sig = std.sys.Fs.read("$home/new/lists.sig") catch { _ => return }
-    if is_signed(LISTS_KEY, b, sig) { let _ = Ssl.lists_use(b, b.len().to_i64()) }
+    let _ = take_lists(std.sys.Fs.read("$home/new/lists.signed") ?? [])
 }
 
 test "hexadecimal" {

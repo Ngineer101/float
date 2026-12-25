@@ -1,0 +1,126 @@
+name: release
+
+# Builds, checks and signs a version when a tag such as v12 is pushed. Signing waits for the approval
+# asked for by the environment `release`, and the key for it is nowhere else.
+on:
+  push:
+    tags: ["v[0-9]+"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BLOOD: 0.0.22
+  BLOOD_COMMIT: 0b5a499189e438eced1814438e5e86db7d12b752
+  BLOOD_INSTALLER: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+
+jobs:
+  begin:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Make a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft --title "Float ${GITHUB_REF_NAME#v}" --generate-notes
+
+  build:
+    needs: begin
+    permissions:
+      contents: write
+    outputs:
+      linux-x86_64: ${{ steps.hand.outputs.linux-x86_64 }}
+      macos-arm64: ${{ steps.hand.outputs.macos-arm64 }}
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, kind: linux-x86_64 }
+          - { os: macos-15, kind: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Get the source
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
+
+      - name: Get what it is built with
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld libssl-dev fontconfig fonts-dejavu-core
+          else
+            brew list openssl@3 > /dev/null 2>&1 || brew install -q openssl@3
+          fi
+          curl -sfL --proto '=https' -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          echo "$BLOOD_INSTALLER  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build it
+        run: |
+          version=$(( 10#${GITHUB_REF_NAME#v} ))
+          grep -Eq '^pub const RELEASE_KEY: str = "[0-9a-f]{64}"' net/keys.blood || { echo "::error::There is no key in net/keys.blood yet. See SECURITY.md."; exit 1; }
+          sed -i.old "s/^pub const VERSION: u64 = 0$/pub const VERSION: u64 = $version/" net/keys.blood
+          blood pkg fetch
+          blood check
+          blood build -o float-${{ matrix.kind }}
+          [ "$(./float-${{ matrix.kind }} --version)" = "float $version" ]
+
+      - name: Test it
+        run: |
+          blood build float.tools.cage.main -o cage
+          ./cage
+          blood test
+          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
+          python3 tools/badtls.py ./float-${{ matrix.kind }}
+
+      # The programs wait in a draft; what is signed is told apart by these hashes, not by their place.
+      - name: Hand it on
+        id: hand
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "${{ matrix.kind }}=$(shasum -a 256 float-${{ matrix.kind }} | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber float-${{ matrix.kind }}
+
+  sign:
+    needs: build
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Get the script that signs
+        run: |
+          git init -q source
+          git -C source fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -C source checkout -q FETCH_HEAD
+
+      - name: Sign and publish
+        env:
+          KEY: ${{ secrets.FLOAT_RELEASE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          LINUX: ${{ needs.build.outputs.linux-x86_64 }}
+          MACOS: ${{ needs.build.outputs.macos-arm64 }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::The environment release has no secret FLOAT_RELEASE_KEY. See SECURITY.md."; exit 1; }
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --dir built
+          printf '%s  %s\n' "$LINUX" built/float-linux-x86_64 "$MACOS" built/float-macos-arm64 | sha256sum -c -
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+          # It has to be the one whose other half Float knows.
+          hex=$(openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          grep -q "^pub const RELEASE_KEY: str = \"$hex\"" source/net/keys.blood
+          python3 -I source/tools/signrelease.py "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/key.pem" built/float.signed built/float-linux-x86_64 built/float-macos-arm64
+          rm "$RUNNER_TEMP/key.pem"
+          # Everything has to be there by the time it counts as the latest one.
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" built/float.signed
+          gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false --latest

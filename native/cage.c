@@ -6,9 +6,13 @@
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +31,66 @@ void float_make_room(void) { most(RLIMIT_STACK, 256u << 20); }
 void float_write_privately(void) { umask(077); }
 
 int float_close_folder(const char *path) { return chmod(path, 0700); }
+
+/* --- A new version of Float takes the place of the old one. Every window keeps a hold on the program it
+   was started from, and nobody replaces one that others hold: a window can only talk to tabs of its
+   own version. */
+
+static int held = -1;
+
+/* Holds on to the program, `alone` or along with others. Answers 0 if that can't be, and -1 if the
+   program has been replaced meanwhile. */
+int float_hold(const char *program, int alone) {
+    struct stat a, b;
+    if (held < 0) held = open(program, O_RDONLY | O_CLOEXEC);
+    if (held < 0) return 0;
+    while (flock(held, alone ? LOCK_EX | LOCK_NB : LOCK_SH)) if (errno != EINTR) return 0;
+    if (fstat(held, &a) || stat(program, &b)) return 0;
+    if (a.st_ino != b.st_ino || a.st_dev != b.st_dev) { close(held); held = -1; return -1; }
+    return 1;
+}
+
+/* Writes a program down, with the rights of the one that is held. */
+int float_put(const char *path, const unsigned char *b, int64_t n) {
+    struct stat s;
+    if (held < 0 || fstat(held, &s) || s.st_uid != geteuid()) return 0;
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0700);
+    if (fd < 0) return 0;
+    while (n > 0) {
+        ssize_t k = write(fd, b, (size_t)n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        b += k;
+        n -= k;
+    }
+    int ok = n == 0 && !fchmod(fd, s.st_mode & 0755) && !fsync(fd);
+    if (close(fd)) ok = 0;
+    if (!ok) unlink(path);
+    return ok;
+}
+
+/* Goes on as another program. Each argument ends with a zero. Comes back only if that failed. */
+void float_become(const char *program, const char *args, int64_t n) {
+    char *argv[64] = { (char *)program };
+    int k = 1;
+    for (const char *p = args; p < args + n && k < 63; p += strlen(p) + 1) argv[k++] = (char *)p;
+    execv(program, argv);
+}
+
+/* What the programs for this kind of machine are called. */
+void float_kind(char *out) {
+#if defined(__APPLE__)
+    const char *os = "macos";
+#else
+    const char *os = "linux";
+#endif
+#if defined(__aarch64__)
+    snprintf(out, 32, "%s-arm64", os);
+#else
+    snprintf(out, 32, "%s-x86_64", os);
+#endif
+}
 
 #ifdef __linux__
 

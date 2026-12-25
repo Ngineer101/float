@@ -55,7 +55,7 @@ static int parse(struct lists *l, const unsigned char *b, size_t n) {
 static void begin(void) { if (!have) { have = 1; parse(&now, float_lists_data, (size_t)(float_lists_data_end - float_lists_data)); } }
 
 /* Whether `sig` is what the holder of the key would write under `data`. */
-int float_signed(const unsigned char *key, long nkey, const unsigned char *data, long n, const unsigned char *sig, long nsig) {
+int float_signed(const unsigned char *key, int64_t nkey, const unsigned char *data, int64_t n, const unsigned char *sig, int64_t nsig) {
     if (nkey != 32 || nsig != 64 || n < 0) return 0;
     EVP_PKEY *k = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, key, 32);
     EVP_MD_CTX *c = EVP_MD_CTX_new();
@@ -66,9 +66,11 @@ int float_signed(const unsigned char *key, long nkey, const unsigned char *data,
     return ok;
 }
 
+void float_sha256(const unsigned char *data, int64_t n, unsigned char *out) { if (!EVP_Digest(data, (size_t)n, out, NULL, EVP_sha256(), NULL)) memset(out, 0, 32); }
+
 /* Uses other lists instead of those built in, if they are newer. They are to be signed already: see
    net/lists.blood. Called before anything else runs. The copy is never given back. */
-int float_lists_use(const unsigned char *b, long n) {
+int float_lists_use(const unsigned char *b, int64_t n) {
     begin();
     unsigned char *own = n > 0 ? malloc((size_t)n) : NULL;
     struct lists l;

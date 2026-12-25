@@ -126,6 +126,8 @@ pub struct Shell {
     /// Icons of pages by their addresses, as the bar shows them.
     icons: Map<str, str> = Map.new()
     others: Vec<std.sys.IoChild> = []
+    /// When to look for newer lists and a newer Float, in milliseconds since 1970.
+    look: f64 = 0.0
     popup: Option<Popup> = .None
     panes: Vec<Pane> = []
     at: u64 = 0
@@ -175,7 +177,7 @@ pub fn browse(b: Browsing) needs { float.host.Cage, float.page.Web, std.sys.Env,
     float.host.write_privately()
     // A folder that is there already may be somebody's trap.
     if b.private_ { std.sys.Fs.create_dir_mode(home, 0o700) catch { _ => { win.close(); fail NoDisplay { why: "$home can't be made" } } } }
-    for dir in [home.clone(), "$home/sites", "$home/run"] { float.host.close_folder(dir) }
+    for dir in [home.clone(), "$home/sites", "$home/run", "$home/new"] { float.host.close_folder(dir) }
     tidy("$home/run")
     float.host.note_fonts()
     forget("$home/cookies")
@@ -251,6 +253,16 @@ fn Shell.across(s: Shell) -> f64 { s.win.w.to_f64() / s.scale }
 fn Shell.high(s: Shell) -> f64 { s.win.h.to_f64() / s.scale }
 
 fn Shell.below(s: Shell) -> f64 { std.num.max(s.high() - s.top(), 1.0) }
+
+/// Has a process of its own look for newer lists and a newer Float. What it finds is used the next time.
+fn Shell.keep_up(mut s: Shell) needs { float.page.Web, std.sys.Process } {
+    let now = float.page.Web.now()
+    if s.private_ || now < s.look || !float.host.has_news() { return }
+    s.look = now + 21600000.0
+    let c = std.sys.command(s.program)
+    c.args = ["--update-process", "${s.home}/new"]
+    if (try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })).ok() is .Some(child) { s.others.push(move child) }
+}
 
 /// Opens an address in a tab of its own.
 /// The user's own files are shown by tabs that can read them, and the web by tabs that can't.
@@ -365,6 +377,7 @@ fn Shell.step(mut s: Shell) -> bool needs { float.page.Web, std.sys.Fs, std.sys.
     while i < s.panes.len() { if s.panes[i].wire.broken || s.panes[i].done { s.shut(i) } else { i += 1 } }
     if s.panes.is_empty() { return false }
     if s.going { s.part() }
+    s.keep_up()
     if s.bar.take_copy() is .Some(text) { s.win.offer(text) }
     if s.menu.take_copy() is .Some(text) { s.win.offer(text) }
     s.wonder()

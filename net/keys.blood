@@ -7,3 +7,7 @@ pub const LISTS_KEY: str = ""
 
 /// Signs new versions of Float.
 pub const RELEASE_KEY: str = ""
+
+/// Which version this is. 0 stands for one that somebody has built themselves; it is never replaced.
+/// The workflow `release` writes the number of the tag here.
+pub const VERSION: u64 = 0

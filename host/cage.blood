@@ -15,9 +15,13 @@ pub extern service Cage {
     fn make_room() = "float_make_room"
     fn close_folder(@ptr path: [u8]) -> i32 = "float_close_folder"
     fn fence() -> i32 = "float_fence"
+    fn hold(@ptr program: [u8], alone: i32) -> i32 = "float_hold"
+    fn put(@ptr path: [u8], @ptr data: [u8], n: i64) -> i32 = "float_put"
+    fn become(@ptr program: [u8], @ptr args: [u8], n: i64) = "float_become"
+    fn kind(@ptr mut out: [u8]) = "float_kind"
 }
 
-priv fn said(b: [u8]) -> str { let n = 0u64; while n < b.len() && b[n] != 0 { n += 1 }; std.text.from_utf8_lossy(b[..n].to_vec()) }
+fn said(b: [u8]) -> str { let n = 0u64; while n < b.len() && b[n] != 0 { n += 1 }; std.text.from_utf8_lossy(b[..n].to_vec()) }
 
 /// Shuts this process in for good, with no more than a page needs. Answers what went wrong, or nothing.
 pub fn lock() -> str needs { Cage } {
