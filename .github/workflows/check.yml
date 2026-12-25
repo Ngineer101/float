@@ -91,7 +91,8 @@ jobs:
             if grep -q "This page can't be opened" page.txt; then
               bad=1; h=${u#https://}; h=${h%%/*}
               echo "$u:"; cat page.txt
-              openssl s_client -connect "$h:443" -servername "$h" < /dev/null 2> /dev/null | openssl x509 -noout -text | grep -A2 "Issuer:\|Not Before\|Log ID\|Timestamp" || true
+              openssl version
+              openssl s_client -showcerts -connect "$h:443" -servername "$h" < /dev/null 2> /dev/null | sed -n '/BEGIN/,/END/p' || true
             else echo "$u is fine"; fi
           done
           ./float --text https://example.com | grep -q "documentation examples"
