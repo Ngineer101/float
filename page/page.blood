@@ -55,6 +55,11 @@ pub service Web {
     fn hang_up(id: u32, code: f64, reason: str) { }
     /// Forgets about a request.
     fn drop(id: u32) { }
+    /// Starts a worker, ends one, and hands messages from one to another; way 0 leads to whoever
+    /// started this one.
+    fn hire(id: u32, url: str, name: str, mode: u32, source: str) -> bool { false }
+    fn dismiss(id: u32) { }
+    fn post(way: u32, key: str, text: str, parts: Vec<Vec<u8>>) { }
     /// Sets cookies as a page's scripts may, and answers with those they may see, as a jar's lines.
     fn bake(lines: Vec<str>) -> str { "" }
 }

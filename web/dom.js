@@ -1,6 +1,7 @@
 "use strict";
 // The document as scripts see it. `$` holds the functions Float itself provides.
 const window = globalThis;
+const beforeWeb = Object.getOwnPropertyNames(window);
 const own = new WeakMap();
 /** What the browser remembers about an object, out of the page's sight. */
 const of = (o) => { let s = own.get(o); if (s === undefined) own.set(o, s = {}); return s; };
@@ -30,8 +31,11 @@ const constants = (c, list) => { for (const k in list) for (const o of [c, c.pro
 /** Reports an error nobody caught, first to the page. */
 const report = (e, w = window) => {
   try {
-    const ev = new ErrorEvent("error", { message: isObj(e) && "message" in e ? `Uncaught ${e.name}: ${e.message}` : `Uncaught ${str(e)}`, error: e, cancelable: true, filename: location.href });
-    if (!w.dispatchEvent(ev)) return;
+    const at = /\((\S+):(\d+):(\d+)\)|at (\S+):(\d+):(\d+)/.exec(isObj(e) && typeof e.stack === "string" ? e.stack : "");
+    const init = { message: isObj(e) && "message" in e ? `Uncaught ${e.name}: ${e.message}` : `Uncaught ${str(e)}`, error: e, cancelable: true, filename: at?.[1] ?? at?.[4] ?? $.pageUrl(), lineno: +(at?.[2] ?? at?.[5] ?? 0), colno: +(at?.[3] ?? at?.[6] ?? 0) }, ev = new ErrorEvent("error", init);
+    of(ev).trusted = true;
+    if (!dispatch(w, ev)) return;
+    if ($.worker()) { failUp(init); return; }
   } catch { }
   $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e)));
 };
@@ -146,7 +150,7 @@ const handlerOf = (o, type) => {
   const set = s?.handlers?.[type];
   if (set !== undefined) return set.f;
   let from = o;
-  if (o === window || s?.frameOf) { if (!windowEvents.has(type)) return null; from = o.document.body; if (!from) return null; }
+  if (o === window || s?.frameOf) { if (!windowEvents.has(type)) return null; from = o.document?.body; if (!from) return null; }
   if (!$.isNode(from) || from.nodeType !== 1) return null;
   if (o === from && windowEvents.has(type) && sinkOf(o, type) !== o) return null;
   const text = from.getAttribute("on" + type);

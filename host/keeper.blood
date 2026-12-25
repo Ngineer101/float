@@ -20,7 +20,13 @@ priv struct Room {
     url: str
     /// Answered the last picture with "shown".
     busy: bool = false
+    /// Which process a worker belongs to, and what that calls it; 0 for the page itself.
+    parent: u64 = 0
+    helper: u32 = 0
 }
+
+/// How many workers a page may have, all in all.
+priv const HELPERS: u64 = 48
 
 pub struct Keeper {
     shell: Wire
@@ -84,7 +90,7 @@ fn keep_tab(o: float.net.Office, path: str, home: str, saves: str) needs { float
     o.listen(mut poller)
     let k = Keeper { shell: wire(move fd), poller: move poller, listener: move listener, path: own.clone(), program, home: home.clone(), saves: saves.clone() }
     while !k.quitting && !k.shell.broken { k.round(o) }
-    k.sweep(0)
+    k.clear(o)
     let Keeper { shell, rooms, poller: p, listener: l, .. } = move k
     for r in move rooms { let Room { wire: w, child, .. } = move r; w.close(); child.abort() }
     std.sys.Poll.close(mut p) ?? ()
@@ -123,24 +129,62 @@ fn Keeper.round(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.
     for x in o.reports() { k.heard(o, x) }
 }
 
-/// Hears out the page.
+/// The place of a process among the others, or their number when it has gone.
+priv fn Keeper.room(k: Keeper, id: u64) -> u64 { for i in 0..k.rooms.len() { if k.rooms[i].id == id { return i } }; k.rooms.len() }
+
+/// Hears out the page and its workers.
 fn Keeper.listen(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
-    loop {
-        if k.rooms.is_empty() { return }
-        let last = k.rooms.len() - 1
-        let .Some(g) = k.rooms[last].wire.next() else { break }
-        k.asked(o, last, mut g)
+    for id in [r.id for r in k.rooms] {
+        loop {
+            let r = k.room(id)
+            if r == k.rooms.len() { break }
+            let .Some(g) = k.rooms[r].wire.next() else { break }
+            k.asked(o, r, mut g)
+        }
+        let r = k.room(id)
+        if r > 0 && r < k.rooms.len() && k.rooms[r].wire.broken { k.fire(o, id) }
     }
-    let last = k.rooms.len() - 1
-    if k.rooms[last].wire.broken {
+    if k.rooms.is_empty() { return }
+    if k.rooms[0].wire.broken {
         // The page's process has died under it.
-        let url = k.rooms[last].url.clone()
-        k.sweep(0)
+        let url = k.rooms[0].url.clone()
+        k.clear(o)
         if !url.starts_with("float:") {
             let a = float.page.Answer { url: url.clone(), status: 200, kind: "text/html", body: std.bytes.of_str("<!doctype html><title>This page stopped working</title><body style='font:16px sans-serif;margin:15vh auto;max-width:36em;padding:0 1em;color:#333'><h1 style='font-size:1.5em'>This page stopped working</h1><p>Reload to try it again.</p>") }
             k.show(o, a, .Replace)
         }
     }
+}
+
+/// Starts a worker for a page, or for another worker.
+fn Keeper.hire(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let parent = k.rooms[r].id
+    let page = k.rooms[r].url.clone()
+    let helper = number(mut g).to_u32()
+    let url = g.text()
+    // What was made in the page or written into its address speaks for the page.
+    if helper == 0 || k.rooms.len() > HELPERS || !k.start(o, if may_be(page, url) { url } else { page }) {
+        let m = msg('v')
+        m.num(helper.to_f64())
+        k.rooms[r].wire.queue(move m)
+        return
+    }
+    let new = k.rooms.len() - 1
+    k.rooms[new].parent = parent
+    k.rooms[new].helper = helper
+    let m = msg('U')
+    m.text(url); m.text(g.text()); m.num(g.num()); m.text(g.text())
+    k.rooms[new].wire.queue(move m)
+}
+
+/// The place of a process's worker by its number, or how many there are.
+priv fn Keeper.helper(k: Keeper, parent: u64, helper: u32) -> u64 { for i in 0..k.rooms.len() { if k.rooms[i].parent == parent && k.rooms[i].helper == helper { return i } }; k.rooms.len() }
+
+/// Ends a worker and those that it has started.
+fn Keeper.fire(mut k: Keeper, o: float.net.Office, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    for x in [r.id for r in k.rooms if r.parent == id] { k.fire(o, x) }
+    let r = k.room(id)
+    if r < k.rooms.len() { k.end(o, r) }
 }
 
 /// What the window says.
@@ -149,11 +193,11 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
         'G' => { let url = g.text(); let again = g.flag(); k.go(o, float.page.Ask { url }, if again { .Replace } else { .New }) },
         'B' => k.travel(o, g.num().to_i64()),
         'X' => { k.quitting = true },
-        'P' => { k.halt(o); if k.rooms.len() > 0 { let i = k.rooms.len() - 1; k.rooms[i].wire.queue(msg('w')) } },
+        'P' => { k.halt(o); if k.rooms.len() > 0 { k.rooms[0].wire.queue(msg('w')) } },
         'V' => { let url = g.text(); k.download(o, url) },
         _ => {
             if g.kind == 'Z' { k.w = g.num(); k.h = g.num() }
-            if k.rooms.len() > 0 { let i = k.rooms.len() - 1; k.rooms[i].wire.queue(pass(g)) }
+            if k.rooms.len() > 0 { k.rooms[0].wire.queue(pass(g)) }
         },
     }
 }
@@ -165,6 +209,8 @@ fn pass(g: Got) -> Msg { let m = msg(g.kind); m.b.push_bytes(g.b); m }
 fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let page = k.rooms[r].url.clone()
     let room = k.rooms[r].id
+    // Workers have no say in what the tab shows or where it goes.
+    if k.rooms[r].parent != 0 && !(g.kind is 'L' | 'l' | 't' | 's' | 'c' | 'd' | 'C' | 'X' | 'H' | 'V' | 'O' | 'Q') { return }
     match g.kind {
         'L' => {
             let asks: Vec<float.page.Ask> = []
@@ -184,6 +230,19 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
         's' => { let id = room << 32 | number(mut g); let text = g.flag(); o.post(id, if text { .Text { data: g.text() } } else { .Data { data: g.bytes() } }) },
         'c' => { let id = room << 32 | number(mut g); let code = g.whole(); o.post(id, .Bye { code, reason: g.text() }) },
         'd' => o.drop(room << 32 | number(mut g)),
+        'H' => k.hire(o, r, mut g),
+        'V' => { let i = k.helper(room, number(mut g).to_u32()); if i < k.rooms.len() { k.fire(o, k.rooms[i].id) } },
+        'Q' => { if k.rooms[r].parent != 0 { k.fire(o, room) } },
+        'O' => {
+            // To the one who started it, or to one it has started.
+            let way = number(mut g).to_u32()
+            let to = if way == 0 { k.room(k.rooms[r].parent) } else { k.helper(room, way) }
+            if to == k.rooms.len() { return }
+            let m = msg('x')
+            m.num(if way == 0 { k.rooms[r].helper.to_f64() } else { 0.0 })
+            m.b.push_bytes(g.b[std.num.min(g.at, g.b.len())..])
+            k.rooms[to].wire.queue(move m)
+        },
         'y' => { k.rooms[r].busy = g.flag(); k.busy() },
         'C' => {
             let from = float.url.parse(page, .None) ?? float.url.Url {}
@@ -276,7 +335,7 @@ priv fn fair(a: float.page.Ask, page: str) -> float.page.Ask {
 /// Tells the window whether anything is still on its way.
 fn Keeper.busy(mut k: Keeper) needs { std.sys.Net } {
     let m = msg('L')
-    m.flag(k.going != 0 || k.errands.len() > 0 || (k.rooms.len() > 0 && k.rooms[k.rooms.len() - 1].busy))
+    m.flag(k.going != 0 || k.errands.len() > 0 || (k.rooms.len() > 0 && k.rooms[0].busy))
     k.shell.queue(move m)
 }
 
@@ -293,8 +352,8 @@ fn Keeper.travel(mut k: Keeper, o: float.net.Office, steps: i64) needs { float.p
     let to = k.at.to_i64() + steps
     if steps == 0 || to < 0 || to >= k.past.len().to_i64() { return }
     let i = to.to_u64()
-    if k.rooms.len() > 0 && k.past[i].room == k.rooms[k.rooms.len() - 1].id {
-        let r = k.rooms.len() - 1
+    if k.rooms.len() > 0 && k.past[i].room == k.rooms[0].id {
+        let r: u64 = 0
         k.at = i
         k.rooms[r].url = k.past[i].url.clone()
         let m = msg('H')
@@ -350,10 +409,10 @@ fn Keeper.halt(mut k: Keeper, o: float.net.Office) needs { std.sys.Net, std.sys.
 /// Hears what the network has brought.
 fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if x.room != 0 {
-        if k.rooms.is_empty() || k.rooms[k.rooms.len() - 1].id != x.room { return }
+        let r = k.room(x.room)
+        if r == k.rooms.len() { return }
         if x.news is .Head { .. } | .Fetched { .. } | .End { .. } { k.cookies(o) }
         let m = told_of(x)
-        let r = k.rooms.len() - 1
         k.rooms[r].wire.queue(move m)
         return
     }
@@ -432,7 +491,7 @@ priv fn shows(kind: str) -> bool {
 /// Puts a fetched page into a process of its own, in place of the one before.
 fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     k.dismiss(o)
-    k.sweep(0)
+    k.clear(o)
     let y: f64 = 0.0
     let state = ""
     let id = k.next_room
@@ -460,9 +519,8 @@ fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Wa
     m.num(k.at.to_f64())
     m.text(state)
     m.num(y)
-    let last = k.rooms.len() - 1
-    k.rooms[last].wire.queue(move m)
-    k.rooms[last].busy = true
+    k.rooms[0].wire.queue(move m)
+    k.rooms[0].busy = true
     k.busy()
 }
 
@@ -476,7 +534,6 @@ fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { st
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let id = k.next_room
     k.next_room += 1
-    // What the page before asked for has no one to go to any more.
     o.serve(id)
     std.sys.Poll.register_fd(mut k.poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) ?? ()
     k.rooms.push(Room { wire: wire(move fd), child: move child, id, url: url.clone() })
@@ -486,7 +543,7 @@ fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { st
 /// Lets the page say goodbye, but not for longer than a moment.
 fn Keeper.dismiss(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if k.rooms.is_empty() { return }
-    let r = k.rooms.len() - 1
+    let r: u64 = 0
     let until = float.page.Web.now() + 300.0
     k.rooms[r].wire.queue(msg('Q'))
     loop {
@@ -509,15 +566,16 @@ fn Keeper.dismiss(mut k: Keeper, o: float.net.Office) needs { float.page.Web, st
     }
 }
 
-/// Ends all page processes but the newest `but`.
-fn Keeper.sweep(mut k: Keeper, but: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
-    while k.rooms.len() > but {
-        let .Some(r) = (try k.rooms.remove(0)).ok() else { return }
-        let Room { wire: w, child, .. } = move r
-        std.sys.Poll.deregister_fd(mut k.poller, w.fd.borrow()) ?? ()
-        w.close()
-        child.abort()
-    }
+/// Ends the page's process and all of its workers.
+fn Keeper.clear(mut k: Keeper, o: float.net.Office) needs { std.sys.Net, std.sys.Poll, std.sys.Process } { while k.rooms.len() > 0 { k.end(o, k.rooms.len() - 1) } }
+
+fn Keeper.end(mut k: Keeper, o: float.net.Office, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let .Some(r) = (try k.rooms.remove(at)).ok() else { return }
+    let Room { wire: w, child, id, .. } = move r
+    o.desert(id)
+    std.sys.Poll.deregister_fd(mut k.poller, w.fd.borrow()) ?? ()
+    w.close()
+    child.abort()
 }
 
 // What is kept on the disk

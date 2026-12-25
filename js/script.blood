@@ -152,6 +152,12 @@ fn Vm.syntax(mut vm: Vm, e: SyntaxError, source: str, name: str) -> Thrown {
 
 /// Runs a script and answers its last value.
 pub fn Vm.evaluate(mut vm: Vm, source: str, name: str) -> Val fails { Thrown } {
+    let (f, this) = vm.script_of(source, name)?
+    vm.call(f, this, [])?
+}
+
+/// A script as a function to run it with, and what that takes for `this`.
+pub fn Vm.script_of(mut vm: Vm, source: str, name: str) -> (Val, Val) fails { Thrown } {
     let (ast, main, atoms, bad) = parse_program(source, std.mem.take(mut vm.atoms), false)
     vm.atoms = move atoms
     if bad is .Some(e) { fail vm.syntax(e, source, name) }
@@ -160,7 +166,7 @@ pub fn Vm.evaluate(mut vm: Vm, source: str, name: str) -> Val fails { Thrown } {
     vm.adopt(move c)
     let shape = vm.root(vm.p.function)
     let f = vm.alloc(Obj { shape, kind: .Func { code, home: NIL, brand: NIL } })
-    vm.call(.Obj(f), .Obj(vm.realms[vm.realm_of(code.to_u64())]), [])?
+    (.Obj(f), .Obj(vm.realms[vm.realm_of(code.to_u64())]))
 }
 
 /// A closure of the function expression that a program consists of.

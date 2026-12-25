@@ -762,6 +762,14 @@ class DOMPointReadOnly {
   toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
 }
 class DOMPoint extends DOMPointReadOnly { }
+class DOMQuad {
+  constructor(...p) { const s = of(this); s.points = [0, 1, 2, 3].map((i) => DOMPoint.fromPoint(p[i] ?? {})); }
+  static fromRect(r = {}) { const x = +(r.x ?? 0), y = +(r.y ?? 0), w = +(r.width ?? 0), h = +(r.height ?? 0); return new DOMQuad({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }); }
+  static fromQuad(q = {}) { return new DOMQuad(q.p1, q.p2, q.p3, q.p4); }
+  get p1() { return of(this).points[0]; } get p2() { return of(this).points[1]; } get p3() { return of(this).points[2]; } get p4() { return of(this).points[3]; }
+  getBounds() { const p = of(this).points, x = p.map((q) => q.x), y = p.map((q) => q.y), a = Math.min(...x), b = Math.min(...y); return new DOMRect(a, b, Math.max(...x) - a, Math.max(...y) - b); }
+  toJSON() { const { p1, p2, p3, p4 } = this; return { p1, p2, p3, p4 }; }
+}
 const flat = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
 /** The sixteen numbers of each matrix, column by column. */
 const cells = new WeakMap();
@@ -820,7 +828,7 @@ class DOMMatrix extends DOMMatrixReadOnly {
 }
 for (const n of ["multiply", "translate", "scale", "scale3d", "rotate", "rotateFromVector", "rotateAxisAngle", "skewX", "skewY"]) Object.defineProperty(DOMMatrix.prototype, `${n}Self`, { value(...a) { cells.set(this, cells.get(this[n](...a))); return this; }, writable: true, configurable: true, enumerable: true });
 for (let i = 0; i < 16; i++) for (const k of [`m${(i >> 2) + 1}${(i & 3) + 1}`, ...Object.keys(flat).filter((f) => flat[f] === i)]) { const get = function () { return cells.get(this)[i]; }; Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get, enumerable: true, configurable: true }); Object.defineProperty(DOMMatrix.prototype, k, { get, set(v) { cells.get(this)[i] = +v; }, enumerable: true, configurable: true }); }
-expose(DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix);
+expose(DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix, DOMQuad);
 $.hide(window, "WebKitCSSMatrix", DOMMatrix, 5); $.hide(window, "SVGMatrix", DOMMatrix, 5); $.hide(window, "SVGPoint", DOMPoint, 5);
 
 // SVG

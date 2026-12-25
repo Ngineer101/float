@@ -87,6 +87,13 @@ pub enum Dom {
     Pack
     Ask
     Drop
+    AskNow
+    Script
+    Worker
+    Hire
+    Dismiss
+    Post
+    Quit
     Talk
     Write
     HangUp
@@ -166,6 +173,12 @@ pub enum Wish {
     Talk { id: u32, url: str, protocols: Vec<str> }
     Write { id: u32, text: bool, data: Vec<u8> }
     HangUp { id: u32, code: f64, reason: str }
+    /// A worker to start; one way or the other, what follows goes by its number.
+    Hire { id: u32, url: str, name: str, mode: u32, source: str }
+    Dismiss { id: u32 }
+    /// Something for a worker, or for whoever started this one, which is 0.
+    Post { way: u32, key: str, text: str, parts: Vec<Vec<u8>> }
+    Quit
 }
 
 /// What the page has asked of the browser around it.
@@ -177,6 +190,8 @@ pub struct World {
     /// Moves on whenever the tree changes.
     pub version: u32 = 0
     pub requests: Vec<Request> = []
+    /// 0 for a page, 1 for a shared worker and 2 for one of its own.
+    pub worker: u32 = 0
     pub wishes: Vec<Wish> = []
     /// Where to go next, and whether that replaces this page in the history.
     pub going: Option<float.page.Ask> = .None
@@ -221,7 +236,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 5, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
@@ -298,6 +313,14 @@ fn Vm.dom(mut vm: Vm, f: Dom, this: Val, a: Args) -> Val fails { Thrown } {
             let out = try vm.evaluate_in(src, name, global)
             vm.safe = safe
             return out?
+        },
+        .Script => {
+            // The same as a function, so that what it calls can wait.
+            let src = vm.str_arg(a, 0)
+            let name = vm.str_arg(a, 1)
+            let (f, this) = vm.script_in(src, name, if vm.arg(a, 2) is .Obj(g) { g } else { vm.global })?
+            let o = vm.make(vm.p.function, .Bound { f: if f is .Obj(id) { id } else { NIL }, this })
+            return .Obj(o)
         },
         .Module => {
             // With a source, a module written in the page; without, one to fetch.
@@ -626,7 +649,25 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.requests.push(Request { id: vm.num_arg(a, 0).to_u32(), ask: float.page.Ask { method: vm.str_arg(a, 1), url: vm.str_arg(a, 2), headers: move heads, body: move body, from: w.page.url.clone(), script: vm.arg(a, 5) is .Bool(on) && on } })
             return .Undef
         },
+        .AskNow => {
+            let heads: Vec<(str, str)> = []
+            let list = vm.list_of(vm.arg(a, 2))?
+            for i in 0..list.len() / 2 { heads.push((vm.to_text(list[i * 2])?, vm.to_text(list[i * 2 + 1])?)) }
+            let ask = float.page.Ask { method: vm.str_arg(a, 0), url: vm.str_arg(a, 1), headers: move heads, body: vm.bytes_arg(a, 3), from: w.page.url.clone(), script: true }
+            if !vm.wait_for(ask) { return .Null }
+            fail Thrown { v: .Undef }
+        },
         .Drop => { w.wishes.push(.Drop { id: vm.num_arg(a, 0).to_u32() }); return .Undef },
+        .Worker => return .Num(w.worker.to_f64()),
+        .Hire => { w.wishes.push(.Hire { id: vm.num_arg(a, 0).to_u32(), url: vm.str_arg(a, 1), name: vm.str_arg(a, 2), mode: vm.num_arg(a, 3).to_u32(), source: vm.str_arg(a, 4) }); return .Undef },
+        .Dismiss => { w.wishes.push(.Dismiss { id: vm.num_arg(a, 0).to_u32() }); return .Undef },
+        .Post => {
+            let parts: Vec<Vec<u8>> = []
+            for x in vm.list_of(vm.arg(a, 3))? { parts.push(vm.bytes_from(x)) }
+            w.wishes.push(.Post { way: vm.num_arg(a, 0).to_u32(), key: vm.str_arg(a, 1), text: vm.str_arg(a, 2), parts: move parts })
+            return .Undef
+        },
+        .Quit => { w.wishes.push(.Quit); return .Undef },
         .Talk => {
             let names: Vec<str> = []
             for x in vm.list_of(vm.arg(a, 2))? { names.push(vm.to_text(x)?) }
@@ -1097,7 +1138,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)
@@ -1110,14 +1151,33 @@ pub fn Vm.boot_web(mut vm: Vm) -> Val {
 pub fn Vm.hook(mut vm: Vm, hooks: Val, name: str, args: Vec<Val>) -> Val {
     let key = vm.atoms.of(name)
     let f = vm.get(hooks, .Name(key)) catch { Thrown { .. } => return .Undef }
+    vm.can_pause = vm.frames.len() == 0
     let out = vm.call(f, hooks, args) catch { Thrown { v } => {
         let why = vm.explain(v)
         vm.console.push("$name: $why")
         .Undef
     } }
+    vm.can_pause = false
+    vm.finish_hook(hooks, out)
+}
+
+/// Brings a script what it waited for, as `hook` would have gone on.
+pub fn Vm.unpause(mut vm: Vm, hooks: Val, v: Val) -> Val {
+    let out = vm.go_on(v) catch { Thrown { v } => {
+        let why = vm.explain(v)
+        vm.console.push(why)
+        .Undef
+    } }
+    if vm.pause is .Some(_) { return .Undef }
+    let first = std.mem.replace(mut vm.pause_out, .None)
+    vm.finish_hook(hooks, first ?? out)
+}
+
+priv fn Vm.finish_hook(mut vm: Vm, hooks: Val, out: Val) -> Val {
+    if vm.pause is .Some(_) { return out }
     vm.held.push(out)
     vm.run_jobs()
-    while vm.unhandled.len() > 0 {
+    while vm.unhandled.len() > 0 && vm.pause is .None {
         for p in std.mem.take(mut vm.unhandled) {
             let v: Option<Val> = .None
             if vm.objs[p].kind is .Promise(q) && !vm.promises[q].handled { v = .Some(vm.promises[q].value) }
@@ -1128,8 +1188,9 @@ pub fn Vm.hook(mut vm: Vm, hooks: Val, name: str, args: Vec<Val>) -> Val {
         }
         vm.run_jobs()
     }
-    vm.tidy()
     let _ = try vm.held.pop()
+    if vm.pause is .Some(_) { vm.pause_out = .Some(out); return .Undef }
+    vm.tidy()
     out
 }
 
@@ -1141,9 +1202,11 @@ priv fn bytes_of(s: str) -> Vec<u8> { let raw: [u8] = s; raw.to_vec() }
 fn Vm.bytes_value(mut vm: Vm, move b: Vec<u8>) -> Val { let k = vm.new_buffer(move b); .Obj(vm.make(vm.p.buffer, k)) }
 
 /// The bytes of a buffer, or of a string as UTF-8.
-fn Vm.bytes_arg(mut vm: Vm, a: Args, i: u64) -> Vec<u8> {
-    if vm.arg(a, i) is .Obj(o) && vm.objs[o].kind is .Buffer(b) { return vm.buffers[b].clone() }
-    bytes_of(vm.str_arg(a, i))
+fn Vm.bytes_arg(mut vm: Vm, a: Args, i: u64) -> Vec<u8> { vm.bytes_from(vm.arg(a, i)) }
+
+fn Vm.bytes_from(mut vm: Vm, v: Val) -> Vec<u8> {
+    if v is .Obj(o) && vm.objs[o].kind is .Buffer(b) { return vm.buffers[b].clone() }
+    if v is .Str(s) { bytes_of(vm.own(s)) } else { [] }
 }
 
 

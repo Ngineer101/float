@@ -156,6 +156,9 @@ pub fn Wire.pull(mut w: Wire) needs { std.sys.Net } {
     if n == 0 { w.broken = true }
 }
 
+/// Whether a whole message is here that nobody has read.
+pub fn Wire.ready(w: Wire) -> bool { let b = w.came.view_of(); b.len() >= 5 && b.len() - 4 >= get32(b, 0).to_u64() }
+
 /// The next whole message, when there is one.
 pub fn Wire.next(mut w: Wire) -> Option<Got> {
     let have = w.came.len()

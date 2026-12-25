@@ -30,6 +30,8 @@ pub struct Tab {
     next: u32 = 0x4000_0000
     /// Whether an answer may have changed the cookies.
     crumbs: bool = false
+    /// Whether a worker has done its work.
+    pub quit: bool = false
 }
 
 /// What a page is made with.
@@ -90,6 +92,42 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
     Tab { vm: move vm, hooks, xml }
 }
 
+/// A tab for a worker's script, with a blank document that no script can see.
+pub fn helper(url: str, name: str, mode: u32, source: str) -> Tab needs { float.page.Web } {
+    let vm = float.js.start()
+    let secret = float.page.Web.secret()
+    vm.seed = 1
+    if secret.len() >= 8 { for i in 0..8u64 { vm.seed = ((vm.seed & 0x00ff_ffff_ffff_ffff) << 8) | secret[i].to_u64() } }
+    if vm.seed == 0 { vm.seed = 1 }
+    vm.set_clock(float.page.Web.now())
+    vm.open_page(float.page.Page.new(url, float.dom.Doc.new(), float.css.Screen { width: 0.0, height: 0.0 }, float.paint.Faces.fixed()))
+    vm.world[0].net = float.net.Net { far: true }
+    vm.world[0].secret = move secret
+    vm.world[0].worker = if mode & 1 == 1 { 1 } else { 2 }
+    vm.world[0].page.charset = "UTF-8"
+    vm.base_url = url.clone()
+    let hooks = vm.boot_web()
+    vm.hold(hooks)
+    let t = Tab { vm: move vm, hooks, stage: .Loaded }
+    let own = t.vm.str(name.clone())
+    let _ = t.call("becomeWorker", [.Num(mode.to_f64()), own])
+    let at = t.vm.str(url.clone())
+    if mode >= 2 { let _ = t.call("workModule", [at]); t.serve_modules() } else { let text = t.vm.str(source.clone()); let _ = t.call("work", [text, at]) }
+    t
+}
+
+/// A message from a worker, or from whoever this is a worker of.
+pub fn Tab.heard(mut t: Tab, way: u32, key: str, text: str, parts: Vec<Vec<u8>>) needs { float.page.Web } {
+    let list: Vec<float.js.Val> = []
+    for p in parts { list.push(t.vm.bytes(p.clone())) }
+    let args: Vec<float.js.Val> = [.Num(way.to_f64()), t.vm.str(key.clone()), t.vm.str(text.clone())]
+    args.push(t.vm.array(move list))
+    let _ = t.call("heardFrom", args)
+}
+
+/// A worker that couldn't be started.
+pub fn Tab.lost(mut t: Tab, id: u32) needs { float.page.Web } { let _ = t.call("workerLost", [.Num(id.to_f64())]) }
+
 /// Gives the page a function by this name that acts as the mouse and the keys, for tests.
 pub fn Tab.automate(mut t: Tab, name: str) needs { float.page.Web } {
     let v = t.vm.str(name.clone())
@@ -99,7 +137,36 @@ pub fn Tab.automate(mut t: Tab, name: str) needs { float.page.Web } {
 fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val needs { float.page.Web } {
     t.vm.set_clock(float.page.Web.now() + t.ahead)
     t.vm.budget = t.vm.steps_run + TURN
-    t.vm.hook(t.hooks, name, args)
+    let out = t.vm.hook(t.hooks, name, args)
+    // A script may wait for something with everything else standing still.
+    loop {
+        let .Some(ask) = t.vm.pause else { return out }
+        let a = t.vm.world[0].net.load([ask.clone()])[0].clone()
+        if t.vm.world[0].net.far { t.crumbs = true }
+        if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
+        let list: Vec<float.js.Val> = [.Bool(a.status != 0), .Num(a.status.to_f64())]
+        list.push(t.vm.str(reason(a.status)))
+        list.push(t.vm.str(a.url.clone()))
+        list.push(t.heads_of(a))
+        list.push(t.vm.bytes(a.body.clone()))
+        t.vm.set_clock(float.page.Web.now() + t.ahead)
+        t.vm.budget = t.vm.steps_run + TURN
+        let v = t.vm.array(move list)
+        out = t.vm.unpause(t.hooks, v)
+    }
+}
+
+/// An answer's headers as scripts get them, names and values by turns.
+priv fn Tab.heads_of(mut t: Tab, a: float.page.Answer) -> float.js.Val {
+    let heads: Vec<float.js.Val> = []
+    let typed = false
+    for h in a.headers {
+        if std.text.ascii_lower_str(h.0) == "content-type" { typed = true }
+        heads.push(t.vm.str(h.0.clone()))
+        heads.push(t.vm.str(h.1.clone()))
+    }
+    if !typed && !a.kind.is_empty() { heads.push(t.vm.str("content-type")); heads.push(t.vm.str(a.kind.clone())) }
+    t.vm.array(move heads)
 }
 
 /// Lets the parser and the page take turns at holding the document.
@@ -268,19 +335,11 @@ pub fn Tab.begun(mut t: Tab, id: u32, a: float.page.Answer) needs { float.page.W
         return
     }
     t.crumbs = true
-    let heads: Vec<float.js.Val> = []
-    let typed = false
-    for h in a.headers {
-        if std.text.ascii_lower_str(h.0) == "content-type" { typed = true }
-        heads.push(t.vm.str(h.0.clone()))
-        heads.push(t.vm.str(h.1.clone()))
-    }
-    if !typed && !a.kind.is_empty() { heads.push(t.vm.str("content-type")); heads.push(t.vm.str(a.kind.clone())) }
     if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
     let args: Vec<float.js.Val> = [.Num(id.to_f64()), .Bool(a.status != 0), .Num(a.status.to_f64())]
     args.push(t.vm.str(reason(a.status)))
     args.push(t.vm.str(a.url.clone()))
-    args.push(t.vm.array(heads))
+    args.push(t.heads_of(a))
     let _ = t.call("answer", args)
 }
 
@@ -332,6 +391,10 @@ priv fn Tab.grant(mut t: Tab, list: Vec<float.js.Wish>) needs { float.page.Web }
             .Talk { id, url, protocols } => { if !float.page.Web.talk(id, float.page.Ask { url: url.clone(), from: from.clone() }, protocols) { t.hung_up(id, 1006.0, "", false) } },
             .Write { id, text, data } => float.page.Web.write(id, text, data),
             .HangUp { id, code, reason } => float.page.Web.hang_up(id, code, reason),
+            .Hire { id, url, name, mode, source } => { if !float.page.Web.hire(id, url, name, mode, source) { t.lost(id) } },
+            .Dismiss { id } => float.page.Web.dismiss(id),
+            .Post { way, key, text, parts } => float.page.Web.post(way, key, text, parts),
+            .Quit => { t.quit = true; return },
         }
     }
 }
@@ -382,7 +445,7 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     // The last frame may just have come in, and then the page itself has loaded.
     if t.stage is .Loading && t.settled() { return 0.0 }
     if t.paced && next >= 0.0 && next < 4.0 { next = if frame { 15.0 } else { 4.0 } }
-    if t.vm.wanted.len() > 0 || t.vm.world[0].requests.len() > 0 { 0.0 } else { next }
+    if t.vm.wanted.len() > 0 || t.vm.world[0].requests.len() > 0 || t.vm.world[0].wishes.len() > 0 { 0.0 } else { next }
 }
 
 /// Lets the page run until it has nothing left to do, or until `limit` milliseconds have passed

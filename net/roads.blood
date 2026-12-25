@@ -41,9 +41,27 @@ fn Proxy.takes(p: Proxy, host: str) -> bool {
 pub struct Road {
     proxy: Proxy
     names: Vec<str> = []
+    /// Names whoever runs this computer has given out, which may lead anywhere.
+    given: Set<str> = Set.new()
 }
 
-pub fn road(move proxy: Proxy) -> std.sync.Shared<std.sync.Mutex<Road>> { std.sync.Shared.new_mutex<Road>(Road { proxy: move proxy }) }
+/// The names in a hosts file.
+fn names_in(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in text.split("\n") {
+        let l: str = if (try line.find("#")).ok() is .Some(i) { line[..i].clone() } else { line.clone() }
+        let first = true
+        for w in l.replace("\t", " ").split(" ") { if w.trim().is_empty() { continue }; if !first { let _ = out.insert(std.text.ascii_lower_str(w.trim())) }; first = false }
+    }
+    out
+}
+
+test "a hosts file gives names" {
+    let n = names_in("127.0.0.1\tlocalhost  me.test # you.test\n# ::1 x.test\n::1 Y.test")
+    assert n.contains("me.test") && n.contains("y.test") && !n.contains("you.test") && !n.contains("x.test") && !n.contains("127.0.0.1")
+}
+
+pub fn road(move proxy: Proxy, hosts: str) -> std.sync.Shared<std.sync.Mutex<Road>> { std.sync.Shared.new_mutex<Road>(Road { proxy: move proxy, given: names_in(hosts) }) }
 
 /// The stand-in address of a host, when the proxy sees to it.
 fn Road.stand_in(mut r: Road, host: str) -> Option<str> {
@@ -59,7 +77,7 @@ pub layer Names(r: std.sync.Shared<std.sync.Mutex<Road>>): http.HostLookup needs
     fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
         if std.sync.Shared.with_mutex<Road, Option<str>>(r, |mut x: Road| x.stand_in(host)) is .Some(a) { return [a] }
         let got = provide { http.DnsLookup } { http.HostLookup.resolve(host)? }
-        if is_near(host) { return got }
+        if is_near(host) || std.sync.Shared.with_mutex<Road, bool>(r, |mut x: Road| x.given.contains(host)) { return got }
         // A name out on the web that leads into this network is a trick.
         let out: Vec<str> = []
         for a in got { if !is_near(if a.contains(":") { "[$a]" } else { a.clone() }) { out.push(a.clone()) } }

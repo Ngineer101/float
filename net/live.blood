@@ -24,6 +24,7 @@ fn fetch_all(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.C
     let reqs: Vec<http.ClientRequest> = []
     for a in asks { if is_web(a.url) { reqs.push(request(a)) } }
     let got = if reqs.is_empty() { [] } else { http.Client.execute_all(reqs, AT_ONCE) }
+    for k in 0..got.len() { if got[k] is .Err(e) && worth_another(reqs[k], e) { got[k] = try http.Client.execute(reqs[k].clone()) } }
     let out: Vec<float.page.Answer> = []
     let i: u64 = 0
     for a in asks {
@@ -49,6 +50,17 @@ fn request(a: float.page.Ask) -> http.ClientRequest {
     }
     if !named { r.headers.append("User-Agent", AGENT) catch { _ => () } }
     r
+}
+
+/// Whether a request just met a connection that the site was closing, and can go out once more.
+fn worth_another(r: http.ClientRequest, e: http.ClientError) -> bool {
+    let .Request { kind, .. } = e else { return false }
+    let lost = match kind {
+        .Tls { kind: k, .. } => !(k is .Expired | .HostnameMismatch | .UnknownCa | .BadCert | .Disabled),
+        .Dns { .. } | .Connect { .. } | .Timeout { .. } | .Cancelled => false,
+        _ => true,
+    }
+    lost && r.method.is_idempotent()
 }
 
 fn method_of(m: str) -> http.Method {

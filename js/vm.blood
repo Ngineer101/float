@@ -131,6 +131,12 @@ pub struct Vm {
     job: u64 = 0
     /// Rejected promises nobody has looked at.
     pub unhandled: Vec<u32> = []
+    /// What a script waits for with everything standing still, and whether it could be waited for.
+    pub pause: Option<float.page.Ask> = .None
+    can_pause: bool = false
+    /// The promise that waits for the job that was paused, and what the hook answered before it.
+    pause_to: u32 = NIL
+    pause_out: Option<Val> = .None
     /// How many native functions are running, one inside another.
     depth: u32 = 0
     /// Where the running instruction comes from.
@@ -315,6 +321,16 @@ pub fn Vm.evaluate_in(mut vm: Vm, source: str, name: str, global: u32) -> Val fa
     if r == vm.realms.len() { vm.realms.push(global) }
     let old = std.mem.replace(mut vm.realm, r.to_u32())
     let out = try vm.evaluate(source, name)
+    vm.realm = old
+    out?
+}
+
+pub fn Vm.script_in(mut vm: Vm, source: str, name: str, global: u32) -> (Val, Val) fails { Thrown } {
+    let r: u64 = 0
+    while r < vm.realms.len() && vm.realms[r] != global { r += 1 }
+    if r == vm.realms.len() { vm.realms.push(global) }
+    let old = std.mem.replace(mut vm.realm, r.to_u32())
+    let out = try vm.script_of(source, name)
     vm.realm = old
     out?
 }
@@ -685,6 +701,13 @@ fn Vm.run(mut vm: Vm, floor: u64) -> Val fails { Thrown } {
             vm.depth -= 1
             return out
         }
+        if vm.pause is .Some(_) {
+            // Everything stays as it is until `go_on` brings what the call was waiting for.
+            let i = vm.frames.len() - 1
+            vm.frames[i].pc = vm.pc
+            vm.depth -= 1
+            return .Undef
+        }
         match vm.unwind(v, floor) {
             0 => {},
             1 => {
@@ -799,7 +822,33 @@ fn Vm.resume_async(mut vm: Vm, co: u32, reject: bool, v: Val) {
     } else {
         vm.stack.push(v)
     }
+    let could = std.mem.replace(mut vm.can_pause, floor == 0 && vm.depth == 0)
     let _ = vm.run(floor) catch { Thrown { v } => v }
+    vm.can_pause = could
+}
+
+/// Has the running script wait for an answer, where nothing native stands between it and the
+/// browser. Answers false where that isn't so.
+pub fn Vm.wait_for(mut vm: Vm, ask: float.page.Ask) -> bool {
+    if !vm.can_pause || vm.depth != 1 { return false }
+    vm.pause = .Some(ask.clone())
+    true
+}
+
+/// Goes on with a script that waited, whose call answers `v`.
+fn Vm.go_on(mut vm: Vm, v: Val) -> Val fails { Thrown } {
+    vm.pause = .None
+    vm.stack.push(v)
+    vm.can_pause = true
+    let out = try vm.run(0)
+    vm.can_pause = false
+    if vm.pause is .Some(_) { return .Undef }
+    let to = std.mem.replace(mut vm.pause_to, NIL)
+    if to != NIL {
+        match out { .Ok(v) => vm.settle_with(to, false, v), .Err(e) => vm.settle_with(to, true, e.v) }
+        return .Undef
+    }
+    out?
 }
 
 /// Runs a generator until it yields or ends. `how` is 0 to go on, 1 to throw and 2 to return.
@@ -1989,6 +2038,7 @@ pub fn Vm.run_jobs(mut vm: Vm) {
             .Resume(co) => {
                 let (_, is_gen, _) = vm.co_facts(co)
                 if is_gen && vm.gen_is_returning(co) { vm.gen_finish_return(co, j.reject, j.v) } else { vm.resume_async(co, j.reject, j.v) }
+                if vm.pause is .Some(_) { return }
             },
             .Follow(p) => vm.settle(p, j.reject, j.v),
             .Then { ok, bad, to } => {
@@ -2004,10 +2054,13 @@ pub fn Vm.run_jobs(mut vm: Vm) {
                     continue
                 }
                 let failed = false
+                let could = std.mem.replace(mut vm.can_pause, vm.frames.len() == 0 && vm.depth == 0)
                 let v = vm.call(f, .Undef, [j.v]) catch { Thrown { v } => {
                     failed = true
                     v
                 } }
+                vm.can_pause = could
+                if vm.pause is .Some(_) { vm.pause_to = to; return }
                 if to == NIL { continue }
                 if failed { vm.settle_with(to, true, v) } else { vm.settle_with(to, false, v) }
             },

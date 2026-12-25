@@ -28,6 +28,9 @@ pub layer Caged(line: view std.sync.Mutex<Line>): float.page.Web needs { std.sys
     fn write(id: u32, text: bool, data: Vec<u8>) { let m = msg('s'); m.num(id.to_f64()); m.flag(text); m.bytes(data); line.with { mut l => l.wire.say(move m) } }
     fn hang_up(id: u32, code: f64, reason: str) { let m = msg('c'); m.num(id.to_f64()); m.num(code); m.text(reason); line.with { mut l => l.wire.say(move m) } }
     fn drop(id: u32) { let m = msg('d'); m.num(id.to_f64()); line.with { mut l => l.wire.say(move m) } }
+    fn hire(id: u32, url: str, name: str, mode: u32, source: str) -> bool { let m = msg('H'); m.num(id.to_f64()); m.text(url); m.text(name); m.num(mode.to_f64()); m.text(source); line.with { mut l => l.wire.say(move m) }; true }
+    fn dismiss(id: u32) { let m = msg('V'); m.num(id.to_f64()); line.with { mut l => l.wire.say(move m) } }
+    fn post(way: u32, key: str, text: str, parts: Vec<Vec<u8>>) { let m = msg('O'); m.num(way.to_f64()); m.text(key); m.text(text); m.num(parts.len().to_f64()); for p in parts { m.bytes(p) }; line.with { mut l => l.wire.say(move m) } }
     fn bake(lines: Vec<str>) -> str {
         let m = msg('C')
         m.texts(lines)
@@ -80,6 +83,7 @@ pub fn page_main(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std
 fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
     let first = line.with { mut l => l.wire.hear() }
     let .Some(g) = first else { return }
+    if g.kind == 'U' { toil(line, mut g, mut poller); return }
     if g.kind != 'O' { return }
     let answer = g.answer()
     let screen = float.css.Screen { width: g.num(), height: g.num() }
@@ -98,7 +102,7 @@ fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: s
         if y > 0.0 && tab.page().tall >= y + screen.height || (y > 0.0 && tab.stage is .Loaded) { tab.scroll(y); y = 0.0 }
         if !tell(line, mut tab, mut told) { return }
         let out: Vec<std.sys.PollEvent> = []
-        let none = line.with { mut l => l.early.is_empty() }
+        let none = line.with { mut l => l.early.is_empty() && !l.wire.ready() }
         if none { let _ = std.sys.Poll.wait(mut poller, mut out, if wait < 0.0 { .None } else { .Some((wait * 1.0e6).to_u64()) }) ?? 0 }
         let list = line.with { mut l => l.all(out.len() > 0) }
         for i in 0..list.len() {
@@ -106,6 +110,27 @@ fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: s
             if list[i].kind == 'E' && i + 1 < list.len() && list[i + 1].kind == 'E' && moves(list[i].b) && moves(list[i + 1].b) { continue }
             if !handle(line, mut tab, mut told, mut list[i]) { return }
         }
+        let gone = line.with { mut l => l.wire.broken }
+        if gone { return }
+    }
+}
+
+/// Runs a worker: a page that nobody sees, with another global object.
+fn toil(line: std.sync.Mutex<Line>, mut g: Got, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
+    let url = g.text()
+    let name = g.text()
+    let mode = g.whole().to_u32()
+    let tab = float.tab.helper(url, name, mode, g.text())
+    let told = Told {}
+    loop {
+        let wait = tab.turn()
+        while told.lines < tab.vm.console.len() { let x = msg('X'); x.text(tab.vm.console[told.lines]); told.lines += 1; line.with { mut l => l.wire.say(move x) } }
+        if tab.quit { line.with { mut l => l.wire.say(msg('Q')) }; return }
+        let out: Vec<std.sys.PollEvent> = []
+        let none = line.with { mut l => l.early.is_empty() && !l.wire.ready() }
+        if none { let _ = std.sys.Poll.wait(mut poller, mut out, if wait < 0.0 { .None } else { .Some((wait * 1.0e6).to_u64()) }) ?? 0 }
+        let list = line.with { mut l => l.all(out.len() > 0) }
+        for i in 0..list.len() { if !handle(line, mut tab, mut told, mut list[i]) { return } }
         let gone = line.with { mut l => l.wire.broken }
         if gone { return }
     }
@@ -135,6 +160,8 @@ fn handle(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told, mu
         't' => { let id = g.whole().to_u32(); let text = g.flag(); tab.said(id, text, g.bytes()) },
         'c' => { let id = g.whole().to_u32(); let code = g.num(); let reason = g.text(); tab.hung_up(id, code, reason, g.flag()) },
         'w' => tab.halt(),
+        'x' => { let way = g.whole().to_u32(); let key = g.text(); let text = g.text(); let parts: Vec<Vec<u8>> = []; for _ in 0..g.whole() { if g.at >= g.b.len() { break }; parts.push(g.bytes()) }; tab.heard(way, key, text, parts) },
+        'v' => tab.lost(g.whole().to_u32()),
         'D' => tab.choose(g.num()),
         'F' => {
             let word = g.text()

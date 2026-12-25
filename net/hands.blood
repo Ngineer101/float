@@ -59,8 +59,9 @@ pub struct Desk {
     letters: Map<u64, Vec<Letter>> = Map.new()
     /// Orders nobody waits for any more.
     dropped: Set<u64> = Set.new()
-    /// The page process that is there now.
-    room: u64 = 0
+    /// The page process that is there now, and its workers.
+    rooms: Set<u64> = Set.new()
+    closed: bool = false
     /// How many web sockets are open.
     talking: u64 = 0
     bell: Option<std.sys.Waker> = .None
@@ -92,7 +93,7 @@ pub fn Office.order(o: Office, move order: Order, urgent: bool) {
 
 /// Lets the hands go once they are done.
 pub fn Office.stop(o: Office) {
-    o.desk.with { mut d => { d.room = NOBODY; let old = std.mem.replace<Option<std.sys.Waker>>(mut d.bell, .None); silence(move old) } }
+    o.desk.with { mut d => { d.closed = true; d.rooms = Set.new(); let old = std.mem.replace<Option<std.sys.Waker>>(mut d.bell, .None); silence(move old) } }
     std.sync.Channel.close<Order>(o.orders)
     std.sync.Channel.close<Order>(o.urgent)
 }
@@ -105,10 +106,11 @@ pub fn Office.close(move o: Office) {
     std.sync.Channel.release<Order>(move urgent)
 }
 
-priv const NOBODY: u64 = 0xffff_ffff_ffff
+/// Works for this process too from here on. The browser itself is 0, and always served.
+pub fn Office.serve(o: Office, room: u64) { o.desk.with { mut d => { let _ = d.rooms.insert(room) } } }
 
-/// From here on only this page process counts, and the browser itself, which is 0.
-pub fn Office.serve(o: Office, room: u64) { o.desk.with { mut d => d.room = room; d.letters = Map.new() } }
+/// Forgets what this process has asked for.
+pub fn Office.desert(o: Office, room: u64) { o.desk.with { mut d => { let _ = d.rooms.remove(room) } } }
 
 pub fn Office.reports(o: Office) -> Vec<Report> { o.desk.with { mut d => std.mem.take(mut d.reports) } }
 
@@ -124,11 +126,11 @@ pub fn Office.post(o: Office, id: u64, move l: Letter) {
 }
 
 /// Whether anybody still wants to hear about an order.
-priv fn Office.wanted(o: Office, room: u64, id: u64) -> bool { o.desk.with { mut d => (room == 0 && d.room != NOBODY || room == d.room) && !d.dropped.contains(id) } }
+priv fn Office.wanted(o: Office, room: u64, id: u64) -> bool { o.desk.with { mut d => (room == 0 && !d.closed || d.rooms.contains(room)) && !d.dropped.contains(id) } }
 
 priv fn Office.report(o: Office, room: u64, id: u64, move news: News) {
     o.desk.with { mut d =>
-        if (room == 0 || room == d.room) && !d.dropped.contains(id) { d.reports.push(Report { room, id, news: move news }) }
+        if (room == 0 || d.rooms.contains(room)) && !d.dropped.contains(id) { d.reports.push(Report { room, id, news: move news }) }
         if d.bell is .Some(b) { std.sys.Waker.wake(b) }
     }
 }
@@ -201,7 +203,12 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
         let r = request(a)
         r.timeout = http.ClientTimeout { connect_ms: 20_000, headers_ms: 300_000, total_ms: 0, idle_ms: 600_000 }
         r.max_response_bytes = 4 * 1024 * 1024 * 1024
-        let opened = http.Client.open(r) catch { e => { o.whole(room, id, float.page.failed(a.url, reason(e))); return } }
+        let opened = http.Client.open(r) catch { e => {
+            let last = e
+            if worth_another(r, e) {
+                http.Client.open(r) catch { again => { o.whole(room, id, float.page.failed(a.url, reason(again))); return } }
+            } else { o.whole(room, id, float.page.failed(a.url, reason(last))); return }
+        } }
         let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
         let got = head_of(a.url, status.to_u64(), headers)
         o.desk.with { mut d => d.net.arrived(mut t, a, got.clone(), now, false) }

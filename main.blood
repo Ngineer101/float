@@ -76,8 +76,9 @@ pub fn main() fails { std.sys.IoError } {
     let args: Vec<str> = []
     let proxy = float.net.Proxy {}
     let trust = ""
-    provide { std.sys.Host } { args = std.os.args(); proxy = float.net.read_proxy(); trust = std.sys.Env.var("SSL_CERT_FILE") ?? "" }
-    let road = float.net.road(move proxy)
+    let hosts = ""
+    provide { std.sys.Host } { args = std.os.args(); proxy = float.net.read_proxy(); trust = std.sys.Env.var("SSL_CERT_FILE") ?? ""; hosts = std.sys.Fs.read_text("/etc/hosts") ?? "" }
+    let road = float.net.road(move proxy, hosts)
     defer std.sync.Shared.release_mutex<float.net.Road>(move road)
     if args.len() == 2 && args[0] == "--page-process" {
         provide { std.sys.Host, float.host.Cage } { float.host.page_main(args[1]) }

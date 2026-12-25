@@ -119,6 +119,8 @@ pub fn Vm.collect(mut vm: Vm) {
     for i in 0..vm.base_objs { m.obj(i.to_u32()) }
     m.vals(vm.stack)
     m.vals(vm.held)
+    m.obj(vm.pause_to)
+    if vm.pause_out is .Some(v) { m.val(v) }
     for f in vm.frames { m.frame(f) }
     for o in vm.realms { m.obj(o) }
     m.val(vm.early)

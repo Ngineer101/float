@@ -233,6 +233,8 @@ const ask = (method, url, headers, body, f, script = true, holds = true) => {
   let a; const list = [];
   return askParts(method, url, headers, body, { holds, head(h) { if (h.ok) a = h; else f(h); }, piece(b) { list.push(new Uint8Array(b)); }, over(why) { if (why) { f({ ok: false, why }); return; } a.bytes = whole_(list.length === 1 ? list[0] : joinBytes(list)); f(a); } }, script);
 };
+/** Sends a request and has everything stand still until its answer is here. */
+const askNow = (method, url, headers, body) => { const a = $.askNow(method, url, headers, body); if (a === null) oops("InvalidAccessError", "Nothing can be waited for here."); const [ok, status, text, at, heads, bytes] = a; return { ok, status, text, url: at, headers: heads, bytes }; };
 const dropAsk = (id) => { if (asks.delete(id)) $.drop(id); };
 /** The body of an answer, part of which is still to come. */
 class Coming { constructor() { this.list = []; this.done = false; this.why = null; this.wake = []; this.id = 0; } }
@@ -317,7 +319,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   get responseText() { const s = of(this); if (s.kind !== "" && s.kind !== "text") oops("InvalidStateError", "The response is not text."); s.fresh?.(); s.fresh = null; return s.got && s.state > 2 ? s.words ??= textIn(s.got.bytes, this.getResponseHeader("content-type") ?? "") : ""; }
   get responseXML() { return this.responseText ? new DOMParser().parseFromString(this.responseText, /html/.test(this.getResponseHeader("content-type") ?? "") ? "text/html" : "text/xml") : null; }
   get response() { const s = of(this); if (s.kind === "" || s.kind === "text") return this.responseText; if (s.state !== 4 || !s.got) return null; if (s.value !== undefined) return s.value; try { return s.value = s.kind === "json" ? JSON.parse($.bytes(s.got.bytes)) : s.kind === "blob" ? new Blob([s.got.bytes], { type: this.getResponseHeader("content-type") ?? "" }) : s.kind === "arraybuffer" ? s.got.bytes : new DOMParser().parseFromString($.bytes(s.got.bytes), "text/html"); } catch { return null; } }
-  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); if (_async === false) $.log("XMLHttpRequest: a page can't wait for an answer here; it comes later"); dropAsk(s.id); Object.assign(s, { turn: null, up: s.up, method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
+  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); if (!_async && arguments.length > 2 && !$.worker() && (s.ms || s.kind)) oops("InvalidAccessError", "A page can't wait for a request like this."); dropAsk(s.id); Object.assign(s, { sync: arguments.length > 2 && !_async, turn: null, up: s.up, method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
   setRequestHeader(k, v) { const s = of(this); if (s.state !== 1 || s.sent) oops("InvalidStateError", "The request is not open."); k = header(k); const x = s.headers.find((h) => h[0] === k); if (x) x[1] += ", " + v; else s.headers.push([k, str(v).trim()]); }
   overrideMimeType(v) { of(this).mime = v; }
   getResponseHeader(k) { const h = of(this).got?.headers ?? []; k = lower(str(k)); const out = []; for (let i = 0; i < h.length; i += 2) if (lower(h[i]) === k) out.push(h[i + 1]); return out.length ? out.join(", ") : null; }
@@ -327,7 +329,13 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (s.state !== 1 || s.sent) oops("InvalidStateError", "The request is not open.");
     const [b, type] = /^(GET|HEAD)$/.test(s.method) ? [null, null] : bodyOf(v);
     if (type && !s.headers.some((h) => h[0] === "content-type")) s.headers.push(["content-type", type]);
-    s.sent = true; fire(this, "loadstart", {}, ProgressEvent);
+    s.sent = true;
+    if (s.sync) {
+      const a = local(s.url) ?? askNow(s.method, s.url, s.headers.flat().concat(s.creds ? ["float-credentials", "include"] : []), b ?? "");
+      s.over = true; if (!a.ok) { s.got = null; s.state = 4; oops("NetworkError", `'${s.url}' could not be loaded.`); }
+      s.got = a; s.words = undefined; setStage(this, 4); const init = { lengthComputable: true, loaded: a.bytes.byteLength, total: a.bytes.byteLength }; fire(this, "load", init, ProgressEvent); fire(this, "loadend", init, ProgressEvent); return;
+    }
+    fire(this, "loadstart", {}, ProgressEvent);
     let last = 0; const list = [], turn = s.turn = {};
     const size = () => { const n = list.reduce((n, b) => n + b.length, 0), all = +this.getResponseHeader("content-length") || 0; return { lengthComputable: all > 0 && !this.getResponseHeader("content-encoding"), loaded: n, total: this.getResponseHeader("content-encoding") ? 0 : all }; };
     const gather = () => { if (s.got) { s.got.bytes = whole_(joinBytes(list)); s.words = undefined; } };
@@ -362,7 +370,7 @@ const loadLink = (e) => {
 };
 const sheets = new Map();
 const scriptKind = (e) => { const t = lower((e.getAttribute("type") ?? (e.getAttribute("language") ? "text/" + e.getAttribute("language") : "")).trim()); return t === "" || /^(text|application)\/(x-)?(java|ecma|j|live)script(1\.\d)?$/.test(t) ? "classic" : t === "module" ? "module" : t === "importmap" ? "importmap" : ""; };
-const execute = (e, text, url) => { const saved = running, w = viewOf(e); running = e; try { $.run(text, url, w); } catch (x) { report(x, w); } running = saved; $.jobs(); };
+const execute = (e, text, url) => { const saved = running, w = viewOf(e); running = e; try { $.script(text, url, w)(); } catch (x) { report(x, w); } running = saved; $.jobs(); };
 const importMap = (text) => { try { const m = JSON.parse(text), out = []; for (const [k, v] of Object.entries(m.imports ?? {})) out.push(/^(\.{0,2}\/|[a-z]+:)/i.test(k) ? $.url(k, baseOf(document), document.characterSet)?.[0] ?? k : k, $.url(v, baseOf(document), document.characterSet)?.[0] ?? v); $.importMap(out); } catch (x) { report(x); } };
 let moduleId = 0;
 const runModule = (e, text) => { const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
@@ -411,7 +419,7 @@ const frameOf = (e) => {
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
     get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
     get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, get scrollX() { return $.call($.scrolled, e)[0]; }, get scrollY() { return $.call($.scrolled, e)[1]; }, get pageXOffset() { return $.call($.scrolled, e)[0]; }, get pageYOffset() { return $.call($.scrolled, e)[1]; },
-    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(data) { const copied = structuredClone(data); queueTask(() => dispatch(w, new MessageEvent("message", { data: copied, origin: location.origin, source: window }))); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
+    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(v, to = undefined, moved = undefined) { postTo(w, v, to, moved, () => { try { return new URL(f.url).origin; } catch { return location.origin; } }); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
   }));
   for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
@@ -562,12 +570,6 @@ class Screen { get width() { return $.screen()[0]; } get height() { return $.scr
 const screen = Object.create(Screen.prototype);
 const fontSet = { ready: Promise.resolve(), status: "loaded", size: 0, check() { return true; }, load() { return Promise.resolve([]); }, add() { return this; }, delete() { return false; }, has() { return false; }, forEach() { }, addEventListener() { }, removeEventListener() { }, [Symbol.iterator]() { return [][Symbol.iterator](); } };
 $.hide(window, "FontFace", class FontFace { constructor(family) { this.family = family; this.status = "loaded"; this.loaded = Promise.resolve(this); } load() { return this.loaded; } }, 5);
-class MessagePort extends EventTarget { postMessage(v) { const t = of(this).twin; v = structuredClone(v); if (t) queueTask(() => { if (!of(t).closed) fire(t, "message", { data: v }, MessageEvent); }); } start() { } close() { of(this).closed = true; } }
-handlers(MessagePort.prototype, ["message", "messageerror"]);
-class MessageChannel { constructor() { const a = Object.create(MessagePort.prototype), b = Object.create(MessagePort.prototype); of(a).twin = b; of(b).twin = a; of(this).a = a; of(this).b = b; } get port1() { return of(this).a; } get port2() { return of(this).b; } }
-const channels = new Set();
-class BroadcastChannel extends EventTarget { constructor(n) { super(); of(this).name = str(n); channels.add(this); } get name() { return of(this).name; } postMessage(v) { v = structuredClone(v); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => fire(c, "message", { data: v }, MessageEvent)); } close() { channels.delete(this); } }
-handlers(BroadcastChannel.prototype, ["message", "messageerror"]);
 const sockets = new Map();
 class WebSocket extends EventTarget {
   constructor(u, names = []) {
@@ -615,7 +617,7 @@ const connectSource = (e) => {
     const i = l.indexOf(":"); if (i === 0) return; const k = i < 0 ? l : l.slice(0, i), v = i < 0 ? "" : l.slice(i + 1).replace(/^ /, "");
     if (k === "data") data.push(v); else if (k === "event") type = v; else if (k === "id") { if (!v.includes("\0")) last = v; } else if (k === "retry" && /^\d+$/.test(v)) s.wait = +v;
   };
-  s.id = askParts("GET", s.url, ["accept", "text/event-stream", "cache-control", "no-store", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
+  s.id = askParts("GET", s.url, ["accept", "text/event-stream", "cache-control", "no-cache", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
     stop() { s.state = 2; fire(e, "error"); },
     head(a) { if (s.state === 2) return; if (!a.ok) { lost(); return; } if (a.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(headerIn(a, "content-type"))) { s.state = 2; dropAsk(s.id); fire(e, "error"); return; } from = $.url(a.url)[10]; s.state = 1; fire(e, "open"); },
     piece(b) { let t = dec.decode(b, { stream: true }); if (first && t) { first = false; t = t.replace(/^\ufeff/, ""); } rest += t; for (;;) { const m = /\r\n|\n|\r(?!$)/.exec(rest); if (!m || s.state === 2) break; const l = rest.slice(0, m.index); rest = rest.slice(m.index + m[0].length); line(l); } },
@@ -625,24 +627,6 @@ const connectSource = (e) => {
 expose(MediaQueryList, Storage, Navigator, Performance, PerformanceObserver, Crypto, Screen, Location, History, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource);
 
 
-const cloneInto = (v, seen, top) => {
-  if (typeof v === "symbol" || typeof v === "function") oops("DataCloneError", `${typeof v === "symbol" ? String(v) : "A function"} could not be cloned.`);
-  if (!isObj(v)) return v;
-  if (seen.has(v)) return seen.get(v);
-  const put = (o) => { seen.set(v, o); return o; }, tag = $.kind(v);
-  if ($.isNode(v) || v === window) oops("DataCloneError", "This object could not be cloned.");
-  if (v instanceof Blob) return put(v);
-  if (Array.isArray(v)) { const o = put(new Array(v.length)); for (const k of Object.keys(v)) o[k] = cloneInto(v[k], seen); return o; }
-  if (v instanceof Date) return put(new Date(+v)); if (v instanceof RegExp) return put(new RegExp(v.source, v.flags));
-  if (v instanceof Map) { const o = put(new Map()); for (const [a, b] of [...v]) o.set(cloneInto(a, seen), cloneInto(b, seen)); return o; } if (v instanceof Set) { const o = put(new Set()); for (const a of [...v]) o.add(cloneInto(a, seen)); return o; }
-  if (v instanceof ArrayBuffer) return put(v.slice(0)); if (v instanceof DataView) return put(new DataView(cloneInto(v.buffer, seen), v.byteOffset, v.byteLength)); if (ArrayBuffer.isView(v)) return put(new v.constructor(cloneInto(v.buffer, seen), v.byteOffset, v.length));
-  if (v instanceof Boolean || v instanceof Number || v instanceof String) return put(Object(v.valueOf()));
-  if (v instanceof DOMException) return put(new DOMException(v.message, v.name));
-  if (v instanceof Error) { const C = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[v.name] ?? Error, o = put(new C(v.message)); $.hide(o, "stack", v.stack, 7); if ("cause" in v) $.hide(o, "cause", cloneInto(v.cause, seen), 7); return o; }
-  if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) oops("DataCloneError", "This object could not be cloned.");
-  const o = put({}); for (const k of Object.keys(v)) o[k] = cloneInto(v[k], seen); return o;
-};
-const structuredClone = function structuredClone(v, _ = undefined) { need(arguments, 1, "structuredClone"); return cloneInto(v, new Map()); };
 
 const show = (v, depth, seen) => {
   if (typeof v === "string") return depth ? JSON.stringify(v) : v; if (typeof v === "bigint") return v + "n"; if (Object.is(v, -0)) return "-0"; if (!isObj(v)) return String(v);
@@ -672,7 +656,7 @@ const functions = {
   matchMedia(q) { const m = Object.create(MediaQueryList.prototype); of(m).media = str(q).trim().toLowerCase(); of(m).was = m.matches; mediaLists.add(m); return m; },
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
   alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
-  postMessage(v, to = "/", _ = undefined) { v = structuredClone(v); if (isObj(to)) to = to.targetOrigin ?? "/"; if (to !== "*" && to !== "/" && $.url(str(to))?.[10] !== location.origin) return; queueTask(() => fire(window, "message", { data: v, origin: location.origin, source: window }, MessageEvent)); },
+  postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postTo(window, v, to, moved, () => location.origin); },
   open(u = "", name = "_blank") { if (u) navigate(document.documentElement, name || "_blank", $.url(str(u), baseOf(document))?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`)); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
 /** Scrolls as someone would: the innermost thing that can still go that way, then the page unless it says not to. */
@@ -714,11 +698,11 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
   delete fixed.indexedDB;
   fixed.clientInformation = fixed.navigator;
   fixed.visualViewport = Object.defineProperties(new EventTarget(), Object.getOwnPropertyDescriptors({ get width() { return innerWidth; }, get height() { return innerHeight; }, offsetLeft: 0, offsetTop: 0, get pageLeft() { return scrollX; }, get pageTop() { return scrollY; }, scale: 1 }));
-  for (const k in fixed) Object.defineProperty(window, k, { value: fixed[k], writable: !/^(document|window|top|location)$/.test(k), enumerable: true, configurable: !/^(document|window|top|location)$/.test(k) });
+  for (const k in fixed) Object.defineProperty(window, k, { value: fixed[k], writable: !/^(document|window|top|location)$/.test(k), enumerable: true, configurable: $.worker() > 0 || !/^(document|window|top|location)$/.test(k) });
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
-  Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: false });
+  Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: $.worker() > 0 });
 }
 
 // What the browser calls
@@ -749,6 +733,10 @@ const hooks = {
   opened(id, name) { sockets.get(id)?.opened(name); }, said(id, v) { sockets.get(id)?.said(v); }, hungUp(id, code, why, clean) { const x = sockets.get(id); sockets.delete(id); x?.shut(code, why, clean); },
   halt() { for (const [id, x] of [...asks]) { dropAsk(id); if (x.stop) x.stop(); else x.over("stopped"); } },
   picture(url, ok) { settlePicture(url, ok); }, sheet(url, ok) { const l = sheets.get(url); sheets.delete(url); for (const f of l ?? []) f(ok); },
+  heardFrom, becomeWorker,
+  work(text, url) { try { $.script(text, url, window)(); } catch (e) { report(e); } },
+  workModule(url) { $.module(url).then(() => {}, (e) => { if (isObj(e)) report(e); else failUp({ message: str(e), filename: url, lineno: 0, colno: 0 }); }); },
+  workerLost(id) { const x = workers.get(id); workers.delete(id); x?.lost(); },
   settled() { if (framesPending(document) || readerIn(document)) return false; for (const x of asks.values()) if (x.holds) return false; return true; },
   waiting() { return asks.size + pictures.size; },
   script(e) { return reach(document, e); }, blocked() { return of(document).parser.blocked; }, late() { return of(document).parser.late.shift() ?? null; },
