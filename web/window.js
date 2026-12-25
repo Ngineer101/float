@@ -840,5 +840,6 @@ const hooks = {
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
+dressAll();
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));
 return hooks;

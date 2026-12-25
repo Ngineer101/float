@@ -25,6 +25,7 @@ pub enum Native {
     Methods
     Natives
     Hide
+    Dress
     Fixed
     Stack
     Intrinsic
@@ -188,7 +189,7 @@ priv fn natives() -> Vec<(str, u8, Native)> {
         ("toObject", 1, .ToObject), ("toInt", 1, .ToInt), ("toLength", 1, .ToLength), ("len", 1, .Len), ("toStr", 1, .ToStr),
         ("toKey", 1, .ToKey), ("toNum", 1, .ToNum), ("toNumeric", 1, .ToNumeric), ("toPrimitive", 2, .ToPrimitive),
         ("isFn", 1, .IsFn), ("isCtor", 1, .IsCtor), ("Object.is", 2, .SameValue), ("sameZero", 2, .SameZero),
-        ("kind", 1, .KindOf), ("become", 2, .Become), ("methods", 3, .Methods), ("natives", 2, .Natives), ("hide", 4, .Hide), ("fixed", 1, .Fixed), ("stack", 1, .Stack), ("intrinsic", 2, .Intrinsic),
+        ("kind", 1, .KindOf), ("become", 2, .Become), ("methods", 3, .Methods), ("natives", 2, .Natives), ("hide", 4, .Hide), ("dress", 4, .Dress), ("fixed", 1, .Fixed), ("stack", 1, .Stack), ("intrinsic", 2, .Intrinsic),
         ("getOwn", 2, .GetOwn), ("define", 3, .Define), ("put", 3, .Put), ("keys", 2, .Keys), ("getProto", 1, .GetProto), ("setProto", 2, .SetProto), ("extensible", 1, .Extensible), ("fix", 1, .Fix), ("hasOwn", 2, .HasOwn), ("shown", 2, .Shown), ("create", 1, .Create), ("delete", 2, .Delete), ("set", 4, .Set), ("get", 3, .Get),
         ("makeFunction", 3, .MakeFunction), ("fnText", 1, .FnText), ("bind", 3, .Bind), ("construct", 3, .Construct), ("proxy", 2, .Proxy),
         ("symbol", 1, .Symbol), ("Symbol.for", 1, .SymFor), ("Symbol.keyFor", 1, .SymKey), ("symDesc", 1, .SymDesc), ("wellKnown", 1, .WellKnown), ("primitive", 2, .Primitive),
@@ -451,6 +452,15 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
                 let f = vm.get(this, k)?
                 vm.put_hidden(to, .Name(key), f, HIDDEN)
             }
+            v
+        },
+        .Dress => {
+            // Makes what an interface holds look and act like a browser's own.
+            let to = vm.obj(v)?
+            let kind = vm.num_arg(a, 1)
+            let waits: Set<u32> = Set.new()
+            if vm.arg(a, 2) is .Obj(l) { for x in vm.objs[l].items.clone() { if x is .Str(s) { let name = vm.own(s); let _ = waits.insert(vm.atoms.of(name)) } } }
+            vm.dress(to, kind == 0.0, kind == 2.0, waits)
             v
         },
         .Hide => {
@@ -1085,6 +1095,84 @@ pub fn Vm.put_hidden(mut vm: Vm, o: u32, k: Key, v: Val, flags: u8) {
     if at == NIL { vm.add_slot(o, name, v, flags); return }
     vm.set_flags(o, at, flags)
     vm.objs[o].slots[at.to_u64()] = v
+}
+
+/// The bits of a function's `len` that say which objects it may be called on: those that inherit
+/// from this one, nothing at all too, and whether it refuses by way of a promise.
+const FOR_LOOSE: u32 = 0x8000_0000
+const FOR_WAITS: u32 = 0x4000_0000
+
+/// Goes over what an interface object (`fixed`) or its prototype holds: everything can be seen in a
+/// `for in`, and what the prototype holds only works on objects of the interface.
+priv fn Vm.dress(mut vm: Vm, to: u32, fixed: bool, loose: bool, waits: Set<u32>) {
+    vm.thaw(to)
+    vm.own_shape(to)
+    let s = vm.objs[to].shape
+    for i in 0..vm.shapes[s].keys.len() {
+        let key = vm.shapes[s].keys[i]
+        let flags = vm.shapes[s].flags[i]
+        if key == NIL || key == A_CONSTRUCTOR || flags & CONFIGURABLE == 0 || key >= HEAP { continue }
+        if fixed && (key == A_PROTOTYPE || key == A_NAME || key == A_LENGTH) { continue }
+        vm.shapes[s].flags[i] = flags | ENUMERABLE
+        if fixed { continue }
+        let .Obj(held) = vm.objs[to].slots[i] else { continue }
+        // Lists share some with arrays, which stay as they are.
+        if vm.peek(vm.p.array, key) is .Obj(f) && f == held { continue }
+        let mark = to | (if loose { FOR_LOOSE } else { 0 }) | (if waits.contains(key) { FOR_WAITS } else { 0 })
+        if flags & ACCESSOR == 0 { if vm.callable(.Obj(held)) { vm.objs[to].slots[i] = .Obj(vm.worn(held, mark, NIL, "")) }; continue }
+        let .Accessor { get, set } = vm.objs[held].kind else { continue }
+        let g = get
+        let t = set
+        if get is .Obj(f) { g = .Obj(vm.worn(f, mark, key, "get")) }
+        if set is .Obj(f) { t = .Obj(vm.worn(f, mark, key, "set")) }
+        if vm.objs[held].len != 0 { let own = vm.make(NIL, .Accessor { get: g, set: t }); vm.objs[to].slots[i] = .Obj(own) } else { vm.objs[held].kind = .Accessor { get: g, set: t }; vm.objs[held].len = 1 }
+    }
+    vm.epoch += 1
+}
+
+/// A function that only works for an interface: this one, or one like it if it has another already.
+priv fn Vm.worn(mut vm: Vm, f: u32, mark: u32, key: u32, what: str) -> u32 {
+    let o = f
+    if !(vm.objs[f].kind is .Func { .. } | .Native(_)) { return f }
+    // The engine's own are also called directly, on anything.
+    if vm.objs[f].kind is .Native(_) || vm.objs[f].len != 0 && vm.objs[f].len & 0x3fff_ffff != mark & 0x3fff_ffff {
+        let copy = Obj { shape: vm.objs[f].shape, slots: vm.objs[f].slots.clone(), cells: vm.objs[f].cells.clone(), kind: vm.objs[f].kind, lazy: vm.objs[f].lazy }
+        o = vm.alloc(move copy)
+    }
+    let m = mark
+    if vm.objs[o].kind is .Func { code, .. } && vm.codes[code].is_async { m |= FOR_WAITS }
+    vm.objs[o].len = m
+    if key != NIL {
+        let name = "$what ${vm.atoms.names[key]}"
+        let at = vm.atoms.of(name)
+        if vm.objs[o].kind is .Func { code, .. } && vm.codes[code].name == at { return o }
+        vm.thaw(o)
+        vm.put_hidden(o, .Name(A_NAME), .Str(at), CONFIGURABLE)
+    }
+    o
+}
+
+/// Whether an interface's function may be called on something.
+fn Vm.wears(vm: Vm, this: Val, mark: u32) -> bool {
+    if this is .Undef | .Null { return mark & FOR_LOOSE != 0 }
+    let .Obj(o) = this else { return false }
+    let want = mark & 0x3fff_ffff
+    let at = o
+    while at != NIL {
+        if vm.objs[at].kind is .Proxy { target, .. } { at = target; continue }
+        at = vm.shapes[vm.objs[at].shape].proto
+        if at == want { return true }
+    }
+    false
+}
+
+/// What such a function does instead: throw, or give a promise that failed.
+fn Vm.refuse(mut vm: Vm, mark: u32) -> Val fails { Thrown } {
+    let e = vm.wrong("Illegal invocation")
+    if mark & FOR_WAITS == 0 { fail e }
+    let p = vm.new_promise()
+    vm.settle(p, true, e.v)
+    .Obj(p)
 }
 
 /// Whether an array's elements all lie side by side, and nothing it inherits could show through.

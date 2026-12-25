@@ -504,6 +504,13 @@ fn Vm.invoke(mut vm: Vm, count: u64) -> bool fails { Thrown } {
             vm.stack.truncate(at)
             fail vm.wrong(if name.is_empty() { "$what is not a function" } else { "$name is not a function" })
         }
+        let mark = vm.objs[o].len
+        if mark != 0 && !vm.wears(this, mark) {
+            vm.stack.truncate(at)
+            let v = vm.refuse(mark)?
+            vm.stack.push(v)
+            return false
+        }
         let code = NIL
         if vm.objs[o].kind is .Func { code: k, .. } { code = k }
         if code != NIL {

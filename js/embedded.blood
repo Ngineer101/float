@@ -1654,20 +1654,17 @@ const upper = (s) => s.replace(/[a-z]+/g, (m) => m.toUpperCase());
 const need = (list, n, what) => { if (list.length < n) throw new TypeError(`${what}: ${n} argument${n > 1 ? "s" : ""} required, but only ${list.length} present.`); };
 
 /** Puts interfaces on the global object the way browsers do, their members enumerable. */
+const exposed = [];
 const expose = (...list) => {
   for (const c of list) {
-    $.hide(window, c.name, c, 5);
-    for (const o of [c.prototype, c]) {
-      if (!o) continue;
-      for (const k of Object.getOwnPropertyNames(o)) {
-        if (k === "constructor" || k === "prototype" || k === "name" || k === "length") continue;
-        const d = Object.getOwnPropertyDescriptor(o, k);
-        if (d.configurable) { d.enumerable = true; Object.defineProperty(o, k, d); }
-      }
-    }
+    $.hide(window, c.name, c, 5); exposed.push(c);
     if (c.prototype) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
   }
 };
+/** What gives a promise of its answer, and so of its failure too. */
+const PROMISING = { Blob: ["arrayBuffer", "bytes", "text"], Request: ["arrayBuffer", "blob", "bytes", "formData", "json", "text"], Response: ["arrayBuffer", "blob", "bytes", "formData", "json", "text"], CustomElementRegistry: ["whenDefined"], HTMLImageElement: ["decode"], HTMLMediaElement: ["play"], IDBFactory: ["databases"], CSSStyleSheet: ["replace"], Document: ["exitFullscreen"], Element: ["requestFullscreen"] };
+/** Once everything is there: what interfaces hold is enumerable and only works on objects of theirs. */
+const dressAll = () => { for (const c of exposed) { $.dress(c, 0); if (c.prototype) $.dress(c.prototype, c === EventTarget ? 2 : 1, PROMISING[c.name]); } };
 const constants = (c, list) => { for (const k in list) for (const o of [c, c.prototype]) Object.defineProperty(o, k, { value: list[k], enumerable: true }); };
 /** Reports an error nobody caught, first to the page; what goes wrong meanwhile is only noted. */
 let telling = false;
@@ -7617,6 +7614,7 @@ const hooks = {
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
+dressAll();
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));
 return hooks;
 "## }
