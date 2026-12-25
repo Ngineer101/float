@@ -206,7 +206,7 @@ priv fn size_tracks(tracks: Vec<float.css.Track>, needs: Vec<Need>, room: Option
         t.push(match tracks[i] {
             .Fr(v) => Sized { base: lo, limit: lo, fr: v, auto: false },
             .Fixed(s) => match s {
-                .Len { .. } => if s.has_pct() && room is .None { Sized { base: lo, limit: hi, fr: 0.0, auto: true } } else { Sized { base: s.or_zero(room ?? 0.0), limit: s.or_zero(room ?? 0.0), fr: 0.0, auto: false } },
+                .Len | .Bent => if s.has_pct() && room is .None { Sized { base: lo, limit: hi, fr: 0.0, auto: true } } else { Sized { base: s.or_zero(room ?? 0.0), limit: s.or_zero(room ?? 0.0), fr: 0.0, auto: false } },
                 .Min => Sized { base: lo, limit: lo, fr: 0.0, auto: false },
                 .Max => Sized { base: hi, limit: hi, fr: 0.0, auto: false },
                 .Fit => Sized { base: lo, limit: hi, fr: 0.0, auto: false },

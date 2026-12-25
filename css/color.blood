@@ -1,0 +1,815 @@
+/// Colors in every space CSS has, from how they are written to what gets painted.
+namespace float.css
+
+@derive(Copy, Eq, Show)
+pub enum Model { Rgb, Hsl, Hwb, Lab, Lch, Oklab, Oklch, Linear, P3, P3Linear, A98, Prophoto, Rec2020, Xyz65, Xyz50 }
+
+/// A color that is all worked out. Red, green and blue go from 0 to 1, the parts of `hsl()` and `hwb()` to 100.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub model: Model = .Rgb
+    pub c: [f64; 3] = [0.0, 0.0, 0.0]
+    pub a: f64 = 1.0
+    /// Which parts are `none`, the last being the alpha.
+    pub none: [bool; 4] = [false, false, false, false]
+    /// Whether it is written the old way, with commas and whole numbers.
+    pub old: bool = true
+}
+
+/// One part of a color function.
+@derive(Eq, Show)
+pub enum Part {
+    None
+    Num(f64)
+    Pct(f64)
+    Math(Sum)
+    Word(str)
+}
+
+/// A color as somebody wrote it.
+@derive(Eq, Show)
+pub enum Tint {
+    Name(str)
+    Fixed(Color)
+    Made { name: str, space: str, from: Vec<Tint>, parts: Vec<Part> }
+    Mix { space: str, hue: str, list: Vec<(Tint, Option<Sum>)> }
+    /// For light and for dark pages.
+    Pair(Vec<Tint>)
+    Against(Vec<Tint>)
+    Layers { mode: str, list: Vec<Tint> }
+}
+
+/// What a color can depend on.
+@derive(Copy)
+pub struct Ground {
+    pub current: Color = Color {}
+    pub u: Units = Units {}
+    pub dark: bool = false
+}
+
+priv const SRGB_XYZ: [[f64; 3]; 3] = [[0.4123907992659595, 0.35758433938387796, 0.1804807884018343], [0.21263900587151036, 0.7151686787677559, 0.07219231536073371], [0.01933081871559185, 0.11919477979462599, 0.9505321522496606]]
+priv const XYZ_SRGB: [[f64; 3]; 3] = [[3.2409699419045213, -1.5373831775700935, -0.4986107602930033], [-0.9692436362808798, 1.8759675015077206, 0.04155505740717561], [0.05563007969699361, -0.20397695888897657, 1.0569715142428786]]
+priv const P3_XYZ: [[f64; 3]; 3] = [[0.48657094864821626, 0.26566769316909294, 0.1982172852343625], [0.22897456406974884, 0.6917385218365062, 0.079286914093745], [0.0, 0.045113381858902575, 1.0439443689009757]]
+priv const XYZ_P3: [[f64; 3]; 3] = [[2.4934969119414245, -0.9313836179191236, -0.40271078445071684], [-0.829488969561575, 1.7626640603183468, 0.02362468584194359], [0.035845830243784335, -0.07617238926804171, 0.9568845240076873]]
+priv const A98_XYZ: [[f64; 3]; 3] = [[0.5766690429101308, 0.18555823790654627, 0.18822864623499472], [0.29734497525053616, 0.627363566255466, 0.07529145849399789], [0.027031361386412378, 0.07068885253582714, 0.9913375368376389]]
+priv const XYZ_A98: [[f64; 3]; 3] = [[2.041587903810746, -0.5650069742788596, -0.3447313507783295], [-0.9692436362808798, 1.8759675015077206, 0.04155505740717561], [0.013444280632031024, -0.11836239223101824, 1.0151749943912054]]
+priv const REC_XYZ: [[f64; 3]; 3] = [[0.6369580483012913, 0.14461690358620838, 0.16888097516417205], [0.26270021201126703, 0.677998071518871, 0.059301716469861945], [0.0, 0.028072693049087508, 1.0609850577107909]]
+priv const XYZ_REC: [[f64; 3]; 3] = [[1.7166511879712676, -0.3556707837763924, -0.2533662813736598], [-0.666684351832489, 1.616481236634939, 0.01576854581391113], [0.017639857445310915, -0.042770613257808655, 0.942103121235474]]
+priv const PRO_XYZ50: [[f64; 3]; 3] = [[0.7977666449006423, 0.13518129740053308, 0.0313477341283922], [0.2880748288194013, 0.711835234241873, 0.00008993693872564000], [0.0, 0.0, 0.8251046025104602]]
+priv const XYZ50_PRO: [[f64; 3]; 3] = [[1.3457868816471583, -0.25557208737979464, -0.05110186497554526], [-0.5446307051249019, 1.5082477428451468, 0.02052744743642139], [0.0, 0.0, 1.2119675456389452]]
+priv const D65_D50: [[f64; 3]; 3] = [[1.0479297925449969, 0.022946870601609652, -0.05019226628920524], [0.02962780877005599, 0.9904344267538799, -0.017073799063418826], [-0.009243040646204504, 0.015055191490298152, 0.7518742814281371]]
+priv const D50_D65: [[f64; 3]; 3] = [[0.955473421488075, -0.02309845494876471, 0.06325924320057072], [-0.0283697093338637, 1.0099953980813041, 0.021041441191917323], [0.012314014864481998, -0.020507649298898964, 1.330365926242124]]
+priv const XYZ_LMS: [[f64; 3]; 3] = [[0.819022437996703, 0.3619062600528904, -0.1288737815209879], [0.0329836539323885, 0.9292868615863434, 0.0361446663506424], [0.0481771893596242, 0.2642395317527308, 0.6335478284694309]]
+priv const LMS_LAB: [[f64; 3]; 3] = [[0.210454268309314, 0.7936177747023054, -0.0040720430116193], [1.9779985324311684, -2.42859224204858, 0.450593709617411], [0.0259040424655478, 0.7827717124575296, -0.8086757549230774]]
+priv const LMS_XYZ: [[f64; 3]; 3] = [[1.2268798758459243, -0.5578149944602171, 0.2813910456659647], [-0.0405757452148008, 1.112286803280317, -0.0717110580655164], [-0.0763729366746601, -0.4214933324022432, 1.5869240198367816]]
+priv const LAB_LMS: [[f64; 3]; 3] = [[1.0, 0.3963377773761749, 0.2158037573099136], [1.0, -0.1055613458156586, -0.0638541728258133], [1.0, -0.0894841775298119, -1.2914855480194092]]
+
+priv fn through(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2], m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2], m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]]
+}
+
+priv fn cube_root(v: f64) -> f64 { if v < 0.0 { 0.0 - std.f64.pow(0.0 - v, 1.0 / 3.0) } else { std.f64.pow(v, 1.0 / 3.0) } }
+priv fn signed(v: f64, to: f64) -> f64 { if v < 0.0 { 0.0 - to } else { to } }
+
+/// From the numbers of a space to amounts of light.
+priv fn lit(m: Model, v: f64) -> f64 {
+    let a = std.f64.abs(v)
+    match m {
+        .A98 => signed(v, std.f64.pow(a, 563.0 / 256.0)),
+        .Prophoto => if a <= 16.0 / 512.0 { v / 16.0 } else { signed(v, std.f64.pow(a, 1.8)) },
+        .Rec2020 => signed(v, std.f64.pow(a, 2.4)),
+        _ => if a <= 0.04045 { v / 12.92 } else { signed(v, std.f64.pow((a + 0.055) / 1.055, 2.4)) },
+    }
+}
+
+priv fn unlit(m: Model, v: f64) -> f64 {
+    let a = std.f64.abs(v)
+    match m {
+        .A98 => signed(v, std.f64.pow(a, 256.0 / 563.0)),
+        .Prophoto => if a < 1.0 / 512.0 { v * 16.0 } else { signed(v, std.f64.pow(a, 1.0 / 1.8)) },
+        .Rec2020 => signed(v, std.f64.pow(a, 1.0 / 2.4)),
+        _ => if a > 0.0031308 { signed(v, 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055) } else { v * 12.92 },
+    }
+}
+
+priv fn each_lit(m: Model, v: [f64; 3]) -> [f64; 3] { [lit(m, v[0]), lit(m, v[1]), lit(m, v[2])] }
+priv fn each_unlit(m: Model, v: [f64; 3]) -> [f64; 3] { [unlit(m, v[0]), unlit(m, v[1]), unlit(m, v[2])] }
+
+fn hue_in(h: f64) -> f64 { if std.f64.is_nan(h) || std.f64.is_infinite(h) { return 0.0 }; let r = h - 360.0 * std.f64.floor(h / 360.0); if r >= 360.0 { 0.0 } else { r } }
+
+priv fn hsl_rgb(v: [f64; 3]) -> [f64; 3] {
+    let (h, s, l) = (hue_in(v[0]), v[1] / 100.0, v[2] / 100.0)
+    let a = s * std.num.min(l, 1.0 - l)
+    let out: [f64; 3] = [0.0, 8.0, 4.0]
+    for i in 0..3u64 {
+        let k = out[i] + h / 30.0
+        k -= 12.0 * std.f64.floor(k / 12.0)
+        out[i] = l - a * std.num.max(-1.0, std.num.min(std.num.min(k - 3.0, 9.0 - k), 1.0))
+    }
+    out
+}
+
+/// Hue, saturation and lightness.
+priv fn rgb_hsl(v: [f64; 3]) -> [f64; 3] {
+    let max = std.num.max(std.num.max(v[0], v[1]), v[2])
+    let min = std.num.min(std.num.min(v[0], v[1]), v[2])
+    let d = max - min
+    let l = (max + min) / 2.0
+    let h: f64 = 0.0
+    let s: f64 = 0.0
+    if d != 0.0 {
+        s = if l == 0.0 || l == 1.0 { 0.0 } else { (max - l) / std.num.min(l, 1.0 - l) }
+        h = if max == v[0] { (v[1] - v[2]) / d + (if v[1] < v[2] { 6.0 } else { 0.0 }) } else if max == v[1] { (v[2] - v[0]) / d + 2.0 } else { (v[0] - v[1]) / d + 4.0 }
+        h *= 60.0
+    }
+    // Colors out of reach can come out with a negative saturation.
+    if s < 0.0 { h += 180.0; s = std.f64.abs(s) }
+    [hue_in(h), s * 100.0, l * 100.0]
+}
+
+priv fn polar(v: [f64; 3]) -> [f64; 3] { [v[0], std.f64.sqrt(v[1] * v[1] + v[2] * v[2]), hue_in(std.f64.atan2(v[2], v[1]) * 57.29577951308232)] }
+priv fn flat(v: [f64; 3]) -> [f64; 3] { let r = v[2] / 57.29577951308232; [v[0], v[1] * std.f64.cos(r), v[1] * std.f64.sin(r)] }
+
+/// Into CIE XYZ with the white of daylight.
+priv fn to_xyz(m: Model, v: [f64; 3]) -> [f64; 3] {
+    match m {
+        .Rgb => through(SRGB_XYZ, each_lit(m, v)),
+        .Hsl => to_xyz(.Rgb, hsl_rgb(v)),
+        .Hwb => {
+            let (w, b) = (v[1] / 100.0, v[2] / 100.0)
+            if w + b >= 1.0 { let g = w / (w + b); return to_xyz(.Rgb, [g, g, g]) }
+            let p = hsl_rgb([v[0], 100.0, 50.0])
+            to_xyz(.Rgb, [p[0] * (1.0 - w - b) + w, p[1] * (1.0 - w - b) + w, p[2] * (1.0 - w - b) + w])
+        },
+        .Lab => {
+            let fy = (v[0] + 16.0) / 116.0
+            let fx = v[1] / 500.0 + fy
+            let fz = fy - v[2] / 200.0
+            let (e, k): (f64, f64) = (216.0 / 24389.0, 24389.0 / 27.0)
+            let x = if fx * fx * fx > e { fx * fx * fx } else { (116.0 * fx - 16.0) / k }
+            let y = if v[0] > 8.0 { fy * fy * fy } else { v[0] / k }
+            let z = if fz * fz * fz > e { fz * fz * fz } else { (116.0 * fz - 16.0) / k }
+            through(D50_D65, [x * 0.9642956764295677, y, z * 0.8251046025104602])
+        },
+        .Lch => to_xyz(.Lab, flat(v)),
+        .Oklab => { let l = through(LAB_LMS, v); through(LMS_XYZ, [l[0] * l[0] * l[0], l[1] * l[1] * l[1], l[2] * l[2] * l[2]]) },
+        .Oklch => to_xyz(.Oklab, flat(v)),
+        .Linear => through(SRGB_XYZ, v),
+        .P3 => through(P3_XYZ, each_lit(m, v)),
+        .P3Linear => through(P3_XYZ, v),
+        .A98 => through(A98_XYZ, each_lit(m, v)),
+        .Prophoto => through(D50_D65, through(PRO_XYZ50, each_lit(m, v))),
+        .Rec2020 => through(REC_XYZ, each_lit(m, v)),
+        .Xyz65 => v,
+        .Xyz50 => through(D50_D65, v),
+    }
+}
+
+priv fn from_xyz(m: Model, v: [f64; 3]) -> [f64; 3] {
+    match m {
+        .Rgb => each_unlit(m, through(XYZ_SRGB, v)),
+        .Hsl => rgb_hsl(from_xyz(.Rgb, v)),
+        .Hwb => {
+            let c = from_xyz(.Rgb, v)
+            [rgb_hsl(c)[0], std.num.min(std.num.min(c[0], c[1]), c[2]) * 100.0, (1.0 - std.num.max(std.num.max(c[0], c[1]), c[2])) * 100.0]
+        },
+        .Lab => {
+            let p = through(D65_D50, v)
+            let f: [f64; 3] = [p[0] / 0.9642956764295677, p[1], p[2] / 0.8251046025104602]
+            for i in 0..3u64 { f[i] = if f[i] > 216.0 / 24389.0 { cube_root(f[i]) } else { (24389.0 / 27.0 * f[i] + 16.0) / 116.0 } }
+            [116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])]
+        },
+        .Lch => polar(from_xyz(.Lab, v)),
+        .Oklab => { let l = through(XYZ_LMS, v); through(LMS_LAB, [cube_root(l[0]), cube_root(l[1]), cube_root(l[2])]) },
+        .Oklch => polar(from_xyz(.Oklab, v)),
+        .Linear => through(XYZ_SRGB, v),
+        .P3 => each_unlit(m, through(XYZ_P3, v)),
+        .P3Linear => through(XYZ_P3, v),
+        .A98 => each_unlit(m, through(XYZ_A98, v)),
+        .Prophoto => each_unlit(m, through(XYZ50_PRO, through(D65_D50, v))),
+        .Rec2020 => each_unlit(m, through(XYZ_REC, v)),
+        .Xyz65 => v,
+        .Xyz50 => through(D65_D50, v),
+    }
+}
+
+/// Which part is the hue, or 3.
+priv fn hue_at(m: Model) -> u64 { match m { .Hsl | .Hwb => 0, .Lch | .Oklch => 2, _ => 3 } }
+
+/// What each part stands for, so that one that is missing stays missing in another space.
+priv fn meaning(m: Model) -> [u8; 3] {
+    match m { .Hsl => ['h', 'c', 'l'], .Hwb => ['h', 'w', 'k'], .Lab | .Oklab => ['l', 'a', 'b'], .Lch | .Oklch => ['l', 'c', 'h'], _ => ['r', 'g', 'u'] }
+}
+
+/// The same color in another space.
+pub fn Color.into(c: Color, m: Model) -> Color {
+    if c.model == m { return Color { old: false, ..c } }
+    let v = c.c
+    for i in 0..3u64 { if c.none[i] { v[i] = 0.0 } }
+    // Between the ways of writing red, green and blue nothing gets lost.
+    let short = (c.model is .Rgb | .Hsl | .Hwb) && (m is .Rgb | .Hsl | .Hwb)
+    let out = Color { model: m, a: c.a, old: false }
+    if short {
+        let rgb = match c.model {
+            .Hsl => hsl_rgb(v),
+            .Hwb => {
+                let (w, b) = (v[1] / 100.0, v[2] / 100.0)
+                let p = hsl_rgb([v[0], 100.0, 50.0])
+                if w + b >= 1.0 { let g = w / (w + b); [g, g, g] } else { [p[0] * (1.0 - w - b) + w, p[1] * (1.0 - w - b) + w, p[2] * (1.0 - w - b) + w] }
+            },
+            _ => v,
+        }
+        out.c = match m { .Hsl => rgb_hsl(rgb), .Hwb => [rgb_hsl(rgb)[0], std.num.min(std.num.min(rgb[0], rgb[1]), rgb[2]) * 100.0, (1.0 - std.num.max(std.num.max(rgb[0], rgb[1]), rgb[2])) * 100.0], _ => rgb }
+    } else if (c.model is .Lab && m is .Lch) || (c.model is .Oklab && m is .Oklch) {
+        out.c = polar(v)
+    } else if (c.model is .Lch && m is .Lab) || (c.model is .Oklch && m is .Oklab) {
+        out.c = flat(v)
+    } else {
+        out.c = from_xyz(m, to_xyz(c.model, v))
+    }
+    out.none[3] = c.none[3]
+    let from = meaning(c.model)
+    let to = meaning(m)
+    for i in 0..3u64 { for k in 0..3u64 { if c.none[i] && from[i] == to[k] { out.none[k] = true } } }
+    if c.none[0] && c.none[1] && c.none[2] { out.none = [true, true, true, c.none[3]] }
+    let gone = fn_none(c, from)
+    // How strong and how light it is go together with how white and how black, and the two axes with the angle.
+    if gone.0 && to[1] == 'w' { out.none[1] = true; out.none[2] = true }
+    if from[1] == 'w' && c.none[1] && c.none[2] { for k in 0..3u64 { if to[k] == 'c' || to[k] == 'l' { out.none[k] = true } } }
+    if from[2] == 'h' && c.none[1] && c.none[2] && to[1] == 'a' { out.none[1] = true; out.none[2] = true }
+    if from[1] == 'a' && c.none[1] && c.none[2] { for k in 0..3u64 { if to[k] == 'c' || to[k] == 'h' { out.none[k] = true } } }
+    let h = hue_at(m)
+    if h < 3 {
+        let weak = match m { .Hsl => out.c[1] <= 0.001, .Hwb => out.c[1] + out.c[2] >= 99.999, .Lch => out.c[1] <= 0.0015, _ => out.c[1] <= 0.000004 }
+        if weak { out.none[h] = true }
+        // A strength that can't be told from none at all.
+        if weak && !(m is .Hwb) { out.c[1] = 0.0 }
+    }
+    for i in 0..3u64 { if out.none[i] { out.c[i] = 0.0 } }
+    out
+}
+
+/// Whether both strength and lightness are missing.
+priv fn fn_none(c: Color, from: [u8; 3]) -> (bool, bool) {
+    let strong = false
+    let light = false
+    for i in 0..3u64 { if c.none[i] && from[i] == 'c' { strong = true }; if c.none[i] && from[i] == 'l' { light = true } }
+    (strong && light, strong)
+}
+
+pub fn Rgba.color(c: Rgba) -> Color { Color { c: [c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0], a: c.a.to_f64() / 255.0 } }
+
+/// What to paint, as near as the screen gets.
+pub fn Color.rgba(c: Color) -> Rgba {
+    let v = c.into(.Rgb).c
+    let b = [std.f64.round(std.num.clamp(if std.f64.is_nan(x) { 0.0 } else { x }, 0.0, 1.0) * 255.0).to_u8() for x in v]
+    Rgba { r: b[0], g: b[1], b: b[2], a: if c.none[3] { 0 } else { std.f64.round(std.num.clamp(c.a, 0.0, 1.0) * 255.0).to_u8() } }
+}
+
+priv fn space_name(m: Model) -> str {
+    match m { .Rgb => "srgb", .Hsl => "hsl", .Hwb => "hwb", .Lab => "lab", .Lch => "lch", .Oklab => "oklab", .Oklch => "oklch", .Linear => "srgb-linear", .P3 => "display-p3", .P3Linear => "display-p3-linear", .A98 => "a98-rgb", .Prophoto => "prophoto-rgb", .Rec2020 => "rec2020", .Xyz65 => "xyz-d65", .Xyz50 => "xyz-d50" }
+}
+
+pub fn space_of(name: str) -> Option<Model> {
+    match name {
+        "srgb" => .Some(.Rgb), "hsl" => .Some(.Hsl), "hwb" => .Some(.Hwb), "lab" => .Some(.Lab), "lch" => .Some(.Lch), "oklab" => .Some(.Oklab), "oklch" => .Some(.Oklch), "srgb-linear" => .Some(.Linear),
+        "display-p3" => .Some(.P3), "display-p3-linear" => .Some(.P3Linear), "a98-rgb" => .Some(.A98), "prophoto-rgb" => .Some(.Prophoto), "rec2020" => .Some(.Rec2020), "xyz" | "xyz-d65" => .Some(.Xyz65), "xyz-d50" => .Some(.Xyz50),
+        _ => .None,
+    }
+}
+
+/// An alpha that reads back as the byte it is likely to have come from.
+priv fn neat_alpha(a: f64) -> f64 {
+    let byte = std.f64.round(a * 255.0)
+    if std.f64.abs(a * 255.0 - byte) > 0.0001 { return a }
+    let two = std.f64.round(a * 100.0) / 100.0
+    if std.f64.round(two * 255.0) == byte { two } else { std.f64.round(a * 1000.0) / 1000.0 }
+}
+
+/// A computed color, written as every browser does.
+pub fn Color.toks(c: Color) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let whole = !c.none[0] && !c.none[1] && !c.none[2] && !c.none[3]
+    if c.old && whole {
+        let v = c.into(.Rgb).c
+        let clear = c.a < 1.0
+        out.push(.Func(if clear { "rgba" } else { "rgb" }))
+        for i in 0..3u64 { if i > 0 { out.push(.Comma) }; out.push(.Num(std.f64.floor(std.num.clamp(v[i], 0.0, 1.0) * 255.0 + 0.5))) }
+        if clear { out.push(.Comma); out.push(.Num(neat_alpha(c.a))) }
+        out.push(.Close(')'))
+        return out
+    }
+    if c.model is .Hsl | .Hwb && whole { return c.into(.Rgb).toks() }
+    let own = c.model is .Hsl | .Hwb | .Lab | .Lch | .Oklab | .Oklch
+    out.push(.Func(if own { space_name(c.model) } else { "color" }))
+    if !own { out.push(.Ident(space_name(c.model))); out.push(.Space) }
+    for i in 0..3u64 {
+        if i > 0 { out.push(.Space) }
+        if c.none[i] { out.push(.Ident("none")) } else if (c.model is .Hsl | .Hwb) && i > 0 { out.push(.Pct(c.c[i])) } else { put_val(c.c[i], "", mut out) }
+    }
+    if c.none[3] || c.a != 1.0 {
+        for t in [Tok.Space, Tok.Delim('/'), Tok.Space, if c.none[3] { Tok.Ident("none") } else { Tok.Num(neat_alpha(c.a)) }] { out.push(t.clone()) }
+    }
+    out.push(.Close(')'))
+    out
+}
+
+/// The colors of the system, light and dark.
+priv fn system_color(name: str) -> Option<(u32, u32)> {
+    match name {
+        "canvas" | "field" | "window" => .Some((0xffffff, 0x121212)),
+        "canvastext" | "fieldtext" | "buttontext" | "windowtext" | "marktext" | "menutext" | "captiontext" | "infotext" => .Some((0x000000, 0xffffff)),
+        "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" | "menu" | "scrollbar" => .Some((0xefefef, 0x6b6b6b)),
+        "buttonborder" | "threeddarkshadow" | "threedhighlight" | "threedlightshadow" | "threedshadow" | "windowframe" | "activeborder" | "inactiveborder" => .Some((0x000000, 0x000000)),
+        "linktext" => .Some((0x0000ee, 0x9e9eff)),
+        "visitedtext" => .Some((0x551a8b, 0xd0adf0)),
+        "activetext" => .Some((0xff0000, 0xff9e9e)),
+        "graytext" | "inactivecaptiontext" => .Some((0x6d6d6d, 0x808080)),
+        "highlight" | "selecteditem" => .Some((0x3367d1, 0x99c8ff)),
+        "highlighttext" | "selecteditemtext" => .Some((0xffffff, 0x3b3b3b)),
+        "mark" => .Some((0xffff00, 0xffff00)),
+        "accentcolor" => .Some((0x0075ff, 0x99c8ff)),
+        "accentcolortext" => .Some((0xffffff, 0x3b3b3b)),
+        "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground" => .Some((0xffffff, 0x121212)),
+        _ => .None,
+    }
+}
+
+priv fn of_bits(v: u32) -> Color { Color { c: [(v >> 16 & 255).to_f64() / 255.0, (v >> 8 & 255).to_f64() / 255.0, (v & 255).to_f64() / 255.0] } }
+
+/// The words that stand for the parts of the color a relative one starts from.
+priv fn part_names(name: str, space: str) -> str {
+    match name { "rgb" => "rgb", "hsl" => "hsl", "hwb" => "hwb", "lab" | "oklab" => "lab", "lch" | "oklch" => "lch", "color" => if space.starts_with("xyz") { "xyz" } else { "rgb" }, _ => "" }
+}
+
+/// Reads a color, which has to be all of `t`.
+pub fn read_color(t: [Tok]) -> Option<Tint> {
+    if t.len() == 0 { return .None }
+    match t[0] {
+        .Hash(h) => { if t.len() > 1 { return .None }; .Some(.Fixed(hex_color(h)?.color())) },
+        .Ident(raw) => {
+            if t.len() > 1 { return .None }
+            let name = std.text.ascii_lower_str(raw)
+            let key: [u8] = name
+            if name == "currentcolor" || name == "transparent" || system_color(name) is .Some || color.lookup_named(key) is .Some { .Some(.Name(name)) } else { .None }
+        },
+        .Func(name) => { if skip_value(t, 0) != t.len() { return .None }; color_function(name, inside(t)) },
+        _ => .None,
+    }
+}
+
+priv fn color_function(name: str, body: Vec<Tok>) -> Option<Tint> {
+    match name {
+        "color-mix" => return read_mix(body),
+        "light-dark" | "contrast-color" => {
+            let list: Vec<Tint> = []
+            for p in split_commas(body) { list.push(read_color(p)?) }
+            return if name == "contrast-color" { if list.len() == 1 { .Some(.Against(list)) } else { .None } } else if list.len() == 2 { .Some(.Pair(list)) } else { .None }
+        },
+        "color-layers" => {
+            let parts = split_commas(body)
+            let mode = keyword(parts[0])
+            let blend = is_blend(mode)
+            let list: Vec<Tint> = []
+            for i in (if blend { 1u64 } else { 0u64 })..parts.len() { list.push(read_color(parts[i])?) }
+            return if list.len() == 0 { .None } else { .Some(.Layers { mode: if blend && mode != "normal" { mode } else { "" }, list }) }
+        },
+        _ => {},
+    }
+    let kind = match name { "rgba" => "rgb", "hsla" => "hsl", "rgb" | "hsl" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" | "alpha" => name.clone(), _ => return .None }
+    let i: u64 = 0
+    let from: Vec<Tint> = []
+    if body.len() > 1 && body[0] is .Ident(w) && std.text.ascii_lower_str(w) == "from" {
+        let at = skip_space(body, 1)
+        i = skip_value(body, at)
+        from.push(read_color(body.view_of()[at..i])?)
+        i = skip_space(body, i)
+    }
+    if kind == "alpha" {
+        if from.len() == 0 || i >= body.len() || !(body[i] is .Delim(c) && c == '/') { return .None }
+        return .Some(.Made { name: "alpha", space: "", from, parts: [read_part(trimmed(body.view_of()[i + 1..]), "", 3, true, "alpha")?] })
+    }
+    let space = ""
+    if kind == "color" {
+        if i >= body.len() { return .None }
+        let .Ident(s) = body[i] else { return .None }
+        space = std.text.ascii_lower_str(s)
+        match space_of(space)? { .Hsl | .Hwb | .Lab | .Lch | .Oklab | .Oklch => return .None, _ => {} }
+        if space == "xyz" { space = "xyz-d65" }
+        i = skip_space(body, i + 1)
+    }
+    let rest = trimmed(body.view_of()[i..])
+    let names = part_names(kind, space)
+    // The old way of writing separates everything with commas.
+    let commas = false
+    for x in rest { if x is .Comma { commas = true; break }; if x is .Func { break } }
+    if !commas { let parts = split_commas(rest); commas = parts.len() > 1 }
+    let parts: Vec<Part> = []
+    if commas {
+        if from.len() > 0 || (kind != "rgb" && kind != "hsl") { return .None }
+        let list = split_commas(rest)
+        if list.len() != 3 && list.len() != 4 { return .None }
+        for k in 0..list.len() {
+            let p = read_part(list[k], kind, k, false, names)?
+            if p is .None { return .None }
+            parts.push(p)
+        }
+        let share = is_share(parts[1])
+        if kind == "hsl" && (!is_share(parts[1]) || !is_share(parts[2])) { return .None }
+        if kind == "rgb" && (is_share(parts[0]) != share || is_share(parts[2]) != share) { return .None }
+    } else {
+        let list = words(rest)
+        if list.len() != 3 && !(list.len() == 5 && list[3][0] is .Delim(c) && c == '/') { return .None }
+        for k in 0..3u64 { parts.push(read_part(list[k], kind, k, from.len() > 0, names)?) }
+        if list.len() == 5 { parts.push(read_part(list[4], kind, 3, from.len() > 0, names)?) }
+    }
+    if from.len() == 0 {
+        let known = true
+        for p in parts { if p is .Math(s) && !(s.simple(.None, PERCENT) is .Val) { known = false } }
+        let exact = kind != "rgb" && kind != "hsl" && kind != "hwb"
+        if exact { for p in parts { if p is .Math { known = false } } }
+        if known {
+            let c = settle(kind, space, parts, Option<Color>.None, Units {})
+            // Parts of `hsl()` and `hwb()` that are missing keep them from being written as red, green and blue.
+            return .Some(.Fixed(c))
+        }
+    }
+    .Some(.Made { name: kind, space, from, parts })
+}
+
+priv fn is_share(p: Part) -> bool { match p { .Pct => true, .Math(s) => s.kind(PERCENT) == .Some(Kind.one(PERCENT)), _ => false } }
+
+/// One part. `at` is 3 for the alpha. Only relative colors have words for theirs.
+priv fn read_part(t: Vec<Tok>, kind: str, at: u64, free: bool, names: str) -> Option<Part> {
+    let hue = (at == 0 && (kind == "hsl" || kind == "hwb")) || (at == 2 && (kind == "lch" || kind == "oklch"))
+    if t.len() == 0 { return .None }
+    if t[0] is .Func {
+        let s = read_loose(t)?
+        if !s.words_in(if free { names } else { "-" }) { return .None }
+        let k = s.kind(PERCENT)?
+        let fine = k == Kind.one(NUMBER) || (k == Kind.one(ANGLE) && hue) || (k == Kind.one(PERCENT) && !hue)
+        return if fine { .Some(.Math(s)) } else { .None }
+    }
+    if t.len() != 1 { return .None }
+    match t[0] {
+        .Num(n) => .Some(.Num(n)),
+        .Pct(n) => if hue { .None } else { .Some(.Pct(n)) },
+        .Dim { n, unit } => { let f = fixed_unit(unit)?; if hue && f.0 == ANGLE { .Some(.Num(n * f.1)) } else { .None } },
+        .Ident(raw) => {
+            let w = std.text.ascii_lower_str(raw)
+            if w == "none" { return .Some(.None) }
+            if free && allowed_word(w, names) { .Some(.Word(w)) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn allowed_word(w: str, names: str) -> bool { w == "alpha" || (w.len() == 1 && names != "alpha" && names.contains(w)) }
+
+/// Whether the only words in it are `alpha` and the letters of `names`; none are when that is `-`.
+fn Sum.words_in(s: Sum, names: str) -> bool {
+    match s {
+        .Val => true,
+        .Word(w) => w == "none" || w.ends_with("()") || (names != "-" && allowed_word(w, names)),
+        .Add(l) | .Mul(l) | .Neg(l) | .Inv(l) => { for x in l { if !x.words_in(names) { return false } }; true },
+        .Call { args, .. } => { for x in args { if !x.words_in(names) { return false } }; true },
+    }
+}
+
+/// Puts numbers in the place of words.
+priv fn Sum.filled(s: Sum, names: str, v: [f64; 4]) -> Sum {
+    match s {
+        .Word(w) => {
+            if w == "alpha" { return .Val { n: v[3], unit: "" } }
+            for i in 0..names.len() { if names[i..i + 1] == w { return .Val { n: v[i], unit: "" } } }
+            s.clone()
+        },
+        .Add(l) => .Add([x.filled(names, v) for x in l]),
+        .Mul(l) => .Mul([x.filled(names, v) for x in l]),
+        .Neg(l) => .Neg([x.filled(names, v) for x in l]),
+        .Inv(l) => .Inv([x.filled(names, v) for x in l]),
+        .Call { name, how, args } => .Call { name: name.clone(), how: how.clone(), args: [x.filled(names, v) for x in args] },
+        _ => s.clone(),
+    }
+}
+
+/// What a whole percentage is of, for each part.
+priv fn full_of(kind: str, at: u64) -> f64 {
+    if at == 3 { return 1.0 }
+    match kind { "rgb" => 255.0, "hsl" | "hwb" => 100.0, "lab" => if at == 0 { 100.0 } else { 125.0 }, "lch" => if at == 0 { 100.0 } else { 150.0 }, "oklab" | "oklch" => if at == 0 { 1.0 } else { 0.4 }, _ => 1.0 }
+}
+
+/// Works out a color function, given the color it starts from.
+priv fn settle(kind: str, space: str, parts: Vec<Part>, from: Option<Color>, u: Units) -> Color {
+    let m: Model = match kind { "rgb" => .Rgb, "hsl" => .Hsl, "hwb" => .Hwb, "lab" => .Lab, "lch" => .Lch, "oklab" => .Oklab, "oklch" => .Oklch, "color" => space_of(space) ?? .Rgb, _ => .Rgb }
+    let base: Color = from ?? Color {}
+    if kind == "alpha" { m = base.model }
+    let names = part_names(kind, space)
+    let have: [f64; 4] = [0.0, 0.0, 0.0, if base.none[3] { 0.0 } else { base.a }]
+    let start = base
+    if from is .Some && kind != "alpha" {
+        start = base.into(m)
+        let k: f64 = if kind == "rgb" { 255.0 } else { 1.0 }
+        for i in 0..3u64 { have[i] = if start.none[i] { 0.0 } else { start.c[i] * k } }
+    }
+    let relative = from is .Some
+    let out = Color { model: m, old: !relative && (kind == "rgb" || kind == "hsl" || kind == "hwb"), a: have[3] }
+    // Without an alpha of its own a relative color keeps the one it had.
+    if relative { out.none[3] = base.none[3] }
+    if kind == "alpha" { out.c = base.c; out.none = base.none; out.old = false }
+    for k in 0..parts.len() {
+        let i: u64 = if kind == "alpha" { 3 } else { k }
+        let v: f64 = 0.0
+        let gone = false
+        match parts[k] {
+            .None => { gone = true },
+            .Num(n) => { v = n },
+            .Pct(n) => { v = n / 100.0 * full_of(kind, i) },
+            .Word(w) => {
+                let at: u64 = 3
+                for j in 0..names.len() { if w != "alpha" && names[j..j + 1] == w { at = j } }
+                v = have[at]
+                gone = if at == 3 { base.none[3] } else { start.none[at] }
+            },
+            .Math(s) => {
+                let r = s.filled(names, have).simple(.Some(u), PERCENT)
+                v = match r { .Val { n, unit } => if unit == "%" { n / 100.0 * full_of(kind, i) } else { n }, _ => r.at(0.0) }
+                if std.f64.is_nan(v) { v = 0.0 }
+            },
+        }
+        if i == 3 {
+            out.none[3] = gone
+            out.a = std.num.clamp(v, 0.0, 1.0)
+            continue
+        }
+        if i == hue_at(m) { v = hue_in(v) }
+        out.none[i] = gone
+        out.c[i] = if kind == "rgb" { v / 255.0 } else { v }
+    }
+    match m {
+        .Lab | .Lch => { out.c[0] = std.num.clamp(out.c[0], 0.0, 100.0) },
+        .Oklab | .Oklch => { out.c[0] = std.num.clamp(out.c[0], 0.0, 1.0) },
+        .Hsl => { if !relative { out.c[1] = std.num.clamp(out.c[1], 0.0, 100.0); out.c[2] = std.num.clamp(out.c[2], 0.0, 100.0) } },
+        .Hwb => { if !relative { out.c[1] = std.num.clamp(out.c[1], 0.0, 100.0); out.c[2] = std.num.clamp(out.c[2], 0.0, 100.0) } },
+        _ => {},
+    }
+    if m is .Lch | .Oklch { out.c[1] = std.num.max(out.c[1], 0.0) }
+    if out.old && kind == "rgb" { for i in 0..3u64 { out.c[i] = std.num.clamp(out.c[i], 0.0, 1.0) } }
+    out
+}
+
+priv fn read_mix(body: Vec<Tok>) -> Option<Tint> {
+    let parts = split_commas(body)
+    let space = ""
+    let hue = ""
+    let first: u64 = 0
+    if parts[0].len() > 0 && parts[0][0] is .Ident(w) && std.text.ascii_lower_str(w) == "in" {
+        let l = [keyword(x) for x in words(parts[0])]
+        if l.len() != 2 && l.len() != 4 { return .None }
+        let m = space_of(l[1])?
+        space = space_name(m)
+        if l.len() == 4 {
+            if hue_at(m) == 3 || l[3] != "hue" { return .None }
+            match l[2] { "shorter" => {}, "longer" | "increasing" | "decreasing" => { hue = l[2].clone() }, _ => return .None }
+        }
+        if m is .Oklab { space = "" }
+        first = 1
+    }
+    let list: Vec<(Tint, Option<Sum>)> = []
+    for i in first..parts.len() {
+        let c: Option<Tint> = .None
+        let share: Option<Sum> = .None
+        for w in words(parts[i]) {
+            if w[0] is .Pct(n) {
+                if share is .Some || n < 0.0 || n > 100.0 { return .None }
+                share = .Some(.Val { n, unit: "%" })
+            } else if read_math(w) is .Some(s) {
+                if share is .Some || !(s.kind(PERCENT) == .Some(Kind.one(PERCENT))) { return .None }
+                // A math function around it tells it from a plain percentage.
+                share = .Some(.Call { name: "calc", how: "", args: [s.simple(.None, PERCENT)] })
+            } else {
+                if c is .Some { return .None }
+                c = .Some(read_color(w)?)
+            }
+        }
+        list.push((c?, share))
+    }
+    if list.len() == 0 { .None } else { .Some(.Mix { space, hue, list }) }
+}
+
+priv fn is_blend(m: str) -> bool {
+    match m { "normal" | "multiply" | "screen" | "overlay" | "darken" | "lighten" | "color-dodge" | "color-burn" | "hard-light" | "soft-light" | "difference" | "exclusion" | "hue" | "saturation" | "color" | "luminosity" => true, _ => false }
+}
+
+/// How much there is of each color, and what is left over for the alpha. Shares nobody gave split the rest.
+priv fn shares_of(list: Vec<(Tint, Option<Sum>)>, u: Units) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum: f64 = 0.0
+    let open: f64 = 0.0
+    for x in list {
+        if x.1 is .Some(s) {
+            let v = match s { .Call { args, .. } => args[0].simple(.Some(u), PERCENT).at(100.0), .Val { n, .. } => n, _ => 0.0 }
+            v = std.num.clamp(if std.f64.is_nan(v) { 0.0 } else { v }, 0.0, 100.0)
+            out.push(v)
+            sum += v
+        } else {
+            out.push(-1.0)
+            open += 1.0
+        }
+    }
+    for i in 0..out.len() { if out[i] < 0.0 { out[i] = std.num.max(100.0 - sum, 0.0) / open } }
+    out
+}
+
+/// The hue `p` of the way from one to the other.
+priv fn hue_between(a: f64, b: f64, p: f64, how: str) -> f64 {
+    let d = b - a
+    match how {
+        "longer" => { if d > 0.0 && d < 180.0 { d -= 360.0 } else if d > -180.0 && d <= 0.0 { d += 360.0 } },
+        "increasing" => { if d < 0.0 { d += 360.0 } },
+        "decreasing" => { if d > 0.0 { d -= 360.0 } },
+        _ => { if d > 180.0 { d -= 360.0 } else if d < -180.0 { d += 360.0 } },
+    }
+    hue_in(a + d * p)
+}
+
+/// Two colors of the same space, `p` of the way from one to the other.
+pub fn mix_two(a: Color, b: Color, p: f64, how: str) -> Color {
+    let out = Color { model: a.model, old: false }
+    let h = hue_at(a.model)
+    let x = a
+    let y = b
+    if x.none[3] && !y.none[3] { x.a = y.a } else if y.none[3] && !x.none[3] { y.a = x.a }
+    out.none[3] = a.none[3] && b.none[3]
+    out.a = x.a + (y.a - x.a) * p
+    let (ka, kb): (f64, f64) = if out.none[3] { (1.0, 1.0) } else { (x.a, y.a) }
+    let total: f64 = if out.none[3] { 1.0 } else { out.a }
+    for i in 0..3u64 {
+        if x.none[i] && y.none[i] { out.none[i] = true; continue }
+        let v = if x.none[i] { y.c[i] } else { x.c[i] }
+        let w = if y.none[i] { x.c[i] } else { y.c[i] }
+        if i == h { out.c[i] = hue_between(v, w, p, how); continue }
+        let r = v * ka + (w * kb - v * ka) * p
+        out.c[i] = if total == 0.0 { v + (w - v) * p } else { r / total }
+    }
+    out
+}
+
+/// What a color is, here.
+pub fn Tint.solve(t: Tint, g: Ground) -> Color {
+    match t {
+        .Name(n) => {
+            if n == "currentcolor" { return g.current }
+            if n == "transparent" { return Color { a: 0.0 } }
+            if system_color(n) is .Some(v) { return of_bits(if g.dark { v.1 } else { v.0 }) }
+            let key: [u8] = n
+            if color.lookup_named(key) is .Some(bits) { named_rgba(bits).color() } else { Color {} }
+        },
+        .Fixed(c) => c,
+        .Made { name, space, from, parts } => settle(name, space, parts, if from.len() > 0 { .Some(from[0].solve(g)) } else { .None }, g.u),
+        .Mix { space, hue, list } => {
+            let m = if space.is_empty() { Model.Oklab } else { space_of(space) ?? .Oklab }
+            let shares = shares_of(list, g.u)
+            let out = list[0].0.solve(g).into(m)
+            let sum = shares[0]
+            for i in 1..list.len() {
+                sum += shares[i]
+                out = mix_two(out, list[i].0.solve(g).into(m), if sum == 0.0 { 0.5 } else { shares[i] / sum }, hue)
+            }
+            if sum < 100.0 { out.a *= sum / 100.0 }
+            // Without a hue of their own these turn into the plain one.
+            out
+        },
+        .Pair(l) => if g.dark { l[1].solve(g) } else { l[0].solve(g) },
+        .Against(l) => {
+            let v = each_lit(.Rgb, l[0].solve(g).into(.Rgb).c)
+            let bright = v[0] * 0.2126 + v[1] * 0.7152 + v[2] * 0.0722
+            if (bright + 0.05) * (bright + 0.05) > 1.05 * 0.05 { Color {} } else { Color { c: [1.0, 1.0, 1.0] } }
+        },
+        .Layers { list, .. } => {
+            let out = list[list.len() - 1].solve(g).into(.Rgb)
+            for n in 1..list.len() {
+                let c = list[list.len() - 1 - n].solve(g).into(.Rgb)
+                let a = c.a + out.a * (1.0 - c.a)
+                for i in 0..3u64 { out.c[i] = if a == 0.0 { 0.0 } else { (c.c[i] * c.a + out.c[i] * out.a * (1.0 - c.a)) / a } }
+                out.a = a
+            }
+            out
+        },
+    }
+}
+
+priv fn put_part(p: Part, mut out: Vec<Tok>) {
+    match p {
+        .None => out.push(.Ident("none")),
+        .Num(n) => out.push(.Num(n)),
+        .Pct(n) => out.push(.Pct(n)),
+        .Word(w) => out.push(.Ident(w.clone())),
+        .Math(s) => { for t in s.simple(.None, PERCENT).toks() { out.push(t.clone()) } },
+    }
+}
+
+priv fn put_all(l: Vec<Tok>, mut out: Vec<Tok>) { for t in l { out.push(t.clone()) } }
+
+/// The specified value, tidied up.
+pub fn Tint.toks(t: Tint) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    match t {
+        .Name(n) => out.push(.Ident(n.clone())),
+        .Fixed(c) => return c.toks(),
+        .Made { name, space, from, parts } => {
+            out.push(.Func(name.clone()))
+            if from.len() > 0 { out.push(.Ident("from")); out.push(.Space); put_all(from[0].toks(), mut out); out.push(.Space) }
+            if name == "alpha" {
+                out.push(.Delim('/'))
+                out.push(.Space)
+                put_part(parts[0], mut out)
+                out.push(.Close(')'))
+                return out
+            }
+            if !space.is_empty() { out.push(.Ident(space.clone())); out.push(.Space) }
+            for i in 0..3u64 {
+                if i > 0 { out.push(.Space) }
+                // Without another color to start from, percentages turn into numbers.
+                let p = if from.len() == 0 && parts[i] is .Pct(n) { let v = n / 100.0 * full_of(name, i); Part.Num(if i == 0 && (name == "lab" || name == "lch") { std.num.clamp(v, 0.0, 100.0) } else { v }) } else { parts[i].clone() }
+                if from.len() == 0 && p is .Num(n) && i == 0 && name != "color" && name != "rgb" { p = .Num(std.num.clamp(n, 0.0, full_of(name, 0))) }
+                put_part(p, mut out)
+            }
+            if parts.len() > 3 {
+                let a = if from.len() == 0 { match parts[3] { .Pct(n) => Part.Num(std.num.clamp(n / 100.0, 0.0, 1.0)), .Num(n) => Part.Num(std.num.clamp(n, 0.0, 1.0)), _ => parts[3].clone() } } else { parts[3].clone() }
+                if !(from.len() == 0 && a == Part.Num(1.0)) { for x in [Tok.Space, Tok.Delim('/'), Tok.Space] { out.push(x.clone()) }; put_part(a, mut out) }
+            }
+            out.push(.Close(')'))
+        },
+        .Mix { space, hue, list } => {
+            out.push(.Func("color-mix"))
+            if !space.is_empty() || !hue.is_empty() {
+                out.push(.Ident("in"))
+                out.push(.Space)
+                out.push(.Ident(if space.is_empty() { "oklab" } else { space.clone() }))
+                if !hue.is_empty() { for x in [Tok.Space, Tok.Ident(hue.clone()), Tok.Space, Tok.Ident("hue")] { out.push(x.clone()) } }
+                out.push(.Comma)
+            }
+            let math = false
+            let given = false
+            for x in list { if x.1 is .Some(s) { given = true; if s is .Call { math = true } } }
+            let shares = shares_of(list, Units {})
+            let sum: f64 = 0.0
+            for s in shares { sum += s }
+            // Equal shares of everything go without saying.
+            let even = sum >= 99.9999
+            for s in shares { if std.f64.abs(s - shares[0]) > 0.0001 { even = false } }
+            for i in 0..list.len() {
+                if i > 0 { out.push(.Comma) }
+                put_all(list[i].0.toks(), mut out)
+                if math {
+                    if list[i].1 is .Some(s) { out.push(.Space); put_all(if s is .Call { args, .. } { args[0].toks() } else { [Tok.Pct(shares[i])] }, mut out) }
+                } else if given && !even {
+                    out.push(.Space)
+                    out.push(.Pct(shares[i]))
+                }
+            }
+            out.push(.Close(')'))
+        },
+        .Pair(l) | .Against(l) | .Layers { list: l, .. } => {
+            out.push(.Func(match t { .Pair => "light-dark", .Against => "contrast-color", _ => "color-layers" }))
+            if t is .Layers { mode, .. } && !mode.is_empty() { out.push(.Ident(mode.clone())); out.push(.Comma) }
+            for i in 0..l.len() { if i > 0 { out.push(.Comma) }; put_all(l[i].toks(), mut out) }
+            out.push(.Close(')'))
+        },
+    }
+    out
+}
+
+/// Whether it depends on `currentcolor`.
+pub fn Tint.follows(t: Tint) -> bool {
+    match t {
+        .Name(n) => n == "currentcolor",
+        .Fixed => false,
+        .Made { from, .. } => from.len() > 0 && from[0].follows(),
+        .Mix { list, .. } => { for x in list { if x.0.follows() { return true } }; false },
+        .Pair(l) | .Against(l) | .Layers { list: l, .. } => { for x in l { if x.follows() { return true } }; false },
+    }
+}
+
+/// Parses a color to paint with. `current` stands in for `currentcolor`.
+pub fn parse_color(t: [Tok], current: Rgba) -> Option<Rgba> { .Some(read_color(t)?.solve(Ground { current: current.color() }).rgba()) }
+
+priv fn said_color(s: str) -> str { if read_color(tokenize(s)) is .Some(t) { show_toks(t.toks()) } else { "bad" } }
+priv fn made_color(s: str) -> str { if read_color(tokenize(s)) is .Some(t) { show_toks(t.solve(Ground {}).toks()) } else { "bad" } }
+
+test "colors" {
+    assert said_color("#0F08") == "rgba(0, 255, 0, 0.533)"
+    assert said_color("RED") == "red"
+    assert said_color("hsl(120deg 10% 20% / .4)") == "rgba(46, 56, 46, 0.4)"
+    assert said_color("rgb(20% none 60%)") == "color(srgb 0.2 none 0.6)"
+    assert said_color("rgb(1 2 3 4)") == "bad"
+    assert said_color("rgb(1, 2%, 3)") == "bad"
+    assert said_color("color-mix(in srgb, 70% red, 50% blue)") == "color-mix(in srgb, red 70%, blue 50%)"
+    assert said_color("rgb(from rebeccapurple r calc(g * 2) 10)") == "rgb(from rebeccapurple r calc(2 * g) 10)"
+    assert made_color("rgb(from rebeccapurple r calc(g * 2) 0)") == "color(srgb 0.4 0.4 0)"
+    assert made_color("color-mix(in srgb, red, blue)") == "color(srgb 0.5 0 0.5)"
+    assert made_color("color-mix(in hsl, white 10%, blue)") == "color(srgb 0.145 0.145 0.955)"
+    assert made_color("lab(from hsl(none none none) l a b)") == "lab(none none none)"
+    assert made_color("contrast-color(white)") == "rgb(0, 0, 0)"
+}

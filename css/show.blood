@@ -17,9 +17,18 @@ pub fn show_color(c: Rgba) -> str {
     "rgba(${c.r}, ${c.g}, ${c.b}, ${show_number(a)})"
 }
 
+priv fn bent_end(a: f32, b: f32) -> str {
+    if std.f64.abs(a.to_f64()) > 1.0e20 { return "none" }
+    let v = show_size(.Len { px: a.to_f64(), pct: b.to_f64() }, "")
+    if v.starts_with("calc(") { v[5..v.len() - 1].clone() } else { v }
+}
+
 pub fn show_size(s: Size, other: str) -> str {
     match s {
         .Len { px, pct } => if pct == 0.0 { show_px(px) } else if px == 0.0 { "${show_number(pct)}%" } else { "calc(${show_number(pct)}% ${if px < 0.0 { "-" } else { "+" }} ${show_px(std.f64.abs(px))})" },
+        .Bent { low, low_pct, mid, mid_pct, high, high_pct } => {
+            "clamp(${bent_end(low, low_pct)}, ${bent_end(mid, mid_pct)}, ${bent_end(high, high_pct)})"
+        },
         .Auto => other.clone(),
         .Min => "min-content",
         .Max => "max-content",

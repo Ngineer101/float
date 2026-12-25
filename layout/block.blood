@@ -92,7 +92,7 @@ fn Engine.width_of(mut e: Engine, id: u32, v: float.css.Size, cw: f64) -> Option
     let extra = e.side_w(id)
     match v {
         .Auto => .None,
-        .Len { .. } => {
+        .Len | .Bent => {
             let w = std.num.max(v.or_zero(cw), 0.0)
             .Some(if e.t.style(id).border_box { std.num.max(w, extra) } else { w + extra })
         },
@@ -136,7 +136,7 @@ fn Engine.widths(mut e: Engine, id: u32) -> (f64, f64) {
     let s = e.t.style(id)
     let min: f64 = 0.0
     let max: f64 = 0.0
-    if s.width is .Len { .. } && !s.width.has_pct() {
+    if s.width is .Len | .Bent && !s.width.has_pct() {
         min = e.width_of(id, s.width, 0.0) ?? 0.0
         max = min
     } else {
@@ -150,12 +150,12 @@ fn Engine.widths(mut e: Engine, id: u32) -> (f64, f64) {
             max = hi + extra
         }
     }
-    if s.max_width is .Len { .. } && !s.max_width.has_pct() {
+    if s.max_width is .Len | .Bent && !s.max_width.has_pct() {
         let v = e.width_of(id, s.max_width, 0.0) ?? max
         min = std.num.min(min, v)
         max = std.num.min(max, v)
     }
-    if s.min_width is .Len { .. } && !s.min_width.has_pct() {
+    if s.min_width is .Len | .Bent && !s.min_width.has_pct() {
         let v = e.width_of(id, s.min_width, 0.0) ?? 0.0
         min = std.num.max(min, v)
         max = std.num.max(max, v)
@@ -228,7 +228,7 @@ fn Engine.replaced(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> (f64, f6
         nh = nw / shape
     }
     let ratio = if s.ratio > 0.0 { s.ratio } else if nw > 0.0 && nh > 0.0 { nw / nh } else { 0.0 }
-    let w: Option<f64> = if s.width is .Len { .. } { e.width_of(id, s.width, cw) } else { .None }
+    let w: Option<f64> = if s.width is .Len | .Bent { e.width_of(id, s.width, cw) } else { .None }
     let h = e.height_of(id, s.height, ch)
     let fw = w ?? (if h is .Some(v) && ratio > 0.0 { (v - eh) * ratio + ew } else { nw + ew })
     let tw = if s.max_width.has_pct() && cw > 1.0e8 { fw } else { e.clamp_w(id, fw, cw) }

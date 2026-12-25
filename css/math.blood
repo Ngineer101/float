@@ -1,0 +1,602 @@
+/// Math functions: `calc()` and its relatives as trees that can be simplified, written out and worked out.
+namespace float.css
+
+/// A calculation. Units are lowercase, `""` for a plain number and `%` for a percentage.
+@derive(Eq, Show)
+pub enum Sum {
+    Val { n: f64, unit: str }
+    Add(Vec<Sum>)
+    Mul(Vec<Sum>)
+    Neg(Vec<Sum>)
+    Inv(Vec<Sum>)
+    Call { name: str, how: str, args: Vec<Sum> }
+    /// A word that stands for nothing, as in `clamp(none, 1px, 2px)`, or a value only layout knows.
+    Word(str)
+}
+
+/// The exponents of length, angle, time, frequency, resolution, flex and percentage.
+@derive(Copy, Eq)
+pub struct Kind {
+    pub e: [i8; 7] = [0, 0, 0, 0, 0, 0, 0]
+}
+
+pub const LENGTH: u64 = 0
+pub const ANGLE: u64 = 1
+pub const TIME: u64 = 2
+pub const FREQUENCY: u64 = 3
+pub const RESOLUTION: u64 = 4
+pub const FLEX: u64 = 5
+pub const PERCENT: u64 = 6
+pub const NUMBER: u64 = 7
+
+pub fn Kind.one(of: u64) -> Kind {
+    let k = Kind {}
+    if of < 7 { k.e[of] = 1 }
+    k
+}
+
+/// The factor to the unit everything of its kind is written in, for units that are always the same size.
+pub fn fixed_unit(unit: str) -> Option<(u64, f64)> {
+    match unit {
+        "px" => .Some((LENGTH, 1.0)), "cm" => .Some((LENGTH, 96.0 / 2.54)), "mm" => .Some((LENGTH, 9.6 / 2.54)), "q" => .Some((LENGTH, 2.4 / 2.54)),
+        "in" => .Some((LENGTH, 96.0)), "pc" => .Some((LENGTH, 16.0)), "pt" => .Some((LENGTH, 4.0 / 3.0)),
+        "deg" => .Some((ANGLE, 1.0)), "grad" => .Some((ANGLE, 0.9)), "rad" => .Some((ANGLE, 57.29577951308232)), "turn" => .Some((ANGLE, 360.0)),
+        "s" => .Some((TIME, 1.0)), "ms" => .Some((TIME, 0.001)),
+        "hz" => .Some((FREQUENCY, 1.0)), "khz" => .Some((FREQUENCY, 1000.0)),
+        "dppx" | "x" => .Some((RESOLUTION, 1.0)), "dpi" => .Some((RESOLUTION, 1.0 / 96.0)), "dpcm" => .Some((RESOLUTION, 2.54 / 96.0)),
+        "fr" => .Some((FLEX, 1.0)),
+        _ => .None,
+    }
+}
+
+priv fn main_unit(of: u64) -> str { match of { 0 => "px", 1 => "deg", 2 => "s", 3 => "hz", 4 => "dppx", 5 => "fr", 6 => "%", _ => "" } }
+
+/// Whether a unit is a length relative to a font, the window or a container.
+pub fn is_relative(unit: str) -> bool {
+    match unit {
+        "em" | "rem" | "ex" | "rex" | "ch" | "rch" | "cap" | "rcap" | "ic" | "ric" | "lh" | "rlh" | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" | "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax"
+        | "lvw" | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" | "dvw" | "dvh" | "dvi" | "dvb" | "dvmin" | "dvmax" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" => true,
+        _ => false,
+    }
+}
+
+/// What kind of thing a unit measures.
+pub fn unit_kind(unit: str) -> Option<u64> {
+    if unit.is_empty() { return .Some(NUMBER) }
+    if unit == "%" { return .Some(PERCENT) }
+    if fixed_unit(unit) is .Some(f) { return .Some(f.0) }
+    if is_relative(unit) { .Some(LENGTH) } else { .None }
+}
+
+pub fn is_math(name: str) -> bool {
+    match name {
+        "calc" | "-webkit-calc" | "min" | "max" | "clamp" | "round" | "mod" | "rem" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow" | "sqrt" | "hypot" | "log" | "exp" | "abs" | "sign" | "progress"
+        | "sibling-index" | "sibling-count" => true,
+        _ => false,
+    }
+}
+
+/// Reads the math function that is all of `t`.
+pub fn read_math(t: [Tok]) -> Option<Sum> { let s = read_loose(t)?; if s.words_in("-") { .Some(s) } else { .None } }
+
+/// The same, but with the words that relative colors have for their parts.
+fn read_loose(t: [Tok]) -> Option<Sum> {
+    if t.len() == 0 { return .None }
+    let .Func(name) = t[0] else { return .None }
+    if !is_math(name) || skip_value(t, 0) != t.len() { return .None }
+    read_call(name, inside(t))
+}
+
+priv fn read_call(name: str, body: Vec<Tok>) -> Option<Sum> {
+    if name == "calc" || name == "-webkit-calc" { return read_sum(body) }
+    if name.starts_with("sibling-") { return if body.len() == 0 { .Some(.Word("$name()")) } else { .None } }
+    let parts = split_commas(body)
+    let how = ""
+    let args: Vec<Sum> = []
+    for i in 0..parts.len() {
+        let k = keyword(parts[i])
+        if name == "round" && i == 0 && (k == "nearest" || k == "up" || k == "down" || k == "to-zero") { how = move k; continue }
+        if name == "clamp" && (i == 0 || i == 2) && k == "none" { args.push(.Word("none")); continue }
+        args.push(read_sum(parts[i])?)
+    }
+    let n = args.len()
+    let fine = match name {
+        "min" | "max" | "hypot" => n > 0,
+        "clamp" | "progress" => n == 3,
+        "round" | "log" => n == 1 || n == 2,
+        "mod" | "rem" | "atan2" | "pow" => n == 2,
+        _ => n == 1,
+    }
+    if fine { .Some(.Call { name: name.clone(), how, args }) } else { .None }
+}
+
+priv fn read_sum(t: [Tok]) -> Option<Sum> {
+    let i = skip_space(t, 0)
+    let list: Vec<Sum> = [read_product(t, mut i)?]
+    loop {
+        let at = skip_space(t, i)
+        if at >= t.len() { break }
+        let .Delim(c) = t[at] else { return .None }
+        // A plus or minus needs white space on both sides.
+        if (c != '+' && c != '-') || at == i || at + 1 >= t.len() || !(t[at + 1] is .Space) { return .None }
+        i = skip_space(t, at + 1)
+        let v = read_product(t, mut i)?
+        list.push(if c == '-' { .Neg([v]) } else { v })
+    }
+    if list.len() == 1 { .Some(list[0].clone()) } else { .Some(.Add(list)) }
+}
+
+priv fn read_product(t: [Tok], mut i: u64) -> Option<Sum> {
+    let list: Vec<Sum> = [read_atom(t, mut i)?]
+    loop {
+        let at = skip_space(t, i)
+        if at >= t.len() { break }
+        let .Delim(c) = t[at] else { break }
+        if c != '*' && c != '/' { break }
+        i = skip_space(t, at + 1)
+        let v = read_atom(t, mut i)?
+        list.push(if c == '/' { .Inv([v]) } else { v })
+    }
+    if list.len() == 1 { .Some(list[0].clone()) } else { .Some(.Mul(list)) }
+}
+
+priv fn read_atom(t: [Tok], mut i: u64) -> Option<Sum> {
+    i = skip_space(t, i)
+    if i >= t.len() { return .None }
+    let at = i
+    i = skip_value(t, at)
+    match t[at] {
+        .Num(n) => .Some(.Val { n, unit: "" }),
+        .Pct(n) => .Some(.Val { n, unit: "%" }),
+        .Dim { n, unit } => if unit_kind(unit) is .Some { .Some(.Val { n, unit: unit.clone() }) } else { .None },
+        .Open(c) => if c == '(' { read_sum(inside(t[at..i])) } else { .None },
+        .Func(name) => if is_math(name) { read_call(name, inside(t[at..i])) } else { .None },
+        .Ident(raw) => match std.text.ascii_lower_str(raw) {
+            "pi" => .Some(.Val { n: 3.141592653589793, unit: "" }),
+            "e" => .Some(.Val { n: 2.718281828459045, unit: "" }),
+            "infinity" => .Some(.Val { n: std.f64.INFINITY, unit: "" }),
+            "-infinity" => .Some(.Val { n: -std.f64.INFINITY, unit: "" }),
+            "nan" => .Some(.Val { n: std.f64.NAN, unit: "" }),
+            // The parts of a color, for relative ones.
+            "alpha" | "r" | "g" | "b" | "h" | "s" | "l" | "w" | "a" | "c" | "x" | "y" | "z" => .Some(.Word(std.text.ascii_lower_str(raw))),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// What a calculation comes to, or `.None` when its parts don't go together. Percentages count as `pct`.
+pub fn Sum.kind(s: Sum, pct: u64) -> Option<Kind> {
+    match s {
+        .Val { unit, .. } => { let k = unit_kind(unit)?; .Some(Kind.one(if k == PERCENT { pct } else { k })) },
+        .Word => .Some(Kind {}),
+        .Add(l) => same_kind(l, pct),
+        .Mul(l) => {
+            let out = Kind {}
+            for x in l { let k = x.kind(pct)?; for i in 0..7u64 { out.e[i] += k.e[i] } }
+            .Some(out)
+        },
+        .Neg(l) => l[0].kind(pct),
+        .Inv(l) => { let k = l[0].kind(pct)?; for i in 0..7u64 { k.e[i] = 0 - k.e[i] }; .Some(k) },
+        .Call { name, args, .. } => {
+            let first = same_kind(args, pct)?
+            let plain = first == Kind.one(NUMBER)
+            match name {
+                "sin" | "cos" | "tan" => if plain || first == Kind.one(ANGLE) { .Some(Kind {}) } else { .None },
+                "asin" | "acos" | "atan" => if plain { .Some(Kind.one(ANGLE)) } else { .None },
+                "atan2" => .Some(Kind.one(ANGLE)),
+                "pow" | "sqrt" | "log" | "exp" => if plain { .Some(first) } else { .None },
+                "sign" | "progress" => .Some(Kind {}),
+                "round" => if args.len() == 1 && !plain { .None } else { .Some(first) },
+                _ => .Some(first),
+            }
+        },
+    }
+}
+
+priv fn same_kind(l: Vec<Sum>, pct: u64) -> Option<Kind> {
+    let out: Option<Kind> = .None
+    for x in l {
+        if x is .Word(w) && w == "none" { continue }
+        let k = x.kind(pct)?
+        if out is .Some(have) { if !(have == k) { return .None } } else { out = .Some(k) }
+    }
+    out
+}
+
+/// Whether anything in it depends on where it is used.
+pub fn Sum.has_unit(s: Sum, unit: str) -> bool {
+    match s {
+        .Val { unit: u, .. } => u == unit,
+        .Word => false,
+        .Add(l) | .Mul(l) | .Neg(l) | .Inv(l) => { for x in l { if x.has_unit(unit) { return true } }; false },
+        .Call { args, .. } => { for x in args { if x.has_unit(unit) { return true } }; false },
+    }
+}
+
+/// Works out as much as can be known. With `u` this is the computed value; percentages of something else stay.
+pub fn Sum.simple(s: Sum, u: Option<Units>, pct: u64) -> Sum {
+    match s {
+        .Val { n, unit } => {
+            if fixed_unit(unit) is .Some(f) { return .Val { n: n * f.1, unit: main_unit(f.0) } }
+            if u is .Some(have) && is_relative(unit) && unit_px(n, unit, have) is .Some(v) { return .Val { n: v, unit: "px" } }
+            s.clone()
+        },
+        .Word => s.clone(),
+        .Neg(l) => {
+            let x = l[0].simple(u, pct)
+            match x { .Val { n, unit } => .Val { n: 0.0 - n, unit: unit.clone() }, .Neg(y) => y[0].clone(), _ => .Neg([x]) }
+        },
+        .Inv(l) => {
+            let x = l[0].simple(u, pct)
+            match x { .Val { n, unit } => if unit.is_empty() { .Val { n: 1.0 / n, unit: "" } } else { .Inv([x]) }, .Inv(y) => y[0].clone(), _ => .Inv([x]) }
+        },
+        .Add(l) => {
+            let out: Vec<Sum> = []
+            for raw in l {
+                let x = raw.simple(u, pct)
+                if x is .Add(more) { for y in more { add_to(mut out, y) } } else { add_to(mut out, x) }
+            }
+            if out.len() == 1 { out[0].clone() } else { .Add(out) }
+        },
+        .Mul(l) => {
+            let num: f64 = 1.0
+            let some = false
+            let rest: Vec<Sum> = []
+            for raw in l {
+                let x = raw.simple(u, pct)
+                let list: Vec<Sum> = if x is .Mul(more) { [y.clone() for y in more] } else { [x] }
+                for y in list {
+                    if y is .Val { n, unit } && unit.is_empty() { num *= n; some = true } else { rest.push(y.clone()) }
+                }
+            }
+            if rest.len() == 0 { return .Val { n: num, unit: "" } }
+            if rest.len() == 1 && some {
+                if rest[0] is .Val { n, unit } { return .Val { n: n * num, unit: unit.clone() } }
+                if rest[0] is .Add(parts) {
+                    let all = true
+                    for y in parts { if !(y is .Val) { all = false } }
+                    if all { return .Add([(if y is .Val { n, unit } { Sum.Val { n: n * num, unit: unit.clone() } } else { y.clone() }) for y in parts]) }
+                }
+            }
+            // Lengths by lengths, and the like, cancel out when all is known.
+            let known = true
+            let k = Kind {}
+            let total = num
+            for y in rest {
+                let (v, up): (Sum, bool) = if y is .Inv(z) { (z[0].clone(), false) } else { (y.clone(), true) }
+                let .Val { n, unit } = v else { known = false; break }
+                let of = unit_kind(unit) ?? NUMBER
+                if of == NUMBER || is_relative(unit) || (of == PERCENT && pct != PERCENT) { known = false; break }
+                if up { k.e[of] += 1; total *= n } else { k.e[of] -= 1; total /= n }
+            }
+            if known { for of in 0..8u64 { if k == Kind.one(of) { return .Val { n: total, unit: main_unit(of) } } } }
+            if some && num != 1.0 { rest.insert(0, .Val { n: num, unit: "" }) catch { _ => {} } }
+            if rest.len() == 1 { rest[0].clone() } else { .Mul(rest) }
+        },
+        .Call { name, how, args } => {
+            let l: Vec<Sum> = [x.simple(u, pct) for x in args]
+            call_simple(name, how, l, pct)
+        },
+    }
+}
+
+priv fn add_to(mut out: Vec<Sum>, x: Sum) {
+    if x is .Val { n, unit } {
+        for i in 0..out.len() {
+            let have: f64 = 0.0
+            let same = false
+            if out[i] is .Val { n: m, unit: w } && w == unit { have = m; same = true }
+            if same { out[i] = .Val { n: have + n, unit: unit.clone() }; return }
+        }
+    }
+    out.push(x.clone())
+}
+
+priv fn call_simple(name: str, how: str, args: Vec<Sum>, pct: u64) -> Sum {
+    let l: Vec<Sum> = args.clone()
+    if name == "clamp" {
+        // Without one of its ends it is something simpler.
+        let low = l[0] is .Word(_)
+        let high = l[2] is .Word(_)
+        if low && high { return l[1].clone() }
+        if low { return call_simple("min", "", [l[1].clone(), l[2].clone()], pct) }
+        if high { return call_simple("max", "", [l[0].clone(), l[1].clone()], pct) }
+    }
+    let nums: Vec<f64> = []
+    let unit = ""
+    let same = true
+    for i in 0..l.len() {
+        if l[i] is .Val { n, unit: w } {
+            if i == 0 { unit = w.clone() } else if w != unit { same = false }
+            nums.push(n)
+        } else {
+            same = false
+        }
+    }
+    // Which of two percentages is the greater depends on what they are of.
+    let free = !(unit == "%" && pct != PERCENT)
+    if same && free && (unit.is_empty() || !is_relative(unit) || name == "min" || name == "max" || name == "clamp" || name == "abs" || name == "sign") {
+        return match name {
+            "sin" | "cos" | "tan" => {
+                let r = if unit == "deg" { nums[0] / 57.29577951308232 } else { nums[0] }
+                .Val { n: turned_to(name, r), unit: "" }
+            },
+            "asin" => .Val { n: std.f64.asin(nums[0]) * 57.29577951308232, unit: "deg" },
+            "acos" => .Val { n: std.f64.acos(nums[0]) * 57.29577951308232, unit: "deg" },
+            "atan" => .Val { n: std.f64.atan(nums[0]) * 57.29577951308232, unit: "deg" },
+            "atan2" => .Val { n: std.f64.atan2(nums[0], nums[1]) * 57.29577951308232, unit: "deg" },
+            "sign" => .Val { n: if std.f64.is_nan(nums[0]) || nums[0] == 0.0 { nums[0] } else if nums[0] > 0.0 { 1.0 } else { -1.0 }, unit: "" },
+            "progress" => .Val { n: if nums[2] == nums[1] { 0.0 } else { std.num.clamp((nums[0] - nums[1]) / (nums[2] - nums[1]), 0.0, 1.0) }, unit: "" },
+            _ => .Val { n: work_out(name, how, nums), unit },
+        }
+    }
+    if name == "min" || name == "max" {
+        let out: Vec<Sum> = []
+        for x in l {
+            // One in another of its kind is part of it.
+            if x is .Call { name: other, args: more, .. } && other == name { for y in more { keep_best(mut out, y, name, pct) } } else { keep_best(mut out, x, name, pct) }
+        }
+        if out.len() == 1 { return out[0].clone() }
+        return .Call { name: name.clone(), how: "", args: out }
+    }
+    .Call { name: name.clone(), how: how.clone(), args: l }
+}
+
+priv fn keep_best(mut out: Vec<Sum>, x: Sum, name: str, pct: u64) {
+    if x is .Val { n, unit } && !(unit == "%" && pct != PERCENT) {
+        for i in 0..out.len() {
+            let have: Option<f64> = .None
+            if out[i] is .Val { n: m, unit: w } && w == unit { have = .Some(m) }
+            if have is .Some(m) {
+                out[i] = .Val { n: work_out(name, "", [m, n]), unit: unit.clone() }
+                return
+            }
+        }
+    }
+    out.push(x.clone())
+}
+
+/// Sines and such, exact where people expect it.
+priv fn turned_to(name: str, r: f64) -> f64 {
+    let deg = r * 57.29577951308232
+    let near = std.f64.round(deg)
+    if std.f64.abs(deg - near) < 1.0e-9 && std.f64.abs(near) < 1.0e9 {
+        let at = near.to_i64() % 360
+        if at < 0 { at += 360 }
+        match name {
+            "sin" => match at { 0 | 180 => return 0.0, 90 => return 1.0, 270 => return -1.0, 30 | 150 => return 0.5, 210 | 330 => return -0.5, _ => {} },
+            "cos" => match at { 90 | 270 => return 0.0, 0 => return 1.0, 180 => return -1.0, 60 | 300 => return 0.5, 120 | 240 => return -0.5, _ => {} },
+            _ => match at { 0 | 180 => return 0.0, 45 | 225 => return 1.0, 135 | 315 => return -1.0, 90 => return std.f64.INFINITY, 270 => return -std.f64.INFINITY, _ => {} },
+        }
+    }
+    match name { "sin" => std.f64.sin(r), "cos" => std.f64.cos(r), _ => std.f64.tan(r) }
+}
+
+priv fn work_out(name: str, how: str, v: Vec<f64>) -> f64 {
+    for x in v { if std.f64.is_nan(x) { return x } }
+    match name {
+        "min" => { let best = v[0]; for x in v { if x < best || (x == 0.0 && best == 0.0 && 1.0 / x < 0.0) { best = x } }; best },
+        "max" => { let best = v[0]; for x in v { if x > best || (x == 0.0 && best == 0.0 && 1.0 / x > 0.0) { best = x } }; best },
+        "clamp" => work_out("max", "", [v[0], work_out("min", "", [v[1], v[2]])]),
+        "abs" => std.f64.abs(v[0]),
+        "sqrt" => std.f64.sqrt(v[0]),
+        "exp" => std.f64.exp(v[0]),
+        "log" => if v.len() == 2 { std.f64.ln(v[0]) / std.f64.ln(v[1]) } else { std.f64.ln(v[0]) },
+        "pow" => std.f64.pow(v[0], v[1]),
+        "hypot" => { let sum: f64 = 0.0; for x in v { if std.f64.is_infinite(x) { return std.f64.INFINITY }; sum += x * x }; if v.len() == 1 { std.f64.abs(v[0]) } else { std.f64.sqrt(sum) } },
+        "mod" | "rem" => {
+            let (a, b) = (v[0], v[1])
+            if b == 0.0 || std.f64.is_infinite(a) { return std.f64.NAN }
+            if std.f64.is_infinite(b) { return if name == "rem" || (a < 0.0) == (b < 0.0) { a } else { std.f64.NAN } }
+            let r = a - b * std.f64.trunc(a / b)
+            if name == "mod" && r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+        },
+        "round" => {
+            let a = v[0]
+            let b = if v.len() == 2 { std.f64.abs(v[1]) } else { 1.0 }
+            if b == 0.0 || (std.f64.is_infinite(a) && std.f64.is_infinite(b)) { return std.f64.NAN }
+            if std.f64.is_infinite(a) { return a }
+            let down = a < 0.0 || (a == 0.0 && 1.0 / a < 0.0)
+            if std.f64.is_infinite(b) {
+                return match how {
+                    "up" => if a > 0.0 { std.f64.INFINITY } else if down { -0.0 } else { 0.0 },
+                    "down" => if a < 0.0 { -std.f64.INFINITY } else if down { -0.0 } else { 0.0 },
+                    _ => if down { -0.0 } else { 0.0 },
+                }
+            }
+            let k = a / b
+            let n = match how { "up" => std.f64.ceil(k), "down" => std.f64.floor(k), "to-zero" => std.f64.trunc(k), _ => std.f64.floor(k + 0.5) }
+            if n == 0.0 && down { -0.0 } else { n * b }
+        },
+        _ => v[0],
+    }
+}
+
+/// A number, percentage or length as a token.
+priv fn val_tok(n: f64, unit: str) -> Tok { if unit.is_empty() { .Num(n) } else if unit == "%" { .Pct(n) } else { .Dim { n, unit: unit.clone() } } }
+
+priv fn put_val(n: f64, unit: str, mut out: Vec<Tok>) {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+        out.push(.Ident(if std.f64.is_nan(n) { "NaN" } else if n > 0.0 { "infinity" } else { "-infinity" }))
+        if unit.is_empty() { return }
+        for t in [Tok.Space, Tok.Delim('*'), Tok.Space, val_tok(1.0, unit)] { out.push(t.clone()) }
+    } else {
+        out.push(val_tok(n, unit))
+    }
+}
+
+/// Numbers first, then percentages, then the rest by unit, and what isn't a plain value at the end.
+priv fn in_order(l: Vec<Sum>) -> Vec<Sum> {
+    let out: Vec<(str, Sum)> = [(match x { .Val { unit, .. } => if unit.is_empty() { "0" } else if unit == "%" { "1" } else { "2$unit" }, _ => "3" }, x.clone()) for x in l]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    [x.1.clone() for x in out]
+}
+
+priv fn Sum.put(s: Sum, mut out: Vec<Tok>, bare: bool) {
+    match s {
+        .Val { n, unit } => put_val(n, unit, mut out),
+        .Word(w) => {
+            if w.ends_with("()") { out.push(.Func(w[..w.len() - 2].clone())); out.push(.Close(')')) } else { out.push(.Ident(w.clone())) }
+        },
+        .Call { name, how, args } => {
+            out.push(.Func(name.clone()))
+            if !how.is_empty() && how != "nearest" { out.push(.Ident(how.clone())); out.push(.Comma) }
+            for i in 0..args.len() { if i > 0 { out.push(.Comma) }; args[i].put(mut out, true) }
+            out.push(.Close(')'))
+        },
+        _ => {
+            if !bare { out.push(.Open('(')) }
+            match s {
+                .Neg(l) => { for t in [Tok.Num(-1.0), Tok.Space, Tok.Delim('*'), Tok.Space] { out.push(t.clone()) }; l[0].put(mut out, false) },
+                .Inv(l) => { for t in [Tok.Num(1.0), Tok.Space, Tok.Delim('/'), Tok.Space] { out.push(t.clone()) }; l[0].put(mut out, false) },
+                .Add(l) => {
+                    let list = in_order(l)
+                    for i in 0..list.len() {
+                        if i == 0 { list[0].put(mut out, false); continue }
+                        out.push(.Space)
+                        let minus: Option<Sum> = match list[i] { .Neg(x) => .Some(x[0].clone()), .Val { n, unit } => if n < 0.0 { .Some(.Val { n: 0.0 - n, unit: unit.clone() }) } else { .None }, _ => .None }
+                        out.push(.Delim(if minus is .Some { '-' } else { '+' }))
+                        out.push(.Space)
+                        if minus is .Some(x) { x.put(mut out, false) } else { list[i].put(mut out, false) }
+                    }
+                },
+                .Mul(l) => {
+                    let list = in_order(l)
+                    for i in 0..list.len() {
+                        if i > 0 { out.push(.Space); out.push(.Delim(if list[i] is .Inv { '/' } else { '*' })); out.push(.Space) }
+                        if i > 0 && list[i] is .Inv(x) { x[0].put(mut out, false) } else { list[i].put(mut out, false) }
+                    }
+                },
+                _ => {},
+            }
+            if !bare { out.push(.Close(')')) }
+        },
+    }
+}
+
+/// The tokens of a math function.
+pub fn Sum.toks(s: Sum) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    if s is .Call { .. } { s.put(mut out, true); return out }
+    out.push(.Func("calc"))
+    s.put(mut out, true)
+    out.push(.Close(')'))
+    out
+}
+
+/// What it comes to when percentages are of `base`.
+pub fn Sum.at(s: Sum, base: f64) -> f64 {
+    match s {
+        .Val { n, unit } => if unit == "%" { n * base / 100.0 } else { n },
+        .Word => 0.0,
+        .Add(l) => { let out: f64 = 0.0; for x in l { out += x.at(base) }; out },
+        .Mul(l) => { let out: f64 = 1.0; for x in l { out *= x.at(base) }; out },
+        .Neg(l) => 0.0 - l[0].at(base),
+        .Inv(l) => 1.0 / l[0].at(base),
+        .Call { name, how, args } => {
+            let l: Vec<Sum> = [(if x is .Word { x.clone() } else { Sum.Val { n: x.at(base), unit: "" } }) for x in args]
+            if call_simple(name, how, l, NUMBER) is .Val { n, .. } { n } else { 0.0 }
+        },
+    }
+}
+
+/// Up to three straight lines: the middle one, kept between the others.
+@derive(Copy)
+priv struct Bent {
+    low: (f64, f64)
+    mid: (f64, f64)
+    high: (f64, f64)
+    bent: bool = false
+}
+
+priv fn straight(px: f64, pct: f64) -> Bent { Bent { low: (0.0 - 1.0e30, 0.0), mid: (px, pct), high: (1.0e30, 0.0) } }
+
+priv fn times(a: (f64, f64), k: f64) -> (f64, f64) { (a.0 * k, a.1 * k) }
+priv fn plus(a: (f64, f64), b: (f64, f64)) -> (f64, f64) { (a.0 + b.0, a.1 + b.1) }
+
+priv fn Sum.bend(s: Sum) -> Option<Bent> {
+    match s {
+        .Val { n, unit } => .Some(if unit == "%" { straight(0.0, n) } else { straight(n, 0.0) }),
+        .Neg(l) => .Some(l[0].bend()?.scale(-1.0)),
+        .Add(l) => {
+            let out = straight(0.0, 0.0)
+            for x in l {
+                let b = x.bend()?
+                if b.bent && out.bent { return .None }
+                let (bent, line) = if b.bent { (b, out.mid) } else { (out, b.mid) }
+                out = if bent.bent { Bent { low: plus(bent.low, line), mid: plus(bent.mid, line), high: plus(bent.high, line), bent: true } } else { let v = plus(bent.mid, line); straight(v.0, v.1) }
+            }
+            .Some(out)
+        },
+        .Mul(l) => {
+            let k: f64 = 1.0
+            let out: Option<Bent> = .None
+            for x in l {
+                if !x.has_unit("px") && !x.has_unit("%") { k *= x.at(0.0) } else if out is .None { out = .Some(x.bend()?) } else { return .None }
+            }
+            .Some((out?).scale(k))
+        },
+        .Call { name, args, .. } => {
+            let l: Vec<Bent> = []
+            for x in args { l.push(x.bend()?) }
+            match name {
+                "min" | "max" => {
+                    let less = name == "min"
+                    let out = l[0]
+                    for i in 1..l.len() {
+                        let b = l[i]
+                        if b.bent && !out.bent { let keep = out; out = b; b = keep }
+                        if out.bent {
+                            // One that already has an end gets the other.
+                            if less && !b.bent && out.high.0 > 1.0e20 { out.high = b.mid } else if !less && !b.bent && out.low.0 < -1.0e20 { out.low = b.mid } else { return .None }
+                        } else if less { out.high = b.mid; out.bent = true } else { out.low = b.mid; out.bent = true }
+                    }
+                    .Some(out)
+                },
+                "clamp" => if l[0].bent || l[1].bent || l[2].bent { .None } else { .Some(Bent { low: l[0].mid, mid: l[1].mid, high: l[2].mid, bent: true }) },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn Bent.scale(b: Bent, k: f64) -> Bent {
+    if k >= 0.0 { Bent { low: times(b.low, k), mid: times(b.mid, k), high: times(b.high, k), bent: b.bent } } else { Bent { low: times(b.high, k), mid: times(b.mid, k), high: times(b.low, k), bent: b.bent } }
+}
+
+/// A simplified length as layout wants it.
+pub fn Sum.size(s: Sum, u: Units) -> Size {
+    if s.bend() is .Some(b) {
+        if !b.bent { return .Len { px: b.mid.0, pct: b.mid.1 } }
+        return .Bent { low: b.low.0.to_f32(), low_pct: b.low.1.to_f32(), mid: b.mid.0.to_f32(), mid_pct: b.mid.1.to_f32(), high: b.high.0.to_f32(), high_pct: b.high.1.to_f32() }
+    }
+    // Anything stranger goes by the width of the window.
+    px(s.at(u.vw))
+}
+
+/// Rewrites a function for the specified value.
+priv fn tidied(src: str, pct: u64) -> str {
+    let .Some(s) = read_math(trimmed(tokenize(src))) else { return "bad" }
+    if s.kind(pct) is .None { return "wrong" }
+    show_toks(s.simple(.None, pct).toks())
+}
+
+test "sums" {
+    assert tidied("calc(1px + 2px)", LENGTH) == "calc(3px)"
+    assert tidied("calc(1in + 10% + 2em - 1em)", LENGTH) == "calc(10% + 1em + 96px)"
+    assert tidied("calc(2 * (10% + 5px))", LENGTH) == "calc(20% + 10px)"
+    assert tidied("calc(1px+2px)", LENGTH) == "bad"
+    assert tidied("calc(1px + 2)", LENGTH) == "wrong"
+    assert tidied("min(1px, 2px, 50%)", LENGTH) == "min(1px, 50%)"
+    assert tidied("calc(10px - (5% + 1em))", LENGTH) == "calc(10px - (5% + 1em))"
+    assert tidied("calc(sin(30deg) + 1)", PERCENT) == "calc(1.5)"
+    assert tidied("round(up, 7px, 5px)", PERCENT) == "calc(10px)"
+    assert tidied("calc(1px / 0)", PERCENT) == "calc(infinity * 1px)"
+    assert tidied("calc(10px * 2px / 4px)", PERCENT) == "calc(5px)"
+    assert tidied("clamp(none, 1em, 2px)", PERCENT) == "min(1em, 2px)"
+    let .Some(s) = read_math(tokenize("min(50%, 300px)")) else { assert false; return }
+    assert s.size(Units {}).or_zero(1000.0) == 300.0
+    assert s.size(Units {}).or_zero(100.0) == 50.0
+}
