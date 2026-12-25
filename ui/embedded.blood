@@ -35,7 +35,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
 <script>
   const $ = (id) => document.getElementById(id), tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
   let shown = "";
-  $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell("again"); $("more").onclick = () => tell("tab");
+  $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell($("again").classList.contains("busy") ? "stop" : "again"); $("more").onclick = () => tell("tab");
   $("where").onfocus = () => $("where").select();
   $("where").onkeydown = (e) => {
     if (e.key === "Enter") { tell("go", $("where").value); $("where").blur(); }
@@ -57,7 +57,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
     $("back").disabled = !back; $("on").disabled = !on;
     $("find").classList.toggle("on", finding);
     $("count").textContent = count; $("note").textContent = note;
-    $("again").classList.toggle("busy", busy);
+    $("again").classList.toggle("busy", busy); $("again").textContent = busy ? "\u2715" : "\u21bb"; $("again").title = busy ? "Stop" : "Reload";
   }
   function edit(id) { $(id).focus(); $(id).select(); }
 </script>

@@ -47,6 +47,14 @@ pub service Web {
     fn secret() -> Vec<u8>
     /// Fetches with every rule of the web kept by someone else, for a page that isn't trusted to.
     fn load(asks: Vec<Ask>) -> Vec<Answer> { [failed(a.url, "there is nobody to ask") for a in asks] }
+    /// Starts a request whose answer comes in later, or answers false where that can't be done.
+    fn begin(id: u32, ask: Ask) -> bool { false }
+    /// Opens a web socket, as `begin` does.
+    fn talk(id: u32, ask: Ask, protocols: Vec<str>) -> bool { false }
+    fn write(id: u32, text: bool, data: Vec<u8>) { }
+    fn hang_up(id: u32, code: f64, reason: str) { }
+    /// Forgets about a request.
+    fn drop(id: u32) { }
     /// Sets cookies as a page's scripts may, and answers with those they may see, as a jar's lines.
     fn bake(lines: Vec<str>) -> str { "" }
 }

@@ -85,7 +85,7 @@ pub fn main() fails { std.sys.IoError } {
     }
     if args.len() == 4 && args[0] == "--tab-process" {
         provide { std.sys.Host, float.host.Cage, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road), http.Client.Reactor(float.net.wires()) } {
-            provide { http.Client.Decompress(256 * 1024 * 1024), float.net.Live } { float.host.keeper_main(args[1], args[2], args[3])? }
+            provide { http.Client.Decompress(256 * 1024 * 1024), float.net.Live } { float.host.keeper_main(args[1], args[2], args[3]) }
         }
         return
     }

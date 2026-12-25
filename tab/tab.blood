@@ -25,6 +25,11 @@ pub struct Tab {
     /// Whether someone is watching, so that frames shouldn't come faster than they can be seen.
     pub paced: bool = false
     framed: f64 = 0.0
+    /// Files on their way, by the number of the request, with what is here of them.
+    flying: Map<u32, (float.page.Want, float.page.Answer)> = Map.new()
+    next: u32 = 0x4000_0000
+    /// Whether an answer may have changed the cookies.
+    crumbs: bool = false
 }
 
 /// What a page is made with.
@@ -186,18 +191,34 @@ priv fn Tab.need_sheets(mut t: Tab) needs { float.page.Web } {
     }
 }
 
+priv fn sent_for(w: float.page.Want, from: str) -> float.page.Ask { float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] } }
+
 /// Fetches files the page wants and hands them over.
 priv fn Tab.give(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.Web } {
     let from = t.vm.world[0].page.url.clone()
     let asks: Vec<float.page.Ask> = []
-    for w in list { asks.push(float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] }) }
+    for w in list { asks.push(sent_for(w, from)) }
     let got: Vec<float.page.Answer> = []
     for a in asks { if t.vm.world[0].blobs.get_view(a.url) is .Some(b) { got.push(b.to_owned()) } }
     if got.len() != asks.len() { got = t.vm.world[0].net.load(asks) }
-    for i in 0..list.len() {
-        let fine = t.vm.world[0].page.give(list[i], got[i])
-        let url = t.vm.str(list[i].url.clone())
-        let _ = t.call(if list[i].what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(fine)])
+    for i in 0..list.len() { t.hand(list[i], got[i]) }
+}
+
+priv fn Tab.hand(mut t: Tab, w: float.page.Want, a: float.page.Answer) needs { float.page.Web } {
+    let fine = t.vm.world[0].page.give(w, a)
+    let url = t.vm.str(w.url.clone())
+    let _ = t.call(if w.what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(fine)])
+}
+
+/// Sends for files that can come when they like, where that can be done.
+priv fn Tab.send_for(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.Web } {
+    if !t.vm.world[0].net.far { t.give(list); return }
+    let from = t.vm.world[0].page.url.clone()
+    for w in list {
+        if t.vm.world[0].blobs.get_view(w.url) is .Some(_) { t.give([w.clone()]); continue }
+        t.next += 1
+        let _ = t.flying.insert(t.next, (w.clone(), float.page.failed(w.url, "")))
+        let _ = float.page.Web.begin(t.next, sent_for(w, from))
     }
 }
 
@@ -222,31 +243,101 @@ priv fn Tab.serve_modules(mut t: Tab) needs { float.page.Web } {
     }
 }
 
-/// Fetches what scripts asked for and answers them.
+/// Fetches what scripts asked for and answers them, sooner or later.
 priv fn Tab.answer(mut t: Tab, list: Vec<float.js.Request>) needs { float.page.Web } {
+    if t.vm.world[0].net.far {
+        for r in list { let _ = float.page.Web.begin(r.id, r.ask) }
+        return
+    }
     let asks: Vec<float.page.Ask> = []
     for r in list { asks.push(r.ask.clone()) }
     let got = t.vm.world[0].net.load(asks)
-    t.bake(true)
     for i in 0..list.len() {
-        let a: view float.page.Answer = got[i]
-        let heads: Vec<float.js.Val> = []
-        let typed = false
-        for h in a.headers {
-            if std.text.ascii_lower_str(h.0) == "content-type" { typed = true }
-            heads.push(t.vm.str(h.0.clone()))
-            heads.push(t.vm.str(h.1.clone()))
-        }
-        if !typed && !a.kind.is_empty() { heads.push(t.vm.str("content-type")); heads.push(t.vm.str(a.kind.clone())) }
-        if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
-        let args: Vec<float.js.Val> = [.Num(list[i].id.to_f64()), .Bool(a.status != 0), .Num(a.status.to_f64())]
-        args.push(t.vm.str(reason(a.status)))
-        args.push(t.vm.str(a.url.clone()))
-        args.push(t.vm.array(heads))
-        args.push(t.vm.bytes(a.body.clone()))
-        let _ = t.call("answer", args)
+        let id = list[i].id
+        t.begun(id, got[i])
+        if got[i].status == 0 { continue }
+        if got[i].body.len() > 0 { t.piece(id, got[i].body) }
+        t.ended(id, "")
     }
 }
+
+/// An answer has begun to come in; its body comes in pieces.
+pub fn Tab.begun(mut t: Tab, id: u32, a: float.page.Answer) needs { float.page.Web } {
+    if t.flying.remove(id) is .Some(f) {
+        if a.status == 0 { t.hand(f.0, a) } else { let _ = t.flying.insert(id, (f.0, a.clone())) }
+        return
+    }
+    t.crumbs = true
+    let heads: Vec<float.js.Val> = []
+    let typed = false
+    for h in a.headers {
+        if std.text.ascii_lower_str(h.0) == "content-type" { typed = true }
+        heads.push(t.vm.str(h.0.clone()))
+        heads.push(t.vm.str(h.1.clone()))
+    }
+    if !typed && !a.kind.is_empty() { heads.push(t.vm.str("content-type")); heads.push(t.vm.str(a.kind.clone())) }
+    if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
+    let args: Vec<float.js.Val> = [.Num(id.to_f64()), .Bool(a.status != 0), .Num(a.status.to_f64())]
+    args.push(t.vm.str(reason(a.status)))
+    args.push(t.vm.str(a.url.clone()))
+    args.push(t.vm.array(heads))
+    let _ = t.call("answer", args)
+}
+
+pub fn Tab.piece(mut t: Tab, id: u32, data: Vec<u8>) needs { float.page.Web } {
+    if t.flying.remove(id) is .Some(f) {
+        let (w, a) = f
+        for b in data { a.body.push(b) }
+        let _ = t.flying.insert(id, (w, move a))
+        return
+    }
+    let args: Vec<float.js.Val> = [.Num(id.to_f64()), t.vm.bytes(data.clone())]
+    let _ = t.call("piece", args)
+}
+
+pub fn Tab.ended(mut t: Tab, id: u32, why: str) needs { float.page.Web } {
+    if t.flying.remove(id) is .Some(f) { t.hand(f.0, f.1); return }
+    let args: Vec<float.js.Val> = [.Num(id.to_f64()), t.vm.str(why.clone())]
+    let _ = t.call("ended", args)
+}
+
+pub fn Tab.opened(mut t: Tab, id: u32, protocol: str) needs { float.page.Web } { let args: Vec<float.js.Val> = [.Num(id.to_f64()), t.vm.str(protocol.clone())]; let _ = t.call("opened", args) }
+
+pub fn Tab.said(mut t: Tab, id: u32, text: bool, data: Vec<u8>) needs { float.page.Web } {
+    let args: Vec<float.js.Val> = [.Num(id.to_f64()), if text { t.vm.str(std.text.from_utf8_lossy(data)) } else { t.vm.bytes(data.clone()) }]
+    let _ = t.call("said", args)
+}
+
+pub fn Tab.hung_up(mut t: Tab, id: u32, code: f64, reason: str, clean: bool) needs { float.page.Web } {
+    if !clean && !reason.is_empty() { t.vm.console.push("WebSocket: $reason") }
+    let args: Vec<float.js.Val> = [.Num(id.to_f64()), .Num(code), t.vm.str(reason.clone()), .Bool(clean)]
+    let _ = t.call("hungUp", args)
+}
+
+/// Gives up on everything that is still on its way.
+pub fn Tab.halt(mut t: Tab) needs { float.page.Web } {
+    for id in t.flying.keys() {
+        float.page.Web.drop(id)
+        if t.flying.remove(id) is .Some(f) { t.hand(f.0, float.page.failed(f.0.url, "stopped")) }
+    }
+    let _ = t.call("halt", [])
+}
+
+/// Does what else scripts want of the network.
+priv fn Tab.grant(mut t: Tab, list: Vec<float.js.Wish>) needs { float.page.Web } {
+    let from = t.vm.world[0].page.url.clone()
+    for w in list {
+        match w {
+            .Drop { id } => float.page.Web.drop(id),
+            .Talk { id, url, protocols } => { if !float.page.Web.talk(id, float.page.Ask { url: url.clone(), from: from.clone() }, protocols) { t.hung_up(id, 1006.0, "", false) } },
+            .Write { id, text, data } => float.page.Web.write(id, text, data),
+            .HangUp { id, code, reason } => float.page.Web.hang_up(id, code, reason),
+        }
+    }
+}
+
+/// Whether nothing is left that the page has to wait for before it has loaded.
+priv fn Tab.settled(mut t: Tab) -> bool needs { float.page.Web } { t.vm.world[0].requests.len() == 0 && t.vm.world[0].page.wanted.len() == 0 && t.flying.len() == 0 && t.call("settled", []) is .Bool(true) }
 
 priv fn reason(status: u64) -> str {
     match status { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
@@ -267,16 +358,17 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     for _ in 0..50 {
         t.vm.world[0].page.refresh()
         let busy = false
-        t.bake(false)
+        t.bake(std.mem.replace(mut t.crumbs, false))
         if t.vm.wanted.len() > 0 { busy = true; t.serve_modules() }
         let files = std.mem.take(mut t.vm.world[0].page.wanted)
-        if files.len() > 0 { busy = true; t.give(files) }
+        if files.len() > 0 { busy = true; t.send_for(files) }
         let list = std.mem.take(mut t.vm.world[0].requests)
         if list.len() > 0 { busy = true; t.answer(list) }
+        let wishes = std.mem.take(mut t.vm.world[0].wishes)
+        if wishes.len() > 0 { busy = true; t.grant(wishes) }
         if !busy { break }
-        t.bake(true)
     }
-    if t.stage is .Loading && t.vm.world[0].requests.len() == 0 && t.call("settled", []) is .Bool(true) {
+    if t.stage is .Loading && t.settled() {
         t.stage = .Loaded
         let _ = t.call("loaded", [])
         let _ = t.call("tick", [.Bool(true)])
@@ -288,7 +380,7 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     if frame { t.framed = now }
     let next = if t.call("tick", [.Bool(frame)]) is .Num(n) { n } else { -1.0 }
     // The last frame may just have come in, and then the page itself has loaded.
-    if t.stage is .Loading && t.vm.world[0].requests.len() == 0 && t.call("settled", []) is .Bool(true) { return 0.0 }
+    if t.stage is .Loading && t.settled() { return 0.0 }
     if t.paced && next >= 0.0 && next < 4.0 { next = if frame { 15.0 } else { 4.0 } }
     if t.vm.wanted.len() > 0 || t.vm.world[0].requests.len() > 0 { 0.0 } else { next }
 }

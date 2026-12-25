@@ -226,7 +226,21 @@ expose(TextEncoder, TextDecoder, Blob, File, FileList, FileReader, FormData);
 
 let askId = 0;
 const asks = new Map();
-const ask = (method, url, headers, body, f, script = true) => { const id = ++askId; asks.set(id, f); $.ask(id, method, url, headers, body, script); return id; };
+/** Sends a request whose answer `x` hears in parts: `head`, `piece` and then `over`, with what went wrong if anything did. */
+const askParts = (method, url, headers, body, x, script = true) => { const id = ++askId; asks.set(id, x); $.ask(id, method, url, headers, body, script); return id; };
+/** Sends a request and hands over the answer once all of it is here. */
+const ask = (method, url, headers, body, f, script = true, holds = true) => {
+  let a; const list = [];
+  return askParts(method, url, headers, body, { holds, head(h) { if (h.ok) a = h; else f(h); }, piece(b) { list.push(new Uint8Array(b)); }, over(why) { if (why) { f({ ok: false, why }); return; } a.bytes = whole_(list.length === 1 ? list[0] : joinBytes(list)); f(a); } }, script);
+};
+const dropAsk = (id) => { if (asks.delete(id)) $.drop(id); };
+/** The body of an answer, part of which is still to come. */
+class Coming { constructor() { this.list = []; this.done = false; this.why = null; this.wake = []; this.id = 0; } }
+const comes = (c, b) => { if (b) c.list.push(new Uint8Array(b)); const l = c.wake; c.wake = []; for (const f of l) f(); };
+const endComing = (c, why) => { if (c.done) return; c.done = true; c.why = why; comes(c); };
+const moreOf = (c) => new Promise((f) => c.wake.push(f));
+const allOf = async (c) => { while (!c.done) await moreOf(c); if (c.why) throw c.why; return c.list.length === 1 ? c.list[0].slice().buffer : whole_(joinBytes(c.list)); };
+const streamComing = (c) => { let i = 0; return new ReadableStream({ type: "bytes", async pull(k) { while (i >= c.list.length && !c.done) await moreOf(c); if (i < c.list.length) { k.enqueue(c.list[i++].slice()); return; } if (c.why) { k.error(c.why); return; } k.close(); k.byobRequest?.respond(0); }, cancel() { if (!c.done) dropAsk(c.id); } }); };
 const header = (k) => { k = lower(str(k)); if (!/^[!#$%&'*+\-.^_`|~\da-z]+$/.test(k)) throw new TypeError(`'${k}' is not a valid header name`); return k; };
 class Headers {
   constructor(init = undefined) { of(this).list = []; if (init === undefined || init === null) return; if (init instanceof Headers) of(this).list = of(init).list.map((x) => [...x]); else if (init[Symbol.iterator]) for (const p of init) { const l = [...p]; if (l.length !== 2) throw new TypeError("Each header must be a pair"); this.append(l[0], l[1]); } else for (const k of Object.keys(init)) this.append(k, init[k]); }
@@ -238,8 +252,8 @@ pairs(Headers, (o) => of(o).list);
 /** A body's bytes, and the type they have unless told otherwise. */
 const bodyOf = (v) => v === null || v === undefined ? [null, null] : v instanceof Blob ? [of(v).bytes, v.type || null] : v instanceof URLSearchParams ? [$.bytes(v.toString()), "application/x-www-form-urlencoded;charset=UTF-8"] : v instanceof FormData ? (() => { const [b, m] = multipart(v); return [b, `multipart/form-data; boundary=${m}`]; })() : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? [whole_(bytesOf(v)), null] : v instanceof ReadableStream ? [v, null] : [$.bytes(str(v).toWellFormed()), "text/plain;charset=UTF-8"];
 const body = {
-  get body() { const s = of(this); if (s.body === null) return null; return s.stream ??= s.body instanceof ReadableStream ? s.body : streamOf(() => new Uint8Array(s.body.slice(0))); }, get bodyUsed() { const s = of(this); return !!(s.used || s.stream && own.get(s.stream).disturbed); },
-  async arrayBuffer() { const s = of(this); if (s.used || s.stream && (own.get(s.stream).reader || own.get(s.stream).disturbed)) throw new TypeError("The body has already been read"); if (s.body === null) return new ArrayBuffer(0); s.used = true; if (s.body instanceof ReadableStream) { const l = []; for await (const c of s.body) l.push(typeof c === "string" ? bytesOf(c) : c); return whole_(joinBytes(l)); } return s.body.slice(0); },
+  get body() { const s = of(this); if (s.body === null) return null; return s.stream ??= s.body instanceof ReadableStream ? s.body : s.body instanceof Coming ? streamComing(s.body) : streamOf(() => new Uint8Array(s.body.slice(0))); }, get bodyUsed() { const s = of(this); return !!(s.used || s.stream && own.get(s.stream).disturbed); },
+  async arrayBuffer() { const s = of(this); if (s.used || s.stream && (own.get(s.stream).reader || own.get(s.stream).disturbed)) throw new TypeError("The body has already been read"); if (s.body === null) return new ArrayBuffer(0); s.used = true; if (s.body instanceof ReadableStream) { const l = []; for await (const c of s.body) l.push(typeof c === "string" ? bytesOf(c) : c); return whole_(joinBytes(l)); } return s.body instanceof Coming ? allOf(s.body) : s.body.slice(0); },
   async text() { const t = $.bytes(await this.arrayBuffer()); return t[0] === "\ufeff" ? t.slice(1) : t; }, async json() { return JSON.parse(await this.text()); }, async blob() { return new Blob([await this.arrayBuffer()], { type: this.headers.get("content-type") ?? "" }); }, async bytes() { return new Uint8Array(await this.arrayBuffer()); },
   async formData() { const t = await this.text(), f = new FormData(); const m = /boundary=("?)([^";]+)\1/.exec(this.headers.get("content-type") ?? ""); if (!m) { for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; } for (const part of t.split("--" + m[2]).slice(1, -1)) { const i = part.indexOf("\r\n\r\n"), n = /name="([^"]*)"/.exec(part), file = /filename="([^"]*)"/.exec(part.slice(0, i)), v = part.slice(i + 4, -2); f.append(n?.[1] ?? "", file ? new File([v], file[1]) : v); } return f; },
 };
@@ -271,22 +285,26 @@ mix(Response, body);
 /** Fetches `data:` and `blob:` addresses without the network. */
 const local = (url) => { if (url.startsWith("blob:")) { const b = blobs.get(url.replace(/#.*/, "")); return b ? { ok: true, status: 200, text: "OK", url, headers: ["content-type", b.type], bytes: of(b).bytes } : { ok: false, why: "The blob is gone" }; } return null; };
 const request = (method, url, headers, body_, f) => { const l = local(url); if (l) { queueTask(() => f(l)); return 0; } return ask(method, url, headers, body_, f); };
+const requestParts = (method, url, headers, body_, x) => { const l = local(url); if (l) { queueTask(() => { x.head(l); if (!l.ok) return; if (l.bytes.byteLength) x.piece(l.bytes); x.over(""); }); return 0; } return askParts(method, url, headers, body_, x); };
 const fetch = function fetch(to, init = undefined) {
   return new Promise((ok, no) => {
     const r = new Request(to, init), s = of(r);
     if (s.signal.aborted) { no(s.signal.reason); return; }
-    let over = false;
-    s.signal.addEventListener("abort", () => { if (over) return; over = true; asks.delete(id); no(s.signal.reason); });
-    const send = (b) => request(s.method, s.url, [...s.headers].flat().concat(s.credentials === "omit" ? ["float-credentials", "omit"] : s.credentials === "include" ? ["float-credentials", "include"] : []), b ?? "", (a) => {
-      if (over) return;
-      over = true;
-      if (!a.ok) { no(new TypeError("Failed to fetch")); return; }
-      const res = new Response(), t = of(res); const h = new Headers(); for (let i = 0; i < a.headers.length; i += 2) { try { h.append(a.headers[i], a.headers[i + 1]); } catch { } }
-      Object.assign(t, { status: a.status, statusText: a.text, headers: h, url: a.url.replace(/#.*/, ""), redirected: a.url.replace(/#.*/, "") !== s.url.replace(/#.*/, ""), body: [204, 304].includes(a.status) ? null : a.bytes, type: $.url(a.url)?.[10] === here().origin ? "basic" : "cors" });
-      ok(res);
-    });
-    let id = 0;
-    if (s.body instanceof ReadableStream) new Response(s.body).arrayBuffer().then((b) => { id = send(b); }, no); else id = send(s.body);
+    let over = false, id = 0, coming = null;
+    s.signal.addEventListener("abort", () => { if (over) return; over = true; dropAsk(id); no(s.signal.reason); if (coming) endComing(coming, s.signal.reason); });
+    const x = {
+      head(a) {
+        if (over) return;
+        if (!a.ok) { over = true; no(new TypeError("Failed to fetch")); return; }
+        const res = new Response(), t = of(res); const h = new Headers(); for (let i = 0; i < a.headers.length; i += 2) { try { h.append(a.headers[i], a.headers[i + 1]); } catch { } }
+        coming = new Coming(); coming.id = id;
+        Object.assign(t, { status: a.status, statusText: a.text, headers: h, url: a.url.replace(/#.*/, ""), redirected: a.url.replace(/#.*/, "") !== s.url.replace(/#.*/, ""), body: [204, 304].includes(a.status) ? null : coming, type: $.url(a.url)?.[10] === here().origin ? "basic" : "cors" });
+        ok(res);
+      },
+      piece(b) { if (!over) comes(coming, b); }, over(why) { if (over) return; over = true; if (!coming) { no(new TypeError("Failed to fetch")); return; } endComing(coming, why ? new TypeError("The connection was lost") : null); },
+    };
+    const send = (b) => { id = requestParts(s.method, s.url, [...s.headers].flat().concat(s.credentials === "omit" ? ["float-credentials", "omit"] : s.credentials === "include" ? ["float-credentials", "include"] : []), b ?? "", x); };
+    if (s.body instanceof ReadableStream || s.body instanceof Coming) new Response(s.body instanceof Coming ? streamComing(s.body) : s.body).arrayBuffer().then(send, no); else send(s.body);
   });
 };
 class XMLHttpRequestEventTarget extends EventTarget { }
@@ -296,10 +314,10 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() { super(); Object.assign(of(this), { state: 0, headers: [], got: null, kind: "", ms: 0, creds: false }); }
   get readyState() { return of(this).state; } get status() { return of(this).got?.status ?? 0; } get statusText() { return of(this).got?.text ?? ""; } get responseURL() { return of(this).got?.url.replace(/#.*/, "") ?? ""; } get upload() { return of(this).up ??= new XMLHttpRequestUpload(); }
   get responseType() { return of(this).kind; } set responseType(v) { if (["", "text", "json", "blob", "arraybuffer", "document"].includes(v)) of(this).kind = v; } get timeout() { return of(this).ms; } set timeout(v) { of(this).ms = +v || 0; } get withCredentials() { return of(this).creds; } set withCredentials(v) { of(this).creds = !!v; }
-  get responseText() { const s = of(this); if (s.kind !== "" && s.kind !== "text") oops("InvalidStateError", "The response is not text."); return s.got && s.state > 2 ? s.words ??= textIn(s.got.bytes, this.getResponseHeader("content-type") ?? "") : ""; }
+  get responseText() { const s = of(this); if (s.kind !== "" && s.kind !== "text") oops("InvalidStateError", "The response is not text."); s.fresh?.(); s.fresh = null; return s.got && s.state > 2 ? s.words ??= textIn(s.got.bytes, this.getResponseHeader("content-type") ?? "") : ""; }
   get responseXML() { return this.responseText ? new DOMParser().parseFromString(this.responseText, /html/.test(this.getResponseHeader("content-type") ?? "") ? "text/html" : "text/xml") : null; }
   get response() { const s = of(this); if (s.kind === "" || s.kind === "text") return this.responseText; if (s.state !== 4 || !s.got) return null; if (s.value !== undefined) return s.value; try { return s.value = s.kind === "json" ? JSON.parse($.bytes(s.got.bytes)) : s.kind === "blob" ? new Blob([s.got.bytes], { type: this.getResponseHeader("content-type") ?? "" }) : s.kind === "arraybuffer" ? s.got.bytes : new DOMParser().parseFromString($.bytes(s.got.bytes), "text/html"); } catch { return null; } }
-  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); asks.delete(s.id); Object.assign(s, { method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
+  open(method, url, _async = true) { need(arguments, 2, "open"); const p = $.url(str(url), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${url}' is not a valid address.`); const s = of(this); if (_async === false) $.log("XMLHttpRequest: a page can't wait for an answer here; it comes later"); dropAsk(s.id); Object.assign(s, { turn: null, up: s.up, method: /^(get|head|post|put|delete|options)$/i.test(method) ? upper(method) : str(method), url: p[0], headers: [], got: null, words: undefined, value: undefined, sent: false, over: false }); setStage(this, 1); }
   setRequestHeader(k, v) { const s = of(this); if (s.state !== 1 || s.sent) oops("InvalidStateError", "The request is not open."); k = header(k); const x = s.headers.find((h) => h[0] === k); if (x) x[1] += ", " + v; else s.headers.push([k, str(v).trim()]); }
   overrideMimeType(v) { of(this).mime = v; }
   getResponseHeader(k) { const h = of(this).got?.headers ?? []; k = lower(str(k)); const out = []; for (let i = 0; i < h.length; i += 2) if (lower(h[i]) === k) out.push(h[i + 1]); return out.length ? out.join(", ") : null; }
@@ -310,12 +328,20 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const [b, type] = /^(GET|HEAD)$/.test(s.method) ? [null, null] : bodyOf(v);
     if (type && !s.headers.some((h) => h[0] === "content-type")) s.headers.push(["content-type", type]);
     s.sent = true; fire(this, "loadstart", {}, ProgressEvent);
-    const end = (type_, got) => { if (s.over) return; s.over = true; s.got = got; const n = got?.bytes.byteLength ?? 0, init = { lengthComputable: n > 0, loaded: n, total: n }; if (got) { setStage(this, 2); setStage(this, 3); fire(this, "progress", init, ProgressEvent); } setStage(this, 4); fire(this, type_, init, ProgressEvent); fire(this, "loadend", init, ProgressEvent); };
+    let last = 0; const list = [], turn = s.turn = {};
+    const size = () => { const n = list.reduce((n, b) => n + b.length, 0), all = +this.getResponseHeader("content-length") || 0; return { lengthComputable: all > 0 && !this.getResponseHeader("content-encoding"), loaded: n, total: this.getResponseHeader("content-encoding") ? 0 : all }; };
+    const gather = () => { if (s.got) { s.got.bytes = whole_(joinBytes(list)); s.words = undefined; } };
+    const end = (type_) => { if (s.over) return; s.over = true; const init = type_ === "load" ? size() : { loaded: 0, total: 0 }; if (type_ !== "load") s.got = null; else gather(); s.fresh = null; setStage(this, 4); if (s.turn !== turn) return; if (type_ !== "load" && s.up) { fire(s.up, type_, init, ProgressEvent); fire(s.up, "loadend", init, ProgressEvent); } fire(this, type_, init, ProgressEvent); if (s.turn === turn) fire(this, "loadend", init, ProgressEvent); };
     s.end = end;
-    if (s.ms > 0) queueTask(() => { if (!s.over) { asks.delete(s.id); end("timeout", null); } }, s.ms);
-    s.id = request(s.method, s.url, s.headers.flat().concat(s.creds ? ["float-credentials", "include"] : []), b ?? "", (a) => end(a.ok ? "load" : "error", a.ok ? a : null));
+    if (s.ms > 0) queueTask(() => { if (!s.over && s.turn === turn) { dropAsk(s.id); end("timeout"); } }, s.ms);
+    if (b !== null && s.up) { const n = b.byteLength ?? b.length ?? 0; fire(s.up, "loadstart", { lengthComputable: true, loaded: 0, total: n }, ProgressEvent); s.sentUp = () => { const i = { lengthComputable: true, loaded: n, total: n }; for (const t of ["progress", "load", "loadend"]) fire(s.up, t, i, ProgressEvent); }; }
+    s.id = requestParts(s.method, s.url, s.headers.flat().concat(s.creds ? ["float-credentials", "include"] : []), b ?? "", {
+      head: (a) => { if (s.over || s.turn !== turn) return; if (!a.ok) { end("error"); return; } s.sentUp?.(); s.sentUp = null; s.got = a; a.bytes = new ArrayBuffer(0); setStage(this, 2); },
+      piece: (p) => { if (s.over || s.turn !== turn) return; list.push(new Uint8Array(p)); s.fresh = gather; const t = performance.now(); if (s.state < 3 || t - last > 50) { last = t; setStage(this, 3); if (s.turn === turn) fire(this, "progress", size(), ProgressEvent); } },
+      over: (why) => { if (s.over || s.turn !== turn) return; if (why) { end("error"); return; } if (s.state < 3) setStage(this, 3); if (s.turn === turn) { fire(this, "progress", size(), ProgressEvent); end("load"); } },
+    });
   }
-  abort() { const s = of(this); asks.delete(s.id); if (s.sent && !s.over) s.end("abort", null); s.state = 0; }
+  abort() { const s = of(this); dropAsk(s.id); if (s.sent && !s.over) s.end("abort"); if (s.state === 4) s.state = 0; s.got = null; }
 }
 const setStage = (x, n) => { of(x).state = n; fire(x, "readystatechange"); };
 handlers(XMLHttpRequest.prototype, ["readystatechange"]);
@@ -517,7 +543,7 @@ const storage = (kept, save) => { const s = new Storage(own); of(s).map = new Ma
 class Navigator {
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
-  javaEnabled() { return false; } sendBeacon(u, b = null) { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) return false; const [x, t] = bodyOf(b); request("POST", p[0], t ? ["content-type", t] : [], x ?? "", () => { }); return true; } vibrate() { return false; }
+  javaEnabled() { return false; } sendBeacon(u, b = null) { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); ask("POST", p[0], ["float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
   get clipboard() { return { writeText: (t) => { $.copy?.(str(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException("Reading the clipboard is not allowed.", "NotAllowedError")) }; } get permissions() { return { query: (d) => Promise.resolve({ name: d?.name, state: "denied", onchange: null, addEventListener() { }, removeEventListener() { } }) }; }
 }
 class Performance extends EventTarget {
@@ -542,9 +568,61 @@ class MessageChannel { constructor() { const a = Object.create(MessagePort.proto
 const channels = new Set();
 class BroadcastChannel extends EventTarget { constructor(n) { super(); of(this).name = str(n); channels.add(this); } get name() { return of(this).name; } postMessage(v) { v = structuredClone(v); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => fire(c, "message", { data: v }, MessageEvent)); } close() { channels.delete(this); } }
 handlers(BroadcastChannel.prototype, ["message", "messageerror"]);
-class WebSocket extends EventTarget { constructor(u) { super(); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", "This is not a valid address."); Object.assign(of(this), { url: p[0], state: 0 }); queueTask(() => { of(this).state = 3; fire(this, "error"); fire(this, "close", { code: 1006 }, window.CloseEvent); }); } get url() { return of(this).url; } get readyState() { return of(this).state; } get bufferedAmount() { return 0; } get protocol() { return ""; } get extensions() { return ""; } get binaryType() { return of(this).kind ?? "blob"; } set binaryType(v) { of(this).kind = v; } send() { if (of(this).state === 0) oops("InvalidStateError", "The connection isn't open yet."); } close() { of(this).state = 3; } }
+const sockets = new Map();
+class WebSocket extends EventTarget {
+  constructor(u, names = []) {
+    super(); need(arguments, 1, "WebSocket");
+    const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`);
+    const url = p[0].replace(/^http(s?):/, "ws$1:"); if (!/^wss?:/.test(url)) oops("SyntaxError", "A web socket's address starts with ws: or wss:."); if (url.includes("#")) oops("SyntaxError", "A web socket's address can't have a fragment.");
+    names = isObj(names) && names[Symbol.iterator] ? [...names].map(str) : [str(names)];
+    if (names.some((n) => !/^[!#$%&'*+\-.^_`|~\w]+$/.test(n)) || new Set(names.map(lower)).size !== names.length) oops("SyntaxError", "The protocols are not valid.");
+    const s = Object.assign(of(this), { url, state: 0, kind: "blob", queued: 0, name: "", id: ++askId });
+    sockets.set(s.id, {
+      opened: (name) => { if (s.state !== 0) return; if (names.length && !names.includes(name) && name) { this.close(); return; } s.state = 1; s.name = name; fire(this, "open"); },
+      said: (v) => { if (s.state !== 1) return; fire(this, "message", { data: typeof v === "string" ? v : s.kind === "arraybuffer" ? v : new Blob([v]), origin: $.url(url)[10] }, MessageEvent); },
+      shut: (code, reason, wasClean) => { s.state = 3; s.queued = 0; if (!wasClean) fire(this, "error"); fire(this, "close", { code, reason: wasClean ? reason : "", wasClean }, window.CloseEvent); },
+    });
+    $.talk(s.id, url, names);
+  }
+  get url() { return of(this).url; } get readyState() { return of(this).state; } get bufferedAmount() { return of(this).queued; } get protocol() { return of(this).name; } get extensions() { return ""; }
+  get binaryType() { return of(this).kind; } set binaryType(v) { if (v === "blob" || v === "arraybuffer") of(this).kind = v; }
+  send(v) {
+    need(arguments, 1, "send"); const s = of(this); if (s.state === 0) oops("InvalidStateError", "The connection isn't open yet.");
+    const b = v instanceof Blob ? of(v).bytes : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? whole_(bytesOf(v)) : str(v).toWellFormed(), n = typeof b === "string" ? $.bytes(b).byteLength : b.byteLength;
+    s.queued += n; if (s.state !== 1) return;
+    $.write(s.id, b); queueTask(() => { s.queued = Math.max(0, s.queued - n); });
+  }
+  close(code = undefined, reason = undefined) {
+    if (code !== undefined) { code = Math.min(65535, Math.max(0, Math.round(+code || 0))); if (code !== 1000 && !(code >= 3000 && code <= 4999)) oops("InvalidAccessError", `The code must be 1000 or between 3000 and 4999, not ${code}.`); }
+    if (reason !== undefined && $.bytes(str(reason).toWellFormed()).byteLength > 123) oops("SyntaxError", "The reason is too long.");
+    const s = of(this); if (s.state > 1) return;
+    if (s.state === 0) { s.state = 2; const x = sockets.get(s.id); sockets.delete(s.id); $.drop(s.id); queueTask(() => x.shut(1006, "", false)); return; }
+    s.state = 2; $.hangUp(s.id, code ?? (reason === undefined ? 0 : 1000), str(reason ?? "").toWellFormed());
+  }
+}
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); handlers(WebSocket.prototype, ["open", "message", "error", "close"]);
-expose(MediaQueryList, Storage, Navigator, Performance, PerformanceObserver, Crypto, Screen, Location, History, MessagePort, MessageChannel, BroadcastChannel, WebSocket);
+class EventSource extends EventTarget {
+  constructor(u, init = undefined) { super(); need(arguments, 1, "EventSource"); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); Object.assign(of(this), { url: p[0], creds: !!init?.withCredentials, state: 0, id: 0, wait: 3000, last: "" }); connectSource(this); }
+  get url() { return of(this).url; } get readyState() { return of(this).state; } get withCredentials() { return of(this).creds; }
+  close() { const s = of(this); s.state = 2; dropAsk(s.id); }
+}
+constants(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 }); handlers(EventSource.prototype, ["open", "message", "error"]);
+const connectSource = (e) => {
+  const s = of(e), dec = new TextDecoder(); let rest = "", first = true, data = [], type = "", from = "", last = s.last;
+  const lost = () => { if (s.state === 2) return; s.state = 0; fire(e, "error"); if (s.state === 0) queueTask(() => { if (s.state === 0) connectSource(e); }, s.wait); };
+  const line = (l) => {
+    if (l === "") { s.last = last; if (data.length) fire(e, type || "message", { data: data.join("\n"), origin: from, lastEventId: s.last }, MessageEvent); data = []; type = ""; return; }
+    const i = l.indexOf(":"); if (i === 0) return; const k = i < 0 ? l : l.slice(0, i), v = i < 0 ? "" : l.slice(i + 1).replace(/^ /, "");
+    if (k === "data") data.push(v); else if (k === "event") type = v; else if (k === "id") { if (!v.includes("\0")) last = v; } else if (k === "retry" && /^\d+$/.test(v)) s.wait = +v;
+  };
+  s.id = askParts("GET", s.url, ["accept", "text/event-stream", "cache-control", "no-store", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
+    stop() { s.state = 2; fire(e, "error"); },
+    head(a) { if (s.state === 2) return; if (!a.ok) { lost(); return; } if (a.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(headerIn(a, "content-type"))) { s.state = 2; dropAsk(s.id); fire(e, "error"); return; } from = $.url(a.url)[10]; s.state = 1; fire(e, "open"); },
+    piece(b) { let t = dec.decode(b, { stream: true }); if (first && t) { first = false; t = t.replace(/^\ufeff/, ""); } rest += t; for (;;) { const m = /\r\n|\n|\r(?!$)/.exec(rest); if (!m || s.state === 2) break; const l = rest.slice(0, m.index); rest = rest.slice(m.index + m[0].length); line(l); } },
+    over() { if (rest.endsWith("\r")) line(rest.slice(0, -1)); lost(); },
+  });
+};
+expose(MediaQueryList, Storage, Navigator, Performance, PerformanceObserver, Crypto, Screen, Location, History, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource);
 
 
 const cloneInto = (v, seen, top) => {
@@ -666,9 +744,12 @@ let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
 const hooks = {
   tick, jobs() { $.jobs(); },
-  answer(id, ok, status, text, url, headers, bytes) { const f = asks.get(id); asks.delete(id); if (f) f({ ok, status, text, url, headers, bytes }); },
+  answer(id, ok, status, text, url, headers) { const x = asks.get(id); if (!ok) asks.delete(id); x?.head({ ok, status, text, url, headers }); },
+  piece(id, b) { asks.get(id)?.piece(b); }, ended(id, why) { const x = asks.get(id); asks.delete(id); x?.over(why); },
+  opened(id, name) { sockets.get(id)?.opened(name); }, said(id, v) { sockets.get(id)?.said(v); }, hungUp(id, code, why, clean) { const x = sockets.get(id); sockets.delete(id); x?.shut(code, why, clean); },
+  halt() { for (const [id, x] of [...asks]) { dropAsk(id); if (x.stop) x.stop(); else x.over("stopped"); } },
   picture(url, ok) { settlePicture(url, ok); }, sheet(url, ok) { const l = sheets.get(url); sheets.delete(url); for (const f of l ?? []) f(ok); },
-  settled() { return !framesPending(document) && !readerIn(document); },
+  settled() { if (framesPending(document) || readerIn(document)) return false; for (const x of asks.values()) if (x.holds) return false; return true; },
   waiting() { return asks.size + pictures.size; },
   script(e) { return reach(document, e); }, blocked() { return of(document).parser.blocked; }, late() { return of(document).parser.late.shift() ?? null; },
   src(e) { return e.src; }, isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },

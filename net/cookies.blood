@@ -29,6 +29,12 @@ pub struct Jar {
     pub fresh: Vec<Cookie> = []
 }
 
+/// Takes over another jar's cookies, keeping those just set here.
+pub fn Jar.renew(mut j: Jar, move by: Jar) {
+    for c in j.fresh { by.put(c) }
+    j.list = std.mem.take(mut by.list)
+}
+
 /// Endings under which anyone can have a name, besides plain top-level domains.
 const SHARED: [str; 58] = ["co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "com.br", "com.cn", "com.hk", "com.tw", "com.sg", "com.my", "com.mx", "com.ar", "com.tr", "com.ua", "co.kr", "co.in", "co.za", "co.il", "com.pl", "com.vn", "com.ph", "co.id", "co.th", "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "cloudfront.net", "azurewebsites.net", "fly.dev", "onrender.com", "surge.sh", "glitch.me", "repl.co", "ngrok.io", "r2.dev", "s3.amazonaws.com", "myshopify.com", "wordpress.com"]
 

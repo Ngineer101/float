@@ -391,6 +391,7 @@ fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.
     if key == "F5" { s.again(); return true }
     if key == "F6" { s.edit("where"); return true }
     if key == "Escape" && s.finding { s.stop_finding(); return true }
+    if key == "Escape" && s.panes[s.at].busy { s.say(float.host.msg('P')) }
     if !control { return false }
     match low {
         "l" => s.edit("where"),
@@ -434,6 +435,7 @@ fn Shell.obey(mut s: Shell) needs { float.page.Web, std.sys.Fs, std.sys.Unix, st
         "back" => s.travel(-1.0),
         "on" => s.travel(1.0),
         "again" => s.again(),
+        "stop" => s.say(float.host.msg('P')),
         "tab" => { s.add(BLANK); s.edit("where") },
         "go" => { s.on_bar = false; s.go(meant(more), false) },
         "page" => { s.on_bar = false },

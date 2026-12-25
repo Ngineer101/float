@@ -33,7 +33,11 @@ pub struct Keeper {
     home: str
     /// Where files are saved.
     saves: str
-    net: float.net.Net = float.net.Net {}
+    /// What has been asked for and is not here yet, by the order's number.
+    errands: Map<u64, Errand> = Map.new()
+    /// The order for the page to come.
+    going: u64 = 0
+    next: u64 = 1
     cookies_at: i64 = 0
     past: Vec<Stop> = []
     at: u64 = 0
@@ -48,9 +52,28 @@ pub struct Keeper {
 /// How a page comes into the history.
 priv enum Way { New, Replace, Back { to: u64 } }
 
+/// What the keeper does with what the network brings, unless it is for the page.
+priv enum Errand {
+    /// A page to show, with as much of it as is here.
+    Page { way: Way, source: bool, got: float.page.Answer }
+    /// A file to save.
+    Save { got: float.page.Answer, path: str, size: u64 }
+}
+
 /// Runs a tab for the window listening at `path`.
-pub fn keeper_main(path: str, home: str, saves: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } fails { std.sys.IoError } {
+pub fn keeper_main(path: str, home: str, saves: str) needs { float.page.Web, http.Client, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
     die_with_parent()
+    let o = float.net.office()
+    scope {
+        let hands = fork { o.work() }
+        keep_tab(o, path, home, saves) catch { e => std.sys.Stdio.eprintln("float: $e") }
+        o.stop()
+        let _ = hands.join()
+    }
+    (move o).close()
+}
+
+fn keep_tab(o: float.net.Office, path: str, home: str, saves: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let program = std.sys.Process.self_path()?
     let fd = std.sys.Unix.connect(path)?
     std.sys.Net.set_nonblocking(fd, true) ?? ()
@@ -58,8 +81,9 @@ pub fn keeper_main(path: str, home: str, saves: str) needs { float.page.Web, std
     let listener = std.sys.Unix.listen_with_mode(own, 2, 0o600) catch { e => { std.sys.Net.close(move fd) ?? (); fail e } }
     let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close(move fd) ?? (); std.sys.Net.close(move listener) ?? (); fail e } }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    o.listen(mut poller)
     let k = Keeper { shell: wire(move fd), poller: move poller, listener: move listener, path: own.clone(), program, home: home.clone(), saves: saves.clone() }
-    while !k.quitting && !k.shell.broken { k.round() }
+    while !k.quitting && !k.shell.broken { k.round(o) }
     k.sweep(0)
     let Keeper { shell, rooms, poller: p, listener: l, .. } = move k
     for r in move rooms { let Room { wire: w, child, .. } = move r; w.close(); child.abort() }
@@ -78,7 +102,7 @@ fn Keeper.watch(mut k: Keeper) needs { std.sys.Poll } {
 }
 
 /// Waits for something to happen, and sees to it.
-fn Keeper.round(mut k: Keeper) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.round(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     k.watch()
     let out: Vec<std.sys.PollEvent> = []
     let _ = std.sys.Poll.wait(mut k.poller, mut out, .None) ?? 0
@@ -94,17 +118,18 @@ fn Keeper.round(mut k: Keeper) needs { float.page.Web, std.sys.Unix, std.sys.Net
             }
         }
     }
-    loop { if k.shell.next() is .Some(g) { k.told(mut g) } else { break } }
-    k.listen()
+    loop { if k.shell.next() is .Some(g) { k.told(o, mut g) } else { break } }
+    k.listen(o)
+    for x in o.reports() { k.heard(o, x) }
 }
 
 /// Hears out the page.
-fn Keeper.listen(mut k: Keeper) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.listen(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     loop {
         if k.rooms.is_empty() { return }
         let last = k.rooms.len() - 1
         let .Some(g) = k.rooms[last].wire.next() else { break }
-        k.asked(last, mut g)
+        k.asked(o, last, mut g)
     }
     let last = k.rooms.len() - 1
     if k.rooms[last].wire.broken {
@@ -113,18 +138,19 @@ fn Keeper.listen(mut k: Keeper) needs { float.page.Web, std.sys.Unix, std.sys.Ne
         k.sweep(0)
         if !url.starts_with("float:") {
             let a = float.page.Answer { url: url.clone(), status: 200, kind: "text/html", body: std.bytes.of_str("<!doctype html><title>This page stopped working</title><body style='font:16px sans-serif;margin:15vh auto;max-width:36em;padding:0 1em;color:#333'><h1 style='font-size:1.5em'>This page stopped working</h1><p>Reload to try it again.</p>") }
-            k.show(a, .Replace)
+            k.show(o, a, .Replace)
         }
     }
 }
 
 /// What the window says.
-fn Keeper.told(mut k: Keeper, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     match g.kind {
-        'G' => { let url = g.text(); let again = g.flag(); k.go(float.page.Ask { url }, if again { .Replace } else { .New }) },
-        'B' => k.travel(g.num().to_i64()),
+        'G' => { let url = g.text(); let again = g.flag(); k.go(o, float.page.Ask { url }, if again { .Replace } else { .New }) },
+        'B' => k.travel(o, g.num().to_i64()),
         'X' => { k.quitting = true },
-        'V' => { let url = g.text(); k.download(url) },
+        'P' => { k.halt(o); if k.rooms.len() > 0 { let i = k.rooms.len() - 1; k.rooms[i].wire.queue(msg('w')) } },
+        'V' => { let url = g.text(); k.download(o, url) },
         _ => {
             if g.kind == 'Z' { k.w = g.num(); k.h = g.num() }
             if k.rooms.len() > 0 { let i = k.rooms.len() - 1; k.rooms[i].wire.queue(pass(g)) }
@@ -136,36 +162,38 @@ fn Keeper.told(mut k: Keeper, mut g: Got) needs { float.page.Web, std.sys.Unix, 
 fn pass(g: Got) -> Msg { let m = msg(g.kind); m.b.push_bytes(g.b); m }
 
 /// What a page asks for, or tells.
-fn Keeper.asked(mut k: Keeper, r: u64, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let page = k.rooms[r].url.clone()
+    let room = k.rooms[r].id
     match g.kind {
         'L' => {
             let asks: Vec<float.page.Ask> = []
-            for _ in 0..std.num.min(g.whole(), 4096) {
-                let a = g.ask()
-                // Who asks is known here; that it is no visit, too.
-                a.from = page.clone()
-                for i in 0..a.headers.len() { if a.headers[i].0 == "float-kind" && a.headers[i].1 == "page" { a.headers[i] = ("float-kind", "") } }
-                asks.push(a)
-            }
-            k.busy(true)
-            k.cookies_in()
-            let got = k.net.load(asks)
-            k.cookies_out()
-            k.busy(false)
-            let m = msg('A')
-            for a in got { m.answer(a) }
-            k.rooms[r].wire.queue(move m)
+            for _ in 0..std.num.min(g.whole(), 4096) { asks.push(fair(g.ask(), page)) }
+            k.cookies(o)
+            o.order(float.net.Order { room, id: room << 32, work: .Fetch { asks } }, true)
         },
+        'l' => {
+            let n = number(mut g)
+            let a = fair(g.ask(), page)
+            k.cookies(o)
+            // What is sent for good outlives its page, and nobody hears of its answer.
+            for h in a.headers { if h.0 == "float-parting" { k.next += 1; o.order(float.net.Order { room: 0, id: k.next - 1, work: .Fetch { asks: [a.clone()] } }, false); return } }
+            o.order(float.net.Order { room, id: room << 32 | n, work: .Stream { ask: a } }, false)
+        },
+        't' => { let id = room << 32 | number(mut g); k.cookies(o); let ask = fair(g.ask(), page); o.order(float.net.Order { room, id, work: .Talk { ask, protocols: g.texts() } }, false) },
+        's' => { let id = room << 32 | number(mut g); let text = g.flag(); o.post(id, if text { .Text { data: g.text() } } else { .Data { data: g.bytes() } }) },
+        'c' => { let id = room << 32 | number(mut g); let code = g.whole(); o.post(id, .Bye { code, reason: g.text() }) },
+        'd' => o.drop(room << 32 | number(mut g)),
+        'y' => { k.rooms[r].busy = g.flag(); k.busy() },
         'C' => {
             let from = float.url.parse(page, .None) ?? float.url.Url {}
             let m = msg('A')
             if from.scheme is "http" | "https" {
-                k.cookies_in()
+                k.cookies(o)
                 let now = float.page.Web.now()
-                for line in g.texts() { k.net.jar.set(line, from, now, true) }
-                k.cookies_out()
-                m.text(k.net.jar.seen(from, now).save(now))
+                let lines = g.texts()
+                m.text(o.desk.with { mut d => { for line in lines { d.net.jar.set(line, from, now, true) }; d.net.jar.seen(from, now).save(now) } })
+                if lines.len() > 0 { k.cookies(o) }
             } else { m.text("") }
             k.rooms[r].wire.queue(move m)
         },
@@ -189,17 +217,17 @@ fn Keeper.asked(mut k: Keeper, r: u64, mut g: Got) needs { float.page.Web, std.s
             let to = k.at.to_i64() + g.num().to_i64()
             if to >= 0 && to < k.past.len().to_i64() && k.past[to.to_u64()].room == k.rooms[r].id { k.at = to.to_u64(); k.rooms[r].url = k.past[k.at].url.clone(); k.where_now() }
         },
-        'T' => k.travel(g.num().to_i64()),
+        'T' => k.travel(o, g.num().to_i64()),
         'G' => {
             let a = g.ask()
             a.from = page
             a.headers = []
             a.script = false
-            k.go(a, if g.flag() { .Replace } else { .New })
+            k.go(o, a, if g.flag() { .Replace } else { .New })
         },
         'B' => {
             let url = g.text()
-            if url.starts_with("download:") { let to = url[9..].clone(); if to.starts_with("http") { k.download(to) }; return }
+            if url.starts_with("download:") { let to = url[9..].clone(); if to.starts_with("http") { k.download(o, to) }; return }
             // Only the window can open a tab.
             let to = float.url.parse(url, .None) ?? float.url.Url {}
             let here = float.url.parse(page, .None) ?? float.url.Url {}
@@ -233,7 +261,24 @@ priv fn site(url: str) -> str {
 /// Whether a page may call itself this without being loaded anew.
 priv fn may_be(page: str, url: str) -> bool { site(page) == site(url) }
 
-fn Keeper.busy(mut k: Keeper, on: bool) needs { std.sys.Net } { let m = msg('L'); m.flag(on); k.shell.queue(move m) }
+/// The number a page has given something, or one for what it shouldn't have sent.
+priv fn number(mut g: Got) -> u64 { std.num.min(g.whole(), 0x7fff_ffff) }
+
+/// What a page asks for, with what it can't be believed about set right.
+priv fn fair(a: float.page.Ask, page: str) -> float.page.Ask {
+    let out = a.clone()
+    // Who asks is known here; that it is no visit, too.
+    out.from = page.clone()
+    for i in 0..out.headers.len() { if out.headers[i].0 == "float-kind" && out.headers[i].1 == "page" { out.headers[i] = ("float-kind", "") } }
+    out
+}
+
+/// Tells the window whether anything is still on its way.
+fn Keeper.busy(mut k: Keeper) needs { std.sys.Net } {
+    let m = msg('L')
+    m.flag(k.going != 0 || k.errands.len() > 0 || (k.rooms.len() > 0 && k.rooms[k.rooms.len() - 1].busy))
+    k.shell.queue(move m)
+}
 
 /// Tells the window where the tab is. The page itself has no say in that.
 fn Keeper.where_now(mut k: Keeper) needs { std.sys.Net } {
@@ -244,7 +289,7 @@ fn Keeper.where_now(mut k: Keeper) needs { std.sys.Net } {
     k.shell.queue(move m)
 }
 
-fn Keeper.travel(mut k: Keeper, steps: i64) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.travel(mut k: Keeper, o: float.net.Office, steps: i64) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let to = k.at.to_i64() + steps
     if steps == 0 || to < 0 || to >= k.past.len().to_i64() { return }
     let i = to.to_u64()
@@ -258,28 +303,124 @@ fn Keeper.travel(mut k: Keeper, steps: i64) needs { float.page.Web, std.sys.Unix
         k.where_now()
         return
     }
-    k.go(float.page.Ask { url: k.past[i].url.clone() }, .Back { to: i })
+    k.go(o, float.page.Ask { url: k.past[i].url.clone() }, .Back { to: i })
 }
 
-/// Goes to an address: fetches it, and shows what comes unless it is something to save.
-fn Keeper.go(mut k: Keeper, ask: float.page.Ask, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
-    k.busy(true)
+/// Goes to an address, in place of any other it was about to go to. The page stays until the
+/// next one is here.
+fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) needs { float.page.Web, std.sys.Net, std.sys.Fs } {
+    k.give_up(o)
     let a = ask.clone()
     let source = a.url.starts_with("view-source:")
     if source { a.url = a.url[12..].clone() }
     a.headers.push(("float-kind", "page"))
-    k.cookies_in()
-    let got = k.net.load([a])[0].clone()
-    k.cookies_out()
-    if source && got.status != 0 {
-        got.url = "view-source:${got.url}"
-        got.kind = "text/plain;charset=${float.page.charset_of(got.body, got.kind, "windows-1252")}"
+    k.going = k.send(o, a, .Page { way: way.clone(), source, got: float.page.Answer { url: "" } })
+    k.busy()
+}
+
+/// Sends for something the keeper sees to itself.
+priv fn Keeper.send(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, move e: Errand) -> u64 needs { float.page.Web, std.sys.Fs } {
+    let id = k.next
+    k.next += 1
+    k.cookies(o)
+    let _ = k.errands.insert(id, move e)
+    o.order(float.net.Order { room: 0, id, work: .Stream { ask: ask.clone() } }, true)
+    id
+}
+
+/// Stops going where it was going.
+fn Keeper.give_up(mut k: Keeper, o: float.net.Office) {
+    if k.going == 0 { return }
+    o.drop(k.going)
+    let _ = k.errands.remove(k.going)
+    k.going = 0
+}
+
+/// Stops everything that is on its way.
+fn Keeper.halt(mut k: Keeper, o: float.net.Office) needs { std.sys.Net, std.sys.Fs } {
+    k.give_up(o)
+    for id in k.errands.keys() {
+        o.drop(id)
+        let .Some(e) = k.errands.remove(id) else { continue }
+        if e is .Save { path, .. } { if !path.is_empty() { std.sys.Fs.remove(path) ?? (); k.note("Stopped saving ${last_of(path)}") } }
     }
-    if got.status == 204 || got.status == 205 { k.busy(false); return }
-    let how = std.text.ascii_lower_str(got.header("content-disposition"))
-    if got.status != 0 && (how.trim().starts_with("attachment") || !shows(got.kind)) { k.save(got); k.busy(false); return }
-    k.show(got, way)
-    k.busy(false)
+    k.busy()
+}
+
+/// Hears what the network has brought.
+fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if x.room != 0 {
+        if k.rooms.is_empty() || k.rooms[k.rooms.len() - 1].id != x.room { return }
+        if x.news is .Head { .. } | .Fetched { .. } | .End { .. } { k.cookies(o) }
+        let m = told_of(x)
+        let r = k.rooms.len() - 1
+        k.rooms[r].wire.queue(move m)
+        return
+    }
+    let .Some(e) = k.errands.remove(x.id) else { return }
+    match x.news {
+        .Head { answer } => {
+            k.cookies(o)
+            let how = std.text.ascii_lower_str(answer.header("content-disposition"))
+            match move e {
+                .Page { way, source, .. } => {
+                    if answer.status == 0 { k.going = 0; k.show(o, answer, way); k.busy(); return }
+                    if answer.status == 204 || answer.status == 205 { o.drop(x.id); k.going = 0; k.busy(); return }
+                    if how.trim().starts_with("attachment") || !shows(answer.kind) {
+                        k.going = 0
+                        let _ = k.errands.insert(x.id, .Save { got: answer.clone(), path: k.place_for(answer), size: 0 })
+                    } else { let _ = k.errands.insert(x.id, .Page { way, source, got: answer.clone() }) }
+                },
+                .Save { .. } => {
+                    if !answer.ok() { o.drop(x.id); k.note("Couldn't save ${answer.url}"); k.busy(); return }
+                    let _ = k.errands.insert(x.id, .Save { got: answer.clone(), path: k.place_for(answer), size: 0 })
+                },
+            }
+        },
+        .Piece { data } => {
+            match move e {
+                .Page { way, source, got } => { for b in data { got.body.push(b) }; let _ = k.errands.insert(x.id, .Page { way, source, got: move got }) },
+                .Save { got, path, size } => {
+                    size += data.len()
+                    let fine = add_to(path, data)
+                    if !fine { o.drop(x.id); k.note("Couldn't save ${last_of(path)}"); k.busy(); return }
+                    k.note("Saving ${last_of(path)} – ${size / 1024} KB")
+                    let _ = k.errands.insert(x.id, .Save { got: move got, path, size })
+                },
+            }
+        },
+        .End { why } => {
+            match move e {
+                .Page { way, source, got } => {
+                    k.going = 0
+                    // A page cut short is better than none, as long as there is anything of it.
+                    if !why.is_empty() && got.body.is_empty() { got = float.page.failed(got.url, why) }
+                    if source && got.status != 0 {
+                        got.kind = "text/plain;charset=${float.page.charset_of(got.body, got.kind, "windows-1252")}"
+                        got.url = "view-source:${got.url}"
+                    }
+                    k.show(o, got, way)
+                },
+                .Save { path, .. } => k.note(if why.is_empty() { "Saved ${last_of(path)} in ${last_of(k.saves)}" } else { "Saved only part of ${last_of(path)}" }),
+            }
+            k.busy()
+        },
+        _ => {},
+    }
+}
+
+/// A report as the page hears it.
+priv fn told_of(x: float.net.Report) -> Msg {
+    let id = (x.id & 0x7fff_ffff).to_f64()
+    match x.news {
+        .Fetched { answers } => { let m = msg('A'); for a in answers { m.answer(a) }; m },
+        .Head { answer } => { let m = msg('h'); m.num(id); m.answer(answer); m },
+        .Piece { data } => { let m = msg('p'); m.num(id); m.bytes(data); m },
+        .End { why } => { let m = msg('e'); m.num(id); m.text(why); m },
+        .Open { protocol } => { let m = msg('o'); m.num(id); m.text(protocol); m },
+        .Said { text, data } => { let m = msg('t'); m.num(id); m.flag(text); m.bytes(data); m },
+        .Shut { code, reason, clean } => { let m = msg('c'); m.num(id); m.num(code); m.text(reason); m.flag(clean); m },
+    }
 }
 
 /// Whether Float can show this kind of thing.
@@ -289,8 +430,8 @@ priv fn shows(kind: str) -> bool {
 }
 
 /// Puts a fetched page into a process of its own, in place of the one before.
-fn Keeper.show(mut k: Keeper, a: float.page.Answer, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
-    k.dismiss()
+fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    k.dismiss(o)
     k.sweep(0)
     let y: f64 = 0.0
     let state = ""
@@ -305,7 +446,8 @@ fn Keeper.show(mut k: Keeper, a: float.page.Answer, way: Way) needs { float.page
         },
     }
     k.where_now()
-    if !k.start(a.url) {
+    if k.errands.is_empty() { k.note("") }
+    if !k.start(o, a.url) {
         std.sys.Stdio.eprintln("float: a page's process can't be started")
         return
     }
@@ -320,9 +462,11 @@ fn Keeper.show(mut k: Keeper, a: float.page.Answer, way: Way) needs { float.page
     m.num(y)
     let last = k.rooms.len() - 1
     k.rooms[last].wire.queue(move m)
+    k.rooms[last].busy = true
+    k.busy()
 }
 
-fn Keeper.start(mut k: Keeper, url: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let c = std.sys.command(k.program)
     c.args = ["--page-process", k.path.clone()]
     c.stdout = .Null
@@ -332,13 +476,15 @@ fn Keeper.start(mut k: Keeper, url: str) -> bool needs { std.sys.Unix, std.sys.N
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let id = k.next_room
     k.next_room += 1
+    // What the page before asked for has no one to go to any more.
+    o.serve(id)
     std.sys.Poll.register_fd(mut k.poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) ?? ()
     k.rooms.push(Room { wire: wire(move fd), child: move child, id, url: url.clone() })
     true
 }
 
 /// Lets the page say goodbye, but not for longer than a moment.
-fn Keeper.dismiss(mut k: Keeper) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.dismiss(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if k.rooms.is_empty() { return }
     let r = k.rooms.len() - 1
     let until = float.page.Web.now() + 300.0
@@ -356,7 +502,7 @@ fn Keeper.dismiss(mut k: Keeper) needs { float.page.Web, std.sys.Unix, std.sys.N
             let .Some(g) = k.rooms[r].wire.next() else { break }
             match g.kind {
                 'Q' => return,
-                'K' | 'S' | 'C' | 'X' | 'L' => k.asked(r, mut g),
+                'K' | 'S' | 'C' | 'X' | 'L' => k.asked(o, r, mut g),
                 _ => {},
             }
         }
@@ -376,27 +522,27 @@ fn Keeper.sweep(mut k: Keeper, but: u64) needs { std.sys.Net, std.sys.Poll, std.
 
 // What is kept on the disk
 
-/// Reads the cookies again if another tab has changed them.
-fn Keeper.cookies_in(mut k: Keeper) needs { std.sys.Fs } {
-    let at = std.sys.Fs.stat("${k.home}/cookies") catch { _ => return }
-    if at.modified.ns == k.cookies_at { return }
-    k.cookies_at = at.modified.ns
-    k.net.jar = float.net.Jar.load(std.sys.Fs.read_text("${k.home}/cookies") ?? "")
-}
-
-/// Writes down the cookies that were set, among those other tabs have set meanwhile.
-fn Keeper.cookies_out(mut k: Keeper) needs { float.page.Web, std.sys.Fs } {
-    let fresh = std.mem.take(mut k.net.jar.fresh)
-    if fresh.is_empty() { return }
+/// Writes down the cookies that were set, and reads those that other tabs have set meanwhile.
+fn Keeper.cookies(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Fs } {
+    let path = "${k.home}/cookies"
+    let fresh = o.desk.with { mut d => std.mem.take(mut d.net.jar.fresh) }
+    if fresh.is_empty() {
+        let at = std.sys.Fs.stat(path) catch { _ => return }
+        if at.modified.ns == k.cookies_at { return }
+        k.cookies_at = at.modified.ns
+        let j = float.net.Jar.load(std.sys.Fs.read_text(path) ?? "")
+        o.desk.with { mut d => d.net.jar.renew(move j) }
+        return
+    }
     let gate = std.sys.Fs.open("${k.home}/lock", .ReadWriteCreate) catch { _ => return }
     std.sys.Fs.lock(gate, .Exclusive) ?? ()
     let now = float.page.Web.now()
-    let j = float.net.Jar.load(std.sys.Fs.read_text("${k.home}/cookies") ?? "")
+    let j = float.net.Jar.load(std.sys.Fs.read_text(path) ?? "")
     for c in fresh { j.put(c) }
-    write_down("${k.home}/cookies", std.bytes.of_str(j.save(now)))
+    write_down(path, std.bytes.of_str(j.save(now)))
     j.drop_old(now)
-    k.net.jar = move j
-    if (try std.sys.Fs.stat("${k.home}/cookies")).ok() is .Some(s) { k.cookies_at = s.modified.ns }
+    o.desk.with { mut d => d.net.jar.renew(move j) }
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { k.cookies_at = s.modified.ns }
     std.sys.Fs.close(move gate) ?? ()
 }
 
@@ -431,18 +577,16 @@ fn Keeper.keep(k: Keeper, site: str, list: Vec<str>) needs { std.sys.Fs } {
 }
 
 /// Fetches something only to save it.
-fn Keeper.download(mut k: Keeper, url: str) needs { float.page.Web, std.sys.Net, std.sys.Fs } {
-    k.busy(true)
-    k.cookies_in()
+fn Keeper.download(mut k: Keeper, o: float.net.Office, url: str) needs { float.page.Web, std.sys.Net, std.sys.Fs } {
     let from = if k.at < k.past.len() { k.past[k.at].url.clone() } else { "" }
-    let got = k.net.load([float.page.Ask { url: url.clone(), from, headers: [("float-kind", "page")] }])[0].clone()
-    k.cookies_out()
-    if got.ok() { k.save(got) }
-    k.busy(false)
+    let _ = k.send(o, float.page.Ask { url: url.clone(), from, headers: [("float-kind", "page")] }, .Save { got: float.page.Answer { url: "" }, path: "", size: 0 })
+    k.busy()
 }
 
-/// Puts a file among the downloads, under a name that can do no harm and is still free.
-fn Keeper.save(mut k: Keeper, a: float.page.Answer) needs { std.sys.Net, std.sys.Fs } {
+fn Keeper.note(mut k: Keeper, said: str) needs { std.sys.Net } { let m = msg('S'); m.text(said); k.shell.queue(move m) }
+
+/// A file among the downloads, empty as yet, under a name that can do no harm and was still free.
+fn Keeper.place_for(k: Keeper, a: float.page.Answer) -> str needs { std.sys.Fs } {
     let name = name_for(a)
     let dir = k.saves.clone()
     std.sys.Fs.make_dir_all(dir) ?? ()
@@ -452,11 +596,19 @@ fn Keeper.save(mut k: Keeper, a: float.page.Answer) needs { std.sys.Net, std.sys
     let path = "$dir/$name"
     let n: u64 = 1
     while std.sys.Fs.exists(path) ?? false { path = "$dir/${name[..dot]} ($n)${name[dot..]}"; n += 1 }
-    let said = "Saved to $path"
-    std.sys.Fs.write(path, a.body.clone()) catch { _ => { said = "Couldn't save $path" } }
-    let m = msg('S')
-    m.text(said)
-    k.shell.queue(move m)
+    std.sys.Fs.write(path, []) ?? ()
+    path
+}
+
+/// The last part of a path.
+priv fn last_of(path: str) -> str { let out = ""; for p in path.split("/") { if !p.is_empty() { out = p.clone() } }; out }
+
+/// Adds to the end of a file; answers whether that worked.
+priv fn add_to(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) catch { _ => return false }
+    let fine = (try std.sys.Fs.write_all(fd, data)).ok() is .Some(_)
+    std.sys.Fs.close(move fd) ?? ()
+    fine
 }
 
 pub fn name_for(a: float.page.Answer) -> str {

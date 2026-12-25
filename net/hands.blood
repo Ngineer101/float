@@ -1,0 +1,315 @@
+/// The hands of a tab: they fetch and hold connections side by side, while the tab goes on with
+/// everything else. Orders go in at one end, and news about them comes out at the other.
+namespace float.net
+
+/// How many hands there are. Each has one thing in it at a time, be it a long wait.
+priv const HANDS: u64 = 60
+
+/// How many of them see only to what is urgent.
+priv const QUICK: u64 = 6
+
+/// How many web sockets a tab can hold.
+priv const TALKS: u64 = 40
+
+/// The most a page that is read piece by piece can bring to the cache.
+priv const WORTH_KEEPING: u64 = 8 * 1024 * 1024
+
+pub enum Work {
+    /// Files to fetch whole, all of which are waited for.
+    Fetch { asks: Vec<float.page.Ask> }
+    /// One file, handed over as it comes in.
+    Stream { ask: float.page.Ask }
+    /// A web socket to open and hold.
+    Talk { ask: float.page.Ask, protocols: Vec<str> }
+}
+
+/// Something to do, for the page process `room`.
+pub struct Order {
+    pub room: u64
+    pub id: u64
+    pub work: Work
+}
+
+pub enum News {
+    Fetched { answers: Vec<float.page.Answer> }
+    /// The answer to a stream without its body.
+    Head { answer: float.page.Answer }
+    Piece { data: Vec<u8> }
+    /// The end of a stream, with what went wrong if anything did.
+    End { why: str }
+    /// A web socket is open.
+    Open { protocol: str }
+    Said { text: bool, data: Vec<u8> }
+    Shut { code: f64, reason: str, clean: bool }
+}
+
+pub struct Report {
+    pub room: u64
+    pub id: u64
+    pub news: News
+}
+
+/// What a page has to say over a web socket.
+pub enum Letter { Text { data: str }, Data { data: Vec<u8> }, Bye { code: u64, reason: str } }
+
+/// What the hands share with whom they work for.
+pub struct Desk {
+    pub net: Net = Net {}
+    reports: Vec<Report> = []
+    letters: Map<u64, Vec<Letter>> = Map.new()
+    /// Orders nobody waits for any more.
+    dropped: Set<u64> = Set.new()
+    /// The page process that is there now.
+    room: u64 = 0
+    /// How many web sockets are open.
+    talking: u64 = 0
+    bell: Option<std.sys.Waker> = .None
+}
+
+pub struct Office {
+    pub desk: std.sync.Mutex<Desk>
+    orders: std.sync.Channel<Order>
+    /// What a page waits for, or the user: some hands do nothing else, lest others keep them all.
+    urgent: std.sync.Channel<Order>
+}
+
+pub fn office() -> Office { Office { desk: std.sync.Mutex.new<Desk>(Desk {}), orders: std.sync.Channel.unbounded<Order>(), urgent: std.sync.Channel.unbounded<Order>() } }
+
+/// What the bell rings with.
+pub const BELL: u64 = 0xffff_0000
+
+/// Has news wake whoever waits on this poller.
+pub fn Office.listen(o: Office, mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let w = p.waker(std.sys.Token { raw: BELL }) catch { _ => return }
+    o.desk.with { mut d => { let old = std.mem.replace<Option<std.sys.Waker>>(mut d.bell, .Some(move w)); silence(move old) } }
+}
+
+priv fn silence(move bell: Option<std.sys.Waker>) { match move bell { .Some(w) => std.sys.Waker.release(move w), .None => {} } }
+
+pub fn Office.order(o: Office, move order: Order, urgent: bool) {
+    if urgent { let _ = std.sync.Channel.send<Order>(o.urgent, move order) } else { let _ = std.sync.Channel.send<Order>(o.orders, move order) }
+}
+
+/// Lets the hands go once they are done.
+pub fn Office.stop(o: Office) {
+    o.desk.with { mut d => { d.room = NOBODY; let old = std.mem.replace<Option<std.sys.Waker>>(mut d.bell, .None); silence(move old) } }
+    std.sync.Channel.close<Order>(o.orders)
+    std.sync.Channel.close<Order>(o.urgent)
+}
+
+pub fn Office.close(move o: Office) {
+    let Office { desk, orders, urgent } = move o
+    let Desk { bell, .. } = std.sync.Mutex.into_inner(move desk)
+    silence(move bell)
+    std.sync.Channel.release<Order>(move orders)
+    std.sync.Channel.release<Order>(move urgent)
+}
+
+priv const NOBODY: u64 = 0xffff_ffff_ffff
+
+/// From here on only this page process counts, and the browser itself, which is 0.
+pub fn Office.serve(o: Office, room: u64) { o.desk.with { mut d => d.room = room; d.letters = Map.new() } }
+
+pub fn Office.reports(o: Office) -> Vec<Report> { o.desk.with { mut d => std.mem.take(mut d.reports) } }
+
+/// Forgets about an order.
+pub fn Office.drop(o: Office, id: u64) { o.desk.with { mut d => { let _ = d.dropped.insert(id) } } }
+
+pub fn Office.post(o: Office, id: u64, move l: Letter) {
+    o.desk.with { mut d =>
+        let list: Vec<Letter> = d.letters.remove(id) ?? []
+        list.push(move l)
+        let _ = d.letters.insert(id, move list)
+    }
+}
+
+/// Whether anybody still wants to hear about an order.
+priv fn Office.wanted(o: Office, room: u64, id: u64) -> bool { o.desk.with { mut d => (room == 0 && d.room != NOBODY || room == d.room) && !d.dropped.contains(id) } }
+
+priv fn Office.report(o: Office, room: u64, id: u64, move news: News) {
+    o.desk.with { mut d =>
+        if (room == 0 || room == d.room) && !d.dropped.contains(id) { d.reports.push(Report { room, id, news: move news }) }
+        if d.bell is .Some(b) { std.sys.Waker.wake(b) }
+    }
+}
+
+/// Does what is ordered until the office stops.
+pub fn Office.work(o: Office) needs { std.tasks.Tasks, http.Client, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    std.tasks.parallel_for(HANDS, |i: u64| o.hand(i < QUICK))
+}
+
+priv fn Office.hand(o: Office, quick: bool) needs { http.Client, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if quick { o.serve_all(o.urgent) } else { o.serve_all(o.orders) }
+}
+
+priv fn Office.serve_all(o: Office, orders: std.sync.Channel<Order>) needs { http.Client, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let x = std.sync.Channel.recv<Order>(orders) catch { _ => return }
+        let Order { room, id, work } = move x
+        if !o.wanted(room, id) { continue }
+        match move work {
+            .Fetch { asks } => { let answers = o.fetch(asks); o.report(room, id, .Fetched { answers }) },
+            .Stream { ask } => o.stream(room, id, ask),
+            .Talk { ask, protocols } => {
+                let full = o.desk.with { mut d => { d.talking += 1; d.talking > TALKS } }
+                if full { o.gone(room, id, "there are too many web sockets") } else { o.talk(room, id, ask, protocols) }
+                o.desk.with { mut d => { d.talking -= 1; d.letters.remove(id) ?? [] } }
+            },
+        }
+        o.desk.with { mut d => { let _ = d.dropped.remove(id) } }
+    }
+}
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
+
+/// `Net.load`, holding on to what is shared only between the steps.
+priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let trips: Vec<Trip> = []
+    for a in asks { trips.push(start(a)) }
+    loop {
+        let now = now_ms()
+        let batch: Vec<float.page.Ask> = []
+        let of: Vec<u64> = []
+        o.desk.with { mut d =>
+            for i in 0..trips.len() {
+                if trips[i].done is .Some(_) { continue }
+                if d.net.ready(mut trips[i], now) is .Some(a) { batch.push(a); of.push(i) }
+            }
+        }
+        if batch.len() == 0 { if waiting(trips) { continue } else { break } }
+        let got = fetch_all(batch)
+        o.desk.with { mut d => for k in 0..of.len() { d.net.arrived(mut trips[of[k]], batch[k], got[k].clone(), now, true) } }
+    }
+    results(trips)
+}
+
+/// Fetches one file and hands it on piece by piece.
+priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let t = start(ask)
+    loop {
+        let now = now_ms()
+        let next = o.desk.with { mut d => d.net.ready(mut t, now) }
+        let .Some(a) = next else {
+            if t.done is .Some(d) { o.whole(room, id, d); return }
+            continue
+        }
+        if !is_web(a.url) {
+            let got = fetch_all([a.clone()])[0].clone()
+            o.desk.with { mut d => d.net.arrived(mut t, a, got.clone(), now, true) }
+            continue
+        }
+        let r = request(a)
+        r.timeout = http.ClientTimeout { connect_ms: 20_000, headers_ms: 300_000, total_ms: 0, idle_ms: 600_000 }
+        r.max_response_bytes = 4 * 1024 * 1024 * 1024
+        let opened = http.Client.open(r) catch { e => { o.whole(room, id, float.page.failed(a.url, reason(e))); return } }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        let got = head_of(a.url, status.to_u64(), headers)
+        o.desk.with { mut d => d.net.arrived(mut t, a, got.clone(), now, false) }
+        let .Some(d) = t.done else { http.Client.close_body(move body) ?? (); continue }
+        if d.status == 0 || (got.status == 304 && d.status != 304) { http.Client.close_body(move body) ?? (); o.whole(room, id, d); return }
+        o.report(room, id, .Head { answer: d.clone() })
+        let keep: Vec<u8> = []
+        let small = true
+        let why = ""
+        loop {
+            if !o.wanted(room, id) { http.Client.close_body(move body) ?? (); return }
+            let c = http.Client.read_body(mut body, 64 * 1024) catch { e => { why = reason(e); break } }
+            if small && a.method == "GET" { if keep.len() + c.data.len() > WORTH_KEEPING { small = false; keep = [] } else { for b in c.data { keep.push(b) } } }
+            let last = c.done
+            if c.data.len() > 0 { o.report(room, id, .Piece { data: c.data.clone() }) }
+            if last { break }
+        }
+        http.Client.close_body(move body) ?? ()
+        if why.is_empty() && small && a.method == "GET" && got.status == 200 { got.body = move keep; o.desk.with { mut d => d.net.keep(a, got, now) } }
+        o.report(room, id, .End { why })
+        return
+    }
+}
+
+/// An answer that is all there already.
+priv fn Office.whole(o: Office, room: u64, id: u64, d: float.page.Answer) {
+    let head = d.clone()
+    head.body = []
+    o.report(room, id, .Head { answer: move head })
+    if d.status == 0 { return }
+    if d.body.len() > 0 { o.report(room, id, .Piece { data: d.body.clone() }) }
+    o.report(room, id, .End { why: "" })
+}
+
+/// Says that a web socket is lost.
+priv fn Office.gone(o: Office, room: u64, id: u64, why: str) { o.report(room, id, .Shut { code: 1006.0, reason: why.clone(), clean: false }) }
+
+/// Opens a web socket and passes on what comes and goes until one side has had enough.
+priv fn Office.talk(o: Office, room: u64, id: u64, ask: float.page.Ask, protocols: Vec<str>) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let to = float.url.parse(ask.url, .None) ?? float.url.Url {}
+    let page = float.url.parse(ask.from, .None) ?? float.url.Url {}
+    // The same rules hold as for the page's other requests.
+    let as_web = Url_as_web(to)
+    if !(to.scheme is "ws" | "wss") { o.gone(room, id, "this is no web socket"); return }
+    if page.scheme == "https" && to.scheme == "ws" && !is_safe(as_web) { o.gone(room, id, "a safe page can't talk without protection"); return }
+    let why = why_not(page, as_web, "", true)
+    if !why.is_empty() { o.gone(room, id, why); return }
+    let now = now_ms()
+    let heads: Vec<(str, str)> = [("Origin", page.origin()), ("User-Agent", AGENT.clone())]
+    let jar = o.desk.with { mut d => d.net.jar.get(as_web, now, false, page.scheme.len() > 0 && !same_site(page, as_web), false) }
+    if !jar.is_empty() { heads.push(("Cookie", jar)) }
+    to.hash = ""
+    // Blood's web sockets offer one protocol at a time, so each of them gets its turn.
+    let conn: Option<http.WsConn> = .None
+    let fault = ""
+    for i in 0..std.num.max(protocols.len(), 1) {
+        let wants: Option<str> = if i < protocols.len() { .Some(protocols[i].clone()) } else { .None }
+        let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 20_000, client: http.WsClientConfig { max_frame_bytes: 64 * 1024 * 1024, max_message_bytes: 64 * 1024 * 1024 } }
+        let c = http.WsConn.connect(to.show(), heads, wants, dial) catch { e => { fault = "$e"; continue } }
+        let old = std.mem.replace<Option<http.WsConn>>(mut conn, .Some(move c))
+        if move old is .Some(x) { (move x).abort() }
+        break
+    }
+    let .Some(c) = move conn else { o.gone(room, id, fault); return }
+    o.report(room, id, .Open { protocol: c.protocol_cloned() ?? "" })
+    let nap: u64 = 4
+    loop {
+        if !o.wanted(room, id) { c.close(http.WsClose.Status { code: 1001, reason: "" }, 500); return }
+        let out: Vec<Letter> = o.desk.with { mut d => d.letters.remove(id) ?? [] }
+        if out.len() > 0 { nap = 4 }
+        for l in move out {
+            let by = std.sys.Clock.now() + 30_000_000_000
+            match move l {
+                .Text { data } => c.send_text(data, by) catch { _ => { c.abort(); o.gone(room, id, ""); return } },
+                .Data { data } => c.send_binary(data, by) catch { _ => { c.abort(); o.gone(room, id, ""); return } },
+                .Bye { code, reason } => {
+                    c.close(if code == 0 { http.WsClose.NoStatus } else { http.WsClose.Status { code: code.to_u16(), reason: reason.clone() } }, 5000)
+                    o.report(room, id, .Shut { code: if code == 0 { 1005.0 } else { code.to_f64() }, reason, clean: true })
+                    return
+                },
+            }
+        }
+        let ev = c.next_event(std.sys.Clock.now() + nap * 1_000_000) catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => { nap = std.num.min(nap * 2, 40); continue },
+            _ => { c.abort(); o.gone(room, id, ""); return },
+        }
+        nap = 4
+        match move ev {
+            .Some(.Message(.Text(t))) => o.report(room, id, .Said { text: true, data: std.bytes.of_str(t) }),
+            .Some(.Message(.Binary(b))) => o.report(room, id, .Said { text: false, data: b }),
+            .Some(.Closed(how)) => {
+                c.abort()
+                match how {
+                    .Clean(.Status { code, reason }) => o.report(room, id, .Shut { code: code.to_f64(), reason, clean: true }),
+                    .Clean(.NoStatus) => o.report(room, id, .Shut { code: 1005.0, reason: "", clean: true }),
+                    _ => o.gone(room, id, ""),
+                }
+                return
+            },
+            .None => { c.abort(); o.gone(room, id, ""); return },
+            _ => {},
+        }
+    }
+}
+
+/// The address a web socket's rules and cookies go by.
+priv fn Url_as_web(u: float.url.Url) -> float.url.Url {
+    let out = u.clone()
+    out.scheme = if u.scheme == "wss" { "https" } else { "http" }
+    out
+}

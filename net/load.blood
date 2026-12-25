@@ -29,7 +29,7 @@ const MOST_HOPS: u64 = 20
 const MOST_KEPT: u64 = 128 * 1024 * 1024
 
 /// One request on its way through redirects.
-priv struct Trip {
+struct Trip {
     ask: float.page.Ask
     /// What a script asked for, before it was sent anywhere.
     hops: u64 = 0
@@ -62,7 +62,7 @@ priv fn forbidden(name: str) -> bool {
 }
 
 /// Whether a page may use a file of this address at all.
-priv fn why_not(from: float.url.Url, to: float.url.Url, kind: str, script: bool) -> str {
+fn why_not(from: float.url.Url, to: float.url.Url, kind: str, script: bool) -> str {
     if from.scheme.is_empty() { return "" }
     if to.scheme == "file" && from.scheme != "file" { return "a page from the web can't reach local files" }
     if to.scheme == "file" && script { return "scripts can't read local files" }
@@ -97,7 +97,7 @@ priv fn simple(a: float.page.Ask) -> bool {
 pub fn Net.load(mut n: Net, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { float.page.Web } {
     if n.far { return float.page.Web.load(asks) }
     let trips: Vec<Trip> = []
-    for a in asks { trips.push(n.start(a)) }
+    for a in asks { trips.push(start(a)) }
     loop {
         let now = float.page.Web.now()
         let batch: Vec<float.page.Ask> = []
@@ -108,16 +108,20 @@ pub fn Net.load(mut n: Net, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer>
         }
         if batch.len() == 0 { if !waiting(trips) { break } else { continue } }
         let got = float.page.Web.fetch(batch)
-        for k in 0..of.len() { n.arrived(mut trips[of[k]], batch[k], got[k].clone(), now) }
+        for k in 0..of.len() { n.arrived(mut trips[of[k]], batch[k], got[k].clone(), now, true) }
     }
+    results(trips)
+}
+
+fn results(trips: Vec<Trip>) -> Vec<float.page.Answer> {
     let out: Vec<float.page.Answer> = []
     for t in trips { if t.done is .Some(a) { out.push(a.clone()) } else { out.push(float.page.failed(t.ask.url, "nothing came")) } }
     out
 }
 
-priv fn waiting(trips: Vec<Trip>) -> bool { for t in trips { if t.done is .None { return true } }; false }
+fn waiting(trips: Vec<Trip>) -> bool { for t in trips { if t.done is .None { return true } }; false }
 
-priv fn Net.start(mut n: Net, a: float.page.Ask) -> Trip {
+fn start(a: float.page.Ask) -> Trip {
     let t = Trip { ask: a.clone() }
     if a.script {
         let kept: Vec<(str, str)> = []
@@ -128,7 +132,7 @@ priv fn Net.start(mut n: Net, a: float.page.Ask) -> Trip {
 }
 
 /// What to send next for a trip, or nothing when it needs no network.
-priv fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
+fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     let url = read(t.ask.url)
     let page = read(t.ask.from)
     let what: str = ""
@@ -145,6 +149,7 @@ priv fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     if url.scheme == "file" { return .Some(a) }
     let creds = mark(mut a, "float-credentials")
     let _ = mark(mut a, "float-kind")
+    let _ = mark(mut a, "float-parting")
     url.hash = ""
     a.url = url.show()
     let cross_origin = page.scheme.len() > 0 && page.origin() != url.origin()
@@ -216,7 +221,8 @@ priv fn listed(list: str, word: str) -> bool {
     false
 }
 
-priv fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer, now: f64) {
+/// Takes in an answer; without `whole` its body is still to come.
+fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer, now: f64, whole: bool) {
     let url = read(a.url)
     let page = read(t.ask.from)
     let creds = false
@@ -275,7 +281,7 @@ priv fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.
         t.ask.url = next.show()
         return
     }
-    if a.method == "GET" && got.status == 200 && url.scheme != "file" { n.keep(a, got, now) }
+    if whole && a.method == "GET" && got.status == 200 && url.scheme != "file" { n.keep(a, got, now) }
     n.finish(mut t, a, move got)
 }
 
@@ -323,7 +329,7 @@ priv fn lasts(got: float.page.Answer, now: f64) -> f64 {
     0.0
 }
 
-priv fn Net.keep(mut n: Net, a: float.page.Ask, got: float.page.Answer, now: f64) {
+fn Net.keep(mut n: Net, a: float.page.Ask, got: float.page.Answer, now: f64) {
     if std.text.ascii_lower_str(got.header("cache-control")).contains("no-store") { return }
     let vary: Vec<(str, str)> = []
     let on = got.header("vary")

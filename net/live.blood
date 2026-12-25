@@ -18,7 +18,7 @@ pub layer Live: float.page.Web needs { http.Client, std.sys.Fs, std.sys.Clock, s
     fn secret() -> Vec<u8> { std.sys.Random.bytes(32) ?? [] }
 }
 
-priv fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
+fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
 
 fn fetch_all(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.Client, std.sys.Fs } {
     let reqs: Vec<http.ClientRequest> = []
@@ -66,16 +66,23 @@ fn method_of(m: str) -> http.Method {
 fn answer(url: str, got: Result<http.ClientResponse, http.ClientError>) -> float.page.Answer {
     match got {
         .Ok(r) => {
-            let out = float.page.Answer { url: url.clone(), status: r.status.to_u64(), body: r.body.clone() }
-            for h in r.headers.entries() {
-                let v = std.text.from_utf8_lossy(h.value)
-                if std.text.ascii_lower_str(h.name) == "content-type" { out.kind = v.clone() }
-                out.headers.push((h.name.clone(), v))
-            }
+            let out = head_of(url, r.status.to_u64(), r.headers)
+            out.body = r.body.clone()
             out
         },
         .Err(e) => float.page.failed(url, reason(e)),
     }
+}
+
+/// An answer without its body.
+fn head_of(url: str, status: u64, heads: http.ClientHeaders) -> float.page.Answer {
+    let out = float.page.Answer { url: url.clone(), status }
+    for h in heads.entries() {
+        let v = std.text.from_utf8_lossy(h.value)
+        if std.text.ascii_lower_str(h.name) == "content-type" { out.kind = v.clone() }
+        out.headers.push((h.name.clone(), v))
+    }
+    out
 }
 
 /// What went wrong, in words for whoever waits for the page.

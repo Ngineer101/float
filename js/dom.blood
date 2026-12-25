@@ -86,6 +86,10 @@ pub enum Dom {
     UrlWith
     Pack
     Ask
+    Drop
+    Talk
+    Write
+    HangUp
     Go
     Run
     Module
@@ -156,6 +160,14 @@ pub struct Request {
     pub ask: float.page.Ask
 }
 
+/// Something else a script wants done about a request or a web socket, by its number.
+pub enum Wish {
+    Drop { id: u32 }
+    Talk { id: u32, url: str, protocols: Vec<str> }
+    Write { id: u32, text: bool, data: Vec<u8> }
+    HangUp { id: u32, code: f64, reason: str }
+}
+
 /// What the page has asked of the browser around it.
 pub struct World {
     pub page: float.page.Page
@@ -165,6 +177,7 @@ pub struct World {
     /// Moves on whenever the tree changes.
     pub version: u32 = 0
     pub requests: Vec<Request> = []
+    pub wishes: Vec<Wish> = []
     /// Where to go next, and whether that replaces this page in the history.
     pub going: Option<float.page.Ask> = .None
     pub replacing: bool = false
@@ -208,7 +221,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
@@ -613,6 +626,19 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.requests.push(Request { id: vm.num_arg(a, 0).to_u32(), ask: float.page.Ask { method: vm.str_arg(a, 1), url: vm.str_arg(a, 2), headers: move heads, body: move body, from: w.page.url.clone(), script: vm.arg(a, 5) is .Bool(on) && on } })
             return .Undef
         },
+        .Drop => { w.wishes.push(.Drop { id: vm.num_arg(a, 0).to_u32() }); return .Undef },
+        .Talk => {
+            let names: Vec<str> = []
+            for x in vm.list_of(vm.arg(a, 2))? { names.push(vm.to_text(x)?) }
+            w.wishes.push(.Talk { id: vm.num_arg(a, 0).to_u32(), url: vm.str_arg(a, 1), protocols: move names })
+            return .Undef
+        },
+        .Write => {
+            let text = vm.arg(a, 1) is .Str(_)
+            w.wishes.push(.Write { id: vm.num_arg(a, 0).to_u32(), text, data: if text { std.bytes.of_str(vm.str_arg(a, 1)) } else { vm.bytes_arg(a, 1) } })
+            return .Undef
+        },
+        .HangUp => { w.wishes.push(.HangUp { id: vm.num_arg(a, 0).to_u32(), code: vm.num_arg(a, 1), reason: vm.str_arg(a, 2) }); return .Undef },
         .Go => {
             if vm.arg(a, 5) is .Bool(on) && on { let to = vm.str_arg(a, 0); w.opens.push(to); return .Undef }
             w.going = .Some(float.page.Ask { url: vm.str_arg(a, 0), method: if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { "GET" }, body: vm.bytes_arg(a, 2), kind: vm.str_arg(a, 3), from: w.page.url.clone() })

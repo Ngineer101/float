@@ -23,6 +23,11 @@ pub layer Caged(line: view std.sync.Mutex<Line>): float.page.Web needs { std.sys
         for _ in 0..asks.len() { out.push(g.answer()) }
         out
     }
+    fn begin(id: u32, ask: float.page.Ask) -> bool { let m = msg('l'); m.num(id.to_f64()); m.ask(ask); line.with { mut l => l.wire.say(move m) }; true }
+    fn talk(id: u32, ask: float.page.Ask, protocols: Vec<str>) -> bool { let m = msg('t'); m.num(id.to_f64()); m.ask(ask); m.texts(protocols); line.with { mut l => l.wire.say(move m) }; true }
+    fn write(id: u32, text: bool, data: Vec<u8>) { let m = msg('s'); m.num(id.to_f64()); m.flag(text); m.bytes(data); line.with { mut l => l.wire.say(move m) } }
+    fn hang_up(id: u32, code: f64, reason: str) { let m = msg('c'); m.num(id.to_f64()); m.num(code); m.text(reason); line.with { mut l => l.wire.say(move m) } }
+    fn drop(id: u32) { let m = msg('d'); m.num(id.to_f64()); line.with { mut l => l.wire.say(move m) } }
     fn bake(lines: Vec<str>) -> str {
         let m = msg('C')
         m.texts(lines)
@@ -50,6 +55,8 @@ priv struct Told {
     lines: u64 = 0
     /// Whether the window has shown the last picture, and so wants another.
     ready: bool = true
+    /// Whether the window knows that the page has loaded.
+    loaded: bool = false
 }
 
 /// Runs one page for the keeper listening at `path`.
@@ -121,6 +128,13 @@ fn handle(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told, mu
         'R' => { told.ready = true },
         'P' => { told.look = "" },
         'H' => { let _ = tab.travel(g.num().to_i64()) },
+        'h' => { let id = g.whole().to_u32(); tab.begun(id, g.answer()) },
+        'p' => { let id = g.whole().to_u32(); tab.piece(id, g.bytes()) },
+        'e' => { let id = g.whole().to_u32(); tab.ended(id, g.text()) },
+        'o' => { let id = g.whole().to_u32(); tab.opened(id, g.text()) },
+        't' => { let id = g.whole().to_u32(); let text = g.flag(); tab.said(id, text, g.bytes()) },
+        'c' => { let id = g.whole().to_u32(); let code = g.num(); let reason = g.text(); tab.hung_up(id, code, reason, g.flag()) },
+        'w' => tab.halt(),
         'D' => tab.choose(g.num()),
         'F' => {
             let word = g.text()
@@ -165,6 +179,8 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
         list.push(move x)
         told.title = title; told.cursor = cursor; told.icon = icon
     }
+    let loaded = tab.stage is .Loaded
+    if loaded != told.loaded { told.loaded = loaded; let x = msg('y'); x.flag(!loaded); list.push(move x) }
     if tab.menu() is .Some(m) { let x = msg('U'); for n in m.place { x.num(n) }; x.num(m.at); x.texts(m.items); list.push(move x) }
     if tab.context() is .Some(c) { let x = msg('J'); x.num(c.0); x.num(c.1); x.text(c.2); x.text(c.3); list.push(move x) }
     let replacing = tab.vm.world[0].replacing
