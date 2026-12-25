@@ -1387,8 +1387,9 @@ priv fn Compiler.expr(mut c: Compiler, a: Ast, n: u32) fails { SyntaxError } {
             c.expr(a, x)?
             let _ = c.emit(.Await)
         },
-        .Import(x) => {
+        .Import(x, how) => {
             c.expr(a, x)?
+            if how == NIL { let _ = c.emit(.Undef) } else { c.expr(a, how)? }
             let _ = c.emit(.Import)
         },
         _ => fail c.bad("this isn't an expression"),

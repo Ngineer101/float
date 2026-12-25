@@ -191,20 +191,23 @@ const hire = (url, options, shared, x) => {
   if (kind !== "classic" && kind !== "module") throw new TypeError(`'${kind}' is not a type of worker`);
   workers.set(id, x); x.early = [];
   // What is said to it before it is there has to wait.
-  const start = (at, name, mode, source, policy = undefined) => {
+  const start = (at, name, mode, source, policy = undefined, heads = null) => {
     const seeds = new Map(); for (const [u, b] of blobs) if (b instanceof Blob && b.size < 32 << 20) seeds.set(u, b);
-    const m = packUp([source, seeds, policy ?? $.manners()[0]]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+    const m = packUp([source, seeds, policy ?? $.manners()[0], heads ?? $.guard("words", document)]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+  if (!mayLoad(docAtWork(), "worker-src", url)) { queueTask(() => x.lost()); return id; }
   if (kind === "module") { start(url, str(options.name ?? ""), 2 + shared, ""); return id; }
   const from = $.url(url), here_ = here().origin;
   if (from[5] !== "data:" && !url.startsWith("data:") && !url.startsWith("blob:") && from[10] !== here_) { queueTask(() => x.lost()); return id; }
-  askWhole("GET", url, ["float-kind", "script", "float-dest", shared ? "sharedworker" : "worker"], "", (a) => {
+  askWhole("GET", url, ["float-kind", "script", ...guardMark(docAtWork(), "worker-src", url), "float-dest", shared ? "sharedworker" : "worker"], "", (a) => {
     if (!workers.has(id)) return;
     if (!a.ok || a.status >= 400 || !url.startsWith("blob:") && !url.startsWith("data:") && ($.url(a.url)[10] !== here_ || !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim()))) { workers.delete(id); x.lost(); return; }
-    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"));
+    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"), /^(blob|data):/.test(url) ? null : wordsIn(a));
   });
   return id;
 };
 const askWhole = (method, url, headers, body_, f) => { const l = local(url); if (l) { queueTask(() => f(l)); return; } ask(method, url, headers, body_, f, true, false); };
+/** The policies an answer came with, in words for a worker. */
+const wordsIn = (a) => { const out = []; for (let i = 0; i < a.headers.length; i += 2) { const k = lower(a.headers[i]); if (k === "content-security-policy" || k === "content-security-policy-report-only") for (const p of a.headers[i + 1].split(",")) if (p.trim()) out.push(`${k === "content-security-policy" ? "e" : "r"}${a.url}\n${p.trim()}`); } return out; };
 const workerUrl = (u) => { const p = $.url(str(u), baseOf(docAtWork()), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); return p[0]; };
 class Worker extends EventTarget {
   constructor(url, options = {}) {
@@ -263,7 +266,7 @@ const work = (url) => { let f; try { f = $.script(workText, url, window); } catc
 const workModule = (url) => { $.module(url).then(() => { }, (e) => { if (e instanceof SyntaxError || e instanceof TypeError && /^Failed to fetch/.test(e.message)) { $.log(e.message); failUp({ lost: true }); } else report(e); }); };
 /** Makes the global a worker's instead of a window's. */
 const becomeWorker = (mode, name, text, parts) => {
-  const [source, seeds, policy] = unpack(comeIn(0, text, parts)).data; workText = source; $.manners(policy);
+  const [source, seeds, policy, words] = unpack(comeIn(0, text, parts)).data; workText = source; $.manners(policy); if (words.length) $.guard("take", document, words);
   for (const [u, b] of seeds) { blobs.set(u, b); $.keepBlob(u, of(b).bytes, b.type); }
   const keep = new Set([...beforeWeb, ...IN_WORKERS]), shared = $.worker() === 1;
   for (const k of Object.getOwnPropertyNames(window)) if (!keep.has(k)) delete window[k];
@@ -281,7 +284,8 @@ const becomeWorker = (mode, name, text, parts) => {
     if (mode >= 2) throw new TypeError("Modules can't use importScripts");
     const list = urls.map((x) => { const p = $.url(str(x), $.pageUrl(), "UTF-8"); if (!p) oops("SyntaxError", `'${x}' is not a valid address.`); return p[0]; });
     for (const url of list) {
-      const a = local(url) ?? askNow("GET", url, ["float-kind", "script", "float-plain", "1"], "");
+      if (!mayLoad(document, "script-src-elem", url)) oops("NetworkError", `The script at '${url}' may not be loaded here.`);
+      const a = local(url) ?? askNow("GET", url, ["float-kind", "script", "float-plain", "1", ...guardMark(document, "script-src-elem", url)], "");
       if (!a || !a.ok || a.status >= 400 || !url.startsWith("blob:") && !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim())) oops("NetworkError", `The script at '${url}' failed to load.`);
       $.script(textIn(a.bytes, "text/javascript;charset=utf-8"), a.url, window)();
     }

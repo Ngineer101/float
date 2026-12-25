@@ -1689,8 +1689,9 @@ fn Vm.rare(mut vm: Vm, op: Op, floor: u64) -> bool fails { Thrown } {
             vm.delegate_result(r, state)?
         },
         .Import => {
+            let how = vm.pop()
             let from = vm.pop()
-            let v = vm.import_call(from)?
+            let v = vm.import_call(from, how)?
             vm.stack.push(v)
         },
         .ImportMeta => { let v = vm.import_meta(); vm.stack.push(v) },

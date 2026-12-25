@@ -49,6 +49,8 @@ struct Trip {
     login: str = ""
     /// Whether it has been to another site than the page's.
     strayed: bool = false
+    /// What the page's policies had to say about the way it went.
+    told: Vec<str> = []
     /// Whether cookies were set on the way.
     baked: bool = false
     /// Set when the cached copy only needs confirming.
@@ -75,6 +77,8 @@ struct How {
     cross: bool = false
     /// Whether it goes on without the page that asked.
     lasting: bool = false
+    /// What the page has said may be fetched.
+    guard: str = ""
     /// Whether whoever asks is on no site at all, wherever the page is from.
     opaque: bool = false
     /// Whether the page listens to how sending goes, for which another site has to be asked.
@@ -93,6 +97,7 @@ priv fn how_of(a: float.page.Ask) -> How {
             "float-redirect" => { h.redirect = x.1.clone() },
             "float-referrer" => { h.referrer = x.1.clone() },
             "float-policy" => { h.policy = x.1.clone() },
+            "float-guard" => { h.guard = x.1.clone() },
             "float-lasting" => { h.lasting = true },
             "float-cross" => { h.cross = true },
             "float-opaque" => { h.opaque = true },
@@ -213,7 +218,7 @@ fn start(a: float.page.Ask) -> Trip {
 }
 
 /// The answer, with a mark on it when cookies came with it.
-fn Trip.marked(t: Trip, a: float.page.Answer) -> float.page.Answer { let out = a.clone(); if t.baked { out.headers.push(("float-baked", "1")) }; out }
+fn Trip.marked(t: Trip, a: float.page.Answer) -> float.page.Answer { let out = a.clone(); if t.baked { out.headers.push(("float-baked", "1")) }; for x in t.told { out.headers.push(("float-breach", x.clone())) }; out }
 
 priv fn Trip.fail(mut t: Trip, why: str) { t.done = .Some(float.page.failed(t.ask.url, why)) }
 
@@ -450,6 +455,7 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
         if next.hash.is_empty() { next.hash = read(t.ask.url).hash }
         if !(next.scheme is "http" | "https") { t.fail("it leads out of the web"); return }
         if t.ask.script && how.mode != "no-cors" && !(next.user.is_empty() && next.password.is_empty()) && (cors || next.origin() != page.origin()) { t.fail("it leads to an address with a password in it"); return }
+        if !how.guard.is_empty() && !float.page.led_well(how.guard, next.show(), mut t.told) { t.fail("the page's policy doesn't allow where it leads"); return }
         if got.status != 303 && how.once { t.fail("what was sent can't be sent again"); return }
         if (got.status == 303 && !(t.ask.method is "GET" | "HEAD")) || (got.status is 301 | 302 && t.ask.method == "POST") {
             t.ask.method = "GET"

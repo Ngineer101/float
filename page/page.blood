@@ -226,6 +226,31 @@ pub struct Page {
     priv sizes: Map<u32, float.layout.Extent> = Map.new()
     priv texts: Map<str, Text> = Map.new()
     priv asked: Map<str, bool> = Map.new()
+    /// The policies of each document, the `<meta>` elements already counted, and what `'self'` is.
+    priv guards: Map<u32, Vec<Policy>> = Map.new()
+    priv guard_seen: Map<u32, bool> = Map.new()
+    priv homes: Map<u32, str> = Map.new()
+    /// What was tried and forbidden, for scripts to hear of.
+    pub breaches: Vec<Breach> = []
+    /// Where documents say reports go, by name.
+    /// What was decided about files elements asked for, by element and address.
+    pub verdicts: Map<str, bool> = Map.new()
+    /// Documents of frames, which may have policies in their markup.
+    pub known: Vec<u32> = []
+    pub ends: Map<u32, Vec<(str, str)>> = Map.new()
+    /// Elements that lead to what a policy forbids.
+    pub barred: Set<u32> = Set.new()
+    /// Files that weren't fetched, because they may not be.
+    pub refused: Vec<Want> = []
+    /// What couldn't be fetched.
+    priv lost: Map<str, bool> = Map.new()
+    pub nonces: Map<u32, str> = Map.new()
+    /// What was found about style elements and attributes, with the text it was found for.
+    priv judged: Map<u32, (str, bool)> = Map.new()
+    /// The `style` attributes scripts have set by way of `style`, which is always allowed.
+    pub written: Map<u32, str> = Map.new()
+    /// On whose behalf modules are fetched.
+    pub importer: Errand = Errand { part: "script-src-elem" }
 }
 
 /// A place in a field's text, or a selected stretch of it, in UTF-16 units.
@@ -261,7 +286,7 @@ pub fn Page.base_of(p: Page, doc: u32) -> str {
     let url = if p.doc.urls.get_view(doc) is .Some(u) { u.to_owned() } else { p.url.clone() }
     let at = p.doc.next_in(doc, doc)
     while at != float.dom.NIL {
-        if p.doc.is_html(at, "base") && p.doc.attr(at, "href") is .Some(v) {
+        if p.doc.is_html(at, "base") && !p.barred.contains(at) && p.doc.attr(at, "href") is .Some(v) {
             let href: str = v.to_owned()
             return absolute(url, href)
         }
@@ -410,7 +435,7 @@ priv fn Page.measure_frames(mut p: Page) -> bool {
 priv fn Page.settle(mut p: Page) {
     if p.dirty >= SHEETS { p.gather_sheets() }
     if p.dirty >= MOTION {
-        if p.dirty >= STYLE { p.doc.assign() }
+        if p.dirty >= STYLE { p.doc.assign(); if p.has_rules() { p.judge_styles() } }
         p.styles = p.stylist.compute(p.doc, p.scene, std.mem.replace(mut p.styles, float.css.Styles.empty()), p.dirty < STYLE, std.mem.replace(mut p.stale, []))
         p.find_pictures()
     }
@@ -421,7 +446,7 @@ priv fn Page.settle(mut p: Page) {
     faces.use_stacks(p.styles.extras.stacks)
     let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, p.screen.width, p.screen.height)
     p.tall = e.run()
-    for url in std.mem.replace(mut e.faces.wanted, []) { p.want(url, .Font) }
+    for url in std.mem.replace(mut e.faces.wanted, []) { p.want(url, .Font, float.dom.ROOT) }
     e.index(p.doc.nodes.len())
     for node in p.scrolls.keys() {
         let at = p.scrolls.lookup(node) ?? float.layout.Extent { w: 0.0, h: 0.0 }
@@ -474,12 +499,17 @@ pub fn Page.stays(p: Page, way: u64) -> bool {
     false
 }
 
-pub fn Page.want(mut p: Page, url: str, what: What) {
+pub fn Page.want(mut p: Page, url: str, what: What, node: u32) {
+    // Every document has its own say, whatever another has fetched.
+    if p.has_rules() && !p.may_want(node, url, part_of(what)) { return }
     let key = "${match what { .Sheet => "s", .Picture => "p", .Font => "f", .Sprite => "v" }}$url"
     if url.is_empty() || p.asked.contains(key) { return }
     p.asked.insert(key, true)
     p.wanted.push(Want { url: url.clone(), what })
 }
+
+/// What policies call the files the page asks for by itself.
+fn part_of(what: What) -> str { match what { .Sheet => "style-src-elem", .Font => "font-src", _ => "img-src" } }
 
 /// Takes in a file the page wanted, answering whether it was of any use.
 pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
@@ -489,6 +519,7 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
         return got.ok()
     }
     if !got.ok() {
+        p.lost.insert(w.url.clone(), true)
         p.missing.push(if got.status == 0 { "${short(w.url)}: ${got.why}" } else { "${short(w.url)} answered ${got.status}" })
         return false
     }
@@ -539,7 +570,7 @@ pub fn policy_in(v: str) -> str {
     out
 }
 
-priv fn word_of(d: float.dom.Doc, id: u32, name: str) -> str { let v = d.attr(id, name) ?? ""; v.to_owned() }
+pub fn word_of(d: float.dom.Doc, id: u32, name: str) -> str { let v = d.attr(id, name) ?? ""; v.to_owned() }
 
 priv fn child_of(d: float.dom.Doc, of: u32, name: str) -> u32 {
     let at = d.nodes[of].first
@@ -567,9 +598,10 @@ pub fn Page.manners(p: Page) -> str {
 
 /// Has a request tell no more than the page wants told, unless whoever makes it says otherwise.
 pub fn Page.minded(p: Page, a: Ask) -> Ask {
-    for h in a.headers { if h.0 == "float-policy" { return a.clone() } }
-    let word = p.manners()
     let out = a.clone()
+    if p.safer(a) { out.url = "https${out.url[4..]}" }
+    for h in a.headers { if h.0 == "float-policy" { return out } }
+    let word = p.manners()
     if !word.is_empty() { out.headers.push(("float-policy", word)) }
     out
 }
@@ -624,6 +656,7 @@ priv fn Page.stylist_for(mut p: Page, doc: u32, screen: float.css.Screen) -> flo
 /// The stylesheets in one tree. `key` gets what tells them from others.
 priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Screen, mut key: str) -> Vec<float.css.Sheet> {
     let sheets: Vec<float.css.Sheet> = []
+    let ruled = p.has_rules()
     let at = p.doc.next_in(top, top)
     while at != float.dom.NIL {
         let style = p.doc.is_html(at, "style") || (p.doc.nodes[at].name == "style" && p.doc.nodes[at].ns is .Svg)
@@ -638,16 +671,18 @@ priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Scree
             if !wanted {
             } else if !changed.is_empty() {
                 key.push("\n/**/$changed")
-                p.add_sheet(changed, base, 0, screen, mut sheets)
+                p.add_sheet(changed, base, 0, screen, mut sheets, at)
             } else if style {
                 let src = p.doc.text_content(at)
-                key.push("\n/**/$src")
-                p.add_sheet(src, base, 0, screen, mut sheets)
+                if !ruled || p.may_style(at, src) {
+                    key.push("\n/**/$src")
+                    p.add_sheet(src, base, 0, screen, mut sheets, at)
+                }
             } else if p.doc.attr(at, "href") is .Some(h) {
                 let href: str = h.to_owned()
                 let url = absolute(base, href)
                 key.push("\n@$url")
-                p.link_sheet(url, 0, screen, mut sheets)
+                p.link_sheet(url, 0, screen, mut sheets, at)
             }
         }
         at = p.doc.next_in(at, top)
@@ -655,29 +690,30 @@ priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Scree
     let more = if p.adopted.get_view(top) is .Some(t) { t.to_owned() } else { "" }
     if !more.is_empty() {
         key.push("\n/**/$more")
-        p.add_sheet(more, base, 0, screen, mut sheets)
+        p.add_sheet(more, base, 0, screen, mut sheets, top)
     }
     sheets
 }
 
-priv fn Page.link_sheet(mut p: Page, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>) {
+priv fn Page.link_sheet(mut p: Page, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>, node: u32) {
     let from = ""
     let text = ""
+    if p.has_rules() && !p.may_want(node, url, "style-src-elem") { return }
     if p.texts.get_view(url) is .Some(t) {
         from = t.url.clone()
         text = t.text.clone()
     } else {
-        p.want(url, .Sheet)
+        p.want(url, .Sheet, node)
         return
     }
-    p.add_sheet(text, from, depth, screen, mut sheets)
+    p.add_sheet(text, from, depth, screen, mut sheets, node)
 }
 
-priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>) {
+priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>, node: u32) {
     let s = float.css.Sheet {}
     s.add(src, screen)
     if depth < 5 {
-        for i in s.imports.clone() { p.link_sheet(absolute(url, i), depth + 1, screen, mut sheets) }
+        for i in s.imports.clone() { p.link_sheet(absolute(url, i), depth + 1, screen, mut sheets, node) }
     }
     // Addresses in a stylesheet are relative to it, not to the page.
     s.rebase(url)
@@ -746,20 +782,21 @@ priv fn Page.find_pictures(mut p: Page) {
             if p.styles.extras.backs[i].pictures[k] is .Some(.Url(u)) {
                 let url = absolute(base, u)
                 if u != url { p.styles.extras.backs[i].pictures[k] = .Some(.Url(url.clone())) }
-                if !p.pics.by_url.contains(url) { p.want(url, .Picture) }
+                if !p.pics.by_url.contains(url) { p.want(url, .Picture, float.dom.ROOT) }
             }
         }
     }
 }
 
 priv fn Page.show_picture(mut p: Page, id: u32, url: str) {
+    if p.has_rules() && !p.may_want(id, url, "img-src") { let _ = p.sizes.remove(id); let _ = p.pics.of.remove(id); return }
     if p.pics.by_url.get_view(url) is .Some(img) {
         p.sizes.insert(id, float.layout.Extent { w: if img.w > 0.0 { img.w } else { 300.0 }, h: if img.h > 0.0 { img.h } else if img.ratio > 0.0 { 300.0 / img.ratio } else { 150.0 } })
         p.pics.of.insert(id, url.clone())
     } else {
         let _ = p.sizes.remove(id)
         let _ = p.pics.of.remove(id)
-        p.want(url, .Picture)
+        p.want(url, .Picture, id)
     }
 }
 
@@ -783,13 +820,13 @@ priv fn Page.inline_svg(mut p: Page, id: u32) {
     p.sizes.insert(id, size)
     let at = p.doc.next_in(id, id)
     while at != float.dom.NIL {
-        if p.doc.nodes[at].name == "image" { for x in p.doc.nodes[at].attrs.clone() { if x.name.ends_with("href") && !p.pics.by_url.contains(x.value) { p.want(absolute(p.base(), x.value), .Picture) } } }
+        if p.doc.nodes[at].name == "image" { for x in p.doc.nodes[at].attrs.clone() { if x.name.ends_with("href") && !p.pics.by_url.contains(x.value) { p.want(absolute(p.base(), x.value), .Picture, at) } } }
         if p.doc.nodes[at].name == "use" {
             for x in p.doc.nodes[at].attrs.clone() {
                 if !x.name.ends_with("href") || x.value.starts_with("#") || !x.value.contains("#") { continue }
                 let url = absolute(p.base(), x.value.split("#")[0])
                 // Drawings only come from the page's own site.
-                if !url.is_empty() && !p.pics.sprites.contains(url) && float.url.same_origin(url, p.url) { p.want(url, .Sprite) }
+                if !url.is_empty() && !p.pics.sprites.contains(url) && float.url.same_origin(url, p.url) { p.want(url, .Sprite, at) }
                 p.pics.names.insert(x.value.clone(), url)
             }
         }

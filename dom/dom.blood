@@ -126,6 +126,8 @@ pub struct Doc {
     /// Custom elements whose class is known.
     pub defined: Set<u32> = Set.new()
     /// Fields that scripts have found fault with.
+    /// Elements whose `style` attribute the page's policy sets aside.
+    pub bare: Set<u32> = Set.new()
     pub invalid: Set<u32> = Set.new()
 }
 

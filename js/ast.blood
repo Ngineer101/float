@@ -131,7 +131,8 @@ pub enum Node {
     Spread(u32)
     Yield { a: u32, all: bool }
     Await(u32)
-    Import(u32)
+    /// What to import, and how when it says so, or `NIL`.
+    Import(u32, u32)
     Hole
     // Patterns
     ArrayPat(Vec<u32>)

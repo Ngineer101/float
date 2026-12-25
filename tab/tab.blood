@@ -85,6 +85,18 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
     vm.world[0].page.charset = move charset
     vm.world[0].page.policy = float.page.policy_in(a.header("referrer-policy"))
     vm.world[0].page.referrer = a.header("float-referrer")
+    if a.status != 0 {
+        for h in a.headers {
+            match std.text.ascii_lower_str(h.0) {
+                "content-security-policy" => vm.world[0].page.set_guard(float.dom.ROOT, h.1, a.url, false),
+                "content-security-policy-report-only" => vm.world[0].page.set_guard(float.dom.ROOT, h.1, a.url, true),
+                "reporting-endpoints" => vm.world[0].page.set_ends(float.dom.ROOT, h.1, a.url),
+                // Those of the page that wrote this one.
+                "float-guards" => vm.world[0].page.take_guard(float.dom.ROOT, [h.1.clone()]),
+                _ => {},
+            }
+        }
+    }
     let hooks = vm.boot_web()
     vm.hold(hooks)
     let xml = ""
@@ -246,14 +258,7 @@ fn Tab.parse(mut t: Tab) needs { float.page.Web } {
 /// Fetches and runs a script the markup can't go on without.
 priv fn Tab.run_file(mut t: Tab, script: u32) needs { float.page.Web } {
     let e = t.vm.node_value(script)
-    let src = ""
-    if t.call("src", [e]) is .Str(s) { src = t.vm.own(s) }
-    let from = t.vm.world[0].page.url.clone()
-    let a = t.vm.world[0].net.load([t.vm.world[0].page.minded(float.page.Ask { url: src, from, headers: [("float-kind", "script")] })])[0].clone()
-    let text = t.vm.str(if a.ok() { float.page.text_of(a.body, a.kind, t.vm.world[0].page.charset) } else { "" })
-    let url = t.vm.str(a.url.clone())
-    if !a.ok() { t.vm.console.push("${a.url} ${if a.status == 0 { a.why.clone() } else { "answered ${a.status}" }}") }
-    let _ = t.call("run", [e, .Bool(a.ok()), text, url])
+    let _ = t.call("run", [e])
 }
 
 /// Fetches the stylesheets the page has by now, since scripts may ask how it looks.
@@ -282,16 +287,27 @@ priv fn Tab.load(mut t: Tab, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer
     out
 }
 
+/// The request for a file the page wants, with word of what the page allows.
+priv fn Tab.sent_as(mut t: Tab, w: float.page.Want, from: str) -> float.page.Ask {
+    let a = sent_for(w, from)
+    if t.vm.world[0].page.has_rules() {
+        let e = float.page.Errand { part: match w.what { .Sheet => "style-src-elem", .Font => "font-src", _ => "img-src" }, read: true }
+        a.headers.push(("float-guard", t.vm.world[0].page.guard_mark(float.dom.ROOT, e, w.url)))
+    }
+    t.vm.world[0].page.minded(a)
+}
+
 /// Fetches files the page wants and hands them over.
 priv fn Tab.give(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.Web } {
     let from = t.vm.world[0].page.url.clone()
     let asks: Vec<float.page.Ask> = []
-    for w in list { asks.push(t.vm.world[0].page.minded(sent_for(w, from))) }
+    for w in list { let a = t.sent_as(w, from); asks.push(a) }
     let got = t.load(asks)
     for i in 0..list.len() { t.hand(list[i], got[i]) }
 }
 
 priv fn Tab.hand(mut t: Tab, w: float.page.Want, a: float.page.Answer) needs { float.page.Web } {
+    t.vm.world[0].page.told(a)
     let fine = t.vm.world[0].page.give(w, a)
     let url = t.vm.str(w.url.clone())
     let _ = t.call(if w.what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(fine)])
@@ -305,21 +321,47 @@ priv fn Tab.send_for(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.
         if t.vm.world[0].blobs.get_view(w.url) is .Some(_) { t.give([w.clone()]); continue }
         t.next += 1
         let _ = t.flying.insert(t.next, (w.clone(), float.page.failed(w.url, "")))
-        let _ = float.page.Web.begin(t.next, t.vm.world[0].page.minded(sent_for(w, from)))
+        let _ = { let a = t.sent_as(w, from); float.page.Web.begin(t.next, a) }
     }
 }
 
 /// Fetches modules until none is missing.
+/// Whether a file's type is one for a kind of module.
+priv fn fits(kind: str, what: str) -> bool {
+    let k = std.text.ascii_lower_str(kind.split(";")[0]).trim().clone()
+    match what {
+        "json" => k == "text/json" || k == "application/json" || k.ends_with("+json"),
+        "css" => k == "text/css",
+        "text" => true,
+        _ => k is "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" | "application/x-ecmascript" | "text/x-javascript" | "text/x-ecmascript" | "text/jscript" | "text/livescript" || k.starts_with("text/javascript1."),
+    }
+}
+
 priv fn Tab.serve_modules(mut t: Tab) needs { float.page.Web } {
     while t.vm.wanted.len() > 0 {
         let urls = std.mem.take(mut t.vm.wanted)
         let from = t.vm.world[0].page.url.clone()
         let local = from.starts_with("file:")
         let asks: Vec<float.page.Ask> = []
-        for u in urls { asks.push(t.vm.world[0].page.minded(float.page.Ask { url: u.clone(), from: from.clone(), script: !local, headers: [("float-kind", "script")] })) }
+        let fine: Vec<bool> = []
+        for whole in urls {
+            let (u, kind) = float.js.kind_of_module(whole)
+            let e = t.vm.world[0].page.importer.clone_()
+            if kind is "json" | "text" { e = float.page.Errand { part: "connect-src" } } else if kind == "css" { e = float.page.Errand { part: "style-src-elem" } }
+            let headers: Vec<(str, str)> = [("float-kind", "script")]
+            let ok = true
+            if t.vm.world[0].page.has_rules() {
+                ok = t.vm.world[0].page.may_load(float.dom.ROOT, e, u)
+                headers.push(("float-guard", t.vm.world[0].page.guard_mark(float.dom.ROOT, e, u)))
+            }
+            fine.push(ok)
+            asks.push(t.vm.world[0].page.minded(float.page.Ask { url: if ok { u.clone() } else { "data:," }, from: from.clone(), script: !local, headers: move headers }))
+        }
         let got = t.load(asks)
+        for i in 0..urls.len() { t.vm.world[0].page.told(got[i]); if !fine[i] { got[i] = float.page.failed(asks[i].url, "the page's policy doesn't allow it") } }
         for i in 0..urls.len() {
             let m = t.vm.module_at(urls[i])
+            if got[i].ok() && got[i].url.starts_with("http") && !fits(got[i].kind, float.js.kind_of_module(urls[i]).1) { got[i] = float.page.failed(got[i].url, "it is ${if got[i].kind.is_empty() { "of no known type" } else { got[i].kind.clone() }}, not what was asked for") }
             if got[i].ok() { t.vm.provide_module(m, .Some(float.charset.text_of(got[i].body, "UTF-8"))) } else {
                 t.vm.console.push("${urls[i]} ${if got[i].status == 0 { got[i].why.clone() } else { "answered ${got[i].status}" }}")
                 t.vm.provide_module(m, .None)
@@ -350,6 +392,7 @@ priv fn Tab.answer(mut t: Tab, list: Vec<float.js.Request>) needs { float.page.W
 
 /// An answer has begun to come in; its body comes in pieces.
 pub fn Tab.begun(mut t: Tab, id: u32, a: float.page.Answer) needs { float.page.Web } {
+    t.vm.world[0].page.told(a)
     if t.flying.remove(id) is .Some(f) {
         if a.status == 0 { t.hand(f.0, a) } else { let _ = t.flying.insert(id, (f.0, a.clone())) }
         return
@@ -449,6 +492,12 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
         if t.vm.wanted.len() > 0 { busy = true; t.serve_modules() }
         let files = std.mem.take(mut t.vm.world[0].page.wanted)
         if files.len() > 0 { busy = true; t.send_for(files) }
+        for w in std.mem.take(mut t.vm.world[0].page.refused) {
+            busy = true
+            let url = t.vm.str(w.url.clone())
+            let _ = t.call(if w.what is .Sheet { "sheet" } else { "picture" }, [url, .Bool(false)])
+        }
+        if t.vm.world[0].page.breaches.len() > 0 { busy = true; let _ = t.call("breached", []) }
         let list = std.mem.take(mut t.vm.world[0].requests)
         if list.len() > 0 { busy = true; t.answer(list) }
         let wishes = std.mem.take(mut t.vm.world[0].wishes)

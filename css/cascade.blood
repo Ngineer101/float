@@ -679,7 +679,7 @@ priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f:
     }
     c.pour(f.page, false, mut decls)
     let inline: Vec<Decl> = []
-    if d.attr(id, "style") is .Some(v) {
+    if !(d.bare.len() > 0 && d.bare.contains(id)) && d.attr(id, "style") is .Some(v) {
         let src: str = v.to_owned()
         inline = parse_decls(src)
         for x in inline { if !x.important { decls.push(x.clone()) } }

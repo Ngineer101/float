@@ -52,6 +52,8 @@ pub enum Dom {
     ParseDoc
     Charset
     Manners
+    Guard
+    Breaches
     Caller
     Family
     Kin
@@ -230,6 +232,8 @@ pub struct World {
     drawn: u64 = 0
     /// Whether scripts have looked at the cookies.
     pub eats: bool = false
+    /// The document each frame's global object goes with.
+    pub realms: Map<u32, u32> = Map.new()
     /// Cookies scripts have set that the keeper of the cookies hasn't heard of.
     pub baked: Vec<str> = []
     /// What fetches files, which also keeps the cookies.
@@ -244,7 +248,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("eParent", 0, .ParentElement), ("eFirst", 0, .FirstElement), ("eLast", 0, .LastElement), ("ePrev", 0, .PrevElement), ("eNext", 0, .NextElement),
         ("nRoot", 0, .Root), ("nOwner", 0, .Owner), ("nSetOwner", 1, .SetOwner), ("nInsert", 2, .Insert), ("nDetach", 0, .Detach), ("nContains", 1, .Contains), ("nOrder", 1, .Order),
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
-        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset), ("manners", 1, .Manners), ("caller", 0, .Caller), ("family", 0, .Family), ("kin", 4, .Kin), ("far", 0, .Far), ("stranger", 1, .Stranger),
+        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset), ("manners", 1, .Manners), ("guard", 2, .Guard), ("breaches", 0, .Breaches), ("caller", 0, .Caller), ("family", 0, .Family), ("kin", 4, .Kin), ("far", 0, .Far), ("stranger", 1, .Stranger),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
@@ -422,6 +426,13 @@ pub fn World.read_on(mut w: World, doc: u32, last: bool) -> u32 {
 fn World.changed(mut w: World) {
     w.version = (w.version + 1) & 0x7fff_ffff
     w.page.touch(float.page.STYLE)
+}
+
+/// Refuses to make a script out of text where the page's policy doesn't want that.
+fn Vm.may_eval(mut vm: Vm, text: str) fails { Thrown } {
+    if vm.world.is_empty() || !vm.world[0].page.has_rules() { return }
+    let doc = vm.world[0].realms.lookup(vm.at_work()) ?? float.dom.ROOT
+    if !vm.world[0].page.may_eval(doc, text) { fail vm.fault(.Eval, "The page's policy doesn't let text become a script") }
 }
 
 /// Notes a change that may lie inside a stylesheet.
@@ -650,6 +661,60 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.wishes.push(.Kin { what: vm.str_arg(a, 0), words: move words, nums: move nums, parts: move parts })
             return .Undef
         },
+        // What the policies of documents allow.
+        .Guard => {
+            let n = vm.node_of(vm.arg(a, 1))
+            match vm.str_arg(a, 0) {
+                "set" => { w.page.set_guard(n, vm.str_arg(a, 2), vm.str_arg(a, 3), vm.arg(a, 4) is .Bool(on) && on); return .Undef },
+                "share" => { w.page.share_guard(n, vm.node_of(vm.arg(a, 2))); return .Undef },
+                "words" => { let out = [vm.str(x.clone()) for x in w.page.guard_words(n)]; return vm.array(move out) },
+                "take" => {
+                    let words: Vec<str> = []
+                    for x in vm.list_of(vm.arg(a, 2))? { words.push(vm.to_text(x)?) }
+                    w.page.take_guard(n, words)
+                    return .Undef
+                },
+                "told" => { w.page.told(float.page.Answer { url: "", headers: [("float-breach", vm.str_arg(a, 2))] }); return .Undef },
+                "ends" => { w.page.set_ends(n, vm.str_arg(a, 2), vm.str_arg(a, 3)); return .Undef },
+                "bar" => { w.page.bar(n, vm.arg(a, 2) is .Bool(true)); return .Undef },
+                "hides" => return .Bool(w.page.hides_nonces(n)),
+                "on" => return .Bool(w.page.has_rules()),
+                "wrote" => { w.page.written.insert(n, vm.str_arg(a, 2)); return .Undef },
+                "dress" => return .Bool(!w.page.has_rules() || w.page.may_dress(n)),
+                "style" => { if !w.page.has_rules() { return .Bool(true) }; let text = w.page.doc.text_content(n); return .Bool(w.page.may_style(n, text)) },
+                "nonce" => { if vm.arg(a, 2) is .Str(_) { w.page.nonces.insert(n, vm.str_arg(a, 2)) }; return vm.str(w.page.nonce_of(n)) },
+                "realm" => { w.page.known.push(n); if vm.arg(a, 2) is .Obj(g) { w.realms.insert(g, n) }; return .Undef },
+                "eval" => return .Bool(!w.page.has_rules() || w.page.may_eval(n, vm.str_arg(a, 2))),
+                _ => {},
+            }
+            // The rest ask about a document, for the sake of an element of it.
+            let node = vm.node_of(vm.arg(a, 4))
+            let e = float.page.Errand { part: vm.str_arg(a, 2), node, nonce: if node == float.dom.NIL { "" } else { w.page.usable_nonce(node) }, read: vm.arg(a, 5) is .Bool(on) && on }
+            if node != float.dom.NIL && w.page.doc.attr(node, "integrity") is .Some(v) { e.sums = v.to_owned() }
+            let what = vm.str_arg(a, 3)
+            match vm.str_arg(a, 0) {
+                // An element that asks again is judged again.
+                "want" => { if e.read { w.page.verdicts.remove("$node\n$what") }; return .Bool(w.page.may_want(node, what, e.part)) },
+                "load" => return .Bool(!w.page.has_rules() || w.page.may_load(n, e, what)),
+                "have" => return .Bool(!w.page.has_rules() || w.page.may_have(n, e, what)),
+                "mark" => { if !w.page.has_rules() { return vm.str("") }; let s = w.page.guard_mark(n, e, what); return vm.str(s) },
+                "import" => { w.page.importer = move e; return .Undef },
+                _ => return .Undef,
+            }
+        },
+        .Breaches => {
+            let list = std.mem.take(mut w.page.breaches)
+            let out: Vec<Val> = []
+            for b in list {
+                let row: Vec<Val> = [vm.wrap(mut w, b.doc), if b.node == float.dom.NIL { .Null } else { vm.wrap(mut w, b.node) }]
+                for s in [b.part.clone(), b.what.clone(), b.sample.clone(), b.text.clone()] { row.push(vm.str(s.clone())) }
+                row.push(.Bool(b.tells))
+                let to = [vm.str(x.clone()) for x in b.report]
+                row.push(vm.array(move to))
+                out.push(vm.array(move row))
+            }
+            return vm.array(move out)
+        },
         // The way a page goes about referrers, and the page it came from.
         .Manners => {
             if vm.arg(a, 0) is .Str(_) { w.page.policy = float.page.policy_in(vm.str_arg(a, 0)) }
@@ -814,8 +879,8 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             if w.page.pics.by_url.get_view(url) is .Some(img) { size = .Some((img.w, img.h)) }
             return if size is .Some(x) { vm.array([.Num(x.0), .Num(x.1)]) } else { .Null }
         },
-        .Want => { let url = vm.str_arg(a, 0); w.page.want(url, .Picture); return .Undef },
-        .WantSheet => { let url = vm.str_arg(a, 0); w.page.want(url, .Sheet); return .Undef },
+        .Want => { let url = vm.str_arg(a, 0); w.page.want_again(url, .Picture, vm.node_of(vm.arg(a, 1))); return .Undef },
+        .WantSheet => { let url = vm.str_arg(a, 0); w.page.want_again(url, .Sheet, vm.node_of(vm.arg(a, 1))); return .Undef },
         .SheetText => { let url = vm.str_arg(a, 0); return if w.page.sheet_text(url) is .Some(t) { vm.str(t) } else { .Null } },
         .Caret => {
             w.page.caret = .Some(float.page.Caret { node: vm.node_of(v), from: vm.num_arg(a, 1).to_u64(), to: vm.num_arg(a, 2).to_u64() })
@@ -959,6 +1024,16 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .CloneNode => {
             let n = w.page.doc.clone_node(id, v is .Bool(on) && on)
+            if w.page.has_rules() {
+                let (x, y) = (id, n)
+                while x != float.dom.NIL && y != float.dom.NIL {
+                    if w.page.nonces.lookup(x) is .Some(k) { w.page.nonces.insert(y, k) }
+                    // A style that counts goes on counting in a copy.
+                    if w.page.doc.has_attr(x, "style") && w.page.may_dress(x) { w.page.written.insert(y, float.page.word_of(w.page.doc, x, "style")) }
+                    x = w.page.doc.next_in(x, id)
+                    y = w.page.doc.next_in(y, n)
+                }
+            }
             w.page.touch(float.page.MOTION)
             vm.wrap(mut w, n)
         },
@@ -1185,7 +1260,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), kin_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), kin_text(), guard_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

@@ -28,6 +28,8 @@ priv struct Room {
     /// Whether it belongs to no site, and whether a page of another site is somewhere around it.
     nobody: bool = false
     cross: bool = false
+    /// What its page is let do, when someone has said so.
+    reins: str = ""
 }
 
 /// A frame whose page may have a process of its own. It keeps its address while pages come and go.
@@ -42,6 +44,8 @@ priv struct Seat {
     name: str = ""
     /// What the page lets it do, when it says so.
     reins: str = ""
+    /// The policies of the page it is in, for what that page writes itself.
+    guards: Vec<str> = []
 }
 
 /// How many processes a tab may have, and how many frames.
@@ -475,7 +479,7 @@ fn Keeper.kindred(mut k: Keeper, o: float.net.Office, r: u64, what: str, words: 
             if !(to.scheme is "http" | "https" || words[1] == "about:blank" || (to.scheme == "file" && here.scheme == "file")) { return }
             k.shell.queue(kin(what, ["${k.tab}_${k.rooms[r].seat}.${words[0]}", words[1].clone(), own, words[2].clone(), page, words[3].clone()], [], []))
         },
-        "frame" if words.len() == 7 && nums.len() == 2 && parts.len() == 1 => {
+        "frame" if words.len() >= 8 && nums.len() == 2 && parts.len() == 1 => {
             if i == k.seats.len() {
                 if i >= SEATS { return }
                 k.seats.push(Seat { id: k.next_seat, parent: room, helper: std.num.clamp(nums[0], 0.0, 4.0e9).to_u32() })
@@ -483,12 +487,14 @@ fn Keeper.kindred(mut k: Keeper, o: float.net.Office, r: u64, what: str, words: 
             }
             k.seats[i].name = words[4].clone()
             k.seats[i].reins = words[5].clone()
+            k.seats[i].guards = words[8..].to_vec()
             if nums[1] != 0.0 {
                 k.stay(o, i)
                 k.seat_page(o, k.seats[i].id, float.page.Answer { url: words[1].clone(), status: 200, kind: words[2].clone(), body: parts[0].clone() }, true)
                 return
             }
             let headers: Vec<(str, str)> = if words[3].is_empty() { [] } else { [("float-policy", words[3].clone())] }
+            if !words[7].is_empty() { headers.push(("float-guard", words[7].clone())) }
             k.frame_go(o, i, float.page.Ask { url: words[1].clone(), method: if words[0] == "POST" { "POST" } else { "GET" }, kind: words[2].clone(), body: parts[0].clone(), headers: move headers, from: if may_be(page, words[6]) { words[6].clone() } else { page } }, k.rooms[r].cross)
         },
         "gone" if i < k.seats.len() => { k.stay(o, i); let s = k.seated(k.seats[i].id); if s < k.rooms.len() { k.fire(o, k.rooms[s].id) }; let _ = try k.seats.remove(i) },
@@ -524,8 +530,30 @@ fn Keeper.frame_go(mut k: Keeper, o: float.net.Office, i: u64, ask: float.page.A
     k.busy()
 }
 
+/// What a page's own policy lets it do, in the words of a frame's `sandbox`, or nothing.
+priv fn own_reins(a: float.page.Answer) -> str {
+    for p in float.page.read_policies(a.header("content-security-policy"), a.url, false, false) {
+        if p.names("sandbox") { return "sandbox ${std.text.ascii_lower_str(std.text.join(p.words("sandbox") ?? [], " "))}" }
+    }
+    ""
+}
+
 /// Whether a page lets itself be shown inside of others. `r` is the process of the page around it.
 priv fn Keeper.may_frame(k: Keeper, a: float.page.Answer, r: u64) -> bool {
+    let asked = false
+    for p in float.page.read_policies(a.header("content-security-policy"), a.url, false, false) {
+        let .Some(list) = p.words("frame-ancestors") else { continue }
+        asked = true
+        let at = r
+        loop {
+            let around = float.url.parse(k.rooms[at].url, .None) ?? float.url.Url {}
+            if k.rooms[at].nobody || !float.page.takes_url(list, around, a.url, true) { return false }
+            if k.rooms[at].parent == 0 { break }
+            at = k.room(k.rooms[at].parent)
+            if at == k.rooms.len() { return false }
+        }
+    }
+    if asked { return true }
     let words: Vec<str> = []
     for w in a.header("x-frame-options").split(",") { let v = std.text.ascii_lower_str(w.trim()); if !words.contains(v) { words.push(v) } }
     if words.is_empty() { return true }
@@ -554,6 +582,8 @@ fn Keeper.seat_page(mut k: Keeper, o: float.net.Office, id: u64, a: float.page.A
     let helper = k.seats[i].helper.to_f64()
     let reins: str = k.seats[i].reins.clone()
     let scheme = (float.url.parse(a.url, .None) ?? float.url.Url {}).scheme
+    let mine = own_reins(a)
+    if !mine.is_empty() { reins = if reins.is_empty() { mine } else { "${std.text.join([w.clone() for w in reins.split(" ") if mine.contains(w)], " ")}" } }
     let nobody = k.rooms[up].nobody || (!reins.is_empty() && !reins.contains(" allow-same-origin")) || !(scheme is "http" | "https" | "file")
     if !made && !nobody && a.status != 0 && site(a.url) == site(k.rooms[up].url) {
         let words: Vec<str> = [a.url.clone()]
@@ -563,6 +593,7 @@ fn Keeper.seat_page(mut k: Keeper, o: float.net.Office, id: u64, a: float.page.A
         k.rooms[up].wire.queue(kin("answer", words, [helper, a.status.to_f64()], [a.body.clone()]))
         return
     }
+    for h in a.headers { if h.0 == "float-breach" { k.rooms[up].wire.queue(kin("breach", [h.1.clone()], [helper], [])) } }
     let parent = k.rooms[up].id
     let cross = k.rooms[up].cross || (!made && !float.net.same_site(float.url.parse(a.url, .None) ?? float.url.Url {}, float.url.parse(k.rooms[up].url, .None) ?? float.url.Url {}))
     if k.rooms.len() > ROOMS || !k.start(o, a.url) { k.rooms[up].wire.queue(kin("loaded", [], [helper], [])); return }
@@ -574,7 +605,10 @@ fn Keeper.seat_page(mut k: Keeper, o: float.net.Office, id: u64, a: float.page.A
     // One that speaks for nobody belongs to no site, not even to that around it.
     k.rooms[r].cross = cross || nobody
     k.rooms[up].wire.queue(kin("away", ["${k.tab}/$id"], [helper], []))
-    k.open_in(r, a, k.seats[i].w, k.seats[i].h, "", 0.0)
+    let given = a.clone()
+    if !(scheme is "http" | "https") { for w in k.seats[i].guards { given.headers.push(("float-guards", w.clone())) } }
+    k.rooms[r].reins = move reins
+    k.open_in(r, given, k.seats[i].w, k.seats[i].h, "", 0.0)
 }
 
 /// Gives a page to the process that is to run it.
@@ -594,7 +628,7 @@ fn Keeper.open_in(mut k: Keeper, r: u64, a: float.page.Answer, w: f64, h: f64, s
     let may: Vec<str> = []
     if k.rooms[r].nobody { may.push("nobody") }
     if k.popups { may.push("popups") }
-    if i < k.seats.len() && !k.seats[i].reins.is_empty() { may.push(k.seats[i].reins.clone()) }
+    if !k.rooms[r].reins.is_empty() { may.push(k.rooms[r].reins.clone()) }
     m.texts([k.address(r), if top || up == k.rooms.len() { "" } else { k.address(up) }, if top { "" } else { "${k.tab}/1" }, if top { k.opener.clone() } else { "" }, if i < k.seats.len() { k.seats[i].name.clone() } else { k.name.clone() }, std.text.join(may, " ")])
     k.rooms[r].wire.queue(move m)
 }
@@ -851,6 +885,8 @@ fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Wa
         return
     }
     k.rooms[0].seat = 1
+    k.rooms[0].reins = own_reins(a)
+    k.rooms[0].nobody = !k.rooms[0].reins.is_empty() && !k.rooms[0].reins.contains(" allow-same-origin")
     k.open_in(0, a, k.w, k.h, state, y)
     k.rooms[0].busy = true
     k.busy()

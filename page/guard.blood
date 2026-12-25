@@ -1,0 +1,541 @@
+/// Content Security Policy: what a page has said may be loaded and run in it.
+namespace float.page
+
+/// One policy a document keeps to.
+pub struct Policy {
+    /// The names of what it speaks of, and what it says of each.
+    pub parts: Vec<(str, Vec<str>)> = []
+    pub text: str = ""
+    /// Whether it only wants to be told, and forbids nothing.
+    pub tells: bool = false
+    /// The address of the page it came with, for `'self'`.
+    pub own: str = ""
+}
+
+/// Something a policy forbids that was tried.
+pub struct Breach {
+    /// The document it happened in.
+    pub doc: u32
+    /// The element it was for, if any.
+    pub node: u32 = float.dom.NIL
+    pub part: str
+    /// An address, or `inline` and the like.
+    pub what: str
+    pub sample: str = ""
+    pub text: str
+    pub tells: bool
+    /// Where reports are wanted.
+    pub report: Vec<str> = []
+}
+
+/// What a request is for, as far as policies ask.
+pub struct Errand {
+    pub part: str
+    pub nonce: str = ""
+    pub sums: str = ""
+    /// Whether it is for a script the markup put in, not another script.
+    pub read: bool = false
+    pub node: u32 = float.dom.NIL
+}
+
+pub fn Errand.clone_(e: Errand) -> Errand { Errand { part: e.part.clone(), nonce: e.nonce.clone(), sums: e.sums.clone(), read: e.read, node: e.node } }
+
+priv fn small(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// Reads the policies in a header, or in the one of a `<meta>`, which may say less.
+pub fn read_policies(text: str, own: str, tells: bool, meta: bool) -> Vec<Policy> {
+    let out: Vec<Policy> = []
+    for one in text.split(",") {
+        let p = Policy { text: one.trim().clone(), tells, own: own.clone() }
+        for part in one.split(";") {
+            let odd = false
+            for c in std.bytes.of_str(part) { if (c < 32 && !(c is 9 | 10 | 12 | 13)) || c >= 127 { odd = true } }
+            if odd { continue }
+            let words = [w.clone() for w in part.replace("\t", " ").replace("\n", " ").replace("\r", " ").replace("\u{c}", " ").split(" ") if !w.is_empty()]
+            if words.is_empty() { continue }
+            let name = small(words[0])
+            if p.names(name) || (meta && name is "report-uri" | "frame-ancestors" | "sandbox") { continue }
+            p.parts.push((name, words[1..].to_vec()))
+        }
+        if !p.parts.is_empty() { out.push(move p) }
+    }
+    out
+}
+
+pub fn Policy.names(p: Policy, name: str) -> bool { for x in p.parts { if x.0 == name { return true } }; false }
+
+/// What it says of something, itself or by way of what stands for it.
+pub fn Policy.words(p: Policy, part: str) -> Option<Vec<str>> {
+    let ways: Vec<str> = match part {
+        "script-src-elem" | "script-src-attr" => [part.clone(), "script-src", "default-src"],
+        "style-src-elem" | "style-src-attr" => [part.clone(), "style-src", "default-src"],
+        "worker-src" => [part.clone(), "child-src", "script-src", "default-src"],
+        "frame-src" => [part.clone(), "child-src", "default-src"],
+        "form-action" | "base-uri" | "frame-ancestors" | "sandbox" | "report-uri" | "report-to" | "upgrade-insecure-requests" => [part.clone()],
+        _ => [part.clone(), "default-src"],
+    }
+    for w in ways { for x in p.parts { if x.0 == w { return .Some(x.1.clone()) } } }
+    .None
+}
+
+priv fn heard(words: Vec<str>, word: str) -> bool { for w in words { if small(w) == word { return true } }; false }
+
+/// Whether one scheme stands for the other, which may only be a safer one.
+priv fn fits_scheme(a: str, b: str) -> bool { a == b || (a == "http" && b is "https" | "ws" | "wss") || (a == "ws" && b is "wss" | "http" | "https") || (a == "https" && b == "wss") || (a == "wss" && b == "https") }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_scheme(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 2 || b[b.len() - 1] != ':' || !is_letter(b[0]) { return false }
+    for i in 0..b.len() - 1 { if !(is_letter(b[i]) || (b[i] >= '0' && b[i] <= '9') || b[i] is '+' | '-' | '.') { return false } }
+    true
+}
+
+/// Whether an address is of the page itself.
+priv fn is_own(u: float.url.Url, own: float.url.Url) -> bool {
+    if own.host.is_empty() && own.scheme != "file" { return false }
+    if u.scheme == own.scheme && u.host == own.host && u.port == own.port { return true }
+    if u.host != own.host { return false }
+    let same = u.port == own.port || (u.port.is_empty() && own.port.is_empty()) || (own.port == "80" && u.port == "443")
+    same && ((u.scheme is "https" | "wss") || (own.scheme == "http" && u.scheme == "ws"))
+}
+
+/// Whether a source such as `https://*.example.com:*/files/` covers an address. After being led
+/// elsewhere its path no longer counts, so that a page doesn't learn where it was led.
+priv fn covers(source: str, u: float.url.Url, own: float.url.Url, led: bool) -> bool {
+    if source == "*" { return u.scheme is "http" | "https" | "ws" | "wss" | "ftp" || (!u.scheme.is_empty() && u.scheme == own.scheme) }
+    let word = small(source)
+    if word == "'self'" { return is_own(u, own) }
+    if word.starts_with("'") { return false }
+    if is_scheme(word) { return fits_scheme(word[..word.len() - 1].clone(), u.scheme) }
+    let rest = source.clone()
+    if (try rest.find("://")).ok() is .Some(i) {
+        if !fits_scheme(small(rest[..i].clone()), u.scheme) { return false }
+        rest = rest[i + 3..].clone()
+    } else if !fits_scheme(own.scheme, u.scheme) { return false }
+    if u.host.is_empty() { return false }
+    let path = ""
+    if (try rest.find("/")).ok() is .Some(i) { path = rest[i..].clone(); rest = rest[..i].clone() }
+    let port = ""
+    if (try rest.rfind(":")).ok() is .Some(i) { port = rest[i + 1..].clone(); rest = rest[..i].clone() }
+    let host = small(rest)
+    if host.starts_with("*.") { if !u.host.ends_with(host[1..]) { return false } } else if host != "*" && host != u.host { return false }
+    if port != "*" {
+        let real = if u.port.is_empty() { float.url.usual_port(u.scheme) } else { u.port.clone() }
+        if port.is_empty() { if real != float.url.usual_port(u.scheme) { return false } } else if port != real && !(port == "80" && real == "443" && u.scheme is "https" | "wss") { return false }
+    }
+    if path.is_empty() || path == "/" || led { return true }
+    if (try path.find("?")).ok() is .Some(i) { path = path[..i].clone() }
+    let a = float.url.decode(path)
+    let b = float.url.decode(u.path)
+    if a.ends_with("/") { b.starts_with(a) } else { a == b }
+}
+
+/// Whether what it says of something lets an address through.
+pub fn takes_url(words: Vec<str>, u: float.url.Url, own: str, led: bool) -> bool {
+    let home = float.url.parse(own, .None) ?? float.url.Url {}
+    for w in words { if covers(w, u, home, led) { return true } }
+    false
+}
+
+priv fn knows_nonce(words: Vec<str>, nonce: str) -> bool {
+    if nonce.is_empty() { return false }
+    for w in words { if w.len() == nonce.len() + 8 && small(w[..7].clone()) == "'nonce-" && w[7..w.len() - 1].clone() == nonce && w.ends_with("'") { return true } }
+    false
+}
+
+/// The checksum a source stands for, as `sha256-...` in one way of writing.
+priv fn sum_of(word: str) -> str {
+    if word.len() < 10 || !word.ends_with("'") || !(small(word[..8].clone()) is "'sha256-" | "'sha384-" | "'sha512-") { return "" }
+    "${small(word[1..8].clone())}${word[8..word.len() - 1].clone().replace("-", "+").replace("_", "/")}"
+}
+
+priv fn sum_as(kind: str, text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    match kind { "sha256-" => { for x in std.crypto.sha256(b) { out.push(x) } }, "sha384-" => { for x in std.crypto.sha384(b) { out.push(x) } }, _ => { for x in std.crypto.sha512(b) { out.push(x) } } }
+    "$kind${base64(out)}"
+}
+
+/// Whether what it says of something lets a request through.
+priv fn takes(words: Vec<str>, e: Errand, u: float.url.Url, own: str, led: bool) -> bool {
+    if e.part is "script-src-elem" | "style-src-elem" && knows_nonce(words, e.nonce) { return true }
+    if e.part is "script-src-elem" | "worker-src" {
+        // All the checksums the page gives for the file have to be known.
+        if e.part == "script-src-elem" && !e.sums.is_empty() {
+            let known = [sum_of(w) for w in words]
+            let any = false
+            let all = true
+            for s in e.sums.split(" ") {
+                if s.is_empty() { continue }
+                let word = "'${if (try s.find("?")).ok() is .Some(i) { s[..i].clone() } else { s.clone() }}'"
+                let sum = sum_of(word)
+                if sum.is_empty() { continue }
+                any = true
+                if !known.contains(sum) { all = false }
+            }
+            if any && all { return true }
+        }
+        if heard(words, "'strict-dynamic'") { return !e.read }
+    }
+    takes_url(words, u, own, led)
+}
+
+/// Whether what it says of something lets text in the page itself through.
+priv fn takes_text(words: Vec<str>, e: Errand, text: str) -> bool {
+    let picky = false
+    for w in words { if small(w).starts_with("'nonce-") || !sum_of(w).is_empty() || small(w) == "'strict-dynamic'" && e.part.starts_with("script") { picky = true } }
+    if !picky && heard(words, "'unsafe-inline'") { return true }
+    let element = e.part.ends_with("-elem") && e.node != float.dom.NIL
+    if element && e.part == "script-src-elem" && !e.read && heard(words, "'strict-dynamic'") { return true }
+    if element && knows_nonce(words, e.nonce) { return true }
+    if element || heard(words, "'unsafe-hashes'") {
+        for w in words {
+            let sum = sum_of(w)
+            if !sum.is_empty() && sum == sum_as(sum[..7].clone(), text) { return true }
+        }
+    }
+    false
+}
+
+/// An address as a report may tell it.
+pub fn told_url(url: str) -> str {
+    let u = float.url.parse(url, .None) ?? float.url.Url {}
+    if !(u.scheme is "http" | "https" | "ws" | "wss") { return u.scheme }
+    if u.scheme == "wss" { u.scheme = "https" }
+    if u.scheme == "ws" { u.scheme = "http" }
+    u.user = ""
+    u.password = ""
+    u.hash = ""
+    u.show()
+}
+
+/// As many of the first letters of a text.
+priv fn first(s: str, n: u64) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < b.len() && k < n { i += 1; while i < b.len() && (b[i] & 0xc0) == 0x80 { i += 1 }; k += 1 }
+    s[..i].clone()
+}
+
+priv fn Policy.breach(p: Policy, doc: u32, e: Errand, what: str, sample: str) -> Breach {
+    let said = p.words(e.part) ?? []
+    let short = if heard(said, "'report-sample'") { first(sample, 40) } else { "" }
+    Breach { doc, node: e.node, part: e.part.clone(), what: what.clone(), sample: short, text: p.text.clone(), tells: p.tells, report: p.words("report-uri") ?? [] }
+}
+
+/// The policies of a document, with those its markup has added by now.
+priv fn Page.guard_of(mut p: Page, doc: u32) -> Vec<Policy> {
+    let html = child_of(p.doc, doc, "html")
+    if html != float.dom.NIL {
+        let head = child_of(p.doc, html, "head")
+        let at = if head == float.dom.NIL { head } else { p.doc.nodes[head].first }
+        while at != float.dom.NIL {
+            if p.doc.is_html(at, "meta") && !p.guard_seen.contains(at) && std.text.ascii_lower_str(word_of(p.doc, at, "http-equiv")) == "content-security-policy" {
+                let text = word_of(p.doc, at, "content")
+                if !text.trim().is_empty() {
+                    p.guard_seen.insert(at, true)
+                    let own = p.guard_home(doc)
+                    let list = p.guards.remove(doc) ?? []
+                    for x in read_policies(text, own, false, true) { list.push(x.clone()) }
+                    p.guards.insert(doc, move list)
+                }
+            }
+            at = p.doc.nodes[at].next
+        }
+    }
+    p.guards.get(doc) catch { NotFound {} => [] }
+}
+
+/// The address a document's policies mean by `'self'`.
+priv fn Page.guard_home(p: Page, doc: u32) -> str {
+    if p.guards.get_view(doc) is .Some(l) { if l.len() > 0 { return l[0].own.clone() } }
+    if doc == float.dom.ROOT { p.url.clone() } else { p.homes.lookup(doc) ?? p.url.clone() }
+}
+
+/// Gives a document a policy it came with, or takes over those of another when `from` names it.
+pub fn Page.set_guard(mut p: Page, doc: u32, text: str, own: str, tells: bool) {
+    let list = p.guards.remove(doc) ?? []
+    p.homes.insert(doc, own.clone())
+    for x in read_policies(text, own, tells, false) { list.push(x.clone()) }
+    p.guards.insert(doc, move list)
+}
+
+pub fn Page.share_guard(mut p: Page, doc: u32, from: u32) {
+    let list = p.guard_of(from)
+    let home = p.guard_home(from)
+    p.homes.insert(doc, home)
+    p.guards.insert(doc, move list)
+}
+
+/// All of a document's policies in words, for a page in another process or a worker that keeps to them too.
+pub fn Page.guard_words(mut p: Page, doc: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.guard_of(doc) { out.push("${if x.tells { "r" } else { "e" }}${x.own}\n${x.text}") }
+    out
+}
+
+pub fn Page.take_guard(mut p: Page, doc: u32, words: Vec<str>) {
+    for w in words {
+        let i = w.find("\n") catch { NotFound {} => continue }
+        if i > 0 { p.set_guard(doc, w[i + 1..].clone(), w[1..i].clone(), w.starts_with("r")) }
+    }
+}
+
+/// Whether a document may load something. What it may not is noted.
+pub fn Page.may_load(mut p: Page, doc: u32, e: Errand, url: str) -> bool {
+    let fine = true
+    let list = p.guard_of(doc)
+    if list.is_empty() { return true }
+    let u = float.url.parse(url, .None) ?? float.url.Url {}
+    if u.scheme == "about" && e.part == "frame-src" { return true }
+    for x in list {
+        let .Some(words) = x.words(e.part) else { continue }
+        if takes(words, e, u, x.own, false) { continue }
+        p.note_breach(x.breach(doc, e, told_url(url), ""))
+        if !x.tells { fine = false }
+    }
+    fine
+}
+
+/// Whether a document may run or use text that is in the page itself.
+pub fn Page.may_have(mut p: Page, doc: u32, e: Errand, text: str) -> bool {
+    let fine = true
+    for x in p.guard_of(doc) {
+        let .Some(words) = x.words(e.part) else { continue }
+        if takes_text(words, e, text) { continue }
+        p.note_breach(x.breach(doc, e, "inline", text))
+        if !x.tells { fine = false }
+    }
+    fine
+}
+
+/// Whether a document may make scripts out of text.
+pub fn Page.may_eval(mut p: Page, doc: u32, text: str) -> bool {
+    let fine = true
+    for x in p.guard_of(doc) {
+        let .Some(words) = x.words("script-src") else { continue }
+        if heard(words, "'unsafe-eval'") { continue }
+        p.note_breach(x.breach(doc, Errand { part: "script-src" }, "eval", text))
+        if !x.tells { fine = false }
+    }
+    fine
+}
+
+/// What `want` does, for a script that waits to hear how it went even when that is known.
+pub fn Page.want_again(mut p: Page, url: str, what: What, node: u32) {
+    let had = p.asked.contains("${if what is .Sheet { "s" } else { "p" }}$url")
+    p.want(url, what, node)
+    if had && p.lost.contains(url) { p.refused.push(Want { url: url.clone(), what }) }
+}
+
+/// Keeps something a policy forbids for telling, once it is clear where that goes.
+priv fn Page.note_breach(mut p: Page, move b: Breach) {
+    for x in p.guards.lookup(b.doc) ?? [] {
+        if x.text != b.text { continue }
+        let .Some(names) = x.words("report-to") else { break }
+        b.report = [e.1.clone() for e in p.ends.lookup(b.doc) ?? [] if names.contains(e.0)]
+        break
+    }
+    p.breaches.push(move b)
+}
+
+/// Reads where a document's reports go: `name="address", other="address"`.
+pub fn Page.set_ends(mut p: Page, doc: u32, text: str, base: str) {
+    let out: Vec<(str, str)> = []
+    let parts = text.split("\"")
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let name = parts[i].trim().replace(",", "").trim().clone()
+        let to = absolute(base, parts[i + 1])
+        // The mark tells these from the older kind of address, which gets another kind of report.
+        if name.ends_with("=") && !to.is_empty() { out.push((name[..name.len() - 1].clone(), "\u{1}$to")) }
+        i += 2
+    }
+    p.ends.insert(doc, move out)
+}
+
+/// Notes that an element shows nothing or has no say, since a policy forbids what it leads to.
+pub fn Page.bar(mut p: Page, id: u32, bad: bool) {
+    if bad == p.barred.contains(id) { return }
+    if bad { p.barred.insert(id) } else { let _ = p.barred.remove(id) }
+    p.touch(STYLE)
+}
+
+/// Whether a document came with a policy, and so keeps its nonces to itself.
+pub fn Page.hides_nonces(p: Page, doc: u32) -> bool { p.homes.contains(doc) }
+
+/// Whether any document here has a policy, or may have by now.
+pub fn Page.has_rules(p: Page) -> bool {
+    if !p.guards.is_empty() || p.names_rules(float.dom.ROOT) { return true }
+    for d in p.known { if p.names_rules(d) { return true } }
+    false
+}
+
+/// Whether a document's markup has a policy in it.
+priv fn Page.names_rules(p: Page, doc: u32) -> bool {
+    let html = child_of(p.doc, doc, "html")
+    if html == float.dom.NIL { return false }
+    let head = child_of(p.doc, html, "head")
+    let at = if head == float.dom.NIL { head } else { p.doc.nodes[head].first }
+    while at != float.dom.NIL {
+        if p.doc.is_html(at, "meta") && p.doc.has_attr(at, "http-equiv") && small(word_of(p.doc, at, "http-equiv")) == "content-security-policy" { return true }
+        at = p.doc.nodes[at].next
+    }
+    false
+}
+
+/// The document a node is in.
+pub fn Page.doc_of(p: Page, node: u32) -> u32 { if node == float.dom.NIL || node == float.dom.ROOT || p.doc.nodes[node].kind is .Document { if node == float.dom.NIL { float.dom.ROOT } else { node } } else { p.doc.nodes[node].owner } }
+
+/// The secret word an element came with, which its attribute may no longer show.
+pub fn Page.nonce_of(p: Page, node: u32) -> str {
+    if node == float.dom.NIL { return "" }
+    if p.nonces.get_view(node) is .Some(v) { return v.to_owned() }
+    word_of(p.doc, node, "nonce")
+}
+
+/// The same for checks: markup that swallowed the start of another element doesn't get to use it.
+pub fn Page.usable_nonce(p: Page, node: u32) -> str {
+    if node == float.dom.NIL { return "" }
+    if p.doc.nodes[node].name is "script" | "style" {
+        for x in p.doc.nodes[node].attrs {
+            for s in [small(x.name), small(x.value)] { if s.contains("<script") || s.contains("<style") { return "" } }
+        }
+    }
+    p.nonce_of(node)
+}
+
+/// Whether an element, or with `ROOT` the page's styles, may load a file. It is decided once.
+pub fn Page.may_want(mut p: Page, node: u32, url: str, part: str) -> bool {
+    let key = "$node\n$url"
+    if p.verdicts.lookup(key) is .Some(v) { return v }
+    let e = Errand { part: part.clone(), nonce: p.usable_nonce(node), read: true, node: if node == float.dom.ROOT { float.dom.NIL } else { node } }
+    let v = p.may_load(p.doc_of(node), e, url)
+    p.verdicts.insert(key, v)
+    v
+}
+
+/// Whether the text of a style element counts.
+pub fn Page.may_style(mut p: Page, node: u32, text: str) -> bool {
+    if p.judged.get_view(node) is .Some(j) { if j.0 == text { return j.1 } }
+    let fine = p.may_have(p.doc_of(node), Errand { part: "style-src-elem", nonce: p.usable_nonce(node), read: true, node }, text)
+    p.judged.insert(node, (text.clone(), fine))
+    fine
+}
+
+/// Whether an element's `style` attribute counts.
+pub fn Page.may_dress(mut p: Page, node: u32) -> bool {
+    let text = word_of(p.doc, node, "style")
+    if text.is_empty() { let _ = p.doc.bare.remove(node); return true }
+    let known = false
+    let fine = true
+    if p.judged.get_view(node) is .Some(j) { if j.0 == text { known = true; fine = j.1 } }
+    if !known {
+        let by_hand = if p.written.get_view(node) is .Some(t) { t == text } else { false }
+        fine = by_hand || p.may_have(p.doc_of(node), Errand { part: "style-src-attr", node }, text)
+        p.judged.insert(node, (text, fine))
+    }
+    if fine { let _ = p.doc.bare.remove(node) } else { let _ = p.doc.bare.insert(node) }
+    fine
+}
+
+/// Sets aside the `style` attributes that don't count.
+fn Page.judge_styles(mut p: Page) {
+    let any = false
+    for d in p.guards.keys() { for x in p.guard_of(d) { if x.words("style-src-attr") is .Some(_) { any = true } } }
+    if !any && p.guard_of(float.dom.ROOT).is_empty() { return }
+    for i in 0..p.doc.nodes.len() { if p.doc.nodes[i].kind is .Element && p.doc.has_attr(i.to_u32(), "style") { let _ = p.may_dress(i.to_u32()) } }
+}
+
+/// Whether a request should go by the safer way, as a policy may ask.
+fn Page.safer(p: Page, a: Ask) -> bool {
+    if !a.url.starts_with("http:") || p.guards.is_empty() { return false }
+    let asked = false
+    if p.guards.get_view(float.dom.ROOT) is .Some(l) { for i in 0..l.len() { if !l[i].tells && l[i].names("upgrade-insecure-requests") { asked = true } } }
+    if !asked { return false }
+    let goes = true
+    for h in a.headers { if h.0 == "float-kind" { goes = false } }
+    if !goes || a.script { return true }
+    (float.url.parse(a.url, .None) ?? float.url.Url {}).host == (float.url.parse(p.url, .None) ?? float.url.Url {}).host
+}
+
+/// The mark on a request that has whoever sends it check where it is led.
+pub fn Page.guard_mark(mut p: Page, doc: u32, e: Errand, url: str) -> str {
+    let words = p.guard_words(doc)
+    if words.is_empty() { return "" }
+    let out = "$doc\t${e.node}\t${e.part}\t${if e.read { "1" } else { "" }}\t${e.nonce.replace("\t", "")}\t${e.sums.replace("\t", " ")}\t${told_url(url)}"
+    for w in words { out.push("\t"); out.push(w.replace("\t", " ")) }
+    out
+}
+
+/// Checks a place a request has been led to against its mark. What it breaks goes to `told`, to be
+/// handed back with the answer.
+pub fn led_well(mark: str, url: str, mut told: Vec<str>) -> bool {
+    let p = [x.clone() for x in mark.split("\t")]
+    if p.len() < 8 { return true }
+    let e = Errand { part: p[2].clone(), read: p[3] == "1", nonce: p[4].clone(), sums: p[5].clone() }
+    let u = float.url.parse(url, .None) ?? float.url.Url {}
+    let fine = true
+    for k in 7..p.len() {
+        let i = p[k].find("\n") catch { NotFound {} => continue }
+        if i == 0 { continue }
+        let tells = p[k].starts_with("r")
+        for x in read_policies(p[k][i + 1..].clone(), p[k][1..i].clone(), tells, false) {
+            let .Some(words) = x.words(e.part) else { continue }
+            if takes(words, e, u, x.own, true) { continue }
+            told.push("${p[0]}\t${p[1]}\t${p[2]}\t${p[6]}\t${p[k]}")
+            if !tells { fine = false }
+        }
+    }
+    fine
+}
+
+/// Notes what a request has broken on its way.
+pub fn Page.told(mut p: Page, a: Answer) {
+    for h in a.headers {
+        if h.0 != "float-breach" { continue }
+        let w = [x.clone() for x in h.1.split("\t")]
+        if w.len() != 5 { continue }
+        let i = w[4].find("\n") catch { NotFound {} => continue }
+        if i == 0 { continue }
+        for x in read_policies(w[4][i + 1..].clone(), "", w[4].starts_with("r"), false) {
+            p.note_breach(x.breach(std.num.parse_u32(w[0]) ?? 0, Errand { part: w[2].clone(), node: std.num.parse_u32(w[1]) ?? float.dom.NIL }, w[3], ""))
+        }
+    }
+}
+
+priv fn from_test(source: str, url: str) -> bool { takes_url([source.clone()], float.url.parse(url, .None) ?? float.url.Url {}, "https://a.test/x/y.html", false) }
+
+test "where things may come from" {
+    assert from_test("'self'", "https://a.test/z")
+    assert from_test("'self'", "wss://a.test/z")
+    assert !from_test("'self'", "http://a.test/z")
+    assert !from_test("'none'", "https://a.test/z")
+    assert from_test("*", "http://b.test/")
+    assert !from_test("*", "data:,x")
+    assert from_test("data:", "data:,x")
+    assert from_test("http:", "https://b.test/")
+    assert from_test("*.b.test", "https://c.b.test/")
+    assert !from_test("*.b.test", "https://b.test/")
+    assert !from_test("b.test", "https://b.test:8443/")
+    assert from_test("b.test:*", "https://b.test:8443/")
+    assert from_test("b.test/a/", "https://b.test/a/b")
+    assert !from_test("b.test/a", "https://b.test/a/b")
+    assert !from_test("b.test", "http://b.test/")
+}
+
+test "policies" {
+    let l = read_policies("default-src 'self'; IMG-SRC *;img-src 'none', script-src 'nonce-abc' 'unsafe-inline'", "https://a.test/", false, false)
+    assert l.len() == 2
+    assert (l[0].words("img-src") ?? []) == ["*"]
+    assert (l[0].words("style-src-elem") ?? []) == ["'self'"]
+    assert l[0].words("form-action") is .None
+    let words = l[1].words("script-src-elem") ?? []
+    assert takes_text(words, Errand { part: "script-src-elem", nonce: "abc", node: 1 }, "x")
+    assert !takes_text(words, Errand { part: "script-src-elem", nonce: "ab", node: 1 }, "x")
+    assert !takes_text(words, Errand { part: "script-src-attr", node: 1 }, "x")
+    assert takes_text(["'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='"], Errand { part: "script-src-elem", node: 1 }, "abc")
+}

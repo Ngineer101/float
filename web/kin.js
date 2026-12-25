@@ -56,7 +56,7 @@ const shutIn = (e) => { const r = reins(e); return nobody || r !== "" && !/ allo
 const fetchFrame = (e, method, url, type, body, given, f, done) => {
   const s = of(e), id = s.farId ??= ++farIds;
   farOf.set(id, e); s.answered = f; s.arrived = done;
-  $.kin("frame", [method, url, type, policyOf(e), e.name, reins(e), document.URL], [id, given ? 1 : 0], [whole_(bytesOf(body))]);
+  $.kin("frame", [method, url, type, policyOf(e), e.name, reins(e), document.URL, guardMark(docOf(e), "frame-src", url, e)[1] ?? "", ...$.guard("words", docOf(e))], [id, given ? 1 : 0], [whole_(bytesOf(body))]);
 };
 const goneFar = (id) => { const e = farOf.get(id); farOf.delete(id); if (!e) return; const s = of(e); farAt.delete(s.frame?.away); $.kin("gone", [], [id], []); if (s.frame) s.frame.away = ""; s.farId = undefined; $.call($.stranger, e, 0); };
 const sweepFar = () => { for (const [id, e] of farOf) if (!e.isConnected) goneFar(id); };
@@ -117,6 +117,7 @@ const kin = (what, words, nums, parts) => {
     case "post": { const [from, origin, key, text] = words, m = comeIn(from, text, parts), door = doors.get(`${from}:${key}`); if (door) deliver(door, m); else if (key === "" && !$.worker()) handOver(window, m, { origin, source: sourceAt(from) }); return; }
     case "answer": { if (!s?.answered) return; const f = s.answered; if (s.frame) { farAt.delete(s.frame.away); s.frame.away = ""; } $.call($.stranger, e, 0); f(nums[1] === 0 ? { ok: false, why: words[1] ?? "" } : { ok: true, status: nums[1], url: words[0], headers: words.slice(1), bytes: parts[0] }); return; }
     case "away": { if (!s) return; const f = frameOf(e); if (!f) return; farAt.delete(f.away); f.away = words[0]; farAt.set(words[0], e); s.view_ = null; f.document = frameDoc("", "text/html", "about:blank", f.window); $.call($.setFrame, e, null, ""); $.call($.stranger, e, nums[0]); return; }
+    case "breach": $.guard("told", document, words[0]); breached(); return;
     case "loaded": { if (!s?.arrived) return; s.arrived(); return; }
     case "view": if (s) s.view_ = { y: nums[1], tall: nums[2], x: nums[3], wide: nums[4], w: nums[5], h: nums[6] }; return;
     case "cursor": if (s) s.cursor_ = words[0]; return;

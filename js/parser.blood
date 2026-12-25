@@ -225,12 +225,27 @@ priv fn Parser.from_clause(mut x: Parser) -> u32 fails { SyntaxError } {
     x.want_word(A_FROM)?
     let .Str(from) = x.t.t else { fail x.bad("expected a module's address") }
     x.step()?
+    x.with_clause(from)?
+}
+
+/// What stands after a module's address: `with { type: "json" }`. The kind becomes part of the
+/// address, behind a character no address has.
+priv fn Parser.with_clause(mut x: Parser, from: u32) -> u32 fails { SyntaxError } {
+    let out = from
     if x.eat_word(K_WITH)? {
         x.want("{")?
-        while !x.eat("}")? { x.step()? }
+        while !x.eat("}")? {
+            let name = x.module_name()?
+            x.want(":")?
+            let .Str(v) = x.t.t else { fail x.bad("expected a string") }
+            if x.l.atoms.names[name] != "type" || out != from { fail x.bad("this can't be asked of a module") }
+            x.step()?
+            out = x.l.atoms.of("${x.l.atoms.names[from]}\u{1}${x.l.atoms.names[v]}")
+            if !x.is("}") { x.want(",")? }
+        }
     }
     x.semi()?
-    from
+    out
 }
 
 /// `NIL` stands for a whole module where a name is expected.
@@ -238,7 +253,7 @@ priv fn Parser.import_statement(mut x: Parser, at: u32) -> u32 fails { SyntaxErr
     let names: Vec<(u32, u32)> = []
     if x.t.t is .Str(from) {
         x.step()?
-        x.semi()?
+        let from = x.with_clause(from)?
         return x.node(.Imports { from, names }, at)
     }
     let more = true
@@ -1503,12 +1518,13 @@ priv fn Parser.primary_word(mut x: Parser, w: u32, at: u32) -> u32 fails { Synta
             }
             x.want("(")?
             let from = x.with_in()?
+            let how = NIL
             if x.eat(",")? && !x.is(")") {
-                let _ = x.with_in()?
+                how = x.with_in()?
                 let _ = x.eat(",")?
             }
             x.want(")")?
-            return x.node(.Import(from), at)
+            return x.node(.Import(from, how), at)
         },
         _ => fail x.bad("${x.l.atoms.names[w]} can't start an expression"),
     }

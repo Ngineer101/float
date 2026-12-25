@@ -122,7 +122,7 @@ class Request {
     init ??= {}; if (!isObj(init)) throw new TypeError("The options are not an object");
     const s = of(this), from = input instanceof Request ? of(input) : null, o = {};
     for (const k of ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window"]) { const v = init[k]; if (v === undefined) continue; o[k] = CHOICES[k] ? str(v) : v; if (CHOICES[k] && !CHOICES[k].includes(o[k])) throw new TypeError(`'${o[k]}' is not a valid ${k}`); }
-    if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
+    s.doc = docAtWork(); if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
     if (o.window !== undefined && o.window !== null) throw new TypeError("The window can only be null");
     Object.assign(s, { mode: from?.mode ?? "cors", credentials: from?.credentials ?? "same-origin", cache: from?.cache ?? "default", redirect: from?.redirect ?? "follow", referrer: from?.referrer ?? "about:client", referrerPolicy: from?.referrerPolicy ?? "", integrity: from?.integrity ?? "", keepalive: from?.keepalive ?? false, method: from?.method ?? "GET" });
     if (Object.keys(o).length) { if (s.mode === "navigate") s.mode = "same-origin"; s.referrer = "about:client"; s.referrerPolicy = ""; }
@@ -208,7 +208,8 @@ const fetch = function fetch(input, init = undefined) {
         const all = whole_(joinBytes(list)); if (why || !intact(all, s.integrity)) { no(lost()); return; } comes(coming, all); endComing(coming, null); ok(res);
       },
     };
-    const send = (b) => { if (s.signal.aborted) return; id = requestParts(s.method, s.url, sentHeaders(s.headers).concat(["float-mode", s.mode, "float-credentials", s.credentials, "float-cache", s.cache, "float-redirect", s.redirect, "float-referrer", s.referrer || "none"], s.referrerPolicy ? ["float-policy", s.referrerPolicy] : [], given ? ["float-once", "1"] : [], s.keepalive ? ["float-lasting", "1"] : []), b ?? "", x); if (coming) coming.id = id; };
+    const d = s.doc ?? document; if (!mayLoad(d, "connect-src", s.url)) { over = true; no(lost()); return; }
+    const send = (b) => { if (s.signal.aborted) return; id = requestParts(s.method, s.url, sentHeaders(s.headers).concat(guardMark(d, "connect-src", s.url), ["float-mode", s.mode, "float-credentials", s.credentials, "float-cache", s.cache, "float-redirect", s.redirect, "float-referrer", s.referrer || "none"], s.referrerPolicy ? ["float-policy", s.referrerPolicy] : [], given ? ["float-once", "1"] : [], s.keepalive ? ["float-lasting", "1"] : []), b ?? "", x); if (coming) coming.id = id; };
     if (given) drain(given).then(send, (e) => { over = true; no(lost()); }); else if (s.body instanceof Coming) allOf(s.body).then(send, no); else send(s.body);
   });
 };
@@ -279,6 +280,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const up = s.up, heard = [...(of(up).listeners ?? new Map()).values()].some((l) => l.length) || Object.values(of(up).handlers ?? {}).some((h) => h.f), size = b?.byteLength ?? 0;
     const heads = sentHeaders(s.headers).concat(["float-mode", "cors", "float-credentials", s.creds ? "include" : "same-origin"], heard && b !== null ? ["float-heard", "1"] : []), turn = s.turn = {}, mine = () => s.turn === turn;
     s.over = false; s.uploaded = b === null; s.heard = heard; forgetAnswer(s);
+    const doc = docAtWork(), may = mayLoad(doc, "connect-src", s.url); heads.push(...guardMark(doc, "connect-src", s.url));
+    if (!may && s.sync) { s.sent = false; s.over = true; s.state = 4; oops("NetworkError", `'${s.url}' may not be loaded here.`); }
     if (s.sync) {
       let range = null; for (let i = 0; i < heads.length; i += 2) if (lower(heads[i]) === "range") range = heads[i + 1];
       const a = local(s.url, s.method, range) ?? askNow(s.method, s.url, heads, b ?? ""); s.sent = false; s.over = true;
@@ -291,6 +294,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (!mine() || s.state !== 1 || !s.sent) return;
     s.watch = () => { clearTimeout(s.clock); if (s.ms > 0 && !s.over) s.clock = setTimeout(() => { if (!s.over && mine()) { dropAsk(s.id); failAsk(x, "timeout"); } }, Math.max(0, s.ms - (performance.now() - s.begun))); }; s.watch();
     const sentUp = () => { if (s.uploaded) return; s.uploaded = true; if (!heard) return; const i = { lengthComputable: size > 0, loaded: size, total: size }; for (const t of ["progress", "load", "loadend"]) if (mine()) fire(up, t, i, ProgressEvent); };
+    if (!may) { queueTask(() => { if (mine() && !s.over) failAsk(x, "error"); }); return; }
     let last = 0;
     s.id = requestParts(s.method, s.url, heads, b ?? "", {
       head: (a) => { if (s.over || !mine()) return; if (!a.ok) { failAsk(x, "error"); return; } sentUp(); if (!mine()) return; took(s, a); setStage(x, 2); },

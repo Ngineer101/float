@@ -187,6 +187,7 @@ fn Vm.make_function(mut vm: Vm, how: u8, args: Val) -> Val fails { Thrown } {
     let body = parts.pop() catch { NotFound {} => "" }
     let params = std.text.join(parts, ",")
     let (gen, wait) = (how & 1 == 1, how & 2 == 2)
+    if !vm.world.is_empty() { let s = "$params\n) {\n$body"; vm.may_eval("(function anonymous($s\n})")? }
     // Each half has to stand on its own.
     for piece in [(params.clone(), ""), ("", body.clone())] {
         let (_, _, atoms, bad) = parse_function(piece.0, piece.1, std.mem.take(mut vm.atoms), gen, wait)
@@ -236,13 +237,24 @@ pub fn Vm.module_at(mut vm: Vm, url: str) -> u32 {
     vm.modules.len().to_u32() - 1
 }
 
-/// Hands over a module's source, `.None` when it couldn't be had.
+/// The address of a module without its kind, and that kind: "" for scripts, or `json`, `text` or `css`.
+pub fn kind_of_module(url: str) -> (str, str) {
+    if (try url.find("\u{1}")).ok() is .Some(i) { (url[..i].clone(), url[i + 1..].clone()) } else { (url.clone(), "") }
+}
+
+/// Hands over a module's source, `.None` when it couldn't be had. What isn't a script becomes one.
 pub fn Vm.provide_module(mut vm: Vm, id: u32, source: Option<str>) {
     let url = vm.modules[id].url.clone()
+    let kind = kind_of_module(url).1
     let text = match source {
-        .Some(s) => s,
+        .Some(s) => match kind {
+            "json" => "export default JSON.parse(${quote_json(s)});",
+            "text" => "export default ${quote_json(s)};",
+            "css" => "const s = new CSSStyleSheet(); s.replaceSync(${quote_json(s)}); export default s;",
+            _ => s,
+        },
         .None => {
-            let bad = vm.wrong("Failed to fetch module $url")
+            let bad = vm.wrong("Failed to fetch module ${kind_of_module(url).0}")
             vm.modules[id].state = .Broken
             vm.modules[id].error = bad.v
             return
@@ -302,6 +314,7 @@ fn Vm.read_module(mut vm: Vm, id: u32, source: str, url: str) fails { Thrown } {
 
 /// The address a specifier leads to from a module.
 pub fn resolve(base: str, spec: str, map: Vec<(str, str)>) -> str {
+    if (try spec.find("\u{1}")).ok() is .Some(i) { return "${resolve(base, spec[..i].clone(), map)}${spec[i..]}" }
     for m in map {
         if m.0 == spec { return m.1.clone() }
         if m.0.ends_with("/") && spec.starts_with(m.0) { return "${m.1}${spec[m.0.len()..]}" }
@@ -510,8 +523,27 @@ fn Vm.run_module(mut vm: Vm, id: u32) -> Val fails { Thrown } {
     p
 }
 
+/// The kind of module the second argument of `import(..)` asks for.
+fn Vm.import_kind(mut vm: Vm, how: Val) -> str fails { Thrown } {
+    if how is .Undef { return "" }
+    if !(how is .Obj(_)) { fail vm.wrong("The options of an import are not an object") }
+    let with_ = vm.atom("with")
+    let list = vm.get(how, .Name(with_))?
+    if list is .Undef { return "" }
+    let .Obj(o) = list else { fail vm.wrong("The attributes of an import are not an object") }
+    let out = ""
+    for k in vm.own_keys(o)? {
+        let v = vm.get(list, k)?
+        if !(v is .Str(_)) { fail vm.wrong("The attributes of an import are not strings") }
+        if !(k is .Name(n)) || vm.atoms.names[n] != "type" { fail vm.wrong("This can't be asked of a module") }
+        out = vm.to_text(v)?
+        if !(out is "json" | "text" | "css") { fail vm.wrong("There are no modules of the type '$out'") }
+    }
+    out
+}
+
 /// `import(..)`
-fn Vm.import_call(mut vm: Vm, from: Val) -> Val fails { Thrown } {
+fn Vm.import_call(mut vm: Vm, from: Val, how: Val) -> Val fails { Thrown } {
     let base = vm.base_url.clone()
     if vm.frames.len() > 0 {
         let s = vm.codes[vm.frames[vm.frames.len() - 1].code].source
@@ -522,6 +554,12 @@ fn Vm.import_call(mut vm: Vm, from: Val) -> Val fails { Thrown } {
         vm.settle(p, true, v)
         return .Obj(p)
     } }
+    let kind = vm.import_kind(how) catch { Thrown { v } => {
+        let p = vm.new_promise()
+        vm.settle(p, true, v)
+        return .Obj(p)
+    } }
+    if !kind.is_empty() { spec = "$spec\u{1}$kind" }
     let url = resolve(base, spec, vm.import_map)
     .Obj(vm.import(url))
 }

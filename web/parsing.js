@@ -16,7 +16,8 @@ const during = (d, f) => {
 const reach = (d, e) => {
   const s = of(e), src = e.getAttribute("src"), kind = scriptKind(e), p = of(d).parser;
   if (p?.scripts === false || s.started || kind === "" || src === null && e.text === "" || !e.isConnected) return 0;
-  s.started = true;
+  s.started = s.read = true;
+  if (src === null && kind !== "module" && !mayHave(d, "script-src-elem", e.text, e, true)) return 0;
   if (kind === "importmap") { importMap(e.text); return 0; }
   if (kind === "classic" && e.noModule) return 0;
   if (kind === "module") { if (e.hasAttribute("async")) { runModule(e, e.text); return 3; } p.late.push(e); return 2; }

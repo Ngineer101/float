@@ -91,7 +91,7 @@ class CSSStyleDeclaration {
 const blockOf = (d) => {
   const s = of(d);
   if (s.fixed) return new Map(cssNames.map((k) => [k, ["", false]]));
-  const text = s.rule ? s.text : $.call($.aGet, s.e, "style") ?? "";
+  const text = s.rule ? s.text : ruled && !$.guard("dress", s.e) ? "" : $.call($.aGet, s.e, "style") ?? "";
   if (s.from !== text || !s.map) { s.from = text; s.map = declared(text); }
   return s.map;
 };
@@ -99,7 +99,7 @@ const setBlock = (d, map) => {
   const s = of(d), text = written(map);
   if (s.fixed) oops("NoModificationAllowedError", "These styles are computed, and can't be changed.");
   s.map = map; s.from = text;
-  if (s.rule) { s.text = text; of(s.rule).body = text; saveSheet(of(s.rule).sheet); } else putAttr(s.e, "style", text);
+  if (s.rule) { s.text = text; of(s.rule).body = text; saveSheet(of(s.rule).sheet); } else { if (ruled) $.guard("wrote", s.e, text); putAttr(s.e, "style", text); }
 };
 for (const k of cssNames) {
   const d = { get() { return this.getPropertyValue(k); }, set(v) { this.setProperty(k, v); }, enumerable: true, configurable: true };
@@ -149,7 +149,7 @@ const saveSheet = (sheet) => { const s = of(sheet), text = s.off ? " " : (s.list
 let adoptedList = [];
 /** Hands over the sheets that have no element. Each sheet's text is made once, however many roots share it. */
 const adopted = () => { const done = new Map(), text = (s) => { let t = done.get(s); if (t === undefined) done.set(s, t = of(s).off ? "" : (of(s).list ?? rulesOf(s)).map((r) => r.cssText).join("\n")); return t; }; $.adopt(adoptedList.map(text).join("\n")); for (const r of adoptedRoots) $.adopt(of(r).adopted.map(text).join("\n"), r); };
-const sheetOf = (e) => { if (!e.isConnected || e.localName === "link" && !/(^|\s)stylesheet(\s|$)/i.test(e.rel)) return null; const s = of(e); if (!s.sheet) { s.sheet = Object.create(CSSStyleSheet.prototype); of(s.sheet).e = e; } if (e.localName === "link") of(s.sheet).href = e.href; return s.sheet; };
+const sheetOf = (e) => { if (!e.isConnected || e.localName === "link" && !/(^|\s)stylesheet(\s|$)/i.test(e.rel) || ruled && (e.localName === "link" ? of(e).refused : !$.guard("style", e))) return null; const s = of(e); if (!s.sheet) { s.sheet = Object.create(CSSStyleSheet.prototype); of(s.sheet).e = e; } if (e.localName === "link") of(s.sheet).href = e.href; return s.sheet; };
 class StyleSheetList { get length() { return itemsOf(this).length; } item(i) { return itemsOf(this)[i] ?? null; } }
 $.hide(StyleSheetList.prototype, Symbol.iterator, Array.prototype.values, 5);
 const sheetList = (root) => live(StyleSheetList.prototype, () => $.call($.queryAll, root, "style, link").map(sheetOf).filter((x) => x), false);
@@ -322,7 +322,7 @@ const reflect = (c, kinds) => {
   each(kinds.number, (a, other = "0") => ({ get() { const m = /^\s*([-+]?\d+)/.exec($.call($.aGet, this, a) ?? ""); const n = m ? +m[1] : NaN; return Number.isNaN(n) || n > 2147483647 || n < -2147483648 || +other > 0 && n < 1 ? +other : n; }, set(v) { this.setAttribute(a, v | 0); } }));
   each(kinds.tokens, (a) => ({ get() { return tokens(this, a); }, set(v) { this.setAttribute(a, v); } }));
 };
-reflect(HTMLElement, { text: "title lang dir accessKey nonce enterKeyHint inputMode popover autocapitalize", flag: "autofocus inert" });
+reflect(HTMLElement, { text: "title lang dir accessKey enterKeyHint inputMode popover autocapitalize", flag: "autofocus inert" });
 for (const p of "role ariaAtomic ariaAutoComplete ariaBrailleLabel ariaBrailleRoleDescription ariaBusy ariaChecked ariaColCount ariaColIndex ariaColIndexText ariaColSpan ariaCurrent ariaDescription ariaDisabled ariaExpanded ariaHasPopup ariaHidden ariaInvalid ariaKeyShortcuts ariaLabel ariaLevel ariaLive ariaModal ariaMultiLine ariaMultiSelectable ariaOrientation ariaPlaceholder ariaPosInSet ariaPressed ariaReadOnly ariaRelevant ariaRequired ariaRoleDescription ariaRowCount ariaRowIndex ariaRowIndexText ariaRowSpan ariaSelected ariaSetSize ariaSort ariaValueMax ariaValueMin ariaValueNow ariaValueText".split(" ")) {
   const a = p === "role" ? p : "aria-" + lower(p.slice(4));
   Object.defineProperty(Element.prototype, p, { get() { return $.call($.aGet, this, a); }, set(v) { if (v === null || v === undefined) this.removeAttribute(a); else this.setAttribute(a, v); }, enumerable: true, configurable: true });
@@ -664,7 +664,7 @@ const sendForm = (form, by) => {
   if (method === "dialog") { form.closest("dialog")?.close(by?.getAttribute("value") ?? undefined); return; }
   const data = formEntries(form, by ?? undefined); if (data === null) return; const list = data.map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : v.name]);
   const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document), document.characterSet);
-  if (!action) return;
+  if (!action || !mayLoad(docOf(form), "form-action", action[0], form)) return;
   const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? docOf(form).characterSet, text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&"), type = lower(pick("enctype", form.enctype));
   const target = pick("target", form.getAttribute("target")) ?? $.call($.query, docOf(form), "base[target]")?.getAttribute("target") ?? "";
   if (method !== "post") { const u = new URL(action[0]); u.search = text; navigate(form, target, u.href); return; }
@@ -705,7 +705,7 @@ const activate = (e, ev, changed) => {
 const follow = (a, ev) => {
   const p = partsOf(a);
   if (!p) return;
-  if (p[1] === "javascript:") { try { const r = (0, eval)(decodeURIComponent(p[0].slice(11))); if (typeof r === "string") document.body.innerHTML = r; } catch (x) { report(x); } return; }
+  if (p[1] === "javascript:") { navigate(a, a.getAttribute("target") ?? "", p[0]); return; }
   if (a.hasAttribute("download")) { $.go("download:" + p[0], "GET", "", "", false, true); return; }
   if (ev.ctrlKey || ev.metaKey) { $.go(p[0], "GET", "", "", false, true); return; }
   navigate(a, a.getAttribute("target") ?? $.call($.query, docOf(a), "base[target]")?.getAttribute("target") ?? "", p[0], "GET", "", "", /(^|\s)noreferrer(\s|$)/i.test(a.getAttribute("rel") ?? "") ? "no-referrer" : policyOf(a));
@@ -1023,7 +1023,7 @@ expose(AbstractRange, StaticRange, Range, Selection, NodeFilter, TreeWalker, Nod
 
 // Documents
 
-const baseOf = (doc) => { const b = $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
+const baseOf = (doc) => { const b = ruled ? $.call($.queryAll, doc, "base[href]").find((e) => !of(e).barred) : $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
 class Document extends Node {
   static parseHTMLUnsafe(text) { need(arguments, 1, "parseHTMLUnsafe"); const d = $.parseDoc(str(text), undefined, true); rootTemplates(); of(d).url = "about:blank"; return d; }
   constructor() { const d = Object.setPrototypeOf($.nMake(9, "", "", false, null), new.target.prototype); of(d).xml = true; $.call($.flag, d, "xml", true); return d; }

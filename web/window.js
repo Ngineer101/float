@@ -10,13 +10,14 @@ const queueTask = (f, ms = 0) => { startTimer(f, ms, [], false); };
 const timers = new Map();
 let timerId = 0, nesting = 0;
 const startTimer = (f, ms, args, again) => {
+  if (f === null) return 0;
   ms = Math.max(0, Number(ms) || 0);
   if (nesting > 4 && ms < 4) ms = 4;
   const id = ++timerId;
   timers.set(id, { id, f, args, at: $.clock() + ms, every: again ? Math.max(ms, 1) : -1, level: nesting + 1 });
   return id;
 };
-const timed = (f) => typeof f === "function" ? f : new Function(str(f));
+const timed = (f) => { if (typeof f === "function") return f; f = str(f); const w = $.caller(), d = docAtWork(); if (rules()) { const ok = $.guard("eval", d, f); breached(); if (!ok) return null; } return () => { $.run(f, "", own.get(w)?.frameOf ? w : window); }; };
 let frames = [], frameId = 0;
 const idle = [];
 /** Runs what is due, answering how many milliseconds remain until the next, or -1 for never. */
@@ -110,7 +111,7 @@ const markFrom = (e) => { const v = policyOf(e); return v ? ["float-policy", v] 
 const goTo = (to, replacing, policy = "") => {
   const p = $.url(str(to), baseOf(document), document.characterSet);
   if (!p) oops("SyntaxError", `'${to}' is not a valid address.`);
-  if (p[1] === "javascript:") { try { (0, eval)(decodeURIComponent(p[0].slice(11))); } catch (x) { report(x); } return; }
+  if (p[1] === "javascript:") { const r = runAddress(p[0], window); if (r !== undefined) queueTask(() => { document.open(); document.write(r); document.close(); }); return; }
   const now = $.pageUrl(), strip = (u) => u.replace(/#.*$/, "");
   if (strip(p[0]) === strip(now) && p[0].includes("#")) {
     if (p[0] === now) { toFragment(); return; }
@@ -257,21 +258,29 @@ const streamComing = (c) => {
 // Scripts, pictures and other files
 
 const pictures = new Map();
-const loadImage = (e) => { const u = e.currentSrc; if (!u) { pictures.delete(e); return; } if (pictures.get(e) === u && $.pictureSize(u)) return; pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u); };
+const loadImage = (e) => {
+  const u = e.currentSrc; if (!u) { pictures.delete(e); return; }
+  if (pictures.get(e) === u && $.pictureSize(u)) return;
+  if (rules()) { const ok = $.guard("want", docOf(e), "img-src", u, e, !!of(e).was); of(e).was = true; breached(); if (!ok) { pictures.delete(e); queueTask(() => fire(e, "error")); return; } }
+  pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u, e);
+};
 /** Tells every element showing a picture how it went. */
 const settlePicture = (url, ok) => { for (const [e, u] of [...pictures]) if (u === url) { pictures.delete(e); if (ok) of(e).broken = false; fire(e, ok ? "load" : "error"); } };
 const loadLink = (e) => {
   const href = e.href, rel = lower(e.rel);
   if (!href || of(e).got === href) return;
-  if (/(^|\s)(stylesheet)(\s|$)/.test(rel)) { of(e).got = href; const done = (ok) => fire(e, ok ? "load" : "error"); if ($.sheetText(href) !== null) queueTask(() => done(true)); else (sheets.get(href) ?? sheets.set(href, []).get(href)).push(done); $.wantSheet(href); }
-  else if (/(^|\s)(preload|modulepreload|prefetch)(\s|$)/.test(rel)) { of(e).got = href; queueTask(() => fire(e, "load")); }
+  if (/(^|\s)(stylesheet)(\s|$)/.test(rel)) { of(e).got = href; if (rules()) { const ok = $.guard("want", docOf(e), "style-src-elem", href, e, !!of(e).was); of(e).was = true; breached(); of(e).refused = !ok; if (!ok) { queueTask(() => fire(e, "error")); return; } } const done = (ok) => fire(e, ok ? "load" : "error"); if ($.sheetText(href) !== null) queueTask(() => done(true)); else (sheets.get(href) ?? sheets.set(href, []).get(href)).push(done); $.wantSheet(href, e); }
+  else if (/(^|\s)(preload|modulepreload|prefetch)(\s|$)/.test(rel)) {
+    of(e).got = href; const as = lower(e.getAttribute("as") ?? ""), part = rel.includes("modulepreload") || as === "script" ? "script-src-elem" : { font: "font-src", image: "img-src", style: "style-src-elem", fetch: "connect-src", track: "media-src", video: "media-src", audio: "media-src", worker: "worker-src" }[as], ok = !part || mayLoad(docOf(e), part, href, e);
+    queueTask(() => fire(e, ok ? "load" : "error"));
+  }
 };
 const sheets = new Map();
 const scriptKind = (e) => { const t = lower((e.getAttribute("type") ?? (e.getAttribute("language") ? "text/" + e.getAttribute("language") : "")).trim()); return t === "" || /^(text|application)\/(x-)?(java|ecma|j|live)script(1\.\d)?$/.test(t) ? "classic" : t === "module" ? "module" : t === "importmap" ? "importmap" : ""; };
 const execute = (e, text, url) => { const saved = running, w = viewOf(e); running = e; try { $.script(text, url, w)(); } catch (x) { report(x, w); } running = saved; $.jobs(); };
 const importMap = (text) => { try { const m = JSON.parse(text), out = []; for (const [k, v] of Object.entries(m.imports ?? {})) out.push(/^(\.{0,2}\/|[a-z]+:)/i.test(k) ? $.url(k, baseOf(document), document.characterSet)?.[0] ?? k : k, $.url(v, baseOf(document), document.characterSet)?.[0] ?? v); $.importMap(out); } catch (x) { report(x); } };
 let moduleId = 0;
-const runModule = (e, text) => { const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
+const runModule = (e, text) => { if (isMuted(docOf(e))) return Promise.resolve(); const read = !!of(e).read, d = docOf(e); if (e.getAttribute("src") === null && !mayHave(d, "script-src-elem", text, e, read)) return Promise.resolve(); if (rules()) $.guard("import", d, "script-src-elem", "", e, read); const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
 /** Runs a script a page has put in, once its text is here. */
 const runScript = (e) => {
   const s = of(e), src = e.getAttribute("src");
@@ -280,6 +289,7 @@ const runScript = (e) => {
   if (kind === "") return;
   s.started = true;
   if (kind === "classic" && e.noModule) return;
+  if (src === null && kind !== "module" && !mayHave(docOf(e), "script-src-elem", e.text, e)) return;
   if (kind === "importmap") { importMap(e.text); return; }
   if (kind === "module") { runModule(e, e.text); return; }
   if (src === null) { execute(e, e.text, docOf(e).URL); return; }
@@ -289,8 +299,15 @@ const runScript = (e) => {
 let ordered = [];
 /** Sends for a script's file, and hands it over if it may run. */
 const askScript = (e, url, f) => {
+  const heads = headsOf(e, url), cors = !!heads?.includes("cors");
+  if (!heads) { queueTask(() => f({ ok: false, headers: [] })); return; }
+  ask("GET", url, heads, "", (a) => f(vetScript(e, a, cors)), cors);
+};
+/** What goes along with the request for a script, or nothing if it may not be loaded. */
+const headsOf = (e, url) => {
   const how = e.getAttribute("crossorigin"), cors = how !== null && /^https?:/.test(url);
-  ask("GET", url, ["float-kind", "script", ...markFrom(e), ...(cors ? ["float-mode", "cors", "float-credentials", lower(how) === "use-credentials" ? "include" : "same-origin"] : [])], "", (a) => f(vetScript(e, a, cors)), cors);
+  if (!mayLoad(docOf(e), "script-src-elem", url, e, !!of(e).read)) return null;
+  return ["float-kind", "script", ...guardMark(docOf(e), "script-src-elem", url, e, !!of(e).read), ...markFrom(e), ...(cors ? ["float-mode", "cors", "float-credentials", lower(how) === "use-credentials" ? "include" : "same-origin"] : [])];
 };
 const vetScript = (e, a, cors) => {
   if (!a.ok) return a;
@@ -337,12 +354,13 @@ const frameOf = (e) => {
   of(w).frameOf = e; framesHere.add(e); f.bare = new Set(Reflect.ownKeys(w));
   of(w).registry = freshRegistry(f);
   f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
+  guardFrame(f.document, w, docOf(e), null);
   $.call($.flag, f.document, "quirks", true);
   $.call($.setFrame, e, f.document, document.URL);
   return f;
 };
 /** Puts a document into a frame, runs its scripts one after another and then tells that it is there. */
-const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
+const fillFrame = (e, text, kind, url, done, charset = "UTF-8", heads = null) => {
   const f = frameOf(e);
   if (!f) return;
   of(f.document).view = null;
@@ -354,7 +372,9 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   f.url = url;
   const xml = /[\/+]xml\b/.test(kind), d = f.document = xml ? $.parseDoc(text, kind) : $.nMake(9, "", "", false, null), scripts = !e.sandbox?.length || e.sandbox.contains("allow-scripts");
   Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset, referrer: of(e).cameFrom ?? "" }); of(e).cameFrom = "";
+  guardFrame(d, f.window, docOf(e), /^(about|blob):/.test(url) ? null : heads);
   $.call($.setFrame, e, d, /^about:/.test(url) ? document.URL : url);
+  of(d).muted = !scripts;
   const p = startParser(d, false, done, scripts);
   if (xml) {
     const list = [...$.call($.queryAll, d, "script")];
@@ -368,14 +388,15 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
 const goFrame = (e, url, method = "GET", body = "", type = "") => {
   const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); };
   url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
-  if (/^javascript:/.test(url)) { frameOf(e); queueTask(done); return; }
+  if (/^javascript:/.test(url)) { const f = frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; const r = f.away ? undefined : runAddress(url, f.window, e); if (r === undefined) done(); else fillFrame(e, r, "text/html", f.url, done); }); return; }
+  if (!mayLoad(docOf(e), "frame-src", url, e)) { if (s.farId) goneFar(s.farId); frameOf(e); fillFrame(e, "", "text/html", "about:blank", done); return; }
   if (/^about:/.test(url) && $.far() && shutIn(e)) { frameOf(e); fetchFrame(e, "GET", url, "text/html", "", true, () => { }, done); return; }
   if (/^about:/.test(url)) { if (s.farId) goneFar(s.farId); const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
   const shown = (a) => {
     if (s.turn !== turn || !e.isConnected) return;
     const to = a.ok ? $.url(a.url) : null;
-    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const type = mimeAt(a), kind = type?.e ?? "", hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), type ? type.e + (type.charset ? "; charset=" + type.charset : "") : "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const type = mimeAt(a), kind = type?.e ?? "", hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), type ? type.e + (type.charset ? "; charset=" + type.charset : "") : "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset, a.headers); return; }
     done();
   };
   if ($.far()) {
@@ -383,7 +404,7 @@ const goFrame = (e, url, method = "GET", body = "", type = "") => {
     if (own_ && !shut) { queueTask(() => shown(own_)); return; }
     fetchFrame(e, method, url, own_ ? headerIn(own_, "content-type") : type, own_ ? own_.bytes : body, !!own_, shown, done); return;
   }
-  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, shown, false);
+  ask(method, url, ["float-kind", "frame", ...guardMark(docOf(e), "frame-src", url, e), ...markFrom(e), ...(type ? ["content-type", type] : [])], body, shown, false);
 };
 /** Takes the page, or the frame that a target names, to an address. */
 const navigate = (from, target, url, method = "GET", body = "", type = "", policy = "") => {
@@ -398,7 +419,7 @@ const navigate = (from, target, url, method = "GET", body = "", type = "", polic
     return;
   }
   if (frame) { goFrame(frame, url, method, body, type); return; }
-  if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
+  if (/^javascript:/i.test(url)) { queueTask(() => { const r = runAddress(url, view); if (r !== undefined) { view.document.open(); view.document.write(r); view.document.close(); } }); return; }
   if (method === "GET") { goTo(url, false, policy); return; }
   $.go(url, method, body, type, false);
 };
@@ -471,7 +492,7 @@ handlers(MediaQueryList.prototype, ["change"]);
 class Navigator {
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
-  javaEnabled() { return false; } sendBeacon(u, b = null) { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); ask("POST", p[0], ["float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
+  javaEnabled() { return false; } sendBeacon(u, b = null) { const d = docAtWork(), p = $.url(str(u), baseOf(d), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); if (!mayLoad(d, "connect-src", p[0])) return true; ask("POST", p[0], [...guardMark(d, "connect-src", p[0]), "float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
   get clipboard() { return { writeText: (t) => { $.copy?.(str(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException("Reading the clipboard is not allowed.", "NotAllowedError")) }; } get permissions() { return { query: (d) => Promise.resolve({ name: d?.name, state: "denied", onchange: null, addEventListener() { }, removeEventListener() { } }) }; }
 }
 class Performance extends EventTarget {
@@ -494,7 +515,7 @@ const sockets = new Map();
 class WebSocket extends EventTarget {
   constructor(u, names = []) {
     super(); need(arguments, 1, "WebSocket");
-    const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`);
+    const p = $.url(str(u), baseOf(docAtWork()), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`);
     const url = p[0].replace(/^http(s?):/, "ws$1:"); if (!/^wss?:/.test(url)) oops("SyntaxError", "A web socket's address starts with ws: or wss:."); if (url.includes("#")) oops("SyntaxError", "A web socket's address can't have a fragment.");
     names = isObj(names) && names[Symbol.iterator] ? [...names].map(str) : [str(names)];
     if (names.some((n) => !/^[!#$%&'*+\-.^_`|~\w]+$/.test(n)) || new Set(names.map(lower)).size !== names.length) oops("SyntaxError", "The protocols are not valid.");
@@ -504,6 +525,7 @@ class WebSocket extends EventTarget {
       said: (v) => { if (s.state !== 1) return; fire(this, "message", { data: typeof v === "string" ? v : s.kind === "arraybuffer" ? v : new Blob([v]), origin: $.url(url)[10] }, MessageEvent); },
       shut: (code, reason, wasClean) => { s.state = 3; s.queued = 0; if (!wasClean) fire(this, "error"); fire(this, "close", { code, reason: wasClean ? reason : "", wasClean }, window.CloseEvent); },
     });
+    if (!mayLoad(docAtWork(), "connect-src", url)) { queueTask(() => sockets.get(s.id)?.shut(1006, "", false)); return; }
     $.talk(s.id, url, names);
   }
   get url() { return of(this).url; } get readyState() { return of(this).state; } get bufferedAmount() { return of(this).queued; } get protocol() { return of(this).name; } get extensions() { return ""; }
@@ -524,7 +546,7 @@ class WebSocket extends EventTarget {
 }
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); handlers(WebSocket.prototype, ["open", "message", "error", "close"]);
 class EventSource extends EventTarget {
-  constructor(u, init = undefined) { super(); need(arguments, 1, "EventSource"); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); Object.assign(of(this), { url: p[0], creds: !!init?.withCredentials, state: 0, id: 0, wait: 3000, last: "" }); connectSource(this); }
+  constructor(u, init = undefined) { super(); need(arguments, 1, "EventSource"); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); Object.assign(of(this), { url: p[0], creds: !!init?.withCredentials, doc: docAtWork(), state: 0, id: 0, wait: 3000, last: "" }); connectSource(this); }
   get url() { return of(this).url; } get readyState() { return of(this).state; } get withCredentials() { return of(this).creds; }
   close() { const s = of(this); s.state = 2; dropAsk(s.id); }
 }
@@ -537,7 +559,8 @@ const connectSource = (e) => {
     const i = l.indexOf(":"); if (i === 0) return; const k = i < 0 ? l : l.slice(0, i), v = i < 0 ? "" : l.slice(i + 1).replace(/^ /, "");
     if (k === "data") data.push(v); else if (k === "event") type = v; else if (k === "id") { if (!v.includes("\0")) last = v; } else if (k === "retry" && /^\d+$/.test(v)) s.wait = +v;
   };
-  s.id = askParts("GET", s.url, ["accept", "text/event-stream", "cache-control", "no-cache", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
+  if (!mayLoad(s.doc, "connect-src", s.url)) { queueTask(() => { s.state = 2; fire(e, "error"); }); return; }
+  s.id = askParts("GET", s.url, [...guardMark(s.doc, "connect-src", s.url), "accept", "text/event-stream", "cache-control", "no-cache", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
     stop() { s.state = 2; fire(e, "error"); },
     head(a) { if (s.state === 2) return; if (!a.ok) { lost(); return; } if (a.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(headerIn(a, "content-type"))) { s.state = 2; dropAsk(s.id); fire(e, "error"); return; } from = $.url(a.url)[10]; s.state = 1; fire(e, "open"); },
     piece(b) { let t = dec.decode(b, { stream: true }); if (first && t) { first = false; t = t.replace(/^\ufeff/, ""); } rest += t; for (;;) { const m = /\r\n|\n|\r(?!$)/.exec(rest); if (!m || s.state === 2) break; const l = rest.slice(0, m.index); rest = rest.slice(m.index + m[0].length); line(l); } },
@@ -658,8 +681,14 @@ const hooks = {
   settled() { if (framesPending(document) || readerIn(document)) return false; for (const x of asks.values()) if (x.holds) return false; return true; },
   waiting() { return asks.size + pictures.size; },
   script(e) { return reach(document, e); }, blocked() { return of(document).parser.blocked; }, late() { return of(document).parser.late.shift() ?? null; },
-  src(e) { return e.src; }, isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },
-  run(e, ok, text, url) { const p = readerIn(document); if (p) p.blocked = null; during(document, () => { if (!ok) { fire(e, "error"); return; } execute(e, text, url); fire(e, "load"); }); },
+  isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },
+  /** Fetches and runs a script everything else waits for. */
+  run(e) {
+    const p = readerIn(document), heads = headsOf(e, e.src); if (p) p.blocked = null;
+    let got = { ok: false, headers: [] };
+    if (heads) { got = local(e.src) ?? askNow("GET", e.src, heads.includes("cors") ? heads : ["float-plain", "1", ...heads], ""); if (got.ok && got.status >= 400) $.log(`${got.url} answered ${got.status}`); got = vetScript(e, got, heads.includes("cors")); }
+    during(document, () => finishScript({ e, got }));
+  },
   /** Brings what the parser has made to life. */
   grown() { enliven(document); },
   parsed() { of(document).parser.over = true; $.call($.pEnd, document); settleIn(document); for (const e of $.call($.queryAll, document, "[autofocus]")) { setFocus(e); break; } },
@@ -722,7 +751,7 @@ const hooks = {
     scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
-  kin,
+  kin, breached,
   input(what, a) {
     if (what === "down" || what === "key") touchedAt = $.clock();
     if (what === "blur") { if (focused) setFocus(null); return true; }

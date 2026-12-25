@@ -1814,7 +1814,7 @@ const handlerOf = (o, type) => {
   const kept = of(o).compiled ??= {};
   if (kept[type]?.text !== text) {
     let f = null;
-    try { f = $.run(`(function on${type}(${type === "error" && o === window ? "event, source, lineno, colno, error" : "event"}) {\n${text}\n})`, location.href, viewOf(from)); } catch (e) { report(e); }
+    if (mayHave(docOf(from), "script-src-attr", text, from)) try { f = $.run(`(function on${type}(${type === "error" && o === window ? "event, source, lineno, colno, error" : "event"}) {\n${text}\n})`, location.href, viewOf(from)); } catch (e) { report(e); }
     kept[type] = { text, f };
   }
   return kept[type].f;
@@ -2254,7 +2254,7 @@ const link = (parent, n, before, quiet) => {
   let lively = false;
   for (const k of nodes) if ($.call($.nInsert, parent, k, before)) lively = true;
   if (!quiet) note(parent, { type: "childList", addedNodes: nodeList(nodes), previousSibling: prev, nextSibling: before });
-  if (lively || defs.n) for (const k of nodes) arrive(k);
+  if (lively || defs.n || ruled) for (const k of nodes) arrive(k);
   if (defs.formed) { for (const k of nodes) facesIn(k); formsMove(); }
   if (parent.localName === "script" && !of(parent).started && parent.isConnected) runScript(parent);
 };
@@ -2483,9 +2483,11 @@ const attrChanged = (e, name, space, old, value) => {
   if (defs.formed && space === null && /^(form|id|disabled)$/.test(name)) reacting(formsMove);
   if (s?.custom && s.custom.watched.includes(name)) react(e, "attributeChangedCallback", name, old, value, space);
   if (space !== null) return;
+  if (name === "nonce" && !isXml(docOf(e))) $.guard("nonce", e, value ?? "");
   if (s?.refs?.[name]) delete s.refs[name];
   if (name === "src" || name === "srcset") { if (e.localName === "img") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
-  else if (name === "href" && e.localName === "link" && e.isConnected) loadLink(e);
+  else if (name === "href" && e.isConnected && e.localName === "link") loadLink(e);
+  else if (name === "href" && ruled && e.isConnected && e.localName === "base") checkBase(e);
   else if (name === "checked" && value !== null && e.type === "radio") quietRadios(e);
   else if (name === "open" && e.localName === "details" && (old === null) !== (value === null)) queueTask(() => fire(e, "toggle", { oldState: value === null ? "open" : "closed", newState: value === null ? "closed" : "open" }, ToggleEvent));
   else if (name === "slot" || name === "name" && e.localName === "slot") $.reslot?.(e);
@@ -2875,6 +2877,8 @@ class CustomElementRegistry {
 expose(CustomElementRegistry);
 /** Brings what a parser has made in a document to life. */
 const enliven = (d) => {
+  if (rules()) for (const e of $.call($.queryAll, d, "base[href]")) checkBase(e);
+  if (d === document ? $.guard("hides", d) : of(d).hides) for (const e of $.call($.queryAll, d, `[nonce]:not([nonce=""])`)) hideNonce(e);
   rootTemplates();
   const r = defs.n ? registryOf(d)?.names : null;
   if (!r?.size) return;
@@ -2885,13 +2889,16 @@ const enliven = (d) => {
 const arrive = (n) => {
   const t = $.call($.nType, n);
   if (t !== 1 || !n.isConnected) return;
+  rules();
   for (const e of [n, ...$.call($.queryAll, n, "*")]) {
     const s = own.get(e);
+    if (ruled && $.call($.aGet, e, "nonce") && $.guard("hides", docOf(e))) hideNonce(e);
     if (defs.n) { if (s?.custom) react(e, "connectedCallback"); else queueUpgrade(e); }
     switch ($.call($.nLocal, e)) {
       case "script": if (!s?.started) runScript(e); break;
       case "link": loadLink(e); break;
-      case "style": queueTask(() => fire(e, "load")); break;
+      case "base": if (ruled) checkBase(e); break;
+      case "style": { const ok = !rules() || $.guard("style", e); breached(); queueTask(() => fire(e, ok ? "load" : "error")); break; }
       case "img": loadImage(e); break;
       case "iframe": loadFrame(e); break;
     }
@@ -3024,7 +3031,7 @@ class Request {
     init ??= {}; if (!isObj(init)) throw new TypeError("The options are not an object");
     const s = of(this), from = input instanceof Request ? of(input) : null, o = {};
     for (const k of ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window"]) { const v = init[k]; if (v === undefined) continue; o[k] = CHOICES[k] ? str(v) : v; if (CHOICES[k] && !CHOICES[k].includes(o[k])) throw new TypeError(`'${o[k]}' is not a valid ${k}`); }
-    if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
+    s.doc = docAtWork(); if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
     if (o.window !== undefined && o.window !== null) throw new TypeError("The window can only be null");
     Object.assign(s, { mode: from?.mode ?? "cors", credentials: from?.credentials ?? "same-origin", cache: from?.cache ?? "default", redirect: from?.redirect ?? "follow", referrer: from?.referrer ?? "about:client", referrerPolicy: from?.referrerPolicy ?? "", integrity: from?.integrity ?? "", keepalive: from?.keepalive ?? false, method: from?.method ?? "GET" });
     if (Object.keys(o).length) { if (s.mode === "navigate") s.mode = "same-origin"; s.referrer = "about:client"; s.referrerPolicy = ""; }
@@ -3110,7 +3117,8 @@ const fetch = function fetch(input, init = undefined) {
         const all = whole_(joinBytes(list)); if (why || !intact(all, s.integrity)) { no(lost()); return; } comes(coming, all); endComing(coming, null); ok(res);
       },
     };
-    const send = (b) => { if (s.signal.aborted) return; id = requestParts(s.method, s.url, sentHeaders(s.headers).concat(["float-mode", s.mode, "float-credentials", s.credentials, "float-cache", s.cache, "float-redirect", s.redirect, "float-referrer", s.referrer || "none"], s.referrerPolicy ? ["float-policy", s.referrerPolicy] : [], given ? ["float-once", "1"] : [], s.keepalive ? ["float-lasting", "1"] : []), b ?? "", x); if (coming) coming.id = id; };
+    const d = s.doc ?? document; if (!mayLoad(d, "connect-src", s.url)) { over = true; no(lost()); return; }
+    const send = (b) => { if (s.signal.aborted) return; id = requestParts(s.method, s.url, sentHeaders(s.headers).concat(guardMark(d, "connect-src", s.url), ["float-mode", s.mode, "float-credentials", s.credentials, "float-cache", s.cache, "float-redirect", s.redirect, "float-referrer", s.referrer || "none"], s.referrerPolicy ? ["float-policy", s.referrerPolicy] : [], given ? ["float-once", "1"] : [], s.keepalive ? ["float-lasting", "1"] : []), b ?? "", x); if (coming) coming.id = id; };
     if (given) drain(given).then(send, (e) => { over = true; no(lost()); }); else if (s.body instanceof Coming) allOf(s.body).then(send, no); else send(s.body);
   });
 };
@@ -3181,6 +3189,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const up = s.up, heard = [...(of(up).listeners ?? new Map()).values()].some((l) => l.length) || Object.values(of(up).handlers ?? {}).some((h) => h.f), size = b?.byteLength ?? 0;
     const heads = sentHeaders(s.headers).concat(["float-mode", "cors", "float-credentials", s.creds ? "include" : "same-origin"], heard && b !== null ? ["float-heard", "1"] : []), turn = s.turn = {}, mine = () => s.turn === turn;
     s.over = false; s.uploaded = b === null; s.heard = heard; forgetAnswer(s);
+    const doc = docAtWork(), may = mayLoad(doc, "connect-src", s.url); heads.push(...guardMark(doc, "connect-src", s.url));
+    if (!may && s.sync) { s.sent = false; s.over = true; s.state = 4; oops("NetworkError", `'${s.url}' may not be loaded here.`); }
     if (s.sync) {
       let range = null; for (let i = 0; i < heads.length; i += 2) if (lower(heads[i]) === "range") range = heads[i + 1];
       const a = local(s.url, s.method, range) ?? askNow(s.method, s.url, heads, b ?? ""); s.sent = false; s.over = true;
@@ -3193,6 +3203,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (!mine() || s.state !== 1 || !s.sent) return;
     s.watch = () => { clearTimeout(s.clock); if (s.ms > 0 && !s.over) s.clock = setTimeout(() => { if (!s.over && mine()) { dropAsk(s.id); failAsk(x, "timeout"); } }, Math.max(0, s.ms - (performance.now() - s.begun))); }; s.watch();
     const sentUp = () => { if (s.uploaded) return; s.uploaded = true; if (!heard) return; const i = { lengthComputable: size > 0, loaded: size, total: size }; for (const t of ["progress", "load", "loadend"]) if (mine()) fire(up, t, i, ProgressEvent); };
+    if (!may) { queueTask(() => { if (mine() && !s.over) failAsk(x, "error"); }); return; }
     let last = 0;
     s.id = requestParts(s.method, s.url, heads, b ?? "", {
       head: (a) => { if (s.over || !mine()) return; if (!a.ok) { failAsk(x, "error"); return; } sentUp(); if (!mine()) return; took(s, a); setStage(x, 2); },
@@ -3237,6 +3248,75 @@ const pageOf = (s) => {
 handlers(XMLHttpRequest.prototype, ["readystatechange"]);
 for (const [i, k] of ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"].entries()) constants(XMLHttpRequest, { [k]: i });
 expose(Headers, Request, Response, XMLHttpRequestEventTarget, XMLHttpRequestUpload, XMLHttpRequest);
+"## }
+
+pub fn guard_text() -> str { r##"// What the policies of a page (its Content-Security-Policy) have to say in scripts
+
+const SecurityPolicyViolationEvent = eventClass("SecurityPolicyViolationEvent", Event, { documentURI: "", referrer: "", blockedURI: "", violatedDirective: "", effectiveDirective: "", originalPolicy: "", sourceFile: "", sample: "", disposition: "enforce", statusCode: 0, lineNumber: 0, columnNumber: 0 });
+expose(SecurityPolicyViolationEvent);
+/** Whether any document here has a policy; looked at anew with every check. */
+let ruled = false;
+const rules = () => ruled = $.guard("on");
+/** Tells the page of what it tried and may not do, and whoever wants reports of that. */
+const breached = () => {
+  for (const [doc, e, part, what, sample, text, tells, to] of $.breaches()) {
+    const d = isDoc(doc) ? doc : document, page = ($.worker() ? here().href : d.URL ?? "").replace(/#.*$/, "");
+    const x = { documentURI: /^https?:/.test(page) ? page : page.replace(/:.*$/, ""), referrer: d.referrer ?? "", blockedURI: what, violatedDirective: part, effectiveDirective: part, originalPolicy: text, sample, disposition: tells ? "report" : "enforce", statusCode: /^https?:/.test(page) ? 200 : 0, sourceFile: "" };
+    $.log(`${what === "inline" ? "Something in the page itself" : what} ${tells ? "would not be" : "is not"} allowed by the page's policy (${part})`);
+    queueTask(() => fire($.worker() ? window : e && e !== doc && e.isConnected && docOf(e) === d ? e : d, "securitypolicyviolation", { bubbles: true, composed: true, ...x }, SecurityPolicyViolationEvent));
+    const page_ = d.URL ?? here().href, body = { documentURL: x.documentURI, referrer: x.referrer, blockedURL: what, effectiveDirective: part, originalPolicy: text, sourceFile: null, sample, disposition: x.disposition, statusCode: x.statusCode, lineNumber: null, columnNumber: null };
+    noteReport({ type: "csp-violation", url: page_, body });
+    if (!to.length) continue;
+    const said = JSON.stringify({ "csp-report": { "document-uri": x.documentURI, referrer: x.referrer, "violated-directive": part, "effective-directive": part, "original-policy": text, disposition: x.disposition, "blocked-uri": what, "status-code": x.statusCode, "script-sample": sample } });
+    for (const u of to) if (u[0] === "\x01") ask("POST", u.slice(1), ["content-type", "application/reports+json", "float-mode", "cors", "float-credentials", "same-origin"], JSON.stringify([{ age: 0, body, type: "csp-violation", url: page_, user_agent: navigator.userAgent }]), () => { }, true, false);
+    else { const p = $.url(u, page); if (p && /^https?:$/.test(p[1])) ask("POST", p[0], ["content-type", "application/csp-report", "float-mode", "no-cors", "float-credentials", "same-origin"], said, () => { }, true, false); }
+  }
+};
+/** Whether a document's scripts don't run at all, since the page around it doesn't let them. */
+const muted = family.may.has("sandbox") && !family.may.has("allow-scripts");
+const isMuted = (d) => muted || !!of(d).muted;
+const isDoc = (n) => $.isNode(n) && $.call($.nType, n) === 9;
+/** Whether a document may load something, for an element if one asks. `read` tells that the markup put the element in. */
+const mayLoad = (d, part, url, e = null, read = false) => { if (part === "script-src-elem" && isMuted(d)) return false; if (!rules()) return true; const ok = $.guard("load", d, part, url, e, read); breached(); return ok; };
+/** The same for text that is in the page itself. */
+const mayHave = (d, part, text, e = null, read = false) => { if (part.startsWith("script") && isMuted(d)) return false; if (!rules()) return true; const ok = $.guard("have", d, part, text, e, read); breached(); return ok; };
+/** Has whoever sends a request check where it is led. */
+const guardMark = (d, part, url, e = null, read = false) => { const m = ruled ? $.guard("mark", d, part, url, e, read) : ""; return m ? ["float-guard", m] : []; };
+/** Runs a `javascript:` address in a window; the answer is what it comes to, if that is text. */
+const runAddress = (url, view, e = null) => {
+  const text = decodeAddress(url.slice(url.indexOf(":") + 1));
+  if (!mayHave(view.document, "script-src-elem", url)) return undefined;
+  let r; try { r = $.run(text, url, view); } catch (x) { report(x, view); } $.jobs();
+  return typeof r === "string" ? r : undefined;
+};
+const decodeAddress = (s) => { try { return decodeURIComponent(s); } catch { return unescape(s); } };
+/** The policies a document made here takes over from the one that made it, or those it came with. */
+const guardFrame = (d, view, from, heads) => {
+  if (heads) for (let i = 0; i < heads.length; i += 2) { const k = lower(heads[i]); if (k === "content-security-policy" || k === "content-security-policy-report-only") $.guard("set", d, heads[i + 1], of(d).url, k !== "content-security-policy"); else if (k === "reporting-endpoints") $.guard("ends", d, heads[i + 1], of(d).url); }
+  else if ($.guard("on")) $.guard("share", d, from);
+  if (heads && $.guard("hides", d)) of(d).hides = true;
+  $.guard("realm", d, view);
+};
+for (const C of [HTMLElement, SVGElement]) Object.defineProperty(C.prototype, "nonce", { get() { return $.guard("nonce", this); }, set(v) { $.guard("nonce", this, str(v)); }, enumerable: true, configurable: true });
+/** Takes a nonce out of the markup, where style sheets could find it out, once the element is in the page. */
+const hideNonce = (e) => { const v = $.call($.aGet, e, "nonce"); if (v) { putAttr(e, "nonce", ""); $.guard("nonce", e, v); } };
+/** Keeps a `<base>` from leading where the page's policy doesn't let it. */
+const checkBase = (e) => { const s = of(e), d = docOf(e), first = $.call($.query, d, "base[href]") === e; s.barred = false; $.guard("bar", e, false); if (!first) return; s.barred = true; const u = $.url($.call($.aGet, e, "href"), baseOf(d))?.[0]; s.barred = !!u && !mayLoad(d, "base-uri", u, e); if (s.barred) $.guard("bar", e, true); };
+
+
+// What a page can hear of all that
+
+const reports = [], observers = new Set();
+class ReportingObserver {
+  constructor(f, options = {}) { need(arguments, 1, "ReportingObserver"); if (typeof f !== "function") throw new TypeError("The callback is not a function"); Object.assign(of(this), { f, types: options?.types ? [...options.types].map(str) : null, buffered: !!options?.buffered, list: [] }); }
+  observe() { const s = of(this); if (observers.has(this)) return; observers.add(this); if (s.buffered) { s.buffered = false; for (const r of reports) tellObserver(this, r); } }
+  disconnect() { observers.delete(this); }
+  takeRecords() { return of(this).list.splice(0); }
+}
+class Report { constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); } get type() { return of(this).type; } get url() { return of(this).url; } get body() { return of(this).body; } toJSON() { const { type, url, body } = of(this); return { type, url, body }; } }
+expose(ReportingObserver); if (!$.worker()) expose(Report);
+const tellObserver = (o, r) => { const s = of(o); if (s.types && !s.types.includes(r.type)) return; s.list.push(r); if (s.list.length === 1) queueTask(() => { const l = s.list.splice(0); if (l.length) try { s.f.call(o, l, o); } catch (e) { report(e); } }); };
+const noteReport = (what) => { const r = new Report(own); Object.assign(of(r), what); reports.push(r); if (reports.length > 100) reports.shift(); for (const o of observers) tellObserver(o, r); };
 "## }
 
 pub fn html_text() -> str { r##"// Styles
@@ -3332,7 +3412,7 @@ class CSSStyleDeclaration {
 const blockOf = (d) => {
   const s = of(d);
   if (s.fixed) return new Map(cssNames.map((k) => [k, ["", false]]));
-  const text = s.rule ? s.text : $.call($.aGet, s.e, "style") ?? "";
+  const text = s.rule ? s.text : ruled && !$.guard("dress", s.e) ? "" : $.call($.aGet, s.e, "style") ?? "";
   if (s.from !== text || !s.map) { s.from = text; s.map = declared(text); }
   return s.map;
 };
@@ -3340,7 +3420,7 @@ const setBlock = (d, map) => {
   const s = of(d), text = written(map);
   if (s.fixed) oops("NoModificationAllowedError", "These styles are computed, and can't be changed.");
   s.map = map; s.from = text;
-  if (s.rule) { s.text = text; of(s.rule).body = text; saveSheet(of(s.rule).sheet); } else putAttr(s.e, "style", text);
+  if (s.rule) { s.text = text; of(s.rule).body = text; saveSheet(of(s.rule).sheet); } else { if (ruled) $.guard("wrote", s.e, text); putAttr(s.e, "style", text); }
 };
 for (const k of cssNames) {
   const d = { get() { return this.getPropertyValue(k); }, set(v) { this.setProperty(k, v); }, enumerable: true, configurable: true };
@@ -3390,7 +3470,7 @@ const saveSheet = (sheet) => { const s = of(sheet), text = s.off ? " " : (s.list
 let adoptedList = [];
 /** Hands over the sheets that have no element. Each sheet's text is made once, however many roots share it. */
 const adopted = () => { const done = new Map(), text = (s) => { let t = done.get(s); if (t === undefined) done.set(s, t = of(s).off ? "" : (of(s).list ?? rulesOf(s)).map((r) => r.cssText).join("\n")); return t; }; $.adopt(adoptedList.map(text).join("\n")); for (const r of adoptedRoots) $.adopt(of(r).adopted.map(text).join("\n"), r); };
-const sheetOf = (e) => { if (!e.isConnected || e.localName === "link" && !/(^|\s)stylesheet(\s|$)/i.test(e.rel)) return null; const s = of(e); if (!s.sheet) { s.sheet = Object.create(CSSStyleSheet.prototype); of(s.sheet).e = e; } if (e.localName === "link") of(s.sheet).href = e.href; return s.sheet; };
+const sheetOf = (e) => { if (!e.isConnected || e.localName === "link" && !/(^|\s)stylesheet(\s|$)/i.test(e.rel) || ruled && (e.localName === "link" ? of(e).refused : !$.guard("style", e))) return null; const s = of(e); if (!s.sheet) { s.sheet = Object.create(CSSStyleSheet.prototype); of(s.sheet).e = e; } if (e.localName === "link") of(s.sheet).href = e.href; return s.sheet; };
 class StyleSheetList { get length() { return itemsOf(this).length; } item(i) { return itemsOf(this)[i] ?? null; } }
 $.hide(StyleSheetList.prototype, Symbol.iterator, Array.prototype.values, 5);
 const sheetList = (root) => live(StyleSheetList.prototype, () => $.call($.queryAll, root, "style, link").map(sheetOf).filter((x) => x), false);
@@ -3563,7 +3643,7 @@ const reflect = (c, kinds) => {
   each(kinds.number, (a, other = "0") => ({ get() { const m = /^\s*([-+]?\d+)/.exec($.call($.aGet, this, a) ?? ""); const n = m ? +m[1] : NaN; return Number.isNaN(n) || n > 2147483647 || n < -2147483648 || +other > 0 && n < 1 ? +other : n; }, set(v) { this.setAttribute(a, v | 0); } }));
   each(kinds.tokens, (a) => ({ get() { return tokens(this, a); }, set(v) { this.setAttribute(a, v); } }));
 };
-reflect(HTMLElement, { text: "title lang dir accessKey nonce enterKeyHint inputMode popover autocapitalize", flag: "autofocus inert" });
+reflect(HTMLElement, { text: "title lang dir accessKey enterKeyHint inputMode popover autocapitalize", flag: "autofocus inert" });
 for (const p of "role ariaAtomic ariaAutoComplete ariaBrailleLabel ariaBrailleRoleDescription ariaBusy ariaChecked ariaColCount ariaColIndex ariaColIndexText ariaColSpan ariaCurrent ariaDescription ariaDisabled ariaExpanded ariaHasPopup ariaHidden ariaInvalid ariaKeyShortcuts ariaLabel ariaLevel ariaLive ariaModal ariaMultiLine ariaMultiSelectable ariaOrientation ariaPlaceholder ariaPosInSet ariaPressed ariaReadOnly ariaRelevant ariaRequired ariaRoleDescription ariaRowCount ariaRowIndex ariaRowIndexText ariaRowSpan ariaSelected ariaSetSize ariaSort ariaValueMax ariaValueMin ariaValueNow ariaValueText".split(" ")) {
   const a = p === "role" ? p : "aria-" + lower(p.slice(4));
   Object.defineProperty(Element.prototype, p, { get() { return $.call($.aGet, this, a); }, set(v) { if (v === null || v === undefined) this.removeAttribute(a); else this.setAttribute(a, v); }, enumerable: true, configurable: true });
@@ -3905,7 +3985,7 @@ const sendForm = (form, by) => {
   if (method === "dialog") { form.closest("dialog")?.close(by?.getAttribute("value") ?? undefined); return; }
   const data = formEntries(form, by ?? undefined); if (data === null) return; const list = data.map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : v.name]);
   const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document), document.characterSet);
-  if (!action) return;
+  if (!action || !mayLoad(docOf(form), "form-action", action[0], form)) return;
   const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? docOf(form).characterSet, text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&"), type = lower(pick("enctype", form.enctype));
   const target = pick("target", form.getAttribute("target")) ?? $.call($.query, docOf(form), "base[target]")?.getAttribute("target") ?? "";
   if (method !== "post") { const u = new URL(action[0]); u.search = text; navigate(form, target, u.href); return; }
@@ -3946,7 +4026,7 @@ const activate = (e, ev, changed) => {
 const follow = (a, ev) => {
   const p = partsOf(a);
   if (!p) return;
-  if (p[1] === "javascript:") { try { const r = (0, eval)(decodeURIComponent(p[0].slice(11))); if (typeof r === "string") document.body.innerHTML = r; } catch (x) { report(x); } return; }
+  if (p[1] === "javascript:") { navigate(a, a.getAttribute("target") ?? "", p[0]); return; }
   if (a.hasAttribute("download")) { $.go("download:" + p[0], "GET", "", "", false, true); return; }
   if (ev.ctrlKey || ev.metaKey) { $.go(p[0], "GET", "", "", false, true); return; }
   navigate(a, a.getAttribute("target") ?? $.call($.query, docOf(a), "base[target]")?.getAttribute("target") ?? "", p[0], "GET", "", "", /(^|\s)noreferrer(\s|$)/i.test(a.getAttribute("rel") ?? "") ? "no-referrer" : policyOf(a));
@@ -4264,7 +4344,7 @@ expose(AbstractRange, StaticRange, Range, Selection, NodeFilter, TreeWalker, Nod
 
 // Documents
 
-const baseOf = (doc) => { const b = $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
+const baseOf = (doc) => { const b = ruled ? $.call($.queryAll, doc, "base[href]").find((e) => !of(e).barred) : $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
 class Document extends Node {
   static parseHTMLUnsafe(text) { need(arguments, 1, "parseHTMLUnsafe"); const d = $.parseDoc(str(text), undefined, true); rootTemplates(); of(d).url = "about:blank"; return d; }
   constructor() { const d = Object.setPrototypeOf($.nMake(9, "", "", false, null), new.target.prototype); of(d).xml = true; $.call($.flag, d, "xml", true); return d; }
@@ -4423,7 +4503,7 @@ const shutIn = (e) => { const r = reins(e); return nobody || r !== "" && !/ allo
 const fetchFrame = (e, method, url, type, body, given, f, done) => {
   const s = of(e), id = s.farId ??= ++farIds;
   farOf.set(id, e); s.answered = f; s.arrived = done;
-  $.kin("frame", [method, url, type, policyOf(e), e.name, reins(e), document.URL], [id, given ? 1 : 0], [whole_(bytesOf(body))]);
+  $.kin("frame", [method, url, type, policyOf(e), e.name, reins(e), document.URL, guardMark(docOf(e), "frame-src", url, e)[1] ?? "", ...$.guard("words", docOf(e))], [id, given ? 1 : 0], [whole_(bytesOf(body))]);
 };
 const goneFar = (id) => { const e = farOf.get(id); farOf.delete(id); if (!e) return; const s = of(e); farAt.delete(s.frame?.away); $.kin("gone", [], [id], []); if (s.frame) s.frame.away = ""; s.farId = undefined; $.call($.stranger, e, 0); };
 const sweepFar = () => { for (const [id, e] of farOf) if (!e.isConnected) goneFar(id); };
@@ -4484,6 +4564,7 @@ const kin = (what, words, nums, parts) => {
     case "post": { const [from, origin, key, text] = words, m = comeIn(from, text, parts), door = doors.get(`${from}:${key}`); if (door) deliver(door, m); else if (key === "" && !$.worker()) handOver(window, m, { origin, source: sourceAt(from) }); return; }
     case "answer": { if (!s?.answered) return; const f = s.answered; if (s.frame) { farAt.delete(s.frame.away); s.frame.away = ""; } $.call($.stranger, e, 0); f(nums[1] === 0 ? { ok: false, why: words[1] ?? "" } : { ok: true, status: nums[1], url: words[0], headers: words.slice(1), bytes: parts[0] }); return; }
     case "away": { if (!s) return; const f = frameOf(e); if (!f) return; farAt.delete(f.away); f.away = words[0]; farAt.set(words[0], e); s.view_ = null; f.document = frameDoc("", "text/html", "about:blank", f.window); $.call($.setFrame, e, null, ""); $.call($.stranger, e, nums[0]); return; }
+    case "breach": $.guard("told", document, words[0]); breached(); return;
     case "loaded": { if (!s?.arrived) return; s.arrived(); return; }
     case "view": if (s) s.view_ = { y: nums[1], tall: nums[2], x: nums[3], wide: nums[4], w: nums[5], h: nums[6] }; return;
     case "cursor": if (s) s.cursor_ = words[0]; return;
@@ -4694,20 +4775,23 @@ const hire = (url, options, shared, x) => {
   if (kind !== "classic" && kind !== "module") throw new TypeError(`'${kind}' is not a type of worker`);
   workers.set(id, x); x.early = [];
   // What is said to it before it is there has to wait.
-  const start = (at, name, mode, source, policy = undefined) => {
+  const start = (at, name, mode, source, policy = undefined, heads = null) => {
     const seeds = new Map(); for (const [u, b] of blobs) if (b instanceof Blob && b.size < 32 << 20) seeds.set(u, b);
-    const m = packUp([source, seeds, policy ?? $.manners()[0]]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+    const m = packUp([source, seeds, policy ?? $.manners()[0], heads ?? $.guard("words", document)]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+  if (!mayLoad(docAtWork(), "worker-src", url)) { queueTask(() => x.lost()); return id; }
   if (kind === "module") { start(url, str(options.name ?? ""), 2 + shared, ""); return id; }
   const from = $.url(url), here_ = here().origin;
   if (from[5] !== "data:" && !url.startsWith("data:") && !url.startsWith("blob:") && from[10] !== here_) { queueTask(() => x.lost()); return id; }
-  askWhole("GET", url, ["float-kind", "script", "float-dest", shared ? "sharedworker" : "worker"], "", (a) => {
+  askWhole("GET", url, ["float-kind", "script", ...guardMark(docAtWork(), "worker-src", url), "float-dest", shared ? "sharedworker" : "worker"], "", (a) => {
     if (!workers.has(id)) return;
     if (!a.ok || a.status >= 400 || !url.startsWith("blob:") && !url.startsWith("data:") && ($.url(a.url)[10] !== here_ || !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim()))) { workers.delete(id); x.lost(); return; }
-    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"));
+    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"), /^(blob|data):/.test(url) ? null : wordsIn(a));
   });
   return id;
 };
 const askWhole = (method, url, headers, body_, f) => { const l = local(url); if (l) { queueTask(() => f(l)); return; } ask(method, url, headers, body_, f, true, false); };
+/** The policies an answer came with, in words for a worker. */
+const wordsIn = (a) => { const out = []; for (let i = 0; i < a.headers.length; i += 2) { const k = lower(a.headers[i]); if (k === "content-security-policy" || k === "content-security-policy-report-only") for (const p of a.headers[i + 1].split(",")) if (p.trim()) out.push(`${k === "content-security-policy" ? "e" : "r"}${a.url}\n${p.trim()}`); } return out; };
 const workerUrl = (u) => { const p = $.url(str(u), baseOf(docAtWork()), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); return p[0]; };
 class Worker extends EventTarget {
   constructor(url, options = {}) {
@@ -4766,7 +4850,7 @@ const work = (url) => { let f; try { f = $.script(workText, url, window); } catc
 const workModule = (url) => { $.module(url).then(() => { }, (e) => { if (e instanceof SyntaxError || e instanceof TypeError && /^Failed to fetch/.test(e.message)) { $.log(e.message); failUp({ lost: true }); } else report(e); }); };
 /** Makes the global a worker's instead of a window's. */
 const becomeWorker = (mode, name, text, parts) => {
-  const [source, seeds, policy] = unpack(comeIn(0, text, parts)).data; workText = source; $.manners(policy);
+  const [source, seeds, policy, words] = unpack(comeIn(0, text, parts)).data; workText = source; $.manners(policy); if (words.length) $.guard("take", document, words);
   for (const [u, b] of seeds) { blobs.set(u, b); $.keepBlob(u, of(b).bytes, b.type); }
   const keep = new Set([...beforeWeb, ...IN_WORKERS]), shared = $.worker() === 1;
   for (const k of Object.getOwnPropertyNames(window)) if (!keep.has(k)) delete window[k];
@@ -4784,7 +4868,8 @@ const becomeWorker = (mode, name, text, parts) => {
     if (mode >= 2) throw new TypeError("Modules can't use importScripts");
     const list = urls.map((x) => { const p = $.url(str(x), $.pageUrl(), "UTF-8"); if (!p) oops("SyntaxError", `'${x}' is not a valid address.`); return p[0]; });
     for (const url of list) {
-      const a = local(url) ?? askNow("GET", url, ["float-kind", "script", "float-plain", "1"], "");
+      if (!mayLoad(document, "script-src-elem", url)) oops("NetworkError", `The script at '${url}' may not be loaded here.`);
+      const a = local(url) ?? askNow("GET", url, ["float-kind", "script", "float-plain", "1", ...guardMark(document, "script-src-elem", url)], "");
       if (!a || !a.ok || a.status >= 400 || !url.startsWith("blob:") && !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim())) oops("NetworkError", `The script at '${url}' failed to load.`);
       $.script(textIn(a.bytes, "text/javascript;charset=utf-8"), a.url, window)();
     }
@@ -5179,7 +5264,8 @@ const during = (d, f) => {
 const reach = (d, e) => {
   const s = of(e), src = e.getAttribute("src"), kind = scriptKind(e), p = of(d).parser;
   if (p?.scripts === false || s.started || kind === "" || src === null && e.text === "" || !e.isConnected) return 0;
-  s.started = true;
+  s.started = s.read = true;
+  if (src === null && kind !== "module" && !mayHave(d, "script-src-elem", e.text, e, true)) return 0;
   if (kind === "importmap") { importMap(e.text); return 0; }
   if (kind === "classic" && e.noModule) return 0;
   if (kind === "module") { if (e.hasAttribute("async")) { runModule(e, e.text); return 3; } p.late.push(e); return 2; }
@@ -5962,13 +6048,14 @@ const queueTask = (f, ms = 0) => { startTimer(f, ms, [], false); };
 const timers = new Map();
 let timerId = 0, nesting = 0;
 const startTimer = (f, ms, args, again) => {
+  if (f === null) return 0;
   ms = Math.max(0, Number(ms) || 0);
   if (nesting > 4 && ms < 4) ms = 4;
   const id = ++timerId;
   timers.set(id, { id, f, args, at: $.clock() + ms, every: again ? Math.max(ms, 1) : -1, level: nesting + 1 });
   return id;
 };
-const timed = (f) => typeof f === "function" ? f : new Function(str(f));
+const timed = (f) => { if (typeof f === "function") return f; f = str(f); const w = $.caller(), d = docAtWork(); if (rules()) { const ok = $.guard("eval", d, f); breached(); if (!ok) return null; } return () => { $.run(f, "", own.get(w)?.frameOf ? w : window); }; };
 let frames = [], frameId = 0;
 const idle = [];
 /** Runs what is due, answering how many milliseconds remain until the next, or -1 for never. */
@@ -6062,7 +6149,7 @@ const markFrom = (e) => { const v = policyOf(e); return v ? ["float-policy", v] 
 const goTo = (to, replacing, policy = "") => {
   const p = $.url(str(to), baseOf(document), document.characterSet);
   if (!p) oops("SyntaxError", `'${to}' is not a valid address.`);
-  if (p[1] === "javascript:") { try { (0, eval)(decodeURIComponent(p[0].slice(11))); } catch (x) { report(x); } return; }
+  if (p[1] === "javascript:") { const r = runAddress(p[0], window); if (r !== undefined) queueTask(() => { document.open(); document.write(r); document.close(); }); return; }
   const now = $.pageUrl(), strip = (u) => u.replace(/#.*$/, "");
   if (strip(p[0]) === strip(now) && p[0].includes("#")) {
     if (p[0] === now) { toFragment(); return; }
@@ -6209,21 +6296,29 @@ const streamComing = (c) => {
 // Scripts, pictures and other files
 
 const pictures = new Map();
-const loadImage = (e) => { const u = e.currentSrc; if (!u) { pictures.delete(e); return; } if (pictures.get(e) === u && $.pictureSize(u)) return; pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u); };
+const loadImage = (e) => {
+  const u = e.currentSrc; if (!u) { pictures.delete(e); return; }
+  if (pictures.get(e) === u && $.pictureSize(u)) return;
+  if (rules()) { const ok = $.guard("want", docOf(e), "img-src", u, e, !!of(e).was); of(e).was = true; breached(); if (!ok) { pictures.delete(e); queueTask(() => fire(e, "error")); return; } }
+  pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u, e);
+};
 /** Tells every element showing a picture how it went. */
 const settlePicture = (url, ok) => { for (const [e, u] of [...pictures]) if (u === url) { pictures.delete(e); if (ok) of(e).broken = false; fire(e, ok ? "load" : "error"); } };
 const loadLink = (e) => {
   const href = e.href, rel = lower(e.rel);
   if (!href || of(e).got === href) return;
-  if (/(^|\s)(stylesheet)(\s|$)/.test(rel)) { of(e).got = href; const done = (ok) => fire(e, ok ? "load" : "error"); if ($.sheetText(href) !== null) queueTask(() => done(true)); else (sheets.get(href) ?? sheets.set(href, []).get(href)).push(done); $.wantSheet(href); }
-  else if (/(^|\s)(preload|modulepreload|prefetch)(\s|$)/.test(rel)) { of(e).got = href; queueTask(() => fire(e, "load")); }
+  if (/(^|\s)(stylesheet)(\s|$)/.test(rel)) { of(e).got = href; if (rules()) { const ok = $.guard("want", docOf(e), "style-src-elem", href, e, !!of(e).was); of(e).was = true; breached(); of(e).refused = !ok; if (!ok) { queueTask(() => fire(e, "error")); return; } } const done = (ok) => fire(e, ok ? "load" : "error"); if ($.sheetText(href) !== null) queueTask(() => done(true)); else (sheets.get(href) ?? sheets.set(href, []).get(href)).push(done); $.wantSheet(href, e); }
+  else if (/(^|\s)(preload|modulepreload|prefetch)(\s|$)/.test(rel)) {
+    of(e).got = href; const as = lower(e.getAttribute("as") ?? ""), part = rel.includes("modulepreload") || as === "script" ? "script-src-elem" : { font: "font-src", image: "img-src", style: "style-src-elem", fetch: "connect-src", track: "media-src", video: "media-src", audio: "media-src", worker: "worker-src" }[as], ok = !part || mayLoad(docOf(e), part, href, e);
+    queueTask(() => fire(e, ok ? "load" : "error"));
+  }
 };
 const sheets = new Map();
 const scriptKind = (e) => { const t = lower((e.getAttribute("type") ?? (e.getAttribute("language") ? "text/" + e.getAttribute("language") : "")).trim()); return t === "" || /^(text|application)\/(x-)?(java|ecma|j|live)script(1\.\d)?$/.test(t) ? "classic" : t === "module" ? "module" : t === "importmap" ? "importmap" : ""; };
 const execute = (e, text, url) => { const saved = running, w = viewOf(e); running = e; try { $.script(text, url, w)(); } catch (x) { report(x, w); } running = saved; $.jobs(); };
 const importMap = (text) => { try { const m = JSON.parse(text), out = []; for (const [k, v] of Object.entries(m.imports ?? {})) out.push(/^(\.{0,2}\/|[a-z]+:)/i.test(k) ? $.url(k, baseOf(document), document.characterSet)?.[0] ?? k : k, $.url(v, baseOf(document), document.characterSet)?.[0] ?? v); $.importMap(out); } catch (x) { report(x); } };
 let moduleId = 0;
-const runModule = (e, text) => { const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
+const runModule = (e, text) => { if (isMuted(docOf(e))) return Promise.resolve(); const read = !!of(e).read, d = docOf(e); if (e.getAttribute("src") === null && !mayHave(d, "script-src-elem", text, e, read)) return Promise.resolve(); if (rules()) $.guard("import", d, "script-src-elem", "", e, read); const src = e.getAttribute("src"), url = src !== null ? e.src : `${baseOf(document).replace(/#.*/, "")}#module-${++moduleId}`; const p = src !== null ? $.module(url) : $.module(url, text); return p.then(() => { if (src !== null) fire(e, "load"); }, (x) => { report(x); if (src !== null) fire(e, "error"); }); };
 /** Runs a script a page has put in, once its text is here. */
 const runScript = (e) => {
   const s = of(e), src = e.getAttribute("src");
@@ -6232,6 +6327,7 @@ const runScript = (e) => {
   if (kind === "") return;
   s.started = true;
   if (kind === "classic" && e.noModule) return;
+  if (src === null && kind !== "module" && !mayHave(docOf(e), "script-src-elem", e.text, e)) return;
   if (kind === "importmap") { importMap(e.text); return; }
   if (kind === "module") { runModule(e, e.text); return; }
   if (src === null) { execute(e, e.text, docOf(e).URL); return; }
@@ -6241,8 +6337,15 @@ const runScript = (e) => {
 let ordered = [];
 /** Sends for a script's file, and hands it over if it may run. */
 const askScript = (e, url, f) => {
+  const heads = headsOf(e, url), cors = !!heads?.includes("cors");
+  if (!heads) { queueTask(() => f({ ok: false, headers: [] })); return; }
+  ask("GET", url, heads, "", (a) => f(vetScript(e, a, cors)), cors);
+};
+/** What goes along with the request for a script, or nothing if it may not be loaded. */
+const headsOf = (e, url) => {
   const how = e.getAttribute("crossorigin"), cors = how !== null && /^https?:/.test(url);
-  ask("GET", url, ["float-kind", "script", ...markFrom(e), ...(cors ? ["float-mode", "cors", "float-credentials", lower(how) === "use-credentials" ? "include" : "same-origin"] : [])], "", (a) => f(vetScript(e, a, cors)), cors);
+  if (!mayLoad(docOf(e), "script-src-elem", url, e, !!of(e).read)) return null;
+  return ["float-kind", "script", ...guardMark(docOf(e), "script-src-elem", url, e, !!of(e).read), ...markFrom(e), ...(cors ? ["float-mode", "cors", "float-credentials", lower(how) === "use-credentials" ? "include" : "same-origin"] : [])];
 };
 const vetScript = (e, a, cors) => {
   if (!a.ok) return a;
@@ -6289,12 +6392,13 @@ const frameOf = (e) => {
   of(w).frameOf = e; framesHere.add(e); f.bare = new Set(Reflect.ownKeys(w));
   of(w).registry = freshRegistry(f);
   f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
+  guardFrame(f.document, w, docOf(e), null);
   $.call($.flag, f.document, "quirks", true);
   $.call($.setFrame, e, f.document, document.URL);
   return f;
 };
 /** Puts a document into a frame, runs its scripts one after another and then tells that it is there. */
-const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
+const fillFrame = (e, text, kind, url, done, charset = "UTF-8", heads = null) => {
   const f = frameOf(e);
   if (!f) return;
   of(f.document).view = null;
@@ -6306,7 +6410,9 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   f.url = url;
   const xml = /[\/+]xml\b/.test(kind), d = f.document = xml ? $.parseDoc(text, kind) : $.nMake(9, "", "", false, null), scripts = !e.sandbox?.length || e.sandbox.contains("allow-scripts");
   Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset, referrer: of(e).cameFrom ?? "" }); of(e).cameFrom = "";
+  guardFrame(d, f.window, docOf(e), /^(about|blob):/.test(url) ? null : heads);
   $.call($.setFrame, e, d, /^about:/.test(url) ? document.URL : url);
+  of(d).muted = !scripts;
   const p = startParser(d, false, done, scripts);
   if (xml) {
     const list = [...$.call($.queryAll, d, "script")];
@@ -6320,14 +6426,15 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
 const goFrame = (e, url, method = "GET", body = "", type = "") => {
   const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); };
   url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
-  if (/^javascript:/.test(url)) { frameOf(e); queueTask(done); return; }
+  if (/^javascript:/.test(url)) { const f = frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; const r = f.away ? undefined : runAddress(url, f.window, e); if (r === undefined) done(); else fillFrame(e, r, "text/html", f.url, done); }); return; }
+  if (!mayLoad(docOf(e), "frame-src", url, e)) { if (s.farId) goneFar(s.farId); frameOf(e); fillFrame(e, "", "text/html", "about:blank", done); return; }
   if (/^about:/.test(url) && $.far() && shutIn(e)) { frameOf(e); fetchFrame(e, "GET", url, "text/html", "", true, () => { }, done); return; }
   if (/^about:/.test(url)) { if (s.farId) goneFar(s.farId); const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
   const shown = (a) => {
     if (s.turn !== turn || !e.isConnected) return;
     const to = a.ok ? $.url(a.url) : null;
-    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const type = mimeAt(a), kind = type?.e ?? "", hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), type ? type.e + (type.charset ? "; charset=" + type.charset : "") : "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const type = mimeAt(a), kind = type?.e ?? "", hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), type ? type.e + (type.charset ? "; charset=" + type.charset : "") : "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset, a.headers); return; }
     done();
   };
   if ($.far()) {
@@ -6335,7 +6442,7 @@ const goFrame = (e, url, method = "GET", body = "", type = "") => {
     if (own_ && !shut) { queueTask(() => shown(own_)); return; }
     fetchFrame(e, method, url, own_ ? headerIn(own_, "content-type") : type, own_ ? own_.bytes : body, !!own_, shown, done); return;
   }
-  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, shown, false);
+  ask(method, url, ["float-kind", "frame", ...guardMark(docOf(e), "frame-src", url, e), ...markFrom(e), ...(type ? ["content-type", type] : [])], body, shown, false);
 };
 /** Takes the page, or the frame that a target names, to an address. */
 const navigate = (from, target, url, method = "GET", body = "", type = "", policy = "") => {
@@ -6350,7 +6457,7 @@ const navigate = (from, target, url, method = "GET", body = "", type = "", polic
     return;
   }
   if (frame) { goFrame(frame, url, method, body, type); return; }
-  if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
+  if (/^javascript:/i.test(url)) { queueTask(() => { const r = runAddress(url, view); if (r !== undefined) { view.document.open(); view.document.write(r); view.document.close(); } }); return; }
   if (method === "GET") { goTo(url, false, policy); return; }
   $.go(url, method, body, type, false);
 };
@@ -6423,7 +6530,7 @@ handlers(MediaQueryList.prototype, ["change"]);
 class Navigator {
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
-  javaEnabled() { return false; } sendBeacon(u, b = null) { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); ask("POST", p[0], ["float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
+  javaEnabled() { return false; } sendBeacon(u, b = null) { const d = docAtWork(), p = $.url(str(u), baseOf(d), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); if (!mayLoad(d, "connect-src", p[0])) return true; ask("POST", p[0], [...guardMark(d, "connect-src", p[0]), "float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
   get clipboard() { return { writeText: (t) => { $.copy?.(str(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException("Reading the clipboard is not allowed.", "NotAllowedError")) }; } get permissions() { return { query: (d) => Promise.resolve({ name: d?.name, state: "denied", onchange: null, addEventListener() { }, removeEventListener() { } }) }; }
 }
 class Performance extends EventTarget {
@@ -6446,7 +6553,7 @@ const sockets = new Map();
 class WebSocket extends EventTarget {
   constructor(u, names = []) {
     super(); need(arguments, 1, "WebSocket");
-    const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`);
+    const p = $.url(str(u), baseOf(docAtWork()), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`);
     const url = p[0].replace(/^http(s?):/, "ws$1:"); if (!/^wss?:/.test(url)) oops("SyntaxError", "A web socket's address starts with ws: or wss:."); if (url.includes("#")) oops("SyntaxError", "A web socket's address can't have a fragment.");
     names = isObj(names) && names[Symbol.iterator] ? [...names].map(str) : [str(names)];
     if (names.some((n) => !/^[!#$%&'*+\-.^_`|~\w]+$/.test(n)) || new Set(names.map(lower)).size !== names.length) oops("SyntaxError", "The protocols are not valid.");
@@ -6456,6 +6563,7 @@ class WebSocket extends EventTarget {
       said: (v) => { if (s.state !== 1) return; fire(this, "message", { data: typeof v === "string" ? v : s.kind === "arraybuffer" ? v : new Blob([v]), origin: $.url(url)[10] }, MessageEvent); },
       shut: (code, reason, wasClean) => { s.state = 3; s.queued = 0; if (!wasClean) fire(this, "error"); fire(this, "close", { code, reason: wasClean ? reason : "", wasClean }, window.CloseEvent); },
     });
+    if (!mayLoad(docAtWork(), "connect-src", url)) { queueTask(() => sockets.get(s.id)?.shut(1006, "", false)); return; }
     $.talk(s.id, url, names);
   }
   get url() { return of(this).url; } get readyState() { return of(this).state; } get bufferedAmount() { return of(this).queued; } get protocol() { return of(this).name; } get extensions() { return ""; }
@@ -6476,7 +6584,7 @@ class WebSocket extends EventTarget {
 }
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); handlers(WebSocket.prototype, ["open", "message", "error", "close"]);
 class EventSource extends EventTarget {
-  constructor(u, init = undefined) { super(); need(arguments, 1, "EventSource"); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); Object.assign(of(this), { url: p[0], creds: !!init?.withCredentials, state: 0, id: 0, wait: 3000, last: "" }); connectSource(this); }
+  constructor(u, init = undefined) { super(); need(arguments, 1, "EventSource"); const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); Object.assign(of(this), { url: p[0], creds: !!init?.withCredentials, doc: docAtWork(), state: 0, id: 0, wait: 3000, last: "" }); connectSource(this); }
   get url() { return of(this).url; } get readyState() { return of(this).state; } get withCredentials() { return of(this).creds; }
   close() { const s = of(this); s.state = 2; dropAsk(s.id); }
 }
@@ -6489,7 +6597,8 @@ const connectSource = (e) => {
     const i = l.indexOf(":"); if (i === 0) return; const k = i < 0 ? l : l.slice(0, i), v = i < 0 ? "" : l.slice(i + 1).replace(/^ /, "");
     if (k === "data") data.push(v); else if (k === "event") type = v; else if (k === "id") { if (!v.includes("\0")) last = v; } else if (k === "retry" && /^\d+$/.test(v)) s.wait = +v;
   };
-  s.id = askParts("GET", s.url, ["accept", "text/event-stream", "cache-control", "no-cache", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
+  if (!mayLoad(s.doc, "connect-src", s.url)) { queueTask(() => { s.state = 2; fire(e, "error"); }); return; }
+  s.id = askParts("GET", s.url, [...guardMark(s.doc, "connect-src", s.url), "accept", "text/event-stream", "cache-control", "no-cache", ...(s.last ? ["last-event-id", s.last] : []), ...(s.creds ? ["float-credentials", "include"] : [])], "", {
     stop() { s.state = 2; fire(e, "error"); },
     head(a) { if (s.state === 2) return; if (!a.ok) { lost(); return; } if (a.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(headerIn(a, "content-type"))) { s.state = 2; dropAsk(s.id); fire(e, "error"); return; } from = $.url(a.url)[10]; s.state = 1; fire(e, "open"); },
     piece(b) { let t = dec.decode(b, { stream: true }); if (first && t) { first = false; t = t.replace(/^\ufeff/, ""); } rest += t; for (;;) { const m = /\r\n|\n|\r(?!$)/.exec(rest); if (!m || s.state === 2) break; const l = rest.slice(0, m.index); rest = rest.slice(m.index + m[0].length); line(l); } },
@@ -6610,8 +6719,14 @@ const hooks = {
   settled() { if (framesPending(document) || readerIn(document)) return false; for (const x of asks.values()) if (x.holds) return false; return true; },
   waiting() { return asks.size + pictures.size; },
   script(e) { return reach(document, e); }, blocked() { return of(document).parser.blocked; }, late() { return of(document).parser.late.shift() ?? null; },
-  src(e) { return e.src; }, isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },
-  run(e, ok, text, url) { const p = readerIn(document); if (p) p.blocked = null; during(document, () => { if (!ok) { fire(e, "error"); return; } execute(e, text, url); fire(e, "load"); }); },
+  isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },
+  /** Fetches and runs a script everything else waits for. */
+  run(e) {
+    const p = readerIn(document), heads = headsOf(e, e.src); if (p) p.blocked = null;
+    let got = { ok: false, headers: [] };
+    if (heads) { got = local(e.src) ?? askNow("GET", e.src, heads.includes("cors") ? heads : ["float-plain", "1", ...heads], ""); if (got.ok && got.status >= 400) $.log(`${got.url} answered ${got.status}`); got = vetScript(e, got, heads.includes("cors")); }
+    during(document, () => finishScript({ e, got }));
+  },
   /** Brings what the parser has made to life. */
   grown() { enliven(document); },
   parsed() { of(document).parser.over = true; $.call($.pEnd, document); settleIn(document); for (const e of $.call($.queryAll, document, "[autofocus]")) { setFocus(e); break; } },
@@ -6674,7 +6789,7 @@ const hooks = {
     scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
-  kin,
+  kin, breached,
   input(what, a) {
     if (what === "down" || what === "key") touchedAt = $.clock();
     if (what === "blur") { if (focused) setFocus(null); return true; }

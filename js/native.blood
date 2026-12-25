@@ -1032,6 +1032,7 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
         .Eval => {
             let .Str(s) = v else { return v }
             let text = vm.own(s)
+            vm.may_eval(text)?
             let old = std.mem.replace(mut vm.realm, vm.realm_here())
             let out = try vm.evaluate(text, "eval")
             vm.realm = old
@@ -1042,7 +1043,7 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
         .Throwless => { let x = vm.call(v, .Undef, []) catch { Thrown { v } => v }; x },
         .Deref => if v is .Obj(o) && vm.objs[o].kind is .WeakRef(x) { x } else { .Undef },
         .Trace => { let e = vm.make(vm.p.errors[0], .Error); vm.add_stack(e); vm.get(.Obj(e), .Name(A_STACK))? },
-        .Import => vm.import_call(v)?,
+        .Import => vm.import_call(v, .Undef)?,
         .BoundTo => if v is .Obj(o) && vm.objs[o].kind is .Bound { f, .. } { .Obj(f) } else { .Undef },
         .BigNum => if v is .Big(b) { .Num(vm.bigs[b].to_f64()) } else { v },
         .NormalForm => {

@@ -173,7 +173,7 @@ const handlerOf = (o, type) => {
   const kept = of(o).compiled ??= {};
   if (kept[type]?.text !== text) {
     let f = null;
-    try { f = $.run(`(function on${type}(${type === "error" && o === window ? "event, source, lineno, colno, error" : "event"}) {\n${text}\n})`, location.href, viewOf(from)); } catch (e) { report(e); }
+    if (mayHave(docOf(from), "script-src-attr", text, from)) try { f = $.run(`(function on${type}(${type === "error" && o === window ? "event, source, lineno, colno, error" : "event"}) {\n${text}\n})`, location.href, viewOf(from)); } catch (e) { report(e); }
     kept[type] = { text, f };
   }
   return kept[type].f;
@@ -613,7 +613,7 @@ const link = (parent, n, before, quiet) => {
   let lively = false;
   for (const k of nodes) if ($.call($.nInsert, parent, k, before)) lively = true;
   if (!quiet) note(parent, { type: "childList", addedNodes: nodeList(nodes), previousSibling: prev, nextSibling: before });
-  if (lively || defs.n) for (const k of nodes) arrive(k);
+  if (lively || defs.n || ruled) for (const k of nodes) arrive(k);
   if (defs.formed) { for (const k of nodes) facesIn(k); formsMove(); }
   if (parent.localName === "script" && !of(parent).started && parent.isConnected) runScript(parent);
 };
@@ -842,9 +842,11 @@ const attrChanged = (e, name, space, old, value) => {
   if (defs.formed && space === null && /^(form|id|disabled)$/.test(name)) reacting(formsMove);
   if (s?.custom && s.custom.watched.includes(name)) react(e, "attributeChangedCallback", name, old, value, space);
   if (space !== null) return;
+  if (name === "nonce" && !isXml(docOf(e))) $.guard("nonce", e, value ?? "");
   if (s?.refs?.[name]) delete s.refs[name];
   if (name === "src" || name === "srcset") { if (e.localName === "img") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
-  else if (name === "href" && e.localName === "link" && e.isConnected) loadLink(e);
+  else if (name === "href" && e.isConnected && e.localName === "link") loadLink(e);
+  else if (name === "href" && ruled && e.isConnected && e.localName === "base") checkBase(e);
   else if (name === "checked" && value !== null && e.type === "radio") quietRadios(e);
   else if (name === "open" && e.localName === "details" && (old === null) !== (value === null)) queueTask(() => fire(e, "toggle", { oldState: value === null ? "open" : "closed", newState: value === null ? "closed" : "open" }, ToggleEvent));
   else if (name === "slot" || name === "name" && e.localName === "slot") $.reslot?.(e);
@@ -1234,6 +1236,8 @@ class CustomElementRegistry {
 expose(CustomElementRegistry);
 /** Brings what a parser has made in a document to life. */
 const enliven = (d) => {
+  if (rules()) for (const e of $.call($.queryAll, d, "base[href]")) checkBase(e);
+  if (d === document ? $.guard("hides", d) : of(d).hides) for (const e of $.call($.queryAll, d, `[nonce]:not([nonce=""])`)) hideNonce(e);
   rootTemplates();
   const r = defs.n ? registryOf(d)?.names : null;
   if (!r?.size) return;
@@ -1244,13 +1248,16 @@ const enliven = (d) => {
 const arrive = (n) => {
   const t = $.call($.nType, n);
   if (t !== 1 || !n.isConnected) return;
+  rules();
   for (const e of [n, ...$.call($.queryAll, n, "*")]) {
     const s = own.get(e);
+    if (ruled && $.call($.aGet, e, "nonce") && $.guard("hides", docOf(e))) hideNonce(e);
     if (defs.n) { if (s?.custom) react(e, "connectedCallback"); else queueUpgrade(e); }
     switch ($.call($.nLocal, e)) {
       case "script": if (!s?.started) runScript(e); break;
       case "link": loadLink(e); break;
-      case "style": queueTask(() => fire(e, "load")); break;
+      case "base": if (ruled) checkBase(e); break;
+      case "style": { const ok = !rules() || $.guard("style", e); breached(); queueTask(() => fire(e, ok ? "load" : "error")); break; }
       case "img": loadImage(e); break;
       case "iframe": loadFrame(e); break;
     }
