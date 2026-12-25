@@ -8,6 +8,7 @@ pub struct Engine {
     pub vh: f64
     /// Out-of-flow boxes whose containing block isn't finished yet.
     abs: Vec<u32> = []
+    breaks: float.text.Breaks = float.text.Breaks.new()
     /// The main box of each node.
     boxes_of: Vec<u32> = []
     texts_of: Vec<u32> = []

@@ -572,7 +572,15 @@ priv fn Faces.first_signs(f: Faces, face: u32, text: str, from: u64, to: u64, rt
             }
         }
         let shown = if rtl && c < 0xffff { if f.ways is .Some(w) { w.twin(c) } else { c } } else { c }
-        let p = f.look(face, shown)
+        let p = f.look_in(face, b, i, shown, n)
+        // Marks come from the font of what they are on, if it has them.
+        if (c >= 0x20d0 && c < 0x2100 || c >= 0x300 && c < 0x370) && out.len() > 0 {
+            let last = out[out.len() - 1].face
+            let g = f.fonts[last.to_u64()].glyph(c)
+            if g != 0 { p = Pick { face: last, glyph: g, advance: f.fonts[last.to_u64()].advance(g) } }
+        }
+        // What only chooses between a sign and a picture isn't there once that is done.
+        if (c == 0xfe0e || c == 0xfe0f) && out.len() > 0 && f.fonts[out[out.len() - 1].face.to_u64()].glyph(c) == 0 { i += n; continue }
         out.push(Sign { face: p.face, glyph: p.glyph, code: c, at: i, mask: if loose { 1 } else { 1 | LIGATED }, wide: p.advance })
         // What has no picture of its own stays with the font before it.
         if out.len() > 1 && (is_silent(c) || p.glyph == 0) { let last = out[out.len() - 2].face; out[out.len() - 1].face = last; if is_silent(c) { out[out.len() - 1].glyph = f.fonts[last.to_u64()].glyph(c) } }

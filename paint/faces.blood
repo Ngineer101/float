@@ -21,7 +21,7 @@ pub struct Metrics {
 /// Faces 0 to 11 are serif, sans and mono in regular, bold, italic and bold italic.
 /// The ones after that are only for characters the others lack.
 pub struct Faces {
-    priv fonts: Vec<Font> = []
+    fonts: Vec<Font> = []
     /// Where each of the twelve went in `fonts`.
     priv slot: Vec<u32> = []
     priv ascii: Vec<Pick> = []
@@ -34,11 +34,12 @@ pub struct Faces {
     /// Addresses of fonts that text turned out to need.
     pub wanted: Vec<str> = []
     /// The fonts of this machine, and where those that stood in for others went in `fonts`.
-    priv shelf: Shelf = Shelf {}
+    shelf: Shelf = Shelf {}
     ways: Option<float.text.Ways> = .None
+    smiles: Smiles = Smiles.new()
     /// How letters and accents make one character.
     forms: Option<float.text.Forms> = .None
-    priv spare: Map<u32, u32> = Map.new()
+    spare: Map<u32, u32> = Map.new()
 }
 
 priv struct Web {
@@ -167,7 +168,7 @@ priv fn Faces.adopt(mut f: Faces, i: u64) {
     }
 }
 
-priv const LOST: u32 = 0xffff_fffe
+const LOST: u32 = 0xffff_fffe
 
 priv fn read_plain(move data: Vec<u8>, index: u64) -> Option<Font> {
     let f = Font.read_at(move data, index) catch { _ => return .None }
@@ -261,6 +262,9 @@ priv fn plain_shelf() -> Shelf needs { std.sys.Fs } {
     for d in ["/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/dejavu/", "/usr/share/fonts/TTF/"] { text.push("${d}DejaVuSans.ttf|0\n") }
     Shelf.read(text)
 }
+
+/// How many fonts are here.
+pub fn Faces.many(f: Faces) -> u64 { f.fonts.len() }
 
 /// Faces without any fonts: every character is half an em wide, which keeps layout tests exact.
 pub fn Faces.fixed() -> Faces { Faces {} }
@@ -360,7 +364,7 @@ fn is_invisible(c: u32) -> bool {
     c < 32 || c == 0xad || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || c == 0x2060 || c == 0xfeff || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x300 && c < 0x370)
 }
 
-priv const NO_FACE: u32 = 0xffff_ffff
+const NO_FACE: u32 = 0xffff_ffff
 
 pub fn Faces.pick(mut f: Faces, face: u32, c: u32) -> Pick {
     if f.fonts.len() == 0 { return Pick { face: 0, glyph: 0, advance: if is_invisible(c) { 0.0 } else { 0.5 } } }
@@ -400,7 +404,7 @@ pub fn Faces.lent(f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -
     while i < to {
         let (c, n) = decode(b, i)
         i += n
-        let p = f.look(face, c)
+        let p = f.look_in(face, b, i - n, c, n)
         if p.face == last || p.face == own || p.glyph == 0 { continue }
         last = p.face
         let font: view Font = f.fonts[p.face.to_u64()]
@@ -440,15 +444,25 @@ fn Faces.kerning(f: Faces, a: Pick, b: Pick) -> f64 {
 /// The width of `text[from..to]` in pixels.
 pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -> f64 { f.width_of(s, text, from, to, false) }
 
+/// How much closer the letters on both sides of a place are than they would be alone.
+pub fn Faces.lean(mut f: Faces, s: float.css.Style, text: str, at: u64) -> f64 {
+    let b: [u8] = text
+    if at == 0 || at >= b.len() || f.fonts.len() == 0 || b[at] >= 0x80 || b[at - 1] >= 0x80 { return 0.0 }
+    let face = f.face_of(s)
+    f.kerning(f.pick(face, b[at - 1].to_u32()), f.pick(face, b[at].to_u32())) * s.font_size
+}
+
 /// The same for words that may run from right to left.
 pub fn Faces.width_of(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64, rtl: bool) -> f64 {
     let face = f.face_of(s)
     let b: [u8] = text
     let w: f64 = 0.0
     let last = Pick { face: 0, glyph: 0, advance: 0.0 }
+    let smiling = false
     let i = from
     while i < to {
         let (c, n) = decode(b, i)
+        if f.smiles_at(b, i, c, n) { smiling = true }
         let g = f.pick(face, c)
         w += g.advance * s.font_size
         if i > from { w += f.kerning(last, g) * s.font_size }
@@ -457,7 +471,7 @@ pub fn Faces.width_of(mut f: Faces, s: float.css.Style, text: str, from: u64, to
         if c == 32 || c == 0xa0 { w += s.word_spacing }
         i += n
     }
-    if f.fonts.len() == 0 || !rtl && !f.is_busy(face, b, from, to) { return w }
+    if f.fonts.len() == 0 || !rtl && !smiling && !f.is_busy(face, b, from, to) { return w }
     if f.forms is .None { for i in from..to { if b[i] == 0xcc || b[i] == 0xcd { f.forms = .Some(float.text.Forms.new()); break } } }
     f.signs(s, text, from, to, rtl).1
 }

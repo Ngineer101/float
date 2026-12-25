@@ -1,0 +1,221 @@
+/// Glyphs that bring their own colors: pictures, as emoji mostly are, or shapes in layers.
+namespace float.paint
+
+/// Where a font keeps those.
+@derive(Copy)
+struct Tints {
+    /// `CBLC` and `CBDT`, `sbix`, `COLR` and `CPAL`.
+    places: u64 = 0
+    pictures: u64 = 0
+    strikes: u64 = 0
+    layers: u64 = 0
+    palette: u64 = 0
+}
+
+/// A glyph that is a picture: the bytes of its file, where its top left corner is from the pen, up being positive,
+/// and the font size it was made for.
+priv struct Print {
+    from: u64
+    to: u64
+    left: f64
+    top: f64
+    /// Whether `top` is where its bottom is.
+    low: bool
+    size: f64
+}
+
+fn Font.is_tinted(f: Font) -> bool { f.tints.places != 0 || f.tints.strikes != 0 || f.tints.layers != 0 }
+
+priv fn i8_at(b: [u8], i: u64) -> f64 { if i >= b.len() { 0.0 } else if b[i] < 128 { b[i].to_f64() } else { b[i].to_f64() - 256.0 } }
+priv fn u8_at(b: [u8], i: u64) -> u32 { if i >= b.len() { 0 } else { b[i].to_u32() } }
+
+priv fn Font.print(f: Font, glyph: u32) -> Option<Print> {
+    let b: [u8] = f.data
+    if f.tints.strikes != 0 { return f.struck(glyph) }
+    let t = f.tints.places
+    if t == 0 { return .None }
+    // The largest there is.
+    let best: u64 = 0
+    let ppem: u32 = 0
+    for i in 0..std.num.min(u32_at(b, t + 4), 64).to_u64() {
+        let at = t + 8 + 48 * i
+        if glyph < u16_at(b, at + 40) || glyph > u16_at(b, at + 42) || u8_at(b, at + 45) <= ppem { continue }
+        ppem = u8_at(b, at + 45)
+        best = at
+    }
+    if best == 0 { return .None }
+    let list = t + u32_at(b, best).to_u64()
+    for i in 0..u32_at(b, best + 8).to_u64() {
+        let first = u16_at(b, list + 8 * i)
+        let last = u16_at(b, list + 8 * i + 2)
+        if glyph < first || glyph > last { continue }
+        let sub = list + u32_at(b, list + 8 * i + 4).to_u64()
+        let kind = u16_at(b, sub + 2)
+        let data = f.tints.pictures + u32_at(b, sub + 4).to_u64()
+        let n = (glyph - first).to_u64()
+        let off: Option<u64> = match u16_at(b, sub) {
+            1 => .Some(u32_at(b, sub + 8 + 4 * n).to_u64()),
+            2 => .Some(n * u32_at(b, sub + 8).to_u64()),
+            3 => .Some(u16_at(b, sub + 8 + 2 * n).to_u64()),
+            4 => {
+                let found = Option<u64>.None
+                for k in 0..u32_at(b, sub + 8).to_u64() { if u16_at(b, sub + 12 + 4 * k) == glyph { found = .Some(u16_at(b, sub + 14 + 4 * k).to_u64()); break } }
+                found
+            },
+            5 => {
+                let found = Option<u64>.None
+                for k in 0..u32_at(b, sub + 20).to_u64() { if u16_at(b, sub + 24 + 2 * k) == glyph { found = .Some(k * u32_at(b, sub + 8).to_u64()); break } }
+                found
+            },
+            _ => .None,
+        }
+        let .Some(o) = off else { return .None }
+        let at = data + o
+        // The measures stand before the picture, or for all of them in the list.
+        let (measures, from) = match kind { 17 => (at, at + 5), 18 => (at, at + 8), 19 => (sub + 12, at), _ => return .None }
+        let long = u32_at(b, from).to_u64()
+        if long == 0 || from + 4 + long > b.len() { return .None }
+        return .Some(Print { from: from + 4, to: from + 4 + long, left: i8_at(b, measures + 2), top: i8_at(b, measures + 3), low: false, size: ppem.to_f64() })
+    }
+    .None
+}
+
+priv fn Font.struck(f: Font, glyph: u32) -> Option<Print> {
+    let b: [u8] = f.data
+    let t = f.tints.strikes
+    let best: u64 = 0
+    let ppem: u32 = 0
+    for i in 0..std.num.min(u32_at(b, t + 4), 64).to_u64() {
+        let at = t + u32_at(b, t + 8 + 4 * i).to_u64()
+        if u16_at(b, at) > ppem { ppem = u16_at(b, at); best = at }
+    }
+    if best == 0 { return .None }
+    let from = best + u32_at(b, best + 4 + 4 * glyph.to_u64()).to_u64()
+    let to = best + u32_at(b, best + 8 + 4 * glyph.to_u64()).to_u64()
+    if to < from + 9 || to > b.len() { return .None }
+    .Some(Print { from: from + 8, to, left: i16_at(b, from).to_f64(), top: i16_at(b, from + 2).to_f64(), low: true, size: ppem.to_f64() })
+}
+
+/// The shapes a glyph is made of, the lowest first, each with its color or none for that of the text.
+priv fn Font.layers(f: Font, glyph: u32) -> Vec<(u32, Option<float.css.Rgba>)> {
+    let out: Vec<(u32, Option<float.css.Rgba>)> = []
+    let b: [u8] = f.data
+    let t = f.tints.layers
+    if t == 0 { return out }
+    let lo: u64 = 0
+    let hi = u16_at(b, t + 2).to_u64()
+    let bases = t + u32_at(b, t + 4).to_u64()
+    let list = t + u32_at(b, t + 8).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = u16_at(b, bases + 6 * mid)
+        if g < glyph { lo = mid + 1; continue }
+        if g > glyph { hi = mid; continue }
+        let first = u16_at(b, bases + 6 * mid + 2).to_u64()
+        for i in first..first + u16_at(b, bases + 6 * mid + 4).to_u64() {
+            let entry = u16_at(b, list + 4 * i + 2)
+            out.push((u16_at(b, list + 4 * i), if entry == 0xffff { .None } else { .Some(f.entry(entry)) }))
+        }
+        break
+    }
+    out
+}
+
+priv fn Font.entry(f: Font, i: u32) -> float.css.Rgba {
+    let b: [u8] = f.data
+    let p = f.tints.palette
+    if p == 0 { return float.css.BLACK }
+    let at = p + u32_at(b, p + 8).to_u64() + 4 * (u16_at(b, p + 12).to_u64() + i.to_u64())
+    if at + 4 > b.len() { return float.css.BLACK }
+    float.css.Rgba { r: b[at + 2], g: b[at + 1], b: b[at], a: b[at + 3] }
+}
+
+/// The picture a glyph is, and where that goes when the pen is at the start of the axes: from the left, from the top,
+/// and how much larger than it is.
+pub fn Faces.print_of(f: Faces, g: Sign, size: f64) -> Option<(image.Image, f64, f64, f64)> {
+    let font: view Font = f.fonts[g.face.to_u64()]
+    let .Some(p) = font.print(g.glyph) else { return .None }
+    let img = image.decode(font.data[p.from..p.to], image.Caps.default()) catch { _ => return .None }
+    let k = size / p.size
+    let top = -p.top * k - (if p.low { img.h.to_f64() * k } else { 0.0 })
+    .Some((move img, p.left * k, top, k))
+}
+
+/// Draws a glyph in its own colors, or answers that it has none.
+fn Canvas.tinted(mut c: Canvas, faces: Faces, face: u32, glyph: u32, size: f64, x: f64, y: f64, clip: Rect, col: float.css.Rgba) -> bool {
+    let f: view Font = faces.fonts[face.to_u64()]
+    let layers = f.layers(glyph)
+    if layers.len() > 0 {
+        for (g, own) in layers { c.glyph(faces, face, g, size, x, y, clip, if own is .Some(o) { float.css.Rgba { a: (o.a.to_u32() * col.a.to_u32() / 255).to_u8(), ..o } } else { col }) }
+        return true
+    }
+    let key = face.to_u64() << 32 | glyph.to_u64()
+    if !c.prints.contains(key) {
+        let .Some(p) = f.print(glyph) else { return false }
+        let img = image.decode(f.data[p.from..p.to], image.Caps.default()) catch { _ => return false }
+        c.prints.insert(key, Stamp { img: move img, print: p })
+    }
+    let .Some(s) = c.prints.remove(key) else { return false }
+    let k = size / s.print.size
+    let (w, h) = (s.img.w.to_f64() * k, s.img.h.to_f64() * k)
+    c.picture(s.img, Rect { x: x + s.print.left * k, y: y - s.print.top * k - (if s.print.low { h } else { 0.0 }), w, h }, clip, col.a.to_f64() / 255.0)
+    c.prints.insert(key, move s)
+    true
+}
+
+/// A picture that stands for a glyph, ready to be drawn.
+struct Stamp { img: image.Image, print: Print }
+
+/// The emoji among characters.
+pub struct Smiles {
+    /// Where those begin and end that are pictures by themselves, and those that may be.
+    alone: Vec<u32>
+    any: Vec<u32>
+}
+
+fn Smiles.new() -> Smiles { let (alone, any) = float.text.emoji(); Smiles { alone: move alone, any: move any } }
+
+priv fn within(l: Vec<u32>, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = l.len()
+    while lo < hi { let mid = (lo + hi) / 2; if l[mid] <= c { lo = mid + 1 } else { hi = mid } }
+    lo % 2 == 1
+}
+
+/// Whether the character `c` of `n` bytes at `i` is to be a picture.
+fn Smiles.wants(s: Smiles, b: [u8], i: u64, c: u32, n: u64) -> bool {
+    if c < 0x203c && !(c >= 48 && c < 58 || c == 35 || c == 42 || c == 0xa9 || c == 0xae) { return false }
+    if i + n + 2 < b.len() && b[i + n] == 0xef && b[i + n + 1] == 0xb8 && b[i + n + 2] is 0x8e | 0x8f {
+        if b[i + n + 2] == 0x8e { return false }
+        // Digits only on a key.
+        if c < 128 { return i + n + 5 < b.len() && b[i + n + 3] == 0xe2 && b[i + n + 4] == 0x83 && b[i + n + 5] == 0xa3 }
+        return within(s.any, c)
+    }
+    if c < 0x203c { return false }
+    if within(s.alone, c) { return true }
+    if !within(s.any, c) { return false }
+    // As part of a longer one: after a joiner, or before the color of a skin.
+    if i > 2 && b[i - 3] == 0xe2 && b[i - 2] == 0x80 && b[i - 1] == 0x8d { return true }
+    i + n + 3 < b.len() && b[i + n] == 0xf0 && b[i + n + 1] == 0x9f && b[i + n + 2] == 0x8f && b[i + n + 3] >= 0xbb
+}
+
+/// The glyph for a character in a text, which may be an emoji there.
+fn Faces.look_in(f: Faces, face: u32, b: [u8], i: u64, c: u32, n: u64) -> Pick {
+    if (c >= 0x203c || c < 0x100) && f.shelf.smile is .Some(at) && f.smiles.wants(b, i, c, n) {
+        let own = f.spare.lookup(at) ?? NO_FACE
+        if own < LOST {
+            let g = f.fonts[own.to_u64()].glyph(c)
+            if g != 0 { return Pick { face: own, glyph: g, advance: f.fonts[own.to_u64()].advance(g) } }
+        }
+    }
+    f.look(face, c)
+}
+
+/// Whether a character in a text is an emoji, sending for the font with those when it isn't here.
+fn Faces.smiles_at(mut f: Faces, b: [u8], i: u64, c: u32, n: u64) -> bool {
+    if c < 0x203c && c >= 0x100 { return false }
+    let .Some(at) = f.shelf.smile else { return false }
+    if !f.smiles.wants(b, i, c, n) { return false }
+    if f.spare.lookup(at) is .None { let _ = f.spare.insert(at, NO_FACE); f.wanted.push(f.shelf.list[at.to_u64()].address()) }
+    true
+}

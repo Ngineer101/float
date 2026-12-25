@@ -167,6 +167,7 @@ pub struct Canvas {
     /// How many of its pixels go into one of the page's, which are what everything here is measured in.
     pub zoom: f64 = 1.0
     priv glyphs: Map<u64, Mask> = Map.new()
+    prints: Map<u64, Stamp> = Map.new()
 }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas {
@@ -328,7 +329,7 @@ pub fn Ink.at(ink: Ink, px: f64, py: f64) -> float.css.Rgba {
 fn Canvas.part(mut c: Canvas, wide: f64, high: f64) -> Canvas {
     let w = std.num.max(std.f64.round(wide * c.zoom), 0.0).to_u64()
     let h = std.num.max(std.f64.round(high * c.zoom), 0.0).to_u64()
-    Canvas { w, h, zoom: c.zoom, px: Vec.filled<u8>(w * h * 4, 0), glyphs: std.mem.replace(mut c.glyphs, Map.new()) }
+    Canvas { w, h, zoom: c.zoom, px: Vec.filled<u8>(w * h * 4, 0), glyphs: std.mem.replace(mut c.glyphs, Map.new()), prints: std.mem.replace(mut c.prints, Map.new()) }
 }
 
 /// Lays a part over the canvas with its corner at `x`, `y`.
@@ -348,8 +349,9 @@ fn Canvas.join(mut c: Canvas, move g: Canvas, left: f64, top: f64, clip: Rect, a
             c.blend((to.to_u64() * c.w + at.to_u64()) * 4, float.css.Rgba { r: g.px[i], g: g.px[i + 1], b: g.px[i + 2], a: g.px[i + 3] }, cover)
         }
     }
-    let Canvas { glyphs, .. } = move g
+    let Canvas { glyphs, prints, .. } = move g
     c.glyphs = move glyphs
+    c.prints = move prints
 }
 
 /// Lays a part over the canvas through a transform, which `back` undoes. `back` goes from the
@@ -372,8 +374,9 @@ fn Canvas.join_turned(mut c: Canvas, move g: Canvas, back: [f64; 6], over: Rect,
             c.blend((y * c.w + x) * 4, float.css.Rgba { r: (sum[0] / sum[3]).to_u8(), g: (sum[1] / sum[3]).to_u8(), b: (sum[2] / sum[3]).to_u8(), a: std.num.min(std.f64.round(sum[3] / (taps * taps) * alpha * 255.0), 255.0).to_u8() }, 255)
         }
     }
-    let Canvas { glyphs, .. } = move g
+    let Canvas { glyphs, prints, .. } = move g
     c.glyphs = move glyphs
+    c.prints = move prints
 }
 
 /// Adds the smoothed pixel at a point, with nothing beyond the edges.
@@ -522,7 +525,8 @@ pub fn Canvas.glyph(mut c: Canvas, faces: Faces, face: u32, glyph: u32, size_: f
     let size = size_ * c.zoom
     let x = x_ * c.zoom
     let y = y_ * c.zoom
-    if glyph == 0 && faces.fonts.len() == 0 { return }
+    if faces.fonts.len() == 0 { return }
+    if faces.fonts[face.to_u64()].is_tinted() && c.tinted(faces, face, glyph, size_, x_, y_, clip, col) { return }
     let snapped = std.f64.floor(x * 4.0 + 0.5) / 4.0
     let whole = std.f64.floor(snapped)
     let part = ((snapped - whole) * 4.0).to_u64()

@@ -919,13 +919,21 @@ fn Tree.collapse_in(mut t: Tree, id: u32, mut space: bool) {
     }
 }
 
-priv fn squeeze(text: str, s: float.css.Style, mut space: bool) -> str {
+priv fn squeeze(source: str, s: float.css.Style, mut space: bool) -> str {
+    let text = match s.transform {
+        .Upper => std.text.upper(source),
+        .Lower => std.text.lower(source),
+        .Capital => capitals(source, space),
+        .None => source.clone(),
+    }
     let b: [u8] = text
     let out = Vec.with_capacity<u8>(b.len())
     let fold = collapses(s)
     let column: u64 = 0
-    let word = space
-    for c in b {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
         let blank = float.html.is_space(c)
         if fold && blank {
             if c == '\n' && s.space is .PreLine {
@@ -933,6 +941,13 @@ priv fn squeeze(text: str, s: float.css.Style, mut space: bool) -> str {
                 out.push('\n')
                 space = true
             } else if !space {
+                // Between the characters of China and Japan the end of a line of source is no space.
+                if out.len() > 2 && out[out.len() - 1] >= 0x80 {
+                    let k = i - 1
+                    let line = false
+                    while k < b.len() && float.html.is_space(b[k]) { if b[k] == '\n' { line = true }; k += 1 }
+                    if line && k < b.len() && b[k] >= 0x80 && joins_lines(float.paint.decode(b, k).0) && joins_lines(last_code(out)) { i = k; continue }
+                }
                 out.push(' ')
                 space = true
             }
@@ -941,20 +956,47 @@ priv fn squeeze(text: str, s: float.css.Style, mut space: bool) -> str {
             for _ in 0..n { out.push(' ') }
             column += n
         } else {
-            let v = c
-            match s.transform {
-                .Upper => { if c >= 'a' && c <= 'z' { v = c - 32 } },
-                .Lower => { v = float.html.lower(c) },
-                .Capital => { if word && c >= 'a' && c <= 'z' { v = c - 32 } },
-                .None => {},
-            }
-            out.push(v)
+            out.push(c)
             column = if c == '\n' { 0 } else { column + 1 }
             space = false
         }
-        word = blank
     }
     std.text.from_utf8_lossy(out)
+}
+
+priv fn last_code(b: Vec<u8>) -> u32 {
+    let i = b.len() - 1
+    while i > 0 && b[i] & 0xc0 == 0x80 { i -= 1 }
+    float.paint.decode(b, i).0
+}
+
+/// Whether a character belongs to a script that has no spaces between words.
+priv fn joins_lines(c: u32) -> bool { c == 0x200b || c >= 0x2e80 && c < 0x3130 || c >= 0x3190 && c < 0xa4d0 || c >= 0xf900 && c < 0xfb00 || c >= 0xfe30 && c < 0xfe70 || c >= 0xff00 && c < 0xffa0 || c >= 0xffe0 && c < 0xffe7 || c >= 0x20000 && c < 0x40000 }
+
+/// Words with their first letters large. `space` tells whether a word starts at once.
+priv fn capitals(text: str, space: bool) -> str {
+    let b: [u8] = text
+    let out = ""
+    let fresh = space
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < b.len() {
+        let (c, n) = float.paint.decode(b, i)
+        let one: str = text[i..i + n].clone()
+        let upper: str = std.text.upper(one)
+        // Letters are what has another case, or lies beyond ASCII's signs.
+        let letter = c >= 0x80 && !(c == 0xa0 || c >= 0xa1 && c < 0xc0 && c != 0xaa && c != 0xb5 && c != 0xba || c >= 0x2000 && c < 0x2070 || c >= 0x3000 && c < 0x3004) || float.html.is_alpha(c.to_u8() & 0x7f) && c < 0x80 || c >= 48 && c < 58
+        if letter && fresh {
+            out.push(text[from..i])
+            // Some letters are two in one, and only the first of those grows.
+            out.push(match c { 0x1c4 | 0x1c5 | 0x1c6 => "\u{1c5}", 0x1c7 | 0x1c8 | 0x1c9 => "\u{1c8}", 0x1ca | 0x1cb | 0x1cc => "\u{1cb}", 0x1f1 | 0x1f2 | 0x1f3 => "\u{1f2}", _ => { let first = float.paint.decode(upper, 0).1; "${upper[..first]}${std.text.lower(upper[first..])}" } })
+            from = i + n
+        }
+        if letter { fresh = false } else if c != 39 && c != 95 && c != 0x2019 && c != 0xad && !clings(c) { fresh = true }
+        i += n
+    }
+    out.push(text[from..])
+    out
 }
 
 test "lists count" {

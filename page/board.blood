@@ -45,24 +45,46 @@ pub struct Pen {
     pub rtl: bool
 }
 
+/// A picture among words: its name, its corner, its size, and how much larger it is to be.
+pub struct Stamp { pub key: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub kx: f64, pub ky: f64 }
+
+/// What `Page.words` answers.
+pub struct Written {
+    pub shape: Vec<Vec<float.paint.Point>> = []
+    pub stamps: Vec<Stamp> = []
+    pub wide: f64 = 0.0
+    pub up: f64 = 0.0
+    pub down: f64 = 0.0
+    pub lines: [f64; 3] = [0.8, 0.64, -0.2]
+}
+
 /// The outlines of a line of words, how long it is, and how far its font reaches up and down.
-pub fn Page.words(mut p: Page, text: str, x: f64, y: f64, pen: Pen, scale: f64) -> (Vec<Vec<float.paint.Point>>, f64, f64, f64, [f64; 3]) {
+pub fn Page.words(mut p: Page, text: str, x: f64, y: f64, pen: Pen, scale: f64) -> Written {
     if p.engine is .None { p.refresh() }
     let st = float.css.Style { font_size: pen.size, weight: pen.weight, italic: pen.italic, letter_spacing: pen.letters, word_spacing: pen.words }
     let u = float.css.Units {}
     let plain = float.css.Style {}
     st.apply("font-family", float.css.trimmed(float.css.tokenize(pen.family)), plain, u, mut p.styles.extras)
-    let .Some(engine) = std.mem.take(mut p.engine) else { return ([], 0.0, 0.0, 0.0, [0.8, 0.64, -0.2]) }
+    let .Some(engine) = std.mem.take(mut p.engine) else { return Written {} }
     let e = move engine
     for f in std.mem.replace(mut p.fonts, []) { e.faces.give(f.0, f.1) }
     e.faces.use_stacks(p.styles.extras.stacks)
-    let (shape, wide) = float.paint.word_shapes(mut e.faces, st, text, x, y, pen.squeeze, scale, pen.kern, pen.rtl)
+    let (shape, wide, prints) = float.paint.word_shapes(mut e.faces, st, text, x, y, pen.squeeze, scale, pen.kern, pen.rtl)
     let m = e.faces.metrics(e.faces.face_of(st), pen.size)
     let lines = e.faces.lines(e.faces.face_of(st))
+    let stamps: Vec<Stamp> = []
+    for g in prints {
+        if e.faces.print_of(g, pen.size) is .Some(made) {
+            let (img, left, top, k) = move made
+            let key = "glyph:${g.face}:${g.glyph}"
+            stamps.push(Stamp { key: key.clone(), x: g.x + left * pen.squeeze, y: g.y + top, w: img.w.to_f64(), h: img.h.to_f64(), kx: k * pen.squeeze, ky: k })
+            if !p.pics.by_url.contains(key) { let _ = p.pics.by_url.insert(key, float.paint.shot(move img)) }
+        }
+    }
     let wanted = std.mem.replace(mut e.faces.wanted, [])
     p.engine = .Some(move e)
     for url in wanted { if p.want_font(url) { p.dirty = std.num.max(p.dirty, LAYOUT) } }
-    (move shape, wide, m.ascent, m.descent, lines)
+    Written { shape: move shape, stamps: move stamps, wide, up: m.ascent, down: m.descent, lines }
 }
 
 /// Lays a shape on a canvas. `with` names the picture its dye takes from.

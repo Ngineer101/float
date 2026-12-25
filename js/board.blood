@@ -103,10 +103,11 @@ fn Vm.board(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown 
             let m = if look.len() < 6 { STILL } else { turn_of(look, 0) }
             let pen = float.page.Pen { family: vm.str_arg(a, 3), size: n[0], weight: n[1], italic: n[2] == 1.0, letters: n[3], words: n[4], squeeze: n[5], kern: n[8] == 1.0, rtl: n[9] == 1.0 }
             let k = std.f64.sqrt(std.f64.abs(m[0] * m[3] - m[1] * m[2]))
-            let (shape, wide, up, down, lines) = w.page.words(text, n[6], n[7], pen, k)
+            let float.page.Written { shape, stamps, wide, up, down, lines } = w.page.words(text, n[6], n[7], pen, k)
             if key.is_empty() {
                 let (x0, y0, x1, y1): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
                 let first = true
+                for s in stamps { shape.push([float.paint.Point { x: s.x, y: s.y }, float.paint.Point { x: s.x + s.w * s.kx, y: s.y + s.h * s.ky }]) }
                 for ring in shape { for p in ring {
                     if first { x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; first = false }
                     x0 = std.num.min(x0, p.x)
@@ -121,6 +122,11 @@ fn Vm.board(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown 
             }
             let with = vm.str_arg(a, 7)
             w.page.lay(key, rings, false, dye_of(vm.nums(vm.arg(a, 6)), m), with, look_of(look, vm.str_arg(a, 9)))
+            for s in stamps {
+                let to = float.css.multiply(m, [s.kx, 0.0, 0.0, s.ky, s.x, s.y])
+                let corner: Vec<float.paint.Point> = [float.paint.Point { x: to[4], y: to[5] }, float.paint.Point { x: to[0] * s.w + to[4], y: to[1] * s.w + to[5] }, float.paint.Point { x: to[0] * s.w + to[2] * s.h + to[4], y: to[1] * s.w + to[3] * s.h + to[5] }, float.paint.Point { x: to[2] * s.h + to[4], y: to[3] * s.h + to[5] }]
+                if float.css.inverse(to) is .Some(back) { w.page.lay(key, [corner], false, .Tile { back, x: 0.0, y: 0.0, w: s.w, h: s.h, across: false, down: false, once: true, smooth: true }, s.key, look_of(look, vm.str_arg(a, 9))) }
+            }
             .Undef
         },
         "clip" => .Num(w.page.clip(key, rings_of(vm.nums(vm.arg(a, 2)), STILL, []), vm.arg(a, 3) is .Bool(on) && on, vm.num_arg(a, 4).to_u32()).to_f64()),

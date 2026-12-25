@@ -715,6 +715,10 @@ priv fn Artist.text(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.cs
         let (signs, wide) = faces.line_signs(look, bits[i].words, 2)
         for g in signs {
             if g.code <= 32 { continue }
+            if faces.fonts[g.face.to_u64()].is_tinted() && look.visible {
+                let (px, py) = (x + g.x, y - g.y)
+                if c.tinted(faces, g.face, g.glyph, look.font_size * scale_of(m), m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5], Rect { x: 0.0, y: 0.0, w: c.w.to_f64() / c.zoom, h: c.h.to_f64() / c.zoom }, look.color) { continue }
+            }
             // Outlines come finer than the size asks for, since the view may enlarge them.
             for ring in faces.fonts[g.face.to_u64()].outline(g.glyph, look.font_size * 4.0) { list.push(Trail { dots: [Point { x: x + g.x + p.x / 4.0, y: y - g.y + p.y / 4.0 } for p in ring], closed: true }) }
         }
@@ -760,4 +764,15 @@ priv fn for_view(d: float.dom.Doc, id: u32) -> Artist {
         a.vh = if box.len() == 4 { box[3] } else if h > 0.0 { h } else { 150.0 }
     }
     a
+}
+
+/// Has the fonts that words in drawings need sent for.
+pub fn seek_letters(d: float.dom.Doc, s: float.css.Styles, mut faces: Faces) {
+    for i in 0..d.nodes.len() {
+        if !(d.nodes[i].kind is .Text) || d.nodes[i].parent == float.dom.NIL { continue }
+        let up = d.nodes[i].parent
+        if !(match d.nodes[up].name { "text" | "tspan" | "textPath" | "a" => true, _ => false }) || up.to_u64() >= s.of.len() || s.of[up] == 0 { continue }
+        let words: str = d.nodes[i].data
+        let _ = faces.width(s.list[s.of[up]], words, 0, words.len())
+    }
 }

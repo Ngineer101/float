@@ -89,21 +89,16 @@ fn Floats.bottom(f: Floats) -> f64 {
     out
 }
 
-/// Characters a line may break on either side of.
-fn is_ideograph(c: u32) -> bool {
-    (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3ffff)
-}
-
 /// Breaks the lines box `id` holds into pieces. Atoms get their widths from `measure`.
 fn Engine.bits(mut e: Engine, id: u32) -> Vec<Bit> {
     let out: Vec<Bit> = []
-    let brk = false
-    e.bits_in(id, mut out, mut brk)
+    let run = Run {}
+    e.bits_in(id, mut out, mut run)
     e.embed(id, mut out)
     out
 }
 
-fn Engine.bits_in(mut e: Engine, id: u32, mut out: Vec<Bit>, mut brk: bool) {
+priv fn Engine.bits_in(mut e: Engine, id: u32, mut out: Vec<Bit>, mut run: Run) {
     for kid in e.t.kids(id) {
         let s = e.t.style(kid)
         if e.t.is_abs(kid) {
@@ -115,74 +110,76 @@ fn Engine.bits_in(mut e: Engine, id: u32, mut out: Vec<Bit>, mut brk: bool) {
             continue
         }
         match e.t.boxes[kid].kind {
-            .Text => e.text_bits(kid, s, mut out, mut brk),
+            .Text => e.text_bits(kid, s, mut out, mut run),
             .Break => {
                 out.push(Bit { kind: .Break, box: kid })
-                brk = true
+                run = Run {}
             },
             .Inline => {
                 e.edges(kid, 0.0)
                 let b: view Box = e.t.boxes[kid]
                 out.push(Bit { kind: .Open, box: kid, w: b.margin[3] + b.border[3] + b.pad[3] })
                 let after = b.margin[1] + b.border[1] + b.pad[1]
-                e.bits_in(kid, mut out, mut brk)
+                e.bits_in(kid, mut out, mut run)
                 out.push(Bit { kind: .Close, box: kid, w: after })
             },
             _ => {
+                run.codes.push(0xfffc)
                 out.push(Bit { kind: .Atom, box: kid, brk: true })
-                brk = true
+                run.wraps = true
             },
         }
     }
 }
 
-fn Engine.text_bits(mut e: Engine, id: u32, s: float.css.Style, mut out: Vec<Bit>, mut brk: bool) {
+priv fn Engine.text_bits(mut e: Engine, id: u32, s: float.css.Style, mut out: Vec<Bit>, mut run: Run) {
     let text = e.t.boxes[id].text.clone()
     let b: [u8] = text
     let wraps = !(s.space is .Nowrap | .Pre)
+    let from = run.codes.len()
+    for c in float.text.points(text) { run.codes.push(c) }
+    let how = float.text.Manner { words: if s.words == 3 { 0 } else { s.words }, lines: s.lines }
+    let may: Vec<bool> = if wraps { e.breaks.allowed(run.codes, from, how) } else { [] }
+    // Around a box in the line browsers always break.
+    if wraps && may.len() > 0 { may[0] = run.wraps && (may[0] || from > 0 && run.codes[from - 1] == 0xfffc) }
+    // Spaces that may break are like letters that a line can end after.
+    let solid = s.space is .Breaks
+    if solid { for k in 0..may.len() { if run.codes[from + k] == 32 && from + k > 0 && run.codes[from + k - 1] == 32 { may[k] = true } } }
+    // Where the piece being read starts, and whether a line may.
+    let start: u64 = 0
+    let brk = false
+    let n: u64 = 0
     let i: u64 = 0
     while i < b.len() {
         let c = b[i]
-        if c == '\n' {
-            out.push(Bit { kind: .Break, box: id, from: i, to: i + 1 })
-            brk = true
-            i += 1
-            continue
+        let size = if c < 0x80 { 1 } else { float.paint.decode(b, i).1 }
+        let can = wraps && may[n]
+        if i > start && (can || c == ' ' && !solid || c == '\n') {
+            out.push(Bit { kind: .Text, box: id, from: start, to: i, w: e.faces.width(s, text, start, i) + e.faces.lean(s, text, i), brk })
+            start = i
+            brk = can
+        } else if i == start { brk = can }
+        if c == '\n' || c == ' ' && !solid {
+            out.push(Bit { kind: if c == ' ' { .Space } else { .Break }, box: id, from: i, to: i + 1, w: if c == ' ' { e.faces.width(s, text, i, i + 1) + e.faces.lean(s, text, i + 1) } else { 0.0 }, brk: c == ' ' && wraps && n + from > 0 && run.codes[n + from - 1] == 32 })
+            start = i + 1
         }
-        if c == ' ' {
-            out.push(Bit { kind: .Space, box: id, from: i, to: i + 1, w: e.faces.width(s, text, i, i + 1), brk: brk && wraps })
-            brk = wraps
-            i += 1
-            continue
-        }
-        let from = i
-        while i < b.len() && b[i] != ' ' && b[i] != '\n' {
-            let (code, n) = float.paint.decode(b, i)
-            if wraps && code >= 0x200b && is_ideograph(code) && i > from { break }
-            i += n
-            if !wraps { continue }
-            if code == 0x200b || code == 0xad { break }
-            if is_ideograph(code) {
-                // Closing punctuation stays with what it follows.
-                if i < b.len() {
-                    let (after, _) = float.paint.decode(b, i)
-                    if after == 0x3001 || after == 0x3002 || after == 0xff0c || after == 0x300d || after == 0xff09 { continue }
-                }
-                break
-            }
-            if (code == '-' || code == 0x2010 || code == 0x2013 || code == 0x2014) && i - from > 1 && i < b.len() && !float.html.is_digit(b[i]) { break }
-        }
-        let whole = i < b.len() && b[i] != ' ' && b[i] != '\n'
-        out.push(Bit { kind: .Text, box: id, from, to: i, w: e.faces.width(s, text, from, i), brk: brk && wraps })
-        brk = whole || (wraps && ends_ideograph(b, from, i))
+        i += size
+        n += 1
     }
+    if i > start { out.push(Bit { kind: .Text, box: id, from: start, to: i, w: e.faces.width(s, text, start, i), brk }) }
+    if n > 0 { run.wraps = wraps }
+    run.trim()
 }
 
-priv fn ends_ideograph(b: [u8], from: u64, to: u64) -> bool {
-    if to < from + 3 { return false }
-    let (c, _) = float.paint.decode(b, to - 3)
-    is_ideograph(c)
+/// The end of a paragraph as far as it has been read.
+priv struct Run {
+    codes: Vec<u32> = []
+    /// Whether the last of it lets a line end after it.
+    wraps: bool = true
 }
+
+/// What came long before has no say in where lines break.
+priv fn Run.trim(mut r: Run) { if r.codes.len() > 12 { r.codes = r.codes[r.codes.len() - 12..].to_vec() } }
 
 /// The end of the unbreakable run that starts at `i`.
 priv fn cluster_end(bits: Vec<Bit>, i: u64) -> u64 {
@@ -229,6 +226,9 @@ fn Engine.line_widths(mut e: Engine, id: u32) -> (f64, f64) {
     while i < bits.len() {
         let end = cluster_end(bits, i)
         let w: f64 = 0.0
+        // What may break anywhere is as narrow as its widest letter.
+        let loose: f64 = 0.0
+        let tight = false
         for k in i..end {
             match bits[k].kind {
                 .Atom | .Float => {
@@ -237,7 +237,13 @@ fn Engine.line_widths(mut e: Engine, id: u32) -> (f64, f64) {
                     if bits[k].kind is .Float { floats += hi } else { w += hi }
                 },
                 .Abs => {},
-                _ => { w += bits[k].w },
+                _ => {
+                    w += bits[k].w
+                    if bits[k].kind is .Text {
+                        let st = e.t.style(bits[k].box)
+                        if st.words == 3 || st.anywhere { loose = std.num.max(loose, e.widest(bits[k])) } else { tight = true }
+                    }
+                },
             }
         }
         if bits[i].kind is .Break {
@@ -248,7 +254,7 @@ fn Engine.line_widths(mut e: Engine, id: u32) -> (f64, f64) {
             line += w
             trail = if collapses(e.t.style(bits[i].box)) { trail + w } else { 0.0 }
         } else if w > 0.0 {
-            if end == i + 1 && bits[i].kind is .Atom {} else { min = std.num.max(min, w) }
+            if end == i + 1 && bits[i].kind is .Atom {} else { min = std.num.max(min, if loose > 0.0 && !tight { loose } else { w }) }
             line += w
             trail = 0.0
         }
@@ -397,7 +403,7 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
                     }
                     let part = bits[k]
                     let st = e.t.style(part.box)
-                    if part.kind is .Text && st.break_words && !(st.space is .Nowrap | .Pre) {
+                    if part.kind is .Text && (st.break_words || st.words == 3) && !(st.space is .Nowrap | .Pre) {
                         let cut = if k > i && room - before < 1.0 { part.from } else { e.fit(part, room - before) }
                         if k > i && cut > part.from && e.faces.width(st, e.t.boxes[part.box].text, part.from, cut) > room - before + 0.01 { cut = part.from }
                         if cut < part.to && (cut > part.from || k > i) {
@@ -485,6 +491,18 @@ priv fn can_break(bits: Vec<Bit>, i: u64) -> bool {
     true
 }
 
+fn clings(c: u32) -> bool { c >= 0x300 && c < 0x370 || c == 0x200d || c >= 0xfe00 && c < 0xfe10 || c >= 0x1f3fb && c < 0x1f400 }
+
+/// How wide the widest letter of a piece is.
+priv fn Engine.widest(mut e: Engine, bit: Bit) -> f64 {
+    let s = e.t.style(bit.box)
+    let text = e.t.boxes[bit.box].text.clone()
+    let i = bit.from
+    let out: f64 = 0.0
+    while i < bit.to { let n = float.paint.decode(text, i).1; out = std.num.max(out, e.faces.width(s, text, i, i + n)); i += n }
+    out
+}
+
 /// How much of a word fits in `room`: at least one character.
 fn Engine.fit(mut e: Engine, bit: Bit, room: f64) -> u64 {
     let s = e.t.style(bit.box)
@@ -493,9 +511,10 @@ fn Engine.fit(mut e: Engine, bit: Bit, room: f64) -> u64 {
     let i = bit.from
     let w: f64 = 0.0
     while i < bit.to {
-        let (_, n) = float.paint.decode(b, i)
+        let (c, n) = float.paint.decode(b, i)
         w += e.faces.width(s, text, i, i + n)
-        if w > room && i > bit.from { break }
+        // Marks stay with their letter.
+        if w > room && i > bit.from && !clings(c) { break }
         i += n
     }
     i
@@ -729,6 +748,8 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
         e.t.boxes[at.id].frags.truncate(began)
         spans.clear()
     }
+    // Boxes on a line that isn't one have no height either.
+    if !solid { for k in began..e.t.boxes[at.id].frags.len() { if e.t.boxes[at.id].frags[k].part is .Span { e.t.boxes[at.id].frags[k].y = at.y; e.t.boxes[at.id].frags[k].h = 0.0 } } }
     for k in spans {
         let from = e.t.boxes[at.id].frags[k].x
         e.t.boxes[at.id].frags[k].w = std.num.max(x - from, 0.0)

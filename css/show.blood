@@ -184,7 +184,7 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 14]>) -> 
         "font-family" => match st.family { .Serif => "serif", .Sans => "sans-serif", .Mono => "monospace" },
         "line-height" => if st.line_px { show_px(st.line_height) } else if st.line_height < 0.0 { "normal" } else { show_px(st.line_height * st.font_size) },
         "text-align" => match st.align { .Center => "center", .End => "end", .Right => "right", .Left => "left", .Justify => "justify", _ => "start" },
-        "white-space" => match st.space { .Normal => "normal", .Nowrap => "nowrap", .Pre => "pre", .PreWrap => "pre-wrap", .PreLine => "pre-line" },
+        "white-space" => match st.space { .Normal => "normal", .Nowrap => "nowrap", .Pre => "pre", .PreWrap => "pre-wrap", .PreLine => "pre-line", .Breaks => "break-spaces" },
         "text-transform" => match st.transform { .None => "none", .Upper => "uppercase", .Lower => "lowercase", .Capital => "capitalize" },
         "text-decoration" | "text-decoration-line" => if st.underline { "underline" } else if st.strike { "line-through" } else if st.overline { "overline" } else { "none" },
         "letter-spacing" => if st.letter_spacing == 0.0 { "normal" } else { show_px(st.letter_spacing) },

@@ -18,6 +18,8 @@ pub struct Font {
     priv kerns: Vec<u64>
     /// What turns characters into other glyphs, and places marks.
     shaping: Shaping
+    /// Glyphs with colors of their own.
+    tints: Tints
     /// Outlines that aren't in `glyf`.
     priv curves: Option<Curves>
     priv fvar: u64
@@ -83,7 +85,9 @@ pub fn Font.read_at(move data: Vec<u8>, index: u64) -> Font fails { NotAFont } {
         off.push(v)
     }
     let glyf = found.get(0x676c7966) ?? 0
-    if glyf == 0 && curves is .None { fail NotAFont {} }
+    let tints = Tints { places: found.get(0x43424c43) ?? 0, pictures: found.get(0x43424454) ?? 0, strikes: found.get(0x73626978) ?? 0, layers: found.get(0x434f4c52) ?? 0, palette: found.get(0x4350414c) ?? 0 }
+    if tints.pictures == 0 { tints.places = 0 }
+    if glyf == 0 && curves is .None && tints.places == 0 && tints.strikes == 0 { fail NotAFont {} }
     let kerns = kern_tables(data, found.get(0x47504f53) ?? 0)
     let kern = found.get(0x6b65726e) ?? 0
     let has_kern = kern != 0 && u16_at(data, kern + 2) > 0 && u16_at(data, kern + 8) >> 8 == 0
@@ -105,6 +109,7 @@ pub fn Font.read_at(move data: Vec<u8>, index: u64) -> Font fails { NotAFont } {
         hanging: if base.0 is .Some(n) { n / units } else { up * 0.8 }
         standing: if base.1 is .Some(n) { n / units } else { -down }
         glyf
+        tints
         loca: found.get(0x6c6f6361) ?? 0
         hmtx: off[0]
         kerns: move kerns
@@ -308,6 +313,7 @@ pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
 pub fn Font.outline(f: Font, glyph: u32, scale: f64) -> Vec<Vec<Point>> {
     let out: Vec<Vec<Point>> = []
     let k = scale / f.units
+    if f.glyf == 0 && f.curves is .None { return out }
     if f.curves is .Some(c) { out = c.outline(f.data, glyph, [k, 0.0, 0.0, -k, 0.0, 0.0]) } else { f.trace(glyph, [k, 0.0, 0.0, -k, 0.0, 0.0], 0, mut out) }
     if f.heavy { out = thicker(out, scale * std.num.clamp(0.0417 - (scale - 9.0) * 0.000386, 0.03125, 0.0417) / 2.0) }
     if f.lean { for i in 0..out.len() { for n in 0..out[i].len() { out[i][n].x -= out[i][n].y * 0.2493 } } }

@@ -33,6 +33,13 @@ class HTMLElement extends Element {
   get innerText() { return $.call($.metrics, this)[6] ? shownText(this) : this.textContent; }
   set innerText(v) { const f = document.createDocumentFragment(); str(v === null ? "" : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) f.append(document.createElement("br")); if (line) f.append(line); }); replaceAll(this, f); }
   get outerText() { return this.innerText; }
+  set outerText(v) {
+    const up = this.parentNode, before = this.previousSibling, after = this.nextSibling; if (!up) oops("NoModificationAllowedError", "The element isn't in anything.");
+    const f = document.createDocumentFragment(); str(v === null ? "" : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) f.append(document.createElement("br")); if (line) f.append(line); });
+    if (!f.firstChild) f.append(""); up.replaceChild(f, this);
+    const join = (n) => { const m = n?.nextSibling; if (n?.nodeType === 3 && m?.nodeType === 3) { n.appendData(m.data); m.remove(); } };
+    join(after?.previousSibling); join(before);
+  }
   get offsetParent() { const m = $.call($.metrics, this); return this === document.body || this === document.documentElement || !m[6] || $.call($.style, this, "position") === "fixed" ? null : m[7]; }
   get offsetTop() { return offsetOf(this, 1); }
   get offsetLeft() { return offsetOf(this, 0); }
@@ -133,25 +140,47 @@ const checkFace = (e) => { const i = of(e).internals; if (!i || !i.willValidate 
 const validityOf = (i) => { const e = faceOf(i), r = of(i).validity ??= new ValidityState(own); of(r).faults = () => { const on = of(e).flags ?? {}, r = {}; for (const k of validityNames) r[k] = !!on[k]; r.valid = !Object.keys(on).length; return r; }; return r; };
 const labelsOf = (e) => nodeList(e.id || e.closest("label") ? [...$.call($.queryAll, e.getRootNode(), "label")].filter((l) => l.control === e) : []);
 /** The text of an element as it looks, roughly. */
+const casings = { uppercase: (s) => s.toUpperCase(), lowercase: (s) => s.toLowerCase(), capitalize: (s) => s.replace(/(?<![\p{L}\p{N}\p{M}'\u2019_])[\p{L}\p{N}]/gu, (c) => { const u = c.toUpperCase(); return u.length > c.length ? u[0] + u.slice(1).toLowerCase() : u; }) };
+/** Elements whose content isn't text to read, and parts of drawings that only others use. */
+const unread = /^(textarea|input|video|audio|iframe|canvas|object|img|embed|meter|progress)$/, drawn = /^(pattern|mask|clipPath|marker|symbol|defs|linearGradient|radialGradient|filter|title|desc|metadata)$/;
 const shownText = (e) => {
-  let out = "";
-  const walk = (n) => {
-    if (n.nodeType === 3) { const pre = /pre/.test($.call($.style, n.parentElement, "white-space")); out += pre ? n.data : n.data.replace(/[ \t\n\r]+/g, (m, i) => /[\s]$/.test(out) || out === "" ? "" : " "); return; }
-    if (n.nodeType !== 1) return;
-    if (n.localName === "br") { out += "\n"; return; }
-    const d = $.call($.style, n, "display");
-    if (d === "none" || d === "" || $.call($.style, n, "visibility") !== "visible") return;
-    const block = d !== "contents" && !d.startsWith("inline") && d !== "table-cell";
-    const line = () => { out = out.replace(/ +$/, ""); if (out && !out.endsWith("\n")) out += "\n"; };
-    if (block && n !== e) line();
-    if (n.localName === "p" && n !== e && out && !out.endsWith("\n\n")) out += "\n";
-    for (const k of $.call($.nKids, n, false)) walk(k);
-    if (d === "table-cell" && n.nextElementSibling) out += "\t";
-    if (block && n !== e) line();
-    if (n.localName === "p" && n !== e && !out.endsWith("\n\n")) out += "\n";
+  // What is there, how many line ends have to come before anything else, and what the line looks like so far:
+  // whether nothing is on it, and whether it ends in a space that goes when the line does.
+  let out = "", due = 0, fresh = true, loose = false;
+  const trim = () => { if (loose) out = out.slice(0, -1); loose = false; };
+  const add = (s) => { if (due && out) out += "\n".repeat(due); due = 0; out += s; };
+  const ends = (n) => { trim(); due = Math.max(due, n); fresh = true; };
+  const words = (n) => {
+    const up = n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentElement; if (!up || $.call($.style, up, "visibility") !== "visible") return;
+    const way = $.call($.style, up, "white-space"); let s = n.data;
+    if (/^(pre|pre-wrap|break-spaces)$/.test(way)) { if (!s) return; s = s.replace(/\r\n?/g, "\n"); }
+    else {
+      s = way === "pre-line" ? s.replace(/[ \t\f\r]*\n[ \t\f\r]*/g, "\n").replace(/[ \t\f\r]+/g, " ") : s.replace(/[ \t\n\f\r]+/g, " ");
+      if (fresh || loose) s = s.replace(/^ /, ""); if (!s) return;
+      if (s[0] === "\n") trim();
+    }
+    const c = casings[$.call($.style, up, "text-transform")]; add(c ? c(s) : s);
+    loose = s.endsWith(" ") && !/^(pre|pre-wrap|break-spaces)$/.test(way); fresh = s.endsWith("\n");
   };
-  walk(e);
-  return out.replace(/^\n+|\n+$/g, "").replace(/ +$/, "");
+  const walk = (n) => {
+    if (n.nodeType === 3) { words(n); return; } if (n.nodeType !== 1) return;
+    const d = $.call($.style, n, "display"); if (d === "none" || d === "") return;
+    const seen = $.call($.style, n, "visibility") === "visible";
+    if (n.localName === "br") { if (seen) { trim(); add("\n"); fresh = true; } return; }
+    if (n.namespaceURI === SVG && drawn.test(n.localName)) return;
+    if (unread.test(n.localName)) { if (!/^(block|flex|grid|table)$/.test(d)) loose = fresh = false; else if (n !== e) ends(1); return; }
+    const block = n !== e && seen && !/^(contents|none|inline|ruby|table-(cell|row|row-group|header-group|footer-group|column|column-group))/.test(d), n2 = n.localName === "p" && n !== e && seen ? 2 : +block, atom = d.startsWith("inline-") && n !== e;
+    if (n2) ends(n2); if (atom) { loose = false; fresh = true; }
+    for (const k of $.call($.nKids, n, false)) walk(k);
+    if (atom) { trim(); fresh = false; }
+    const more = (kind) => { for (let k = n.nextElementSibling; k; k = k.nextElementSibling) if (kind.test($.call($.style, k, "display"))) return true; const up = n.parentElement; if (d === "table-row" && up && up !== e) for (let k = up.nextElementSibling; k; k = k.nextElementSibling) if (/^table-(row|header|footer)/.test($.call($.style, k, "display")) && k.firstElementChild) return true; return false; };
+    if (d === "table-cell" && n !== e && seen && more(/^table-cell$/)) { trim(); add("\t"); fresh = true; }
+    if (d === "table-row" && n !== e && seen && more(/^table-row$/)) { trim(); add("\n"); fresh = true; }
+    if (n2) ends(n2);
+  };
+  if (unread.test(e.localName) || e.namespaceURI === SVG && drawn.test(e.localName)) return "";
+  for (const k of $.call($.nKids, e, false)) walk(k); trim();
+  return out;
 };
 expose(HTMLElement, ElementInternals);
 

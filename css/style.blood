@@ -10,7 +10,7 @@ pub enum Side { None, Left, Right, Both }
 @derive(Copy, Eq, Show)
 pub enum Align { Start, Center, End, Justify, Stretch, Baseline, Between, Around, Evenly, Auto, Normal, Left, Right }
 @derive(Copy, Eq, Show)
-pub enum Space { Normal, Nowrap, Pre, PreWrap, PreLine }
+pub enum Space { Normal, Nowrap, Pre, PreWrap, PreLine, Breaks }
 @derive(Copy, Eq, Show)
 pub enum Family { Serif, Sans, Mono }
 @derive(Copy, Eq, Show)
@@ -108,6 +108,12 @@ pub struct Style {
     pub align: Align = .Start
     pub space: Space = .Normal
     pub break_words: bool = false
+    /// `overflow-wrap: anywhere`, which also narrows what it is in.
+    pub anywhere: bool = false
+    /// `word-break`: 0 normal, 1 break-all, 2 keep-all, 3 break-word.
+    pub words: u8 = 0
+    /// `line-break`: 0 auto, 1 loose, 2 normal, 3 strict, 4 anywhere.
+    pub lines: u8 = 0
     pub transform: Case = .None
     pub letter_spacing: f64 = 0.0
     pub word_spacing: f64 = 0.0
@@ -241,6 +247,9 @@ pub fn Style.inherit(p: Style) -> Style {
         align: p.align
         space: p.space
         break_words: p.break_words
+        anywhere: p.anywhere
+        words: p.words
+        lines: p.lines
         transform: p.transform
         letter_spacing: p.letter_spacing
         word_spacing: p.word_spacing
@@ -715,7 +724,7 @@ priv fn Style.copy_font(mut s: Style, p: Style) {
 /// Applies `inherit`, `initial`, `unset` or `revert` to the common properties.
 priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style, mut x: Extras) {
     let base = Style {}
-    let inherits = match prop { "font-family" | "font-weight" | "font-style" | "line-height" | "text-align" | "white-space" | "letter-spacing" | "visibility" | "list-style" | "list-style-type" | "text-transform" => true, _ => false }
+    let inherits = match prop { "font-family" | "font-weight" | "font-style" | "line-height" | "text-align" | "white-space" | "letter-spacing" | "visibility" | "list-style" | "list-style-type" | "text-transform" | "overflow-wrap" | "word-wrap" | "word-break" | "line-break" => true, _ => false }
     let f = if k == "inherit" || (inherits && k != "initial") { p } else { base }
     match prop {
         "all" => {
@@ -753,6 +762,10 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style, mut x: Extra
         "visibility" => { s.visible = f.visible },
         "list-style" | "list-style-type" => { s.marker = f.marker },
         "text-transform" => { s.transform = f.transform },
+        "overflow-wrap" | "word-wrap" => { s.break_words = f.break_words; s.anywhere = f.anywhere },
+        "word-break" => { s.words = f.words },
+        "line-break" => { s.lines = f.lines },
+        "unicode-bidi" => { s.bidi = f.bidi },
         "overflow" => { s.overflow_hidden = f.overflow_hidden; s.over = f.over },
         "box-shadow" => { s.shadow = f.shadow },
         _ => {
@@ -921,10 +934,11 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "text-overflow" => { s.ellipsis = k == "ellipsis" },
         "letter-spacing" => { if k == "normal" { s.letter_spacing = 0.0 } else if parse_length(t, u) is .Some(v) { s.letter_spacing = v.or_zero(0.0) } },
         "word-spacing" => { if k == "normal" { s.word_spacing = 0.0 } else if parse_length(t, u) is .Some(v) { s.word_spacing = v.or_zero(0.0) } },
-        "white-space" => match k { "normal" => { s.space = .Normal }, "nowrap" => { s.space = .Nowrap }, "pre" => { s.space = .Pre }, "pre-wrap" | "break-spaces" => { s.space = .PreWrap }, "pre-line" => { s.space = .PreLine }, _ => {} },
+        "white-space" => match k { "normal" => { s.space = .Normal }, "nowrap" => { s.space = .Nowrap }, "pre" => { s.space = .Pre }, "break-spaces" => { s.space = .Breaks }, "pre-wrap" => { s.space = .PreWrap }, "pre-line" => { s.space = .PreLine }, _ => {} },
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match k { "nowrap" => { s.space = .Nowrap }, "wrap" => { if s.space is .Nowrap { s.space = .Normal } }, "balance" => { s.balance = true }, "auto" | "pretty" | "stable" => { s.balance = false }, _ => {} },
-        "overflow-wrap" | "word-wrap" => { s.break_words = k == "break-word" || k == "anywhere" },
-        "word-break" => { if k == "break-all" || k == "break-word" { s.break_words = true } },
+        "overflow-wrap" | "word-wrap" => { s.break_words = k == "break-word" || k == "anywhere"; s.anywhere = k == "anywhere" },
+        "word-break" => { s.words = match k { "break-all" => 1, "keep-all" => 2, "break-word" => 3, _ => 0 } },
+        "line-break" => { s.lines = match k { "loose" => 1, "normal" => 2, "strict" => 3, "anywhere" => 4, _ => 0 } },
         "visibility" => { s.visible = k == "visible" },
         "vertical-align" => {
             s.vertical = match k {

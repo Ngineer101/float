@@ -529,6 +529,7 @@ priv fn Page.settle(mut p: Page) {
     }
     let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes, p.broken), move faces, p.screen.width, p.screen.height)
     p.tall = e.run()
+    float.paint.seek_letters(p.doc, p.styles, mut e.faces)
     let again = false
     for url in std.mem.replace(mut e.faces.wanted, []) { if p.want_font(url) { again = true } }
     e.index(p.doc.nodes.len())
@@ -1041,6 +1042,8 @@ priv fn Page.draw_vectors(mut p: Page, e: float.layout.Engine) {
                     let key = "svg:$w,$h,${p.screen.zoom}:${p.pics.sprites.len()}"
                     let seen: Map<str, bool> = Map.new()
                     p.describe(at, mut key, mut seen)
+                    // Words look different once their font is here.
+                    if key.contains("<text") { key.push(" ${e.faces.many()}") }
                     if !p.pics.by_url.contains(key) {
                         let img = float.paint.draw_svg(p.doc, p.stylist, mut p.styles, e.faces, p.pics, at, std.num.min(std.f64.round(w * p.screen.zoom), 8192.0).to_u64(), std.num.min(std.f64.round(h * p.screen.zoom), 8192.0).to_u64())
                         p.pics.by_url.insert(key.clone(), float.paint.Shot { img, w, h, ratio: w / h })

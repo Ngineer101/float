@@ -20,6 +20,8 @@ pub struct Shelf {
     pub list: Vec<Local> = []
     /// Fonts to look through for a character that a page's own lack, the best first.
     pub order: Vec<u32> = []
+    /// The one with emoji in color.
+    smile: Option<u32> = .None
     /// The families behind `serif`, `sans-serif`, `monospace` and `system-ui`.
     pub usual: [str; 4] = ["", "", "", ""]
 }
@@ -133,6 +135,9 @@ pub fn Shelf.read(text: str) -> Shelf {
             "S" => { serif = name_of(p[0]) },
             _ => {},
         }
+    }
+    for i in 0..s.list.len() {
+        for n in s.list[i].names { if n.contains("emoji") && (s.smile is .None || n.contains("color")) { s.smile = .Some(i.to_u32()) } }
     }
     // Upright fonts of the usual weight stand in for others; one of each family will do.
     let kept: Vec<u32> = []
