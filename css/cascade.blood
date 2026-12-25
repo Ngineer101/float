@@ -176,7 +176,7 @@ priv fn reaches_of(s: Selector) -> (bool, bool, bool) {
                 .Has => { far = true },
                 .Attr { low, .. } => { if low == "style" { styled = true } },
                 .Is(l) | .Where(l) | .Not(l) => { for x in l { let (a, b, c) = reaches_of(x); far = far || a; beside = beside || b; styled = styled || c } },
-                .Host | .Slotted | .Part => { far = true },
+                .Host | .Slotted | .Part | .NthOf => { far = true },
                 _ => {},
             }
         }

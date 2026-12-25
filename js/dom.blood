@@ -74,10 +74,23 @@ pub enum Dom {
     Metrics
     Style
     Pseudo
-    Knows
-    Decls
-    Rules
-    SetRules
+    Table
+    Block
+    One
+    Gather
+    Queries
+    SelectorText
+    Outlines
+    KeyText
+    PageText
+    Told
+    Holds
+    Register
+    VarNames
+    SheetOrigin
+    SheetSet
+    SheetPut
+    SheetDrop
     Adopt
     Scroll
     ScrollTo
@@ -250,8 +263,8 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
         ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset), ("manners", 1, .Manners), ("guard", 2, .Guard), ("breaches", 0, .Breaches), ("caller", 0, .Caller), ("family", 0, .Family), ("kin", 4, .Kin), ("far", 0, .Far), ("stranger", 1, .Stranger),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
-        ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
-        ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
+        ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("table", 0, .Table), ("block", 1, .Block), ("one", 2, .One), ("gather", 2, .Gather), ("queries", 1, .Queries), ("selector", 2, .SelectorText), ("outline", 2, .Outlines), ("keyText", 1, .KeyText), ("pageText", 1, .PageText), ("told", 2, .Told), ("holds", 1, .Holds), ("register", 4, .Register), ("varNames", 0, .VarNames), ("sheetOrigin", 1, .SheetOrigin),
+        ("sheetSet", 5, .SheetSet), ("sheetPut", 3, .SheetPut), ("sheetDrop", 2, .SheetDrop), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
         ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 7, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 2, .Cookie), ("pageUrl", 1, .Title),
@@ -527,26 +540,65 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return vm.wrap(mut w, n)
         },
         .Version => return .Num(w.version.to_f64()),
-        .Knows => {
-            let prop = vm.str_arg(a, 0)
-            let value = vm.str_arg(a, 1)
-            return .Bool(w.page.styles.grammar.can_have(prop, float.css.tokenize(value)))
-        },
-        .Decls => {
-            let text = vm.str_arg(a, 0)
+        .Table => {
             let out: Vec<Val> = []
-            for d in float.css.parse_decls(mut w.page.styles.grammar, text) {
-                out.push(vm.str(d.prop.clone()))
-                out.push(vm.str(float.css.show_toks(d.value)))
-                out.push(.Bool(d.important))
+            for e in w.page.styles.grammar.list {
+                if e.name.starts_with("<") { continue }
+                let real = w.page.styles.grammar.real_name(e.name)
+                let longs = if w.page.styles.grammar.find(e.name) is .Some(k) && !w.page.styles.grammar.list[k].how.is_empty() { std.text.join(w.page.styles.grammar.longhands(real), " ") } else { "" }
+                let row: Vec<Val> = [vm.str(e.name.clone()), vm.str(real), if longs.is_empty() { .Null } else { vm.str(longs) }]
+                out.push(vm.array(row))
             }
             return vm.array(out)
         },
-        .Rules => {
-            let text = vm.str_arg(a, 0)
-            let out: Vec<Val> = []
-            for r in float.css.split_rules(text) { out.push(vm.str(r.clone())) }
-            return vm.array(out)
+        .Block => { let t = vm.str_arg(a, 0); return vm.strings(w.page.styles.grammar.block(t)) },
+        .One => { let k = vm.str_arg(a, 0); let t = vm.str_arg(a, 1); return vm.strings(w.page.styles.grammar.one(k, t)) },
+        .Gather => {
+            let k = vm.str_arg(a, 0)
+            let vals: Vec<str> = []
+            for x in vm.list_of(vm.arg(a, 1))? { vals.push(vm.to_text(x)?) }
+            return vm.str(w.page.styles.grammar.gather(k, vals))
+        },
+        .Queries => { let t = vm.str_arg(a, 0); return vm.strings(float.css.query_texts(t)) },
+        .SelectorText => { let t = vm.str_arg(a, 0); return if float.css.selector_text(float.css.tokenize(t), vm.arg(a, 1) is .Bool(true)) is .Some(x) { vm.str(x.clone()) } else { .Null } },
+        .Outlines => { let t = vm.str_arg(a, 0); let around = vm.str_arg(a, 1); let l = w.page.styles.grammar.outline(t, around); return vm.outlines(l) },
+        .KeyText => { let t = vm.str_arg(a, 0); return if float.css.key_text(float.css.tokenize(t)) is .Some(x) { vm.str(x.clone()) } else { .Null } },
+        .PageText => { let t = vm.str_arg(a, 0); return if float.css.page_text(float.css.trimmed(float.css.tokenize(t))) is .Some(x) { vm.str(x.clone()) } else { .Null } },
+        .Told => {
+            let t = float.css.trimmed(float.css.tokenize(vm.str_arg(a, 1)))
+            for x in t { if x is .Semi { return .Null } }
+            return if t.len() == 0 { .Null } else { vm.str(float.css.show_toks(t)) }
+        },
+        .Holds => { let t = vm.str_arg(a, 0); return .Bool(w.page.styles.grammar.condition(t)) },
+        .Register => {
+            let p = float.css.Property { name: vm.str_arg(a, 0), syntax: vm.str_arg(a, 1).trim().clone(), inherits: vm.arg(a, 2) is .Bool(true) }
+            if vm.arg(a, 3) is .Str(_) { p.value = .Some(float.css.trimmed(float.css.tokenize(vm.str_arg(a, 3)))) }
+            if !p.name.starts_with("--") || p.name.len() < 3 { return vm.str("The name of a custom property begins with two dashes.") }
+            for x in w.page.registered { if x.name == p.name { return vm.str("again") } }
+            if !w.page.styles.grammar.can_register(p) { return vm.str("The syntax or the initial value can't be used.") }
+            w.page.registered.push(move p)
+            w.page.touch(float.page.SHEETS)
+            return vm.str("")
+        },
+        .VarNames => { w.page.refresh(); return vm.strings(w.page.var_names(id)) },
+        .SheetOrigin => { let u = vm.str_arg(a, 0); let from = w.page.sheet_source(u) ?? ""; return if float.url.parse(from, .None) is .Some(x) { vm.str(x.origin()) } else { .Null } },
+        .SheetSet => {
+            let k = float.page.Kept { off: vm.arg(a, 2) is .Bool(true), media: vm.str_arg(a, 3), base: vm.str_arg(a, 4) }
+            for x in vm.list_of(vm.arg(a, 1))? { k.rules.push(vm.to_text(x)?) }
+            if vm.arg(a, 0) is .Num(n) { w.page.made.insert(n.to_u32(), move k) } else { w.page.rewritten.insert(vm.node_of(vm.arg(a, 0)), move k) }
+            w.page.touch(float.page.SHEETS)
+            return .Undef
+        },
+        .SheetPut | .SheetDrop => {
+            let i = vm.num_arg(a, 1).to_u64()
+            let text = vm.str_arg(a, 2)
+            let own = vm.arg(a, 0) is .Num(_)
+            let key = if vm.arg(a, 0) is .Num(n) { n.to_u32() } else { vm.node_of(vm.arg(a, 0)) }
+            let k = (if own { w.page.made.remove(key) } else { w.page.rewritten.remove(key) }) ?? float.page.Kept {}
+            if f is .SheetPut { k.rules.insert(i, text) catch { _ => {} } } else { let _ = k.rules.remove(i) catch { _ => "" } }
+            if own { w.page.made.insert(key, move k) } else { w.page.rewritten.insert(key, move k) }
+            w.page.touch(float.page.SHEETS)
+            return .Undef
         },
         .SlotOf => { w.page.doc.assign(); return vm.wrap(mut w, w.page.doc.slots.lookup(id) ?? float.dom.NIL) },
         .InSlot => {
@@ -611,9 +663,10 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return vm.array(out)
         },
         .Adopt => {
-            let text = vm.str_arg(a, 0)
             let to = vm.node_of(vm.arg(a, 1))
-            w.page.adopted.insert(if to == float.dom.NIL { float.dom.ROOT } else { to }, text)
+            let l: Vec<u32> = []
+            for x in vm.list_of(vm.arg(a, 0))? { if x is .Num(n) { l.push(n.to_u32()) } }
+            w.page.adopted.insert(if to == float.dom.NIL { float.dom.ROOT } else { to }, l)
             w.page.touch(float.page.SHEETS)
             return .Undef
         },
@@ -1235,7 +1288,6 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.page.touch(float.page.SHEETS)
             .Undef
         },
-        .SetRules => { let t = vm.str_arg(a, 0); w.page.rewritten.insert(id, move t); w.page.touch(float.page.SHEETS); .Undef },
         .Value => vm.str(w.page.doc.value_of(id)),
         .SetValue => {
             if v is .Str(_) { let s = vm.str_arg(a, 0); w.page.doc.values.insert(id, s) } else { let _ = w.page.doc.values.remove(id) }
@@ -1267,8 +1319,18 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 }
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
+/// Rules as lists of lists, which is how the web's scripts take them.
+fn Vm.outlines(mut vm: Vm, l: Vec<float.css.Outline>) -> Val {
+    let out: Vec<Val> = []
+    for r in l {
+        let row: Vec<Val> = [vm.str(r.kind.clone()), vm.strings(r.parts), vm.strings(r.decls), vm.outlines(r.kids)]
+        out.push(vm.array(row))
+    }
+    vm.array(out)
+}
+
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

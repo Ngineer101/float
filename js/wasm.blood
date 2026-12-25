@@ -412,7 +412,7 @@ priv fn Vm.wasm_given(mut vm: Vm, at: u64, ty: u32) -> Val fails { Thrown } {
 
 // What scripts reach
 
-priv fn Vm.strings(mut vm: Vm, l: Vec<str>) -> Val { let out: Vec<Val> = []; for s in l { out.push(vm.str(s.clone())) }; vm.array(move out) }
+fn Vm.strings(mut vm: Vm, l: Vec<str>) -> Val { let out: Vec<Val> = []; for s in l { out.push(vm.str(s.clone())) }; vm.array(move out) }
 
 /// A limit as a number, or as a `BigInt` where 64 bits count.
 priv fn Vm.limit(mut vm: Vm, n: u64, wide: bool) -> Val { if n == float.wasm.NONE_SET { return .Undef }; if wide { vm.big(std.bigint.BigInt.from_u64(n)) } else { .Num(n.to_f64()) } }

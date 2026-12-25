@@ -178,6 +178,14 @@ pub const MOTION: u8 = 2
 pub const STYLE: u8 = 3
 pub const SHEETS: u8 = 4
 
+/// A stylesheet that a script has a hand in, rule by rule.
+pub struct Kept {
+    pub rules: Vec<str> = []
+    pub off: bool = false
+    pub media: str = ""
+    pub base: str = ""
+}
+
 pub struct Page {
     pub url: str
     /// The name of the encoding the page came in.
@@ -207,10 +215,11 @@ pub struct Page {
     pub wanted: Vec<Want> = []
     /// Everything that couldn't be loaded.
     pub missing: Vec<str> = []
-    /// Stylesheets whose rules a script has changed.
-    pub rewritten: Map<u32, str> = Map.new()
-    /// Sheets a script added without an element, by the document or shadow root.
-    pub adopted: Map<u32, str> = Map.new()
+    /// Stylesheets whose rules a script has changed, by their element, and those a script made, by number.
+    pub rewritten: Map<u32, Kept> = Map.new()
+    pub made: Map<u32, Kept> = Map.new()
+    /// The sheets made by scripts that a tree goes by.
+    pub adopted: Map<u32, Vec<u32>> = Map.new()
     /// Custom properties that scripts have registered.
     pub registered: Vec<float.css.Property> = []
     priv nameless: u64 = 0
@@ -635,6 +644,9 @@ pub fn Page.minded(p: Page, a: Ask) -> Ask {
     out
 }
 
+/// Where the text of a stylesheet came from in the end.
+pub fn Page.sheet_source(p: Page, url: str) -> Option<str> { if p.texts.get_view(url) is .Some(t) { .Some(t.url.clone()) } else { .None } }
+
 pub fn Page.sheet_text(p: Page, url: str) -> Option<str> {
     if p.texts.get_view(url) is .Some(t) { .Some(t.text.clone()) } else { .None }
 }
@@ -699,12 +711,15 @@ priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Scree
                 let text: str = m.to_owned()
                 wanted = float.css.media_matches(float.css.tokenize(text), screen)
             }
-            let changed = ""
-            if p.rewritten.get_view(at) is .Some(t) { changed = t.to_owned() }
+            let changed: Option<Kept> = if p.rewritten.get_view(at) is .Some(t) { .Some(t.to_owned()) } else { .None }
             if !wanted {
-            } else if !changed.is_empty() {
-                key.push("\n/**/$changed")
-                p.add_sheet(changed, base, 0, screen, mut sheets, at, float.css.Sheet.empty())
+            } else if changed is .Some(k) {
+                if !k.off {
+                    let text = std.text.join(k.rules, "\n")
+                    key.push("\n/**/$text")
+                    let from = if style { base.clone() } else { { let h: str = if p.doc.attr(at, "href") is .Some(h) { h.to_owned() } else { "" }; absolute(base, h) } }
+                    p.add_sheet(text, from, 0, screen, mut sheets, at, float.css.Sheet.empty())
+                }
             } else if style {
                 let src = p.doc.text_content(at)
                 if !ruled || p.may_style(at, src) {
@@ -720,10 +735,12 @@ priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Scree
         }
         at = p.doc.next_in(at, top)
     }
-    let more = if p.adopted.get_view(top) is .Some(t) { t.to_owned() } else { "" }
-    if !more.is_empty() {
-        key.push("\n/**/$more")
-        p.add_sheet(more, base, 0, screen, mut sheets, top, float.css.Sheet.empty())
+    for n in p.adopted.lookup(top) ?? [] {
+        let .Some(k) = p.made.lookup(n) else { continue }
+        if k.off || (!k.media.is_empty() && !float.css.media_matches(float.css.tokenize(k.media), screen)) { continue }
+        let text = std.text.join(k.rules, "\n")
+        key.push("\n/**/$text")
+        p.add_sheet(text, if k.base.is_empty() { base } else { k.base }, 0, screen, mut sheets, top, float.css.Sheet.empty())
     }
     sheets
 }

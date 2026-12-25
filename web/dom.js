@@ -425,7 +425,7 @@ const live = (proto, make, named) => {
   own.set(p, s);
   return p;
 };
-const itemsOf = (o) => { const s = of(o); if (!s.make) return s.items; const v = $.version(); if (s.version !== v) { s.version = v; s.items = s.make(); } return s.items; };
+const itemsOf = (o) => { const s = of(o); if (!s.make) return s.items; if (s.always) return s.make(); const v = $.version(); if (s.version !== v) { s.version = v; s.items = s.make(); } return s.items; };
 const indexOf = (k) => typeof k === "string" && /^(0|[1-9]\d{0,9})$/.test(k) ? +k : -1;
 const namesOf = (o) => { const out = []; for (const e of itemsOf(o)) { for (const n of [e.id, e.namespaceURI === HTML ? e.getAttribute("name") : null]) if (n && !out.includes(n)) out.push(n); } return out; };
 const byName = (o, name) => { if (!name) return undefined; for (const e of itemsOf(o)) if (e.id === name || e.namespaceURI === HTML && e.getAttribute("name") === name) return e; };
@@ -1084,7 +1084,6 @@ expose(Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction, 
 
 // Shadow trees
 
-const adoptedRoots = new Set();
 class ShadowRoot extends DocumentFragment {
   constructor() { throw new TypeError("Illegal constructor"); }
   get host() { return of(this).host; }
@@ -1095,9 +1094,9 @@ class ShadowRoot extends DocumentFragment {
   get innerHTML() { return $.call($.nInner, this); }
   set innerHTML(v) { replaceAll(this, markup(of(this).host, v === null ? "" : str(v))); }
   get activeElement() { return focused ? seenFrom(this, focused) : null; }
-  get styleSheets() { return sheetList(this); }
-  get adoptedStyleSheets() { return of(this).adopted ??= []; }
-  set adoptedStyleSheets(l) { of(this).adopted = [...l]; adoptedRoots.add(this); adopted(); }
+  get styleSheets() { return of(this).sheets ??= sheetList(this); }
+  get adoptedStyleSheets() { return adoptedBy(this); }
+  set adoptedStyleSheets(l) { adoptSheets(this, l); }
   elementFromPoint(x, y) { return fromPoint(this, x, y); }
   elementsFromPoint(x, y) { return pileAt(this, x, y); }
 }

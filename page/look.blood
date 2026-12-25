@@ -55,6 +55,12 @@ pub fn Page.computed(mut p: Page, id: u32, prop: str, part: str) -> str {
     p.stylist.computed(p.doc, p.scene, mut p.styles, id, .None, st, prop, used)
 }
 
+/// The custom properties an element has.
+pub fn Page.var_names(p: Page, id: u32) -> Vec<str> {
+    if !(p.doc.nodes[id].kind is .Element) || p.styles.of[id] == 0 { return [] }
+    p.styles.var_names(p.styles.list[p.styles.of[id]].vars)
+}
+
 /// The box that holds a field's text, or `NIL`.
 priv fn field_text(e: float.layout.Engine, node: u32) -> u32 {
     let b = e.box_of(node)

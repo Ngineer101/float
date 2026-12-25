@@ -1,0 +1,427 @@
+/// Stylesheets as scripts see them: every rule with its parts written the way browsers write them.
+namespace float.css
+
+pub struct Outline {
+    /// Such as `style`, `media` or `key`.
+    pub kind: str
+    /// What this kind has to tell, `"\0"` standing for nothing.
+    pub parts: Vec<str> = []
+    /// Name, value and `!` or nothing, for each longhand.
+    pub decls: Vec<str> = []
+    pub kids: Vec<Outline> = []
+}
+
+priv const UNSAID: str = "\0"
+
+/// Declarations as longhands. Those of a shorthand that can't be known yet hold its name and text, after a `"\0"`.
+pub fn Grammar.spelled(mut g: Grammar, decls: Vec<Decl>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in decls { g.spell(x, mut out) }
+    out
+}
+
+priv fn Grammar.spell(mut g: Grammar, x: Decl, mut out: Vec<str>) {
+    let mark = if x.important { "!" } else { "" }
+    if x.prop.starts_with("--") { out.push(x.prop.clone()); out.push(if x.text.is_empty() { show_toks(x.value) } else { x.text.clone() }); out.push(mark.clone()); return }
+    let longs = g.longhands(x.prop)
+    if longs.len() == 1 && longs[0] == x.prop { out.push(x.prop.clone()); out.push(if x.text.is_empty() { show_toks(x.value) } else { x.text.clone() }); out.push(mark.clone()); return }
+    let k = keyword(x.value)
+    if wide(k) { for p in longs { out.push(p.clone()); out.push(k.clone()); out.push(mark.clone()) }; return }
+    if is_loose(x.value) { for p in longs { out.push(p.clone()); out.push("\0${x.prop}\0${x.text}"); out.push(mark.clone()) }; return }
+    if g.spread(x.prop, x.value) is .Some(l) { for b in l { out.push(b.prop.clone()); out.push(show_toks(b.value)); out.push(mark.clone()) } }
+}
+
+/// The declarations in a text.
+pub fn Grammar.block(mut g: Grammar, src: str) -> Vec<str> { let l = parse_decls(mut g, src); g.spelled(l) }
+
+/// One property and its value as longhands, empty when it can't be that.
+pub fn Grammar.one(mut g: Grammar, prop: str, src: str) -> Vec<str> {
+    let t = trimmed(tokenize(src))
+    let i: u64 = 0
+    while i < t.len() { if t[i] is .Semi { return [] }; i = skip_value(t, i) }
+    if g.admit(prop, t) is .Some(v) { return g.spelled([Decl { prop: if prop.starts_with("--") { prop.clone() } else { g.real_name(prop) }, value: v.clone(), text: if prop.starts_with("--") || is_loose(t) { src.trim().clone() } else { "" } }]) }
+    // Nothing at all is something for these.
+    if prop.starts_with("--") && prop.len() > 2 && t.len() == 0 { return [prop.clone(), "", ""] }
+    []
+}
+
+/// What `CSS.supports` makes of one text: a condition, or a declaration without its brackets.
+pub fn Grammar.condition(mut g: Grammar, src: str) -> bool {
+    let t = trimmed(tokenize(src))
+    if g.supports(t) is .Some(v) { if v { return true } }
+    if t.len() > 0 && t[0] is .Ident(p) { let i = skip_space(t, 1); if i < t.len() && t[i] is .Colon { return g.can_have(p, trimmed(t.view_of()[i + 1..])) } }
+    false
+}
+
+/// Media queries one by one, in their canonical form.
+pub fn query_texts(src: str) -> Vec<str> { [q.text() for q in read_queries(tokenize(src))] }
+
+/// Writes a selector list, or answers `.None` when it isn't one. `nested` ones can leave their `&` out.
+pub fn selector_text(t: [Tok], nested: bool) -> Option<str> {
+    let parent = if nested { scoped_parent() } else { [] }
+    if parse_selectors(t, parent, false, false) is .None { return .None }
+    .Some(written_list(t, nested, false))
+}
+
+priv fn written_list(t: [Tok], nested: bool, relative: bool) -> str { std.text.join([written_one(x, nested, relative) for x in split_commas(t)], ", ") }
+
+priv fn has_parent(t: [Tok]) -> bool { for x in t { if x is .Delim(c) && c == '&' { return true } }; false }
+
+priv fn written_one(t: Vec<Tok>, nested: bool, relative: bool) -> str {
+    let out = ""
+    let i = skip_space(t, 0)
+    let first = i < t.len() && t[i] is .Delim(c) && (c == '>' || c == '+' || c == '~')
+    if nested && (first || !has_parent(t)) { out = if first { "&" } else { "& " } }
+    // Whether anything has been written of this compound, and where it begins.
+    let begun = i
+    let had = false
+    while i < t.len() {
+        match t[i] {
+            .Space => {
+                let k = skip_space(t, i)
+                if k < t.len() && !(t[k] is .Delim(c) && (c == '>' || c == '+' || c == '~')) { out.push(" "); had = false; begun = k }
+                i = k
+            },
+            .Delim(c) => {
+                if c == '>' || c == '+' || c == '~' {
+                    if !out.is_empty() { out.push(" ") }
+                    std.text.push_char(mut out, std.text.Char(c.to_u32()))
+                    out.push(" ")
+                    had = false
+                    i = skip_space(t, i + 1)
+                    begun = i
+                } else if c == '*' {
+                    let bar = i + 1 < t.len() && t[i + 1] is .Delim('|')
+                    // Alone it stands for itself, and with others for nothing.
+                    let end = if bar { i + 3 } else { i + 1 }
+                    let last = end >= t.len() || t[end] is .Space || (t[end] is .Delim(d) && (d == '>' || d == '+' || d == '~'))
+                    if bar { i += 2 } else { if last { out.push("*") }; i += 1 }
+                } else if c == '.' {
+                    out.push(".")
+                    if i + 1 < t.len() && t[i + 1] is .Ident(n) { out.push(escaped(n)) }
+                    i += 2
+                } else {
+                    std.text.push_char(mut out, std.text.Char(c.to_u32()))
+                    i += 1
+                }
+            },
+            .Ident(n) => { out.push(escaped(n)); i += 1 },
+            .Hash(n) => { out.push("#"); out.push(escaped(n)); i += 1 },
+            .Open => { let end = skip_value(t, i); out.push(written_attr(inside(t.view_of()[i..end]))); i = end },
+            .Colon => {
+                let double = i + 1 < t.len() && t[i + 1] is .Colon
+                i += if double { 2 } else { 1 }
+                if i >= t.len() { break }
+                out.push(if double { "::" } else { ":" })
+                let end = skip_value(t, i)
+                if t[i] is .Ident(raw) {
+                    let n = std.text.ascii_lower_str(raw)
+                    if !double { match n { "before" | "after" | "first-line" | "first-letter" => out.push(":"), _ => {} } }
+                    out.push(escaped(n))
+                } else if t[i] is .Func(raw) {
+                    let n = std.text.ascii_lower_str(raw)
+                    out.push(escaped(n))
+                    out.push("(")
+                    out.push(written_args(n, inside(t.view_of()[i..end])))
+                    out.push(")")
+                }
+                i = end
+            },
+            _ => { i += 1 },
+        }
+        had = true
+    }
+    out
+}
+
+priv fn written_args(name: str, t: Vec<Tok>) -> str {
+    match name {
+        "is" | "where" | "matches" | "-webkit-any" => {
+            let l: Vec<str> = []
+            for x in split_commas(t) { if x.len() > 0 && parse_selectors(x, [], false, false) is .Some || has_parent(x) { l.push(written_one(x, false, false)) } }
+            std.text.join(l, ", ")
+        },
+        "not" | "host" | "host-context" | "slotted" | "cue" | "cue-region" | "has" | "current" => written_list(t, false, name == "has"),
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let of = t.len()
+            for i in 0..t.len() { if t[i] is .Ident(w) && same_word(w, "of") && i > 0 && t[i - 1] is .Space { of = i } }
+            let head = trimmed(t.view_of()[..of])
+            let step = if parse_step(head) is .Some(p) { p } else { return show_toks(t) }
+            let n = if step.0 == 1 { "n" } else if step.0 == -1 { "-n" } else { "${step.0}n" }
+            let text = if step.0 == 0 { "${step.1}" } else if step.1 == 0 { n } else if step.1 > 0 { "$n+${step.1}" } else { "$n${step.1}" }
+            if of < t.len() { "$text of ${written_list(t.view_of()[of + 1..], false, false)}" } else { text }
+        },
+        "dir" => keyword(t),
+        _ => show_toks(t),
+    }
+}
+
+priv fn written_attr(t: Vec<Tok>) -> str {
+    let w = [x.clone() for x in t if !(x is .Space)]
+    let out = "["
+    let seen = false
+    for i in 0..w.len() {
+        match w[i] {
+            .Ident(n) => { if seen { if w[i - 1] is .Str | .Ident { out.push(" "); out.push(std.text.ascii_lower_str(n)) } else { out.push(quoted(n)) } } else { out.push(escaped(n)) } },
+            .Str(s) => out.push(quoted(s)),
+            .Delim(c) => { std.text.push_char(mut out, std.text.Char(c.to_u32())); if c == '=' { seen = true } },
+            _ => out.push(show_toks([w[i].clone()])),
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// The rules in a text. `around` is what they stand in: nothing, `&` for a style rule, `@` for another rule,
+/// `%` for an animation.
+pub fn Grammar.outline(mut g: Grammar, src: str, around: str) -> Vec<Outline> {
+    let at: Vec<u32> = []
+    let t = tokenize_at(src, mut at)
+    let end = t.len()
+    let r = Source { t: move t, at: move at, src: src.clone() }
+    g.outline_in(r, 0, end, around)
+}
+
+priv fn Grammar.outline_in(mut g: Grammar, r: Source, from: u64, to: u64, around: str) -> Vec<Outline> {
+    let t: [Tok] = r.t.view_of()[..to]
+    let out: Vec<Outline> = []
+    let decls: Vec<Decl> = []
+    let nested = around == "&"
+    let i = from
+    while i < to {
+        if t[i] is .Space || (nested && t[i] is .Semi | .Close) { i += 1; continue }
+        if nested && is_decl(t, i) { i = read_decl(mut g, r, i, to, false, mut decls); continue }
+        let end = if nested || t[i] is .At { prelude_end(t, i) } else { rule_end(t, i) }
+        let has_block = end < to && t[end] is .Open
+        let stop = if has_block { skip_value(t, end) } else { std.num.max(end + 1, i + 1) }
+        let body = end + 1
+        let last = if has_block && stop > body && t[stop - 1] is .Close { stop - 1 } else { stop }
+        let made: Option<Outline> = .None
+        if t[i] is .At(name) {
+            made = g.outline_at(r, std.text.ascii_lower_str(name), trimmed(t[i + 1..std.num.min(end, to)]), has_block, body, std.num.min(last, to), around, i, end)
+        } else if has_block {
+            let prelude = trimmed(t[i..end])
+            if around == "%" {
+                if key_text(prelude) is .Some(k) { let d = read_decls(mut g, r, body, last, false); let l = [x.clone() for x in d if !x.important]; made = .Some(Outline { kind: "key", parts: [k.clone()], decls: g.spelled(l) }) }
+            } else if selector_text(prelude, nested) is .Some(s) {
+                let kids = g.outline_in(r, body, last, "&")
+                let own: Vec<str> = []
+                if kids.len() > 0 && kids[0].kind == "nested" { own = kids[0].decls.clone(); kids = kids.view_of()[1..].to_vec() }
+                made = .Some(Outline { kind: "style", parts: [s.clone()], decls: move own, kids: move kids })
+            }
+        }
+        if made is .Some(o) {
+            if decls.len() > 0 { out.push(Outline { kind: "nested", decls: g.spelled(decls) }); decls = [] }
+            out.push(o.clone())
+        }
+        i = stop
+    }
+    if decls.len() > 0 { out.push(Outline { kind: "nested", decls: g.spelled(decls) }) }
+    out
+}
+
+/// `from`, `to` and percentages, as `@keyframes` lists them.
+pub fn key_text(t: [Tok]) -> Option<str> {
+    let l: Vec<str> = []
+    for p in split_commas(t) {
+        let k = keyword(p)
+        if k == "from" { l.push("0%") } else if k == "to" { l.push("100%") } else if p.len() == 1 && p[0] is .Pct(n) && n >= 0.0 && n <= 100.0 { l.push("${show_number(n)}%") } else { return .None }
+    }
+    .Some(std.text.join(l, ", "))
+}
+
+priv fn show_name(t: Tok) -> str {
+    if t is .Str(s) { let l = std.text.ascii_lower_str(s); if s.is_empty() || wide(l) || l == "none" || l == "default" { quoted(s) } else { escaped(s) } } else { show_toks([t.clone()]) }
+}
+
+priv fn as_told(l: Vec<Decl>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in l { out.push(x.prop.clone()); out.push(show_toks(x.value)); out.push("") }
+    out
+}
+
+priv fn Grammar.outline_at(mut g: Grammar, r: Source, name: str, p: Vec<Tok>, has_block: bool, body: u64, last: u64, around: str, from: u64, end: u64) -> Option<Outline> {
+    let inner = if around == "&" { "&" } else { "@" }
+    let nested = around == "&"
+    if has_block {
+        match name {
+            "media" => return .Some(Outline { kind: "media", parts: [std.text.join([q.text() for q in read_queries(p)], ", ")], kids: g.outline_in(r, body, last, inner) }),
+            "supports" => {
+                let fine = g.supports(p)
+                if fine is .None { return .None }
+                return .Some(Outline { kind: "supports", parts: [r.text(from + 1, end), if fine ?? false { "1" } else { "" }], kids: g.outline_in(r, body, last, inner) })
+            },
+            "container" => {
+                let l = read_container(p)?
+                let names = [x.0.clone() for x in l]
+                let texts = [if x.1 is .Some(q) { q.text() } else { "" } for x in l]
+                let whole = std.text.join([if x.0.is_empty() { if x.1 is .Some(q) { q.text() } else { "" } } else if x.1 is .Some(q) { "${escaped(x.0)} ${q.text()}" } else { escaped(x.0) } for x in l], ", ")
+                let out: Vec<str> = [whole]
+                for i in 0..names.len() { out.push(names[i].clone()); out.push(texts[i].clone()) }
+                return .Some(Outline { kind: "container", parts: move out, kids: g.outline_in(r, body, last, inner) })
+            },
+            "layer" => {
+                let n = if p.len() == 0 { "" } else { layer_name(p)? }
+                return .Some(Outline { kind: "layer", parts: [n], kids: g.outline_in(r, body, last, inner) })
+            },
+            "scope" => {
+                let l = words(p)
+                let start = UNSAID
+                let stop = UNSAID
+                let k: u64 = 0
+                if l.len() > 0 && l[0][0] is .Open { start = written_list(inside(l[0]), false, false); if parse_selectors(inside(l[0]), if nested { scoped_parent() } else { [] }, false, false) is .None { return .None }; k = 1 }
+                if l.len() > k {
+                    if l.len() != k + 2 || keyword(l[k]) != "to" { return .None }
+                    if parse_selectors(inside(l[k + 1]), scoped_parent(), false, false) is .None { return .None }
+                    stop = written_list(inside(l[k + 1]), false, true)
+                }
+                return .Some(Outline { kind: "scope", parts: [start, stop], kids: g.outline_in(r, body, last, "&") })
+            },
+            "starting-style" => return if p.len() > 0 { .None } else { .Some(Outline { kind: "starting-style", kids: g.outline_in(r, body, last, inner) }) },
+            _ => {},
+        }
+        if nested { return .None }
+        match name {
+            "font-face" => return if p.len() > 0 { .None } else { .Some(Outline { kind: "font-face", decls: as_told(descriptors(r.t.view_of()[body..last])) }) },
+            "view-transition" => return .Some(Outline { kind: "view-transition", decls: as_told(descriptors(r.t.view_of()[body..last])) }),
+            "keyframes" | "-webkit-keyframes" => {
+                if p.len() != 1 { return .None }
+                if p[0] is .Ident(n) && (wide_word(n) || same_word(n, "none") || same_word(n, "default")) || !(p[0] is .Ident | .Str) { return .None }
+                let plain = match p[0] { .Ident(n) | .Str(n) => n.clone(), _ => "" }
+                return .Some(Outline { kind: "keyframes", parts: [plain, show_name(p[0])], kids: g.outline_in(r, body, last, "%") })
+            },
+            "property" => {
+                if p.len() != 1 || !(p[0] is .Ident(n) && n.starts_with("--")) { return .None }
+                let .Ident(n) = p[0] else { return .None }
+                let own = Property { name: n.clone() }
+                let kind = UNSAID
+                let down = UNSAID
+                let start = UNSAID
+                for d in descriptors(r.t.view_of()[body..last]) {
+                    match d.prop {
+                        "syntax" => { if d.value.len() == 1 && d.value[0] is .Str(x) { kind = x.clone(); own.syntax = x.trim().clone() } },
+                        "inherits" => { let k = keyword(d.value); if k == "true" || k == "false" { down = k } },
+                        "initial-value" => { start = show_toks(d.value); own.value = .Some(d.value.clone()) },
+                        _ => {},
+                    }
+                }
+                if kind == UNSAID || down == UNSAID || !g.can_register(own) { return .None }
+                return .Some(Outline { kind: "property", parts: [n.clone(), kind, down, start] })
+            },
+            "counter-style" => { if p.len() != 1 || !(p[0] is .Ident) { return .None }; return .Some(Outline { kind: "counter-style", parts: [show_toks(p)], decls: as_told(descriptors(r.t.view_of()[body..last])) }) },
+            "font-palette-values" => { if p.len() != 1 || !(p[0] is .Ident) { return .None }; return .Some(Outline { kind: "font-palette-values", parts: [show_toks(p)], decls: as_told(descriptors(r.t.view_of()[body..last])) }) },
+            "position-try" => { if p.len() != 1 || !(p[0] is .Ident) { return .None }; let l = read_decls(mut g, r, body, last, false); return .Some(Outline { kind: "position-try", parts: [show_toks(p)], decls: g.spelled(l) }) },
+            "font-feature-values" => {
+                let kids: Vec<Outline> = []
+                let i = body
+                while i < last {
+                    if r.t[i] is .At(n) {
+                        let e = prelude_end(r.t.view_of()[..last], i)
+                        if e < last && r.t[e] is .Open { let s = skip_value(r.t, e); kids.push(Outline { kind: "feature", parts: [std.text.ascii_lower_str(n)], decls: as_told([Decl { prop: x.prop.clone(), value: x.value.clone() } for x in feature_values(r.t.view_of()[e + 1..s - 1])]) }); i = s; continue }
+                    }
+                    i += 1
+                }
+                return .Some(Outline { kind: "font-feature-values", parts: [show_toks(p)], kids: move kids })
+            },
+            "page" => {
+                let s = page_text(p)?
+                let kids: Vec<Outline> = []
+                let i = body
+                while i < last {
+                    if r.t[i] is .At(n) && is_margin(std.text.ascii_lower_str(n)) {
+                        let e = prelude_end(r.t.view_of()[..last], i)
+                        if e < last && r.t[e] is .Open { let s = skip_value(r.t, e); let l = read_decls(mut g, r, e + 1, s - 1, false); kids.push(Outline { kind: "margin", parts: [std.text.ascii_lower_str(n)], decls: g.spelled(l) }); i = s; continue }
+                    }
+                    i += 1
+                }
+                let l = [x.clone() for x in read_decls(mut g, r, body, last, false)]
+                let own = g.spelled(l)
+                for d in descriptors(r.t.view_of()[body..last]) { if d.prop == "size" || d.prop == "page-orientation" { own.push(d.prop.clone()); own.push(show_toks(d.value)); own.push("") } }
+                return .Some(Outline { kind: "page", parts: [s], decls: move own, kids: move kids })
+            },
+            _ => return .None,
+        }
+    }
+    match name {
+        "layer" => {
+            let l: Vec<str> = []
+            for x in split_commas(p) { l.push(layer_name(x)?) }
+            .Some(Outline { kind: "layers", parts: move l })
+        },
+        "import" => {
+            if !around.is_empty() || p.len() == 0 { return .None }
+            let url = match p[0] { .Str(u) | .Url(u) => u.clone(), .Func(f) => { let a = inside(p.view_of()[..skip_value(p, 0)]); if f == "url" && a.len() > 0 && a[0] is .Str(u) { u.clone() } else { return .None } }, _ => return .None }
+            let i = skip_space(p, skip_value(p, 0))
+            let layer = UNSAID
+            let supports = UNSAID
+            if i < p.len() && p[i] is .Ident(w) && same_word(w, "layer") { layer = ""; i = skip_space(p, i + 1) } else if i < p.len() && p[i] is .Func(f) && same_word(f, "layer") {
+                let e = skip_value(p, i)
+                if layer_name(inside(p.view_of()[i..e])) is .Some(n) { layer = n.clone(); i = skip_space(p, e) }
+            }
+            if i < p.len() && p[i] is .Func(f) && same_word(f, "supports") { let e = skip_value(p, i); supports = show_toks(inside(p.view_of()[i..e])); i = skip_space(p, e) }
+            .Some(Outline { kind: "import", parts: [url, std.text.join([q.text() for q in read_queries(p.view_of()[i..])], ", "), layer, supports] })
+        },
+        "namespace" => {
+            if !around.is_empty() || p.len() == 0 { return .None }
+            let l = words(p)
+            let prefix = if l.len() == 2 && l[0][0] is .Ident(n) { n.clone() } else if l.len() == 1 { "" } else { return .None }
+            let w = l[l.len() - 1].clone()
+            let url = match w[0] { .Str(u) | .Url(u) => u.clone(), .Func(f) => { let a = inside(w); if f == "url" && a.len() > 0 && a[0] is .Str(u) { u.clone() } else { return .None } }, _ => return .None }
+            .Some(Outline { kind: "namespace", parts: [url, prefix] })
+        },
+        _ => .None,
+    }
+}
+
+/// The names in `@font-feature-values` keep their case.
+priv fn feature_values(t: [Tok]) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    for i in 0..t.len() {
+        if t[i] is .Colon && i > 0 {
+            let k = i - 1
+            while k > 0 && t[k] is .Space { k -= 1 }
+            let e = prelude_end(t, i)
+            if t[k] is .Ident(n) { out.push(Decl { prop: n.clone(), value: trimmed(t[i + 1..std.num.min(e, t.len())]) }) }
+        }
+    }
+    out
+}
+
+priv fn is_margin(n: str) -> bool {
+    match n { "top-left-corner" | "top-left" | "top-center" | "top-right" | "top-right-corner" | "bottom-left-corner" | "bottom-left" | "bottom-center" | "bottom-right" | "bottom-right-corner" | "left-top" | "left-middle" | "left-bottom" | "right-top" | "right-middle" | "right-bottom" => true, _ => false }
+}
+
+/// The selectors of `@page`: a name and what kind of pages.
+pub fn page_text(t: [Tok]) -> Option<str> {
+    if trimmed(t).len() == 0 { return .Some("") }
+    let l: Vec<str> = []
+    for p in split_commas(t) {
+        let out = ""
+        let i: u64 = 0
+        if p.len() == 0 { return .None }
+        if p[0] is .Ident(n) { if same_word(n, "auto") { return .None }; out.push(escaped(n)); i = 1 }
+        while i < p.len() {
+            if !(p[i] is .Colon) || i + 1 >= p.len() { return .None }
+            let .Ident(n) = p[i + 1] else { return .None }
+            let k = std.text.ascii_lower_str(n)
+            if k != "first" && k != "left" && k != "right" && k != "blank" { return .None }
+            out.push(":$k")
+            i += 2
+        }
+        l.push(out)
+    }
+    .Some(std.text.join(l, ", "))
+}
+
+test "outlines" {
+    let g = Grammar.new()
+    let l = g.outline("a.B > *:HOVER , p:before{color:RED;margin:0 1px !important; b{top:0} left:0;} @media (width>3px) { .x{color:blue} } @keyframes foo{from{top:1px} 50%, to{}} @layer a.b, c; @import 'x.css' layer(q) print; @page :first{margin:1px}", "")
+    assert l.len() == 6
+    assert l[0].parts[0] == "a.B > :hover, p::before" && l[0].decls.len() == 15 && l[0].decls[1] == "red" && l[0].decls[5] == "!"
+    assert l[0].kids.len() == 2 && l[0].kids[0].parts[0] == "& b" && l[0].kids[1].kind == "nested"
+    assert l[2].kids[1].parts[0] == "50%, 100%"
+    assert l[4].parts[2] == "q" && l[4].parts[1] == "print"
+    assert g.block("border:var(--x) solid;--y: a  b ").len() == 17 * 3 + 3
+    assert g.one("margin", "1px 2px").len() == 12 && g.one("margin", "red").len() == 0
+    for x in [(":nth-child( 1n + 5 )", ":nth-child(n+5)"), (":not( .a ,#b)", ":not(.a, #b)"), ("[a=b i]", "[a=\"b\" i]"), ("*|div", "div"), ("a   b", "a b"), (":is(::x, .y)", ":is(.y)")] { assert (selector_text(tokenize(x.0), false) ?? "bad") == x.1 }
+}

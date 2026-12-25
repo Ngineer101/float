@@ -51,7 +51,7 @@ const blends = ["replace", "add", "accumulate", "auto"];
 const notProps = /^(offset|easing|composite|computedOffset|(webkit)?(animation|transition).*|willChange|direction|unicodeBidi|writingMode|textOrientation|length|parentRule|cssText)$/i;
 const animatable = (k) => !notProps.test(k) && (k.startsWith("--") || !k.includes("-") && (k === "cssFloat" || k === "cssOffset" || k in styleNames()));
 /** Whether a value makes sense for a property. */
-const sound = (k, v) => { if (k.startsWith("--")) return true; const l = $.decls(`${cssName(k)}:${v}`); return l.length === 3 && $.supports(cssName(k), v); };
+const sound = (k, v) => k.startsWith("--") || $.supports(cssName(k), v);
 let names_ = null;
 const styleNames = () => names_ ??= document.createElement("a").style;
 /** Turns keyframes in either form into a list of steps. */

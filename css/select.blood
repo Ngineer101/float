@@ -65,6 +65,8 @@ pub enum Simple {
     Not(Vec<Selector>)
     Has(Vec<Selector>)
     Nth { a: i64, b: i64, last: bool, typed: bool }
+    /// Counts only those that match.
+    NthOf { a: i64, b: i64, last: bool, of: Vec<Selector> }
     State(State)
     /// The element a shadow tree belongs to, if it matches one of these, or is in something that does.
     Host { list: Vec<Selector>, plain: bool, around: bool }
@@ -352,8 +354,15 @@ priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple 
             let .Some(list) = parse_selectors(args, none, false, true) else { fail Bad {} }
             .Has(move list)
         },
-        "nth-child" => parse_nth(args, false, false)?,
-        "nth-last-child" => parse_nth(args, true, false)?,
+        "nth-child" | "nth-last-child" => {
+            let last = name == "nth-last-child"
+            let k: u64 = 1
+            while k < args.len() && !(args[k - 1] is .Space && args[k] is .Ident(w) && same_word(w, "of")) { k += 1 }
+            if k >= args.len() { return parse_nth(args, last, false)? }
+            let .Some(of) = parse_selectors(args.view_of()[k + 1..], none, false, false) else { fail Bad {} }
+            let .Nth { a, b, .. } = parse_nth(trimmed(args.view_of()[..k]), last, false)? else { fail Bad {} }
+            .NthOf { a, b, last, of: move of }
+        },
         "nth-of-type" => parse_nth(args, false, true)?,
         "nth-last-of-type" => parse_nth(args, true, true)?,
         "lang" => {
@@ -407,6 +416,9 @@ priv fn parse_nth(t: Vec<Tok>, last: bool, typed: bool) -> Simple fails { Bad } 
     .Nth { a, b, last, typed }
 }
 
+/// The two numbers of `An+B`.
+fn parse_step(t: Vec<Tok>) -> Option<(i64, i64)> { let n = parse_nth(t, false, false) catch { _ => return .None }; if n is .Nth { a, b, .. } { .Some((a, b)) } else { .None } }
+
 /// Packs a specificity as ids, classes and tags, a byte each.
 priv fn weigh(steps: Vec<Step>) -> u64 {
     let w: u64 = 0
@@ -418,6 +430,7 @@ priv fn weigh(steps: Vec<Step>) -> u64 {
                 .Id => 0x10000,
                 .Class | .Attr | .Nth | .Lang | .Dir | .State => 0x100,
                 .Is(l) => heaviest(l),
+                .NthOf { of, .. } => 0x100 + heaviest(of),
                 .Not(l) => heaviest(l),
                 .Has(l) => heaviest(l),
                 .Host { list, .. } => 0x100 + heaviest(list),
@@ -601,6 +614,18 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
                 at = if last { element_after(d, at) } else { element_before(d, at) }
                 if at == float.dom.NIL { break }
                 if !typed || d.nodes[at].name == d.nodes[id].name { n += 1 }
+            }
+            let diff = n - b
+            if a == 0 { diff == 0 } else { diff % a == 0 && diff / a >= 0 }
+        },
+        .NthOf { a, b, last, of } => {
+            if !matches_any(of, d, scene, id) { return false }
+            let n: i64 = 1
+            let at = id
+            loop {
+                at = if last { element_after(d, at) } else { element_before(d, at) }
+                if at == float.dom.NIL { break }
+                if matches_any(of, d, scene, at) { n += 1 }
             }
             let diff = n - b
             if a == 0 { diff == 0 } else { diff % a == 0 && diff / a >= 0 }

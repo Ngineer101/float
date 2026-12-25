@@ -39,7 +39,7 @@ pub fn show_size(s: Size, other: str) -> str {
     }
 }
 
-priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\a ")}\"" }
+fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\a ")}\"" }
 
 /// A name as it has to be written to be read as one.
 pub fn escaped(s: str) -> str {

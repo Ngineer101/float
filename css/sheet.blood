@@ -78,13 +78,13 @@ pub struct Sheet {
 pub fn Sheet.empty() -> Sheet { Sheet {} }
 
 /// The text of a sheet in tokens, with where they are.
-priv struct Source {
+struct Source {
     t: Vec<Tok>
     at: Vec<u32>
     src: str
 }
 
-priv fn Source.text(s: Source, from: u64, to: u64) -> str {
+fn Source.text(s: Source, from: u64, to: u64) -> str {
     let a = if from < s.at.len() { s.at[from].to_u64() } else { s.src.len() }
     let b = if to < s.at.len() { s.at[to].to_u64() } else { s.src.len() }
     let raw: [u8] = s.src
@@ -115,7 +115,7 @@ pub fn Sheet.add(mut s: Sheet, mut g: Grammar, src: str) {
 }
 
 /// Finds where the prelude at `i` stops: at a `{`, or at a `;` outside brackets.
-priv fn prelude_end(t: [Tok], i: u64) -> u64 {
+fn prelude_end(t: [Tok], i: u64) -> u64 {
     let at = i
     while at < t.len() {
         if t[at] is .Semi { return at }
@@ -127,7 +127,7 @@ priv fn prelude_end(t: [Tok], i: u64) -> u64 {
 }
 
 /// Whether what starts at `i` is a declaration and not a nested rule.
-priv fn is_decl(t: [Tok], i: u64) -> bool {
+fn is_decl(t: [Tok], i: u64) -> bool {
     if !(t[i] is .Ident) { return false }
     let colon = skip_space(t, i + 1)
     if colon >= t.len() || !(t[colon] is .Colon) { return false }
@@ -137,7 +137,7 @@ priv fn is_decl(t: [Tok], i: u64) -> bool {
 }
 
 /// Reads the declaration at `i` of what goes up to `to`, answering where it ends.
-priv fn read_decl(mut g: Grammar, r: Source, i: u64, to: u64, trusted: bool, mut out: Vec<Decl>) -> u64 {
+fn read_decl(mut g: Grammar, r: Source, i: u64, to: u64, trusted: bool, mut out: Vec<Decl>) -> u64 {
     let t: [Tok] = r.t.view_of()[..to]
     let .Ident(raw) = t[i] else { return i + 1 }
     let custom = raw.starts_with("--")
@@ -216,7 +216,7 @@ pub fn parse_decls(mut g: Grammar, src: str) -> Vec<Decl> {
     read_decls(mut g, r, 0, end, false)
 }
 
-priv fn read_decls(mut g: Grammar, r: Source, from: u64, to: u64, trusted: bool) -> Vec<Decl> {
+fn read_decls(mut g: Grammar, r: Source, from: u64, to: u64, trusted: bool) -> Vec<Decl> {
     let t: [Tok] = r.t.view_of()[..to]
     let out: Vec<Decl> = []
     let i = from
@@ -231,7 +231,7 @@ priv fn read_decls(mut g: Grammar, r: Source, from: u64, to: u64, trusted: bool)
 }
 
 /// The descriptors of `@font-face` and `@property`, which aren't properties: their names and values.
-priv fn descriptors(t: [Tok]) -> Vec<Decl> {
+fn descriptors(t: [Tok]) -> Vec<Decl> {
     let out: Vec<Decl> = []
     let i: u64 = 0
     while i < t.len() {
@@ -284,7 +284,7 @@ priv fn Sheet.block(mut s: Sheet, mut g: Grammar, r: Source, from: u64, to: u64,
 }
 
 /// At the top, a `;` doesn't end the start of a rule.
-priv fn rule_end(t: [Tok], i: u64) -> u64 {
+fn rule_end(t: [Tok], i: u64) -> u64 {
     let at = i
     while at < t.len() {
         if t[at] is .Open(c) && c == '{' { return at }
@@ -419,7 +419,7 @@ pub fn Grammar.custom_form(mut g: Grammar, syntax: str) -> Option<Form> {
     .Some(.Either(list))
 }
 
-priv fn layer_name(t: [Tok]) -> Option<str> {
+fn layer_name(t: [Tok]) -> Option<str> {
     let out = ""
     let dot = true
     for x in t {
@@ -438,7 +438,7 @@ priv fn Sheet.layer_named(mut s: Sheet, name: str, a: Around) -> u32 {
     (s.layers.len() - 1).to_u32()
 }
 
-priv fn read_container(t: Vec<Tok>) -> Option<Vec<(str, Option<Test>)>> {
+fn read_container(t: Vec<Tok>) -> Option<Vec<(str, Option<Test>)>> {
     let out: Vec<(str, Option<Test>)> = []
     for part in split_commas(t) {
         let l = words(part)
