@@ -129,6 +129,7 @@ const kin = (what, words, nums, parts) => {
       if (was.size && !a.map.size) { tellKept(a, null, null, null, url, null); return; }
       for (const [k, v] of was) if (!a.map.has(k)) tellKept(a, k, v, null, url, null); for (const [k, v] of a.map) if (was.get(k) !== v) tellKept(a, k, was.get(k) ?? null, v, url, null); return; }
     case "channel": { const m = comeIn("", words[1], parts); for (const c of channels) if (c.name === words[0]) queueTask(() => { if (channels.has(c)) handOver(c, m, { origin: window.origin }); }); return; }
+    case "files": filesPicked(words, nums, parts); return;
     case "blur": if (focused) setFocus(null); return;
   }
 };

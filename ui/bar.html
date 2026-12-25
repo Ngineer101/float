@@ -1,60 +1,80 @@
 <!doctype html>
 <meta charset=utf-8>
 <style>
+  :root { --back: #f1f2f4; --row: #fff; --ink: #222; --soft: #667; --faint: #c4c7cc; --line: #d8dbe0; --field: #eef0f3; --over: #dcdfe4; --on: #3b7ded }
+  @media (prefers-color-scheme: dark) { :root { --back: #1c1e21; --row: #2b2d31; --ink: #dfe2e8; --soft: #a4aab4; --faint: #565b64; --line: #3c4046; --field: #1f2125; --over: #43474f } }
   * { box-sizing: border-box; margin: 0 }
-  body { background: #f1f2f4; color: #222; font: 13px sans-serif; overflow: hidden; user-select: none; cursor: default }
+  body { background: var(--back); color: var(--ink); font: 13px sans-serif; overflow: hidden; user-select: none; cursor: default }
+  body.private { --back: #35264a; --row: #46345f; --ink: #efe9f8; --soft: #c0b3d6; --faint: #7a6a94; --line: #5a4679; --field: #35264a; --over: #5f4a80 }
   #tabs { display: flex; height: 32px; padding: 4px 6px 0; gap: 2px }
   #tabs[hidden] { display: none }
-  .tab { flex: 0 1 200px; min-width: 40px; display: flex; align-items: center; padding: 0 4px 0 10px; border-radius: 7px 7px 0 0; color: #666 }
-  .tab.on { background: #fff; color: #222 }
+  .tab { flex: 0 1 200px; min-width: 40px; display: flex; align-items: center; padding: 0 4px 0 10px; border-radius: 7px 7px 0 0; color: var(--soft) }
+  .tab.on { background: var(--row); color: var(--ink) }
   .tab span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
   .tab b { flex: none; width: 18px; height: 18px; line-height: 17px; text-align: center; font-weight: 400; border-radius: 9px }
-  .tab b:hover, #row button:hover { background: #dcdfe4 }
-  #row { display: flex; align-items: center; height: 40px; padding: 0 6px; gap: 2px; background: #fff; border-bottom: 1px solid #d8dbe0 }
-  #row button { flex: none; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: #444; font: 17px sans-serif }
-  #row button:disabled { color: #c4c7cc; background: none }
-  input { flex: 1; min-width: 0; height: 28px; margin: 0 4px; padding: 0 10px; border: 1px solid transparent; border-radius: 14px; background: #eef0f3; color: #222; font: 14px sans-serif; outline: 0 }
-  input:focus { background: #fff; border-color: #3b7ded }
-  #find { display: none; align-items: center; height: 36px; padding: 0 6px; background: #fff; border-bottom: 1px solid #d8dbe0 }
+  .tab b:hover, #row button:hover { background: var(--over) }
+  #row { display: flex; align-items: center; height: 40px; padding: 0 6px; gap: 2px; background: var(--row); border-bottom: 1px solid var(--line) }
+  #row button { flex: none; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--soft); font: 17px sans-serif }
+  #row button:disabled { color: var(--faint); background: none }
+  #place { flex: 1; min-width: 0; display: flex; align-items: center; height: 28px; margin: 0 4px; border: 1px solid transparent; border-radius: 14px; background: var(--field) }
+  #place:focus-within { background: var(--row); border-color: var(--on) }
+  #risk { flex: none; padding: 0 8px 0 10px; color: #c0392b; border-right: 1px solid var(--line); font-size: 12px }
+  #risk[hidden], #zoom[hidden] { display: none }
+  #zoom { flex: none; padding: 0 8px; color: var(--soft); font-size: 12px }
+  input { flex: 1; min-width: 0; height: 26px; padding: 0 10px; border: 0; background: none; color: var(--ink); font: 14px sans-serif; outline: 0 }
+  #place #mark { height: 24px; width: 28px; font-size: 15px; border-radius: 12px; margin-right: 2px }
+  #mark.on { color: #e0a100 !important }
+  #find { display: none; align-items: center; height: 36px; padding: 0 6px; background: var(--row); border-bottom: 1px solid var(--line) }
   #find.on { display: flex }
-  #note { flex: none; max-width: 40%; padding: 0 8px; color: #2a6b3a; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
-  .busy { color: #3b7ded !important }
-  #count { padding: 0 8px; color: #777 }
+  #find input { height: 26px; border-radius: 13px; background: var(--field) }
+  #note { flex: none; max-width: 40%; padding: 0 8px; color: var(--soft); overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .busy { color: var(--on) !important }
+  #count { padding: 0 8px; color: var(--soft) }
 </style>
 <div id=tabs hidden></div>
 <div id=row>
   <button id=back title=Back>&#8592;</button><button id=on title=Forward>&#8594;</button><button id=again title=Reload>&#8635;</button>
-  <input id=where spellcheck=false placeholder="Search or enter an address">
+  <div id=place><span id=risk hidden>Not secure</span><input id=where spellcheck=false placeholder="Search or enter an address"><span id=zoom hidden></span><button id=mark title="Keep this page">&#9734;</button></div>
   <span id=note></span>
-  <button id=more title="New tab">+</button>
+  <button id=more title="New tab">+</button><button id=menu title=Menu>&#8801;</button>
 </div>
 <div id=find><input id=word placeholder="Find in page"><span id=count></span></div>
 <script>
   const $ = (id) => document.getElementById(id), tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
-  let shown = "";
-  $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell($("again").classList.contains("busy") ? "stop" : "again"); $("more").onclick = () => tell("tab");
-  $("where").onfocus = () => $("where").select();
-  $("where").onkeydown = (e) => {
-    if (e.key === "Enter") { tell("go", $("where").value); $("where").blur(); }
-    if (e.key === "Escape") { $("where").value = shown; $("where").blur(); tell("page"); }
+  let shown = "", typed = false;
+  $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell($("again").classList.contains("busy") ? "stop" : "again");
+  $("more").onclick = () => tell("tab"); $("menu").onmousedown = (e) => { e.preventDefault(); tell("menu"); }; $("mark").onclick = () => tell("mark"); $("zoom").onclick = () => tell("same");
+  const where = $("where");
+  where.onfocus = () => where.select();
+  where.onblur = () => { if (typed) { typed = false; tell("typed"); } };
+  where.oninput = () => { typed = true; tell("typed", where.value); };
+  where.onkeydown = (e) => {
+    if (e.key === "Enter") { typed = false; tell("go", (e.ctrlKey && !/[.:/ ]/.test(where.value) ? where.value + ".com" : where.value)); where.blur(); }
+    else if (e.key === "Escape") { where.value = shown; typed = false; where.blur(); tell("page"); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { tell("hint", e.key === "ArrowDown" ? "1" : "-1"); e.preventDefault(); }
   };
   $("word").oninput = () => tell("find", $("word").value);
   $("word").onkeydown = (e) => { if (e.key === "Enter") tell(e.shiftKey ? "before" : "after", $("word").value); if (e.key === "Escape") tell("found"); };
   /** Shows what the browser is doing: its tabs, and the page in front. */
-  function show(tabs, at, url, back, on, busy, finding, count, note) {
+  function show(tabs, at, url, back, on, busy, finding, count, note, kept, zoom) {
     const box = $("tabs");
     box.hidden = tabs.length < 2;
     box.replaceChildren(...tabs.map((title, i) => {
       const t = document.createElement("div"), name = document.createElement("span"), x = document.createElement("b");
-      t.className = i === at ? "tab on" : "tab"; name.textContent = title || "New tab"; x.textContent = "\u00d7";
-      t.append(name, x); t.onmousedown = () => tell("show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
+      t.className = i === at ? "tab on" : "tab"; name.textContent = title || "New tab"; x.textContent = "\u00d7"; t.title = title;
+      t.append(name, x); t.onmousedown = (e) => tell(e.button === 1 ? "close" : "show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
       return t;
     }));
-    if (url !== shown) { shown = url; $("where").value = url; }
+    if (url !== shown) { shown = url; if (!typed) where.value = url; }
+    $("risk").hidden = !/^http:/.test(url) || /^http:\/\/(localhost|127\.|\[::1\])/.test(url);
+    $("zoom").hidden = zoom === 100; $("zoom").textContent = zoom + "%";
     $("back").disabled = !back; $("on").disabled = !on;
+    $("mark").classList.toggle("on", kept); $("mark").textContent = kept ? "\u2605" : "\u2606"; $("mark").style.visibility = /^(https?|file):/.test(url) ? "visible" : "hidden";
     $("find").classList.toggle("on", finding);
     $("count").textContent = count; $("note").textContent = note;
     $("again").classList.toggle("busy", busy); $("again").textContent = busy ? "\u2715" : "\u21bb"; $("again").title = busy ? "Stop" : "Reload";
   }
+  /** Puts the address of a hint in the field. */
+  function fill(url) { where.value = url; where.setSelectionRange(url.length, url.length); }
   function edit(id) { $(id).focus(); $(id).select(); }
 </script>

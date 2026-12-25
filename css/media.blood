@@ -6,6 +6,10 @@ namespace float.css
 pub struct Screen {
     pub width: f64 = 1024.0
     pub height: f64 = 768.0
+    /// How many of the screen's pixels go into one of the page's.
+    pub zoom: f64 = 1.0
+    /// Whether the user likes light on dark.
+    pub dark: bool = false
 }
 
 /// What a container has to show to `@container`.
@@ -283,7 +287,8 @@ priv fn Asked.fact(a: Asked, name: str) -> Option<f64> {
         "device-width" => .Some(std.num.max(a.screen.width, 1024.0)), "device-height" => .Some(std.num.max(a.screen.height, 768.0)),
         "aspect-ratio" => .Some(a.screen.width / a.screen.height), "device-aspect-ratio" => .Some(std.num.max(a.screen.width, 1024.0) / std.num.max(a.screen.height, 768.0)),
         "color" => .Some(8.0), "color-index" | "monochrome" => .Some(0.0),
-        "horizontal-viewport-segments" | "vertical-viewport-segments" | "resolution" | "-webkit-device-pixel-ratio" => .Some(1.0),
+        "horizontal-viewport-segments" | "vertical-viewport-segments" => .Some(1.0),
+        "resolution" | "-webkit-device-pixel-ratio" => .Some(a.screen.zoom),
         _ => .None,
     }
 }
@@ -295,7 +300,7 @@ priv fn Asked.word(a: Asked, name: str) -> str {
         "dynamic-range" | "video-dynamic-range" => "standard", "inverted-colors" | "forced-colors" | "nav-controls" => "none", "pointer" | "any-pointer" => "fine", "hover" | "any-hover" => "hover",
         // Animations run a few frames each second here, so pages are asked for less of them.
         "scripting" => "enabled", "prefers-reduced-motion" => "reduce", "prefers-reduced-data" | "prefers-reduced-transparency" | "prefers-contrast" => "no-preference",
-        "prefers-color-scheme" => "light", "display-mode" => "browser", "environment-blending" => "opaque", _ => "",
+        "prefers-color-scheme" => if a.screen.dark { "dark" } else { "light" }, "display-mode" => "browser", "environment-blending" => "opaque", _ => "",
     }
 }
 

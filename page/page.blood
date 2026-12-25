@@ -67,6 +67,8 @@ pub service Web {
     fn post(way: u32, key: str, text: str, parts: Vec<Vec<u8>>) { }
     /// Something about a window in another process.
     fn kin(what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) { }
+    /// Asks the user something and waits: whether they agreed, and what they typed.
+    fn ask(kind: str, text: str, given: str) -> (bool, str) { (kind == "confirm", given.clone()) }
     /// Sets cookies as a page's scripts may, and answers with those they may see, as a jar's lines.
     fn bake(lines: Vec<str>) -> str { "" }
 }
@@ -93,7 +95,7 @@ pub fn read_file(url: str) -> Answer needs { std.sys.Fs } {
     Answer { url: url.clone(), kind: kind_of(path), body: move body }
 }
 
-priv fn kind_of(path: str) -> str {
+pub fn kind_of(path: str) -> str {
     let low = std.text.ascii_lower_str(path)
     for (end, kind) in [(".html", "text/html"), (".htm", "text/html"), (".xhtml", "application/xhtml+xml"), (".xht", "application/xhtml+xml"), (".xml", "application/xml"), (".css", "text/css"), (".js", "text/javascript"), (".mjs", "text/javascript"), (".svg", "image/svg+xml"), (".png", "image/png"), (".jpg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".json", "application/json"), (".txt", "text/plain")] {
         if low.ends_with(end) { return kind.clone() }
@@ -139,7 +141,7 @@ pub fn Page.pictured(mut p: Page, id: u32, w: u64, h: u64, move px: Vec<u8>) {
     for node in p.strangers.keys() {
         if (p.strangers.lookup(node) ?? Stranger { id: 0 }).id != id { continue }
         let key = "frame:$id"
-        let _ = p.pics.by_url.insert(key.clone(), float.paint.shot(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }))
+        let _ = p.pics.by_url.insert(key.clone(), float.paint.Shot { img: image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }, w: w.to_f64() / p.screen.zoom, h: h.to_f64() / p.screen.zoom, ratio: w.to_f64() / h.to_f64() })
         let _ = p.pics.of.insert(node, key)
         p.looks += 1
         return
@@ -518,8 +520,8 @@ priv fn Page.settle(mut p: Page) {
 }
 
 /// Gives the page another size, and room for its media queries to change their minds.
-pub fn Page.resize(mut p: Page, w: f64, h: f64) {
-    p.screen = float.css.Screen { width: w, height: h }
+pub fn Page.resize(mut p: Page, w: f64, h: f64, zoom: f64, dark: bool) {
+    p.screen = float.css.Screen { width: w, height: h, zoom, dark }
     p.touch(SHEETS)
 }
 
@@ -708,7 +710,7 @@ priv fn Page.stylist_for(mut p: Page, doc: u32, screen: float.css.Screen) -> flo
         if p.doc.nodes[frame].owner != doc || p.doc.top_of(frame) == frame { continue }
         let size = p.views.lookup(frame) ?? float.layout.Extent { w: 300.0, h: 150.0 }
         let inner = p.doc.frames.lookup(frame) ?? float.dom.NIL
-        out.add_frame(inner, p.stylist_for(inner, float.css.Screen { width: size.w, height: size.h }))
+        out.add_frame(inner, p.stylist_for(inner, float.css.Screen { width: size.w, height: size.h, zoom: p.screen.zoom, dark: p.screen.dark }))
     }
     out
 }
@@ -968,12 +970,12 @@ priv fn Page.draw_vectors(mut p: Page, e: float.layout.Engine) {
                 let w = std.num.clamp(std.f64.round(box.w - box.border[1] - box.border[3] - box.pad[1] - box.pad[3]), 0.0, 4096.0)
                 let h = std.num.clamp(std.f64.round(box.h - box.border[0] - box.border[2] - box.pad[0] - box.pad[2]), 0.0, 4096.0)
                 if w >= 1.0 && h >= 1.0 {
-                    let key = "svg:$w,$h:${p.pics.sprites.len()}"
+                    let key = "svg:$w,$h,${p.screen.zoom}:${p.pics.sprites.len()}"
                     let seen: Map<str, bool> = Map.new()
                     p.describe(at, mut key, mut seen)
                     if !p.pics.by_url.contains(key) {
-                        let img = float.paint.draw_svg(p.doc, p.stylist, mut p.styles, e.faces, p.pics, at, w.to_u64(), h.to_u64())
-                        p.pics.by_url.insert(key.clone(), float.paint.shot(img))
+                        let img = float.paint.draw_svg(p.doc, p.stylist, mut p.styles, e.faces, p.pics, at, std.num.min(std.f64.round(w * p.screen.zoom), 8192.0).to_u64(), std.num.min(std.f64.round(h * p.screen.zoom), 8192.0).to_u64())
+                        p.pics.by_url.insert(key.clone(), float.paint.Shot { img, w, h, ratio: w / h })
                     }
                     let _ = used.insert(key.clone(), true)
                     p.pics.of.insert(at, key)

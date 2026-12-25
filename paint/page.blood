@@ -70,7 +70,7 @@ priv fn fade(c: float.css.Rgba, alpha: f64) -> float.css.Rgba {
 /// Paints the page with its point `sx`, `sy` at the canvas's top left corner, with `marks` also where
 /// things that scroll by themselves are at.
 pub fn draw(mut c: Canvas, e: float.layout.Engine, extras: float.css.Extras, pics: Pictures, sx: f64, sy: f64, marks: bool) {
-    let whole = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    let whole = c.size()
     c.fill(whole, whole, float.css.Rgba { r: 255, g: 255, b: 255 })
     let p = Painter { skip: float.layout.NIL, marks }
     // The root element's background covers the canvas, or the body's when it has none.
@@ -197,7 +197,7 @@ priv fn Painter.context(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
             return
         }
     }
-    let whole = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    let whole = c.size()
     let seen = at.clip.meet(whole)
     if seen.is_empty() { return }
     let area = p.inner_reach(e, x, id, at)
@@ -207,7 +207,7 @@ priv fn Painter.context(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
         let fx: view float.css.Effects = x.effects[s.effects]
         room = spill(fx.filters)
         area = grown(area, room)
-        if fx.behind.len() > 0 && fx.matrix(b.w, b.h) is .None { frost(mut c, fx.behind, snap(Rect { x: at.x, y: at.y, w: b.w, h: b.h }), radii(s, Rect { w: b.w, h: b.h }), seen) }
+        if fx.behind.len() > 0 && fx.matrix(b.w, b.h) is .None { frost(mut c, fx.behind, c.snap(Rect { x: at.x, y: at.y, w: b.w, h: b.h }), radii(s, Rect { w: b.w, h: b.h }), seen) }
         if fx.matrix(b.w, b.h) is .Some(m) {
             // From measuring at the box's corner to measuring at the canvas's.
             let there = float.css.multiply(float.css.multiply([1.0, 0.0, 0.0, 1.0, at.x, at.y], m), [1.0, 0.0, 0.0, 1.0, 0.0 - at.x, 0.0 - at.y])
@@ -222,30 +222,30 @@ priv fn Painter.context(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
         area = area.meet(seen)
     }
     if area.is_empty() || seen.is_empty() { return }
-    let x0 = std.f64.floor(area.x)
-    let y0 = std.f64.floor(area.y)
-    let w = std.num.min(std.f64.ceil(area.x + area.w) - x0, 6000.0)
-    let h = std.num.min(std.f64.ceil(area.y + area.h) - y0, 6000.0)
-    let g = c.part(w.to_u64(), h.to_u64())
+    let x0 = c.floor(area.x)
+    let y0 = c.floor(area.y)
+    let w = std.num.min(c.ceil(area.x + area.w) - x0, 6000.0)
+    let h = std.num.min(c.ceil(area.y + area.h) - y0, 6000.0)
+    let g = c.part(w, h)
     let all = Rect { w, h }
     p.stack(mut g, e, x, pics, id, Place { x: at.x - x0, y: at.y - y0, clip: all, alpha: 1.0 })
     let box = Rect { x: at.x - x0, y: at.y - y0, w: b.w, h: b.h }
     if s.effects != float.css.NONE {
         let fx: view float.css.Effects = x.effects[s.effects]
         for f in fx.filters { g.filter(f) }
-        if fx.shape is .Some(shape) { g.keep(rasterize(outline(shape, box))) }
+        if fx.shape is .Some(shape) { g.keep(g.shape(outline(shape, box))) }
     }
     if s.mask != float.css.NONE {
-        let m = g.part(w.to_u64(), h.to_u64())
+        let m = g.part(w, h)
         p.layers(mut m, x.backs[s.mask], pics, box, NO_EDGES, b.border, b.pad, all, 1.0, false)
         g.keep(m.opacity())
-        g.join(move m, 0, 0, Rect {}, 0.0)
+        g.join(move m, 0.0, 0.0, Rect {}, 0.0)
     }
     let alpha = at.alpha * s.opacity
     if turn is .Some(back) {
         c.join_turned(move g, float.css.multiply([1.0, 0.0, 0.0, 1.0, 0.0 - x0, 0.0 - y0], back), seen, alpha)
     } else {
-        c.join(move g, x0.to_i64(), y0.to_i64(), seen, alpha)
+        c.join(move g, x0, y0, seen, alpha)
     }
 }
 
@@ -265,20 +265,22 @@ priv fn Painter.inner_reach(p: Painter, e: float.layout.Engine, x: float.css.Ext
 
 /// Filters what is already behind a box.
 priv fn frost(mut c: Canvas, list: Vec<float.css.Filter>, r: Rect, round: [f64; 4], clip: Rect) {
-    let whole = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
-    let area = grown(r.meet(clip), spill(list)).meet(whole)
+    let whole = c.size()
+    let area = c.snap(grown(r.meet(clip), spill(list)).meet(whole))
     if area.is_empty() { return }
-    let g = c.part(area.w.to_u64(), area.h.to_u64())
-    for y in 0..g.h {
-        for x in 0..g.w {
-            let from = ((area.y.to_u64() + y) * c.w + area.x.to_u64() + x) * 4
+    let g = c.part(area.w, area.h)
+    let left = std.f64.round(area.x * c.zoom).to_u64()
+    let top = std.f64.round(area.y * c.zoom).to_u64()
+    for y in 0..std.num.min(g.h, c.h - std.num.min(top, c.h)) {
+        for x in 0..std.num.min(g.w, c.w - std.num.min(left, c.w)) {
+            let from = ((top + y) * c.w + left + x) * 4
             for k in 0..4u64 { g.px[(y * g.w + x) * 4 + k] = c.px[from + k] }
         }
     }
     for f in list { g.filter(f) }
     for i in 0..g.w * g.h { g.px[i * 4 + 3] = 255 }
-    g.keep(rasterize(rounded(Rect { x: r.x - area.x, y: r.y - area.y, ..r }, round)))
-    c.join(move g, area.x.to_i64(), area.y.to_i64(), clip, 1.0)
+    g.keep(g.shape(rounded(Rect { x: r.x - area.x, y: r.y - area.y, ..r }, round)))
+    c.join(move g, area.x, area.y, clip, 1.0)
 }
 
 /// The outline of a `clip-path`.
@@ -331,14 +333,14 @@ priv fn Painter.stack(p: Painter, mut c: Canvas, e: float.layout.Engine, x: floa
     if inner.clip.is_empty() { return }
     let b: view float.layout.Box = e.t.boxes[id]
     if rounds(s) && b.first != float.layout.NIL {
-        let r = snap(Rect { x: here.x, y: here.y, w: b.w, h: b.h })
-        let area = snap(inner.clip.meet(Rect { w: c.w.to_f64(), h: c.h.to_f64() }))
+        let r = c.snap(Rect { x: here.x, y: here.y, w: b.w, h: b.h })
+        let area = c.snap(inner.clip.meet(c.size()))
         if area.is_empty() { return }
-        let g = c.part(area.w.to_u64(), area.h.to_u64())
+        let g = c.part(area.w, area.h)
         p.contents(mut g, e, x, pics, id, Place { x: here.x - area.x, y: here.y - area.y, clip: Rect { w: area.w, h: area.h }, alpha: here.alpha })
         let hole = shrink(r, b.border)
-        g.keep(rasterize(rounded(Rect { x: hole.x - area.x, y: hole.y - area.y, ..hole }, less(radii(s, r), b.border))))
-        c.join(move g, area.x.to_i64(), area.y.to_i64(), area, 1.0)
+        g.keep(g.shape(rounded(Rect { x: hole.x - area.x, y: hole.y - area.y, ..hole }, less(radii(s, r), b.border))))
+        c.join(move g, area.x, area.y, area, 1.0)
         p.mark(mut c, e, id, here)
         return
     }
@@ -517,7 +519,7 @@ priv fn Painter.marker(p: Painter, mut c: Canvas, e: float.layout.Engine, id: u3
         if own.marker is .Square { c.fill(r, at.clip, col) } else {
             let shape = rounded(r, [size / 2.0, size / 2.0, size / 2.0, size / 2.0])
             if own.marker is .Circle { shape.push(reversed(rounded(shrink(r, [1.0, 1.0, 1.0, 1.0]), [size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0]))) }
-            c.fill_mask(rasterize(shape), 0, 0, at.clip, .Flat(col))
+            c.fill_mask(c.shape(shape), 0, 0, at.clip, .Flat(col))
         }
         return
     }
@@ -541,12 +543,12 @@ priv fn Painter.replaced(p: Painter, mut c: Canvas, s: float.css.Style, shot: Sh
         c.picture(shot.img, r, clip, at.alpha)
         return
     }
-    let area = snap(clip.meet(box).meet(Rect { w: c.w.to_f64(), h: c.h.to_f64() }))
+    let area = c.snap(clip.meet(box).meet(c.size()))
     if area.is_empty() { return }
-    let g = c.part(area.w.to_u64(), area.h.to_u64())
+    let g = c.part(area.w, area.h)
     g.picture(shot.img, Rect { x: r.x - area.x, y: r.y - area.y, ..r }, Rect { w: area.w, h: area.h }, 1.0)
-    g.keep(rasterize(rounded(Rect { x: box.x - area.x, y: box.y - area.y, ..box }, round)))
-    c.join(move g, area.x.to_i64(), area.y.to_i64(), area, at.alpha)
+    g.keep(g.shape(rounded(Rect { x: box.x - area.x, y: box.y - area.y, ..box }, round)))
+    c.join(move g, area.x, area.y, area, at.alpha)
 }
 
 /// Text of which some is selected.
@@ -582,12 +584,12 @@ priv fn Painter.words(p: Painter, mut c: Canvas, faces: Faces, extras: float.css
                 continue
             }
             let room = std.f64.ceil(sh.blur * 1.5)
-            let area = snap(grown(Rect { x: x + sh.x, y: y + sh.y - s.font_size, w, h: s.font_size * 1.4 }, room).meet(grown(at.clip.meet(Rect { w: c.w.to_f64(), h: c.h.to_f64() }), room)))
+            let area = c.snap(grown(Rect { x: x + sh.x, y: y + sh.y - s.font_size, w, h: s.font_size * 1.4 }, room).meet(grown(at.clip.meet(c.size()), room)))
             if area.is_empty() { continue }
-            let g = c.part(area.w.to_u64(), area.h.to_u64())
+            let g = c.part(area.w, area.h)
             p.text(mut g, faces, st, text, from, to, x + sh.x - area.x, y + sh.y - area.y, w, Place { clip: Rect { w: area.w, h: area.h }, alpha: 1.0, ..at })
             g.filter(.Blur(sh.blur / 2.0))
-            c.join(move g, area.x.to_i64(), area.y.to_i64(), at.clip, at.alpha)
+            c.join(move g, area.x, area.y, at.clip, at.alpha)
         }
     }
     p.text(mut c, faces, s, text, from, to, x, y, w, at)
@@ -610,10 +612,10 @@ priv fn Painter.text(p: Painter, mut c: Canvas, faces: Faces, s: float.css.Style
         if code == 32 || code == 0xa0 { pen += s.word_spacing }
         i += n
     }
-    let thick = std.num.max(std.f64.round(s.font_size / 16.0), 1.0)
-    if s.underline { c.fill(Rect { x, y: std.f64.round(y + s.font_size * 0.1), w, h: thick }, at.clip, col) }
-    if s.strike { c.fill(Rect { x, y: std.f64.round(y - s.font_size * 0.28), w, h: thick }, at.clip, col) }
-    if s.overline { c.fill(Rect { x, y: std.f64.round(y - s.font_size * 0.9), w, h: thick }, at.clip, col) }
+    let thick = std.num.max(std.f64.round(s.font_size / 16.0 * c.zoom), 1.0) / c.zoom
+    if s.underline { c.fill(Rect { x, y: c.round(y + s.font_size * 0.1), w, h: thick }, at.clip, col) }
+    if s.strike { c.fill(Rect { x, y: c.round(y - s.font_size * 0.28), w, h: thick }, at.clip, col) }
+    if s.overline { c.fill(Rect { x, y: c.round(y - s.font_size * 0.9), w, h: thick }, at.clip, col) }
 }
 
 priv fn Painter.decorate(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, pics: Pictures, id: u32, at: Place) {
@@ -650,15 +652,9 @@ priv fn reversed(shape: Vec<Vec<Point>>) -> Vec<Point> {
     out
 }
 
-priv fn snap(r: Rect) -> Rect {
-    let x = std.f64.round(r.x)
-    let y = std.f64.round(r.y)
-    Rect { x, y, w: std.f64.round(r.x + r.w) - x, h: std.f64.round(r.y + r.h) - y }
-}
-
 /// Paints a box's shadows, background, border and outline. `block` holds the text of `own`.
 priv fn Painter.box(p: Painter, mut c: Canvas, e: float.layout.Engine, s: float.css.Style, x: float.css.Extras, pics: Pictures, box: Rect, edges: [f64; 4], pads: [f64; 4], block: u32, own: u32, at: Place) {
-    let r = snap(box)
+    let r = c.snap(box)
     let round = radii(s, r)
     let clip = at.clip
     let alpha = at.alpha
@@ -666,13 +662,13 @@ priv fn Painter.box(p: Painter, mut c: Canvas, e: float.layout.Engine, s: float.
     let cut = s.back != float.css.NONE && x.backs[s.back].clip[x.backs[s.back].clip.len() - 1] == .Text
     if cut {
         // The text is a window onto the background.
-        let area = snap(r.meet(clip).meet(Rect { w: c.w.to_f64(), h: c.h.to_f64() }))
+        let area = c.snap(r.meet(clip).meet(c.size()))
         if !area.is_empty() {
             let all = Rect { w: area.w, h: area.h }
-            let g = c.part(area.w.to_u64(), area.h.to_u64())
+            let g = c.part(area.w, area.h)
             g.fill(all, all, s.background)
             p.layers(mut g, x.backs[s.back], pics, Rect { x: r.x - area.x, y: r.y - area.y, ..r }, NO_EDGES, edges, pads, all, 1.0, false)
-            let m = g.part(area.w.to_u64(), area.h.to_u64())
+            let m = g.part(area.w, area.h)
             let q = Painter { skip: p.skip, shape: true }
             let there = Place { x: at.x - area.x, y: at.y - area.y, clip: all, alpha: 1.0 }
             if block == own {
@@ -686,15 +682,15 @@ priv fn Painter.box(p: Painter, mut c: Canvas, e: float.layout.Engine, s: float.
                 }
             }
             g.keep(m.opacity())
-            g.join(move m, 0, 0, Rect {}, 0.0)
-            c.join(move g, area.x.to_i64(), area.y.to_i64(), clip, alpha)
+            g.join(move m, 0.0, 0.0, Rect {}, 0.0)
+            c.join(move g, area.x, area.y, clip, alpha)
         }
     } else {
         if s.background.a > 0 {
             let col = fade(s.background, alpha)
             let (hole, bend) = if s.back != float.css.NONE { edge_box(x.backs[s.back].clip[x.backs[s.back].clip.len() - 1], r, round, edges, pads) } else { (r, round) }
             if bend[0] + bend[1] + bend[2] + bend[3] > 0.0 && !hole.is_empty() {
-                c.fill_mask(rasterize(rounded(hole, bend)), 0, 0, clip, .Flat(col))
+                c.fill_mask(c.shape(rounded(hole, bend)), 0, 0, clip, .Flat(col))
             } else {
                 c.fill(hole, clip, col)
             }
@@ -722,9 +718,9 @@ priv fn shadows(mut c: Canvas, list: Vec<float.css.Shadow>, r: Rect, round: [f64
         for k in 0..4u64 { if bend[k] > 0.0 { bend[k] = std.num.max(bend[k] + by, 0.0) } }
         if !inner {
             if cast.is_empty() || cast.meet(grown(clip, sh.blur * 2.0)).is_empty() || cast.w > 4096.0 || cast.h > 4096.0 { continue }
-            let m = blurred(rasterize(rounded(cast, bend)), sh.blur)
+            let m = blurred(c.shape(rounded(cast, bend)), sh.blur * c.zoom)
             // Nothing of a shadow shows through the box that casts it.
-            m.cut(rasterize(rounded(r, round)))
+            m.cut(c.shape(rounded(r, round)))
             c.fill_mask(m, 0, 0, clip, .Flat(fade(sh.color, alpha)))
             continue
         }
@@ -733,10 +729,10 @@ priv fn shadows(mut c: Canvas, list: Vec<float.css.Shadow>, r: Rect, round: [f64
         let frame = grown(r, sh.blur * 2.0 + std.num.max(std.f64.abs(sh.x), std.f64.abs(sh.y)) + 2.0)
         let shape = rounded(frame, NO_EDGES)
         if !cast.is_empty() { shape.push(reversed(rounded(cast, bend))) }
-        let m = blurred(rasterize(shape), sh.blur)
+        let m = blurred(c.shape(shape), sh.blur * c.zoom)
         let outside = rounded(grown(frame, sh.blur * 2.0 + 4.0), NO_EDGES)
         outside.push(reversed(rounded(r, round)))
-        m.cut(rasterize(outside))
+        m.cut(c.shape(outside))
         c.fill_mask(m, 0, 0, clip.meet(r), .Flat(fade(sh.color, alpha)))
     }
 }
@@ -761,7 +757,7 @@ priv fn Painter.layers(p: Painter, mut c: Canvas, b: float.css.Backs, pics: Pict
         let .Some(pic) = b.pictures[i] else { continue }
         let (hole, bend) = if canvas { (clip, NO_EDGES) } else { edge_box(b.clip[i % b.clip.len()], r, round, edges, pads) }
         let (o, _) = edge_box(b.origin[i % b.origin.len()], r, NO_EDGES, edges, pads)
-        let area = snap(hole.meet(clip).meet(Rect { w: c.w.to_f64(), h: c.h.to_f64() }))
+        let area = c.snap(hole.meet(clip).meet(c.size()))
         if area.is_empty() || o.is_empty() { continue }
         let nw: f64 = 0.0
         let nh: f64 = 0.0
@@ -781,17 +777,17 @@ priv fn Painter.layers(p: Painter, mut c: Canvas, b: float.css.Backs, pics: Pict
         if !across && !down && !(pic is .Url) {
             let covers = t.x <= hole.x + 0.5 && t.y <= hole.y + 0.5 && t.x + w >= hole.x + hole.w - 0.5 && t.y + h >= hole.y + hole.h - 0.5
             if covers || !bent {
-                let shape = if bent { rounded(hole, bend) } else { rounded(snap(t).meet(area), NO_EDGES) }
-                if snap(t).meet(area).is_empty() || hole.h > 20000.0 && bent { continue }
-                c.fill_mask(rasterize(shape), 0, 0, area, ink_of(pic, t, alpha))
+                let shape = if bent { rounded(hole, bend) } else { rounded(c.snap(t).meet(area), NO_EDGES) }
+                if c.snap(t).meet(area).is_empty() || hole.h > 20000.0 && bent { continue }
+                c.fill_mask(c.shape(shape), 0, 0, area, ink_of(pic, t, alpha))
                 continue
             }
         }
         if bent {
-            let g = c.part(area.w.to_u64(), area.h.to_u64())
+            let g = c.part(area.w, area.h)
             tiles(mut g, pic, pics, Rect { x: t.x - area.x, y: t.y - area.y, ..t }, across, down, Rect { w: area.w, h: area.h }, 1.0)
-            g.keep(rasterize(rounded(Rect { x: hole.x - area.x, y: hole.y - area.y, ..hole }, bend)))
-            c.join(move g, area.x.to_i64(), area.y.to_i64(), area, alpha)
+            g.keep(g.shape(rounded(Rect { x: hole.x - area.x, y: hole.y - area.y, ..hole }, bend)))
+            c.join(move g, area.x, area.y, area, alpha)
         } else {
             tiles(mut c, pic, pics, t, across, down, area, alpha)
         }
@@ -825,13 +821,13 @@ priv fn tile_size(fill: float.css.Fill, o: Rect, nw: f64, nh: f64, ratio: f64) -
 priv fn tiles(mut c: Canvas, pic: float.css.Picture, pics: Pictures, t: Rect, across: bool, down: bool, area: Rect, alpha: f64) {
     if !(pic is .Url) {
         // A gradient turns into a picture of one tile first.
-        let w = std.num.clamp(std.f64.round(t.w), 1.0, 4096.0).to_u64()
-        let h = std.num.clamp(std.f64.round(t.h), 1.0, 4096.0).to_u64()
-        let ink = ink_of(pic, Rect { w: w.to_f64(), h: h.to_f64() }, 1.0)
+        let w = std.num.clamp(std.f64.round(t.w * c.zoom), 1.0, 4096.0).to_u64()
+        let h = std.num.clamp(std.f64.round(t.h * c.zoom), 1.0, 4096.0).to_u64()
+        let ink = ink_of(pic, Rect { w: w.to_f64() / c.zoom, h: h.to_f64() / c.zoom }, 1.0)
         let px = Vec.with_capacity<u8>(w * h * 4)
         for y in 0..h {
             for x in 0..w {
-                let v = ink.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
+                let v = ink.at((x.to_f64() + 0.5) / c.zoom, (y.to_f64() + 0.5) / c.zoom)
                 px.push(v.r)
                 px.push(v.g)
                 px.push(v.b)
@@ -890,11 +886,14 @@ priv fn ring(mut c: Canvas, r: Rect, round: [f64; 4], edges: [f64; 4], clip: Rec
     if !inner.is_empty() {
         shape.push(reversed(rounded(inner, less(round, edges))))
     }
-    c.fill_mask(rasterize(shape), 0, 0, clip, .Flat(col))
+    c.fill_mask(c.shape(shape), 0, 0, clip, .Flat(col))
 }
 
-priv fn Painter.borders(p: Painter, mut c: Canvas, s: float.css.Style, r: Rect, round: [f64; 4], e: [f64; 4], clip: Rect, alpha: f64) {
-    if e[0] + e[1] + e[2] + e[3] <= 0.0 || r.is_empty() { return }
+priv fn Painter.borders(p: Painter, mut c: Canvas, s: float.css.Style, r: Rect, round: [f64; 4], wide: [f64; 4], clip: Rect, alpha: f64) {
+    if wide[0] + wide[1] + wide[2] + wide[3] <= 0.0 || r.is_empty() { return }
+    // Borders are whole pixels thick, and at least one.
+    let e = wide
+    if c.zoom != 1.0 { for i in 0..4u64 { if e[i] > 0.0 { e[i] = std.num.max(std.f64.floor(e[i] * c.zoom + 0.01), 1.0) / c.zoom } } }
     let cols: [float.css.Rgba; 4] = [s.color, s.color, s.color, s.color]
     let same = true
     let plain = true
@@ -936,7 +935,7 @@ priv fn Painter.borders(p: Painter, mut c: Canvas, s: float.css.Style, r: Rect, 
                 }
             },
             .Double => {
-                let t = std.num.max(std.f64.round(e[i] / 3.0), 1.0)
+                let t = std.num.max(std.f64.round(e[i] * c.zoom / 3.0), 1.0) / c.zoom
                 if i == 0 || i == 2 {
                     c.fill(Rect { h: t, ..side }, clip, cols[i])
                     c.fill(Rect { y: side.y + e[i] - t, h: t, ..side }, clip, cols[i])
@@ -946,7 +945,7 @@ priv fn Painter.borders(p: Painter, mut c: Canvas, s: float.css.Style, r: Rect, 
                 }
             },
             _ => {
-                if same || e[i] <= 1.0 {
+                if same || e[i] * c.zoom <= 1.0 {
                     // Leave the corners to the top and bottom, so translucent sides don't overlap.
                     c.fill(if i == 1 || i == 3 { Rect { y: r.y + e[0], h: r.h - e[0] - e[2], ..side } } else { side }, clip, cols[i])
                 } else {
@@ -961,7 +960,7 @@ priv fn Painter.borders(p: Painter, mut c: Canvas, s: float.css.Style, r: Rect, 
                     let jf = Point { x: r.x + e[3], y: y1 - e[2] }
                     let shape: Vec<Point> = match i { 0 => [a, b, ib, ia], 1 => [b, d, id, ib], 2 => [d, f, jf, id], _ => [f, a, ia, jf] }
                     let all: Vec<Vec<Point>> = [shape]
-                    c.fill_mask(rasterize(all), 0, 0, clip, .Flat(cols[i]))
+                    c.fill_mask(c.shape(all), 0, 0, clip, .Flat(cols[i]))
                 }
             },
         }

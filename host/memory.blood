@@ -1,0 +1,262 @@
+/// What the browser remembers for its user: where they have been, what they have marked, how
+/// large they like a site, and what they have set. It is all plain text files under one folder.
+namespace float.host
+
+/// A page the user has been to.
+pub struct Spot {
+    pub url: str
+    pub title: str
+    /// When they last were there, in milliseconds since 1970, and how often.
+    pub last: f64
+    pub times: u64 = 1
+}
+
+pub struct Memory {
+    home: str
+    /// Oldest first.
+    pub spots: Vec<Spot> = []
+    priv at: Map<str, u64> = Map.new()
+    /// Addresses and titles, in the order they were marked.
+    pub marks: Vec<(str, str)> = []
+    pub zooms: Map<str, f64> = Map.new()
+    pub set: Map<str, str> = Map.new()
+    /// What the files looked like when they were read.
+    priv seen: str = ""
+}
+
+priv const FILES: [str; 4] = ["history", "marks", "zooms", "settings"]
+/// How many visits are kept.
+priv const MOST: u64 = 20000
+
+/// The memory kept under `home`.
+pub fn recall(home: str) -> Memory needs { std.sys.Fs } {
+    let m = Memory { home: home.clone() }
+    m.refresh()
+    m
+}
+
+priv fn Memory.stamp(m: Memory) -> str needs { std.sys.Fs } {
+    let out = ""
+    for f in FILES { if (try std.sys.Fs.stat("${m.home}/$f")).ok() is .Some(s) { out.push("${s.len} ${s.modified.ns} ") } else { out.push("- ") } }
+    out
+}
+
+priv fn Memory.read(m: Memory, file: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${m.home}/$file") catch { _ => return [] }
+    [[p.clone() for p in line.split("\t")] for line in text.split("\n") if !line.is_empty()]
+}
+
+/// Reads the files again if another window has changed them.
+pub fn Memory.refresh(mut m: Memory) needs { std.sys.Fs } {
+    let now = m.stamp()
+    if now == m.seen { return }
+    m.seen = now
+    m.spots = []
+    m.at = Map.new()
+    m.zooms = Map.new()
+    m.set = Map.new()
+    let lines = m.read("history")
+    for l in lines { if l.len() == 3 { m.note(l[1], l[2], std.num.parse_u64(l[0]) ?? 0) } }
+    m.marks = [(l[0].clone(), l[1].clone()) for l in m.read("marks") if l.len() == 2]
+    for l in m.read("zooms") { if l.len() == 2 { let _ = m.zooms.insert(l[0].clone(), (std.num.parse_u64(l[1]) ?? 100).to_f64() / 100.0) } }
+    for l in m.read("settings") { if l.len() == 2 { let _ = m.set.insert(l[0].clone(), l[1].clone()) } }
+    if lines.len() > 2 * MOST { m.write_spots() }
+}
+
+/// A line of the history. One with the time and address of an earlier one only gives its title.
+priv fn Memory.note(mut m: Memory, url: str, title: str, when: u64) {
+    if m.at.lookup(url) is .Some(i) {
+        if m.spots[i].last != when.to_f64() { m.spots[i].times += 1 }
+        m.spots[i].last = when.to_f64()
+        if !title.is_empty() { m.spots[i].title = title.clone() }
+        return
+    }
+    let _ = m.at.insert(url.clone(), m.spots.len())
+    m.spots.push(Spot { url: url.clone(), title: title.clone(), last: when.to_f64() })
+}
+
+priv fn flat(t: str) -> str { let out = t.clone(); for c in ["\t", "\n", "\r"] { out = out.replace(c, " ") }; out }
+
+priv fn Memory.keep(mut m: Memory, file: str, lines: Vec<str>) needs { std.sys.Fs } {
+    let text = ""
+    for l in lines { text.push(l); text.push("\n") }
+    std.sys.Fs.write("${m.home}/$file", std.bytes.of_str(text)) ?? ()
+    m.seen = m.stamp()
+}
+
+priv fn Memory.write_spots(mut m: Memory) needs { std.sys.Fs } {
+    let list: Vec<(u64, str)> = [(s.last.to_u64(), "${s.last.to_u64()}\t${s.url}\t${s.title}") for s in m.spots]
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    let from = if list.len() > MOST { list.len() - MOST } else { 0 }
+    m.keep("history", [list[i].1.clone() for i in from..list.len()])
+}
+
+/// Whether going somewhere leaves a trace.
+priv fn counts(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://") }
+
+/// Remembers a visit, or the title of the page visited.
+pub fn Memory.visit(mut m: Memory, url: str, title: str, when: f64) needs { std.sys.Fs } {
+    if !counts(url) || url.len() > 2000 { return }
+    m.refresh()
+    let line = "${when.to_u64()}\t${flat(url)}\t${flat(title)}\n"
+    m.note(flat(url), flat(title), when.to_u64())
+    let path = "${m.home}/history"
+    if !(std.sys.Fs.exists(path) ?? false) { std.sys.Fs.write(path, []) ?? () }
+    let _ = add_to(path, std.bytes.of_str(line))
+    m.seen = m.stamp()
+}
+
+pub fn Memory.is_marked(m: Memory, url: str) -> bool { for x in m.marks { if x.0 == url { return true } }; false }
+
+/// Marks an address, or takes the mark away.
+pub fn Memory.mark(mut m: Memory, url: str, title: str) needs { std.sys.Fs } {
+    m.refresh()
+    if m.is_marked(url) { m.marks.retain(|x| x.0 != url) } else { m.marks.push((flat(url), flat(if title.is_empty() { url } else { title }))) }
+    m.keep("marks", ["${x.0}\t${x.1}" for x in m.marks])
+}
+
+/// What sizes are remembered by.
+pub fn host_of(url: str) -> str { let u = float.url.parse(url, .None) ?? float.url.Url {}; if u.host.is_empty() { u.scheme.clone() } else { u.host.clone() } }
+
+pub fn Memory.zoom_of(m: Memory, url: str) -> f64 { m.zooms.lookup(host_of(url)) ?? 1.0 }
+
+pub fn Memory.set_zoom(mut m: Memory, url: str, zoom: f64) needs { std.sys.Fs } {
+    m.refresh()
+    let host = host_of(url)
+    if zoom == 1.0 { let _ = m.zooms.remove(host) } else { let _ = m.zooms.insert(host, zoom) }
+    m.keep("zooms", ["$h\t${std.f64.round((m.zooms.lookup(h) ?? 1.0) * 100.0).to_u64()}" for h in m.zooms.keys()])
+}
+
+pub fn Memory.setting(m: Memory, name: str) -> str { m.set.lookup(name) ?? "" }
+
+pub fn Memory.change(mut m: Memory, name: str, value: str) needs { std.sys.Fs } {
+    m.refresh()
+    let _ = m.set.insert(name.clone(), flat(value))
+    m.keep("settings", ["$k\t${m.setting(k)}" for k in m.set.keys()])
+}
+
+/// The marked and visited pages that have every word typed in their address or title, best first.
+pub fn Memory.like(m: Memory, typed: str, most: u64) -> Vec<(str, str)> {
+    let words: Vec<str> = [std.text.ascii_lower_str(w) for w in typed.trim().split(" ") if !w.is_empty()]
+    if words.is_empty() { return [] }
+    let found: Vec<(f64, str, str)> = []
+    let had: Map<str, bool> = Map.new()
+    for x in m.marks {
+        let score = fits(x.0, x.1, words)
+        if score > 0.0 { found.push((score + 200.0, x.0.clone(), x.1.clone())); let _ = had.insert(x.0.clone(), true) }
+    }
+    let n = m.spots.len()
+    for i in 0..n {
+        let s: view Spot = m.spots[i]
+        let score = fits(s.url, s.title, words)
+        if score > 0.0 && !had.contains(s.url) { found.push((score + std.num.min(s.times, 50).to_f64() * 2.0 + (i + 1).to_f64() / n.to_f64() * 20.0, s.url.clone(), s.title.clone())) }
+    }
+    found.sort_by { a, b => if b.0 > a.0 { .Greater } else if b.0 < a.0 { .Less } else { .Equal } }
+    [(x.1.clone(), x.2.clone()) for x in found[..std.num.min(most, found.len())]]
+}
+
+priv fn fits(url: str, title: str, words: Vec<str>) -> f64 {
+    let at = std.text.ascii_lower_str(url)
+    let named = std.text.ascii_lower_str(title)
+    for w in words { if !at.contains(w) && !named.contains(w) { return 0.0 } }
+    let host = host_of(at)
+    if host.starts_with("www.") { host = host[4..].clone() }
+    if host.starts_with(words[0]) { 500.0 } else { 1.0 }
+}
+
+// ---- The browser's own pages ----
+
+priv const LOOK: str = "<meta charset=utf-8><style>:root { color-scheme: light dark } body { font: 15px/1.5 sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; background: #fff; color: #222 } h1 { font-size: 1.5rem; font-weight: 600 } h2 { font-size: 1rem; color: #667; margin: 1.5rem 0 .3rem } a { color: #1a5fd0; text-decoration: none } a:hover { text-decoration: underline } ul { list-style: none; padding: 0; margin: 0 } li { display: flex; gap: .8rem; padding: .2rem 0; align-items: baseline } li a:first-of-type { flex: none; max-width: 60%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis } li span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #889; font-size: 13px } li time { flex: none; width: 3rem; color: #889; font-size: 13px } .x { color: #99a } input, select, button { font: inherit; padding: .3rem .6rem; border: 1px solid #bbc; border-radius: 6px; background: transparent; color: inherit } input[type=search], input[type=text] { width: 100%; box-sizing: border-box } label { display: block; margin: 1rem 0 } p { color: #667 } @media (prefers-color-scheme: dark) { body { background: #1c1e22; color: #dde } a { color: #8ab4f8 } h2, p { color: #99a } }</style>"
+
+priv fn safe(t: str) -> str { t.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
+
+/// What one of the browser's own pages shows, after doing what the rest of its address says.
+/// `inside` tells that one of these pages asks, for a page of the web mustn't.
+pub fn own_page(url: str, home: str, inside: bool) -> Option<float.page.Answer> needs { std.sys.Fs } {
+    if !url.starts_with("about:") { return .None }
+    let rest = url[6..].clone()
+    let more = ""
+    if (try rest.find("?")).ok() is .Some(i) { more = rest[i + 1..].clone(); rest = rest[..i].clone() }
+    if !(rest is "history" | "bookmarks" | "settings") { return .None }
+    let m = recall(home)
+    let body = LOOK.clone()
+    let asks: Vec<(str, str)> = []
+    for part in more.split("&") {
+        let p: str = part.clone()
+        let i = p.find("=") catch { NotFound {} => { if !p.is_empty() { asks.push((p.clone(), "")) }; continue } }
+        let name = p[..i].clone()
+        let value = p[i + 1..].clone()
+        asks.push((name, float.url.decode(value.replace("+", " "))))
+    }
+    match rest {
+        "history" => {
+            if inside {
+                for a in asks {
+                    if a.0 == "clear" { m.spots = []; m.write_spots() }
+                    if a.0 == "forget" { m.spots.retain(|s| s.url != a.1); m.write_spots() }
+                }
+            }
+            body.push("<title>History</title><h1>History</h1><input type=search id=q placeholder=\"Search\" autofocus><div id=list>")
+            let list: Vec<(f64, u64)> = [(m.spots[i].last, i) for i in 0..m.spots.len()]
+            list.sort_by { a, b => if b.0 > a.0 { .Greater } else if b.0 < a.0 { .Less } else { .Equal } }
+            body.push("<ul>")
+            for x in list[..std.num.min(list.len(), 2000)] {
+                let s: view Spot = m.spots[x.1]
+                body.push("<li data-at=${s.last.to_u64()}><time></time><a href=\"${safe(s.url)}\">${safe(if s.title.is_empty() { s.url.clone() } else { s.title.clone() })}</a><span>${safe(s.url)}</span><a class=x title=Forget href=\"about:history?forget=${float.url.encode(s.url, "&#+%=\"'")}\">&times;</a></li>")
+            }
+            body.push("</ul></div>")
+            body.push(if list.is_empty() { "<p>Nothing here yet.</p>" } else { "<p><a href=\"about:history?clear\">Forget all of it</a></p>" })
+            body.push(DAYS)
+        },
+        "bookmarks" => {
+            if inside { for a in asks { if a.0 == "forget" && m.is_marked(a.1) { m.mark(a.1, "") } } }
+            body.push("<title>Bookmarks</title><h1>Bookmarks</h1><ul>")
+            for x in m.marks { body.push("<li><a href=\"${safe(x.0)}\">${safe(x.1)}</a><span>${safe(x.0)}</span><a class=x title=Remove href=\"about:bookmarks?forget=${float.url.encode(x.0, "&#+%=\"'")}\">&times;</a></li>") }
+            body.push("</ul>")
+            if m.marks.is_empty() { body.push("<p>Press Ctrl+D on a page to keep it here.</p>") }
+        },
+        _ => {
+            if inside { for a in asks { if a.0 is "search" | "start" | "scheme" { m.change(a.0, a.1.trim().clone()) } } }
+            let dark = m.setting("scheme") == "dark"
+            body.push("<title>Settings</title><h1>Settings</h1><form action=\"about:settings\"><label>Search with<input type=text name=search value=\"${safe(m.setting("search"))}\" placeholder=\"$SEARCH\"></label><label>Start with<input type=text name=start value=\"${safe(m.setting("start"))}\" placeholder=\"An empty page\"></label><label>Colors <select name=scheme><option value=light>Light</option><option value=dark${if dark { " selected" } else { "" }}>Dark</option></select></label><button>Save</button></form><p>What is typed takes the place of %s in the search address.</p>")
+            if inside && !asks.is_empty() { body.push("<p>Saved. New tabs follow it.</p>") }
+        },
+    }
+    .Some(float.page.Answer { url: "about:$rest", status: 200, kind: "text/html;charset=utf-8", body: std.bytes.of_str("<!doctype html>$body") })
+}
+
+pub const SEARCH: str = "https://duckduckgo.com/html/?q=%s"
+
+/// Puts the visits under their days, and finds those with a word.
+priv const DAYS: str = r##"<script>
+const list = document.querySelector("ul"), all = [...list.children], day = (d) => d.toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+let last = "";
+for (const e of all) {
+  const d = new Date(+e.dataset.at), t = day(d);
+  e.firstChild.textContent = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  if (t !== last) { const h = document.createElement("h2"); h.textContent = last = t; e.before(h); }
+}
+q.oninput = () => { const w = q.value.toLowerCase(); for (const e of all) e.hidden = !e.textContent.toLowerCase().includes(w), e.style.display = e.hidden ? "none" : ""; for (const h of list.querySelectorAll("h2")) { let n = h.nextElementSibling; while (n && n.localName === "li" && n.hidden) n = n.nextElementSibling; h.style.display = n && n.localName === "li" ? "" : "none"; } };
+</script>"##
+
+test "remembering" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let m = recall("/h")
+        m.visit("https://example.com/a", "", 1000.0)
+        m.visit("https://example.com/a", "The first", 1000.0)
+        m.visit("https://blood.dev/", "An example", 2000.0)
+        m.visit("about:history", "", 3000.0)
+        m.mark("https://marked.org/x", "Kept example")
+        m.set_zoom("https://example.com/b", 1.5)
+        let n = recall("/h")
+        assert n.spots.len() == 2 && n.spots[0].title == "The first" && n.spots[0].times == 1
+        assert [x.0.clone() for x in n.like("example", 5)] == ["https://example.com/a", "https://marked.org/x", "https://blood.dev/"]
+        assert n.like("first exa", 5).len() == 1 && n.like("", 5).is_empty()
+        assert n.zoom_of("https://example.com/") == 1.5 && n.is_marked("https://marked.org/x")
+        assert own_page("about:history?clear", "/h", false) is .Some(_)
+        assert recall("/h").spots.len() == 2
+        assert own_page("about:history?clear", "/h", true) is .Some(_)
+        assert recall("/h").spots.is_empty()
+    }
+}

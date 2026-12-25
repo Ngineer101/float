@@ -445,6 +445,9 @@ priv fn is_mark(c: u32) -> bool {
     }
 }
 
+/// How many UTF-16 units a text takes.
+priv fn units(t: str) -> u64 { let n: u64 = 0; for c: u32 in t.chars() { n += if c > 0xffff { 2 } else { 1 } }; n }
+
 fn Tree.input(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, id: u32) {
     let kind = std.text.ascii_lower_str(attr_or(d, node, "type", "text"))
     let style = t.boxes[id].style
@@ -468,7 +471,7 @@ fn Tree.input(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, i
                 t.styles[style].width = float.css.px(whole(attr_or(d, node, "size", "20"), 20).to_f64() * 8.0 + 17.0 + (if t.styles[style].border_box { 8.0 } else { 0.0 }))
             }
             let value = d.value_of(node)
-            if kind == "password" { value = "\u{2022}".repeat(value.len()) }
+            if kind == "password" { value = "\u{2022}".repeat(units(value)) }
             if value.is_empty() { t.hint(d, css, node, id) } else { t.add_text(id, value, node) }
             let text = t.boxes[t.boxes[id].last].style
             t.styles[text].space = .Pre

@@ -686,7 +686,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let n = w.page.at(vm.num_arg(a, 0) + w.page.scroll_x, vm.num_arg(a, 1) + w.page.scroll_y)
             return vm.wrap(mut w, n)
         },
-        .Screen => return vm.array([.Num(w.page.screen.width), .Num(w.page.screen.height)]),
+        .Screen => return vm.array([.Num(w.page.screen.width), .Num(w.page.screen.height), .Num(w.page.screen.zoom)]),
         .Media => { let q = vm.str_arg(a, 0); return .Bool(float.css.media_matches(float.css.tokenize(q), w.page.screen)) },
         .Url => {
             let text = vm.str_arg(a, 0)

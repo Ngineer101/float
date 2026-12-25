@@ -1,28 +1,98 @@
 <!doctype html>
 <meta charset=utf-8>
 <style>
+  :root { --back: #fff; --ink: #222; --soft: #889; --line: #b9bec6; --on: #3b7ded }
+  @media (prefers-color-scheme: dark) { :root { --back: #26282c; --ink: #dfe2e8; --soft: #99a0aa; --line: #4a4e56 } }
   * { box-sizing: border-box; margin: 0 }
-  body { background: #fff; color: #222; font: 13px sans-serif; border: 1px solid #b9bec6; padding: 3px 0; min-height: 100vh; cursor: default }
-  div { height: 24px; line-height: 24px; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-  div:hover, .at { background: #3b7ded; color: #fff }
-  .no { color: #aaa; background: none }
+  body { background: var(--back); color: var(--ink); font: 13px sans-serif; border: 1px solid var(--line); cursor: default; user-select: none }
+  body.list { padding: 3px 0; min-height: 100vh }
+  .list div { height: 24px; line-height: 24px; padding: 0 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  .list div:hover, .at { background: var(--on); color: #fff }
+  .list div.no { color: var(--soft); background: none }
+  .list div b { float: right; font-weight: 400; padding-left: 16px; opacity: .6 }
+  .list div i { font-style: normal; opacity: .6; padding-left: 8px }
+  form { padding: 16px }
+  h1 { font-size: 13px; font-weight: 600; margin-bottom: 8px }
+  p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; margin-bottom: 12px; font-size: 14px; user-select: text }
+  input[type=text], input[type=password] { display: block; width: 100%; height: 30px; padding: 0 8px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; font: 14px sans-serif; outline: 0 }
+  input:focus { border-color: var(--on) }
+  .foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px }
+  .foot label { flex: 1; color: var(--soft) }
+  button { height: 30px; min-width: 72px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; font: 13px sans-serif }
+  button.main { background: var(--on); border-color: var(--on); color: #fff }
+  #files { height: 290px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 12px }
+  #files div { display: flex; height: 24px; line-height: 24px; padding: 0 10px; gap: 10px }
+  #files span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  #files div.no { color: var(--soft) }
+  #files div.on { background: var(--on); color: #fff }
+  #files div.dir span { font-weight: 600 }
 </style>
 <body>
 <script>
-  let at = -1;
-  const mark = (i) => { document.querySelector(".at")?.classList.remove("at"); at = i; const e = document.body.children[i]; if (e) { e.classList.add("at"); e.scrollIntoView({ block: "nearest" }); } };
-  const pick = (i) => { if (!document.body.children[i]?.classList.contains("no")) location.href = "float:pick?" + i; };
+  let at = -1, keys = () => false;
+  const body = document.body, tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
+  const make = (name, props = {}, ...kids) => { const e = Object.assign(document.createElement(name), props); e.append(...kids); return e; };
+  const mark = (i) => { document.querySelector(".at")?.classList.remove("at"); at = i; const e = body.children[i]; if (e) { e.classList.add("at"); e.scrollIntoView({ block: "nearest" }); } };
+  const pick = (i) => { if (body.children[i] && !body.children[i].classList.contains("no")) tell("pick", i); };
+  /** A list to pick from. In a line, \u0001 comes before what can't be picked, and tabs before what stands beside it. */
   function show(items, first) {
-    document.body.replaceChildren(...items.map((text, i) => {
-      const d = document.createElement("div"), off = text.startsWith("\u0001");
-      d.textContent = (off ? text.slice(1) : text) || "\u00a0"; if (off) d.className = "no";
-      d.onmouseup = () => pick(i); return d;
+    body.className = "list";
+    body.replaceChildren(...items.map((text, i) => {
+      const off = text.startsWith("\u0001"), [name, key, more] = (off ? text.slice(1) : text).split("\t");
+      const d = make("div", { className: off ? "no" : "", onmouseup: () => pick(i) }, ...(key ? [make("b", { textContent: key })] : []), name || "\u00a0", ...(more ? [make("i", { textContent: more })] : []));
+      return d;
     }));
     mark(first);
+    keys = (e) => {
+      const n = body.children.length;
+      if (e.key === "ArrowDown") mark(Math.min(n - 1, at + 1)); else if (e.key === "ArrowUp") mark(Math.max(0, at - 1)); else if (e.key === "Enter" || e.key === " ") pick(at); else return false;
+      return true;
+    };
   }
-  onkeydown = (e) => {
-    const n = document.body.children.length;
-    if (e.key === "ArrowDown") mark(Math.min(n - 1, at + 1)); else if (e.key === "ArrowUp") mark(Math.max(0, at - 1)); else if (e.key === "Enter" || e.key === " ") pick(at); else return;
-    e.preventDefault();
-  };
+  /** How tall what is shown wants to be, for the window to ask. */
+  const fit = () => { document.title = Math.ceil(body.scrollHeight + 2); };
+  const panel = (...kids) => { body.className = ""; const f = make("form", {}, ...kids); body.replaceChildren(f); return f; };
+  /** Something a page says or wants to know. */
+  function ask(kind, host, text, given, again) {
+    const field = kind === "prompt" ? make("input", { type: "text", value: given }) : kind === "login" ? make("input", { type: "text", placeholder: "Name" }) : null, other = kind === "login" ? make("input", { type: "password", placeholder: "Password" }) : null;
+    const hush = again ? make("input", { type: "checkbox" }) : null;
+    const answer = (yes) => tell("answer", [yes ? 1 : 0, hush?.checked ? 1 : 0, field?.value ?? "", other?.value ?? ""].join("\n"));
+    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : "OK", onclick: () => answer(true) });
+    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: "Cancel", onclick: () => answer(false) })]), main);
+    panel(make("h1", { textContent: kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
+    keys = (e) => { if (e.key === "Escape") answer(kind === "alert"); else if (e.key === "Enter" && e.target.localName !== "button") answer(true); else return false; return true; };
+    fit(); (field ?? main).focus(); field?.select?.();
+  }
+  /** Files to pick from: names, what they are (0 a folder, 1 what is wanted, 2 something else) and sizes. */
+  function files(path, list, many, folder) {
+    const chosen = new Set(), where = make("input", { type: "text", value: path }), box = make("div", { id: "files" });
+    const open = make("button", { className: "main", type: "button", textContent: folder ? "Pick this folder" : "Open", onclick: () => done() });
+    const full = (name) => (path === "/" ? "" : path) + "/" + name;
+    const done = () => { if (folder) tell("files", [...chosen].map(full).join("\n") || path); else if (chosen.size) tell("files", [...chosen].map(full).join("\n")); };
+    let last = -1;
+    const lines = [[ "..", 0, "" ], ...list].map(([name, kind, size], i) => {
+      const d = make("div", { className: kind === 0 ? "dir" : kind === 1 && !folder ? "" : "no" }, make("span", { textContent: kind === 0 && name !== ".." ? name + "/" : name }), size);
+      d.onmousedown = (e) => {
+        last = i;
+        if (kind === 0 && !folder) return;
+        if (name === ".." || folder && kind) return;
+        const was = chosen.has(name); if (!many || !(e.ctrlKey || e.shiftKey)) { chosen.clear(); for (const x of lines) x.classList.remove("on"); }
+        if (!was || !e.ctrlKey) { chosen.add(name); d.classList.add("on"); }
+      };
+      d.onclick = (e) => { if (kind === 0 && !folder && e.detail === 1) tell("folder", name === ".." ? path.replace(/\/[^/]*$/, "") || "/" : full(name)); };
+      d.ondblclick = () => { if (kind === 0) tell("folder", name === ".." ? path.replace(/\/[^/]*$/, "") || "/" : full(name)); else done(); };
+      return d;
+    });
+    box.append(...lines);
+    panel(make("h1", { textContent: folder ? "Pick a folder" : many ? "Pick files" : "Pick a file" }), where, box, make("div", { className: "foot" }, make("button", { type: "button", textContent: "Cancel", onclick: () => tell("files") }), open));
+    keys = (e) => {
+      if (e.key === "Escape") tell("files");
+      else if (e.key === "Enter" && e.target.localName !== "button") { if (where.value !== path) tell("folder", where.value); else done(); }
+      else if (e.key === "ArrowDown" || e.key === "ArrowUp") { last = Math.max(0, Math.min(lines.length - 1, last + (e.key === "ArrowDown" ? 1 : -1))); lines[last].onmousedown({}); lines[last].scrollIntoView({ block: "nearest" }); }
+      else return false;
+      return true;
+    };
+    fit(); where.focus(); where.setSelectionRange(path.length, path.length);
+  }
+  onkeydown = (e) => { if (keys(e)) e.preventDefault(); };
 </script>

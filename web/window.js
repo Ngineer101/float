@@ -211,7 +211,7 @@ class Blob {
   slice(a = 0, b = this.size, type = "") { return new Blob([of(this).bytes.slice(a, b)], { type }); }
   text() { return Promise.resolve($.bytes(of(this).bytes)); } arrayBuffer() { return Promise.resolve(of(this).bytes.slice(0)); } bytes() { return Promise.resolve(new Uint8Array(of(this).bytes.slice(0))); } stream() { return streamOf(() => new Uint8Array(of(this).bytes)); }
 }
-class File extends Blob { constructor(parts, name, o = {}) { need(arguments, 2, "File"); super(parts, o); of(this).name = str(name); of(this).date = o?.lastModified ?? Date.now(); } get name() { return of(this).name; } get lastModified() { return of(this).date; } get webkitRelativePath() { return ""; } }
+class File extends Blob { constructor(parts, name, o = {}) { need(arguments, 2, "File"); super(parts, o); of(this).name = str(name); of(this).date = o?.lastModified ?? Date.now(); } get name() { return of(this).name; } get lastModified() { return of(this).date; } get webkitRelativePath() { return of(this).path ?? ""; } }
 class FileList { item(i) { return this[i] ?? null; } }
 $.hide(FileList.prototype, Symbol.iterator, Array.prototype.values, 5);
 const fileList = (l) => { const f = Object.create(FileList.prototype); l.forEach((x, i) => { f[i] = x; }); return $.hide(f, "length", l.length, 1), f; };
@@ -258,6 +258,13 @@ const ask = (method, url, headers, body, f, script = true, holds = true) => {
   return askParts(method, url, headers, body, { holds, head(h) { if (h.ok) a = h; else f(h); }, piece(b) { list.push(new Uint8Array(b)); }, over(why) { if (why) { f({ ok: false, why }); return; } a.bytes = whole_(list.length === 1 ? list[0] : joinBytes(list)); f(a); } }, script);
 };
 /** Sends a request and has everything stand still until its answer is here. */
+/** Shows the user something and waits for what they say to it. Without a window, the console has to do. */
+const askUser = (kind, text, given = "") => {
+  if (family.may.has("sandbox") && !family.may.has("allow-modals")) return [false, ""];
+  const a = $.far() ? $.askNow("ASK", kind, ["given", given], text) : null;
+  if (!a) $.log(`[${kind}] ${text}`);
+  return a ?? [kind === "confirm" || kind === "prompt" && given !== "", given];
+};
 const askNow = (method, url, headers, body) => { const a = $.askNow(method, url, headers, body); if (a === null) oops("InvalidAccessError", "Nothing can be waited for here."); const [ok, status, text, at, heads, bytes] = a; return { ok, status, text, url: at, headers: heads, bytes }; };
 const dropAsk = (id) => { if (asks.delete(id)) $.drop(id); };
 /** The body of an answer, part of which is still to come. */
@@ -620,7 +627,7 @@ const functions = {
   }, getSelection() { return selectionOf(document); },
   matchMedia(q) { const m = Object.create(MediaQueryList.prototype); of(m).media = $.queries(str(q)).join(", "); of(m).was = m.matches; mediaLists.add(m); return m; },
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
-  alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
+  alert(v = "") { askUser("alert", str(v)); }, confirm(v = "") { return askUser("confirm", str(v))[0]; }, prompt(v = "", other = "") { const [yes, text] = askUser("prompt", str(v), str(other)); return yes ? text : null; }, print() { },
   postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postTo(window, v, to, moved, () => window.origin); },
   open(u = "", name = undefined, features = undefined) { return openWindow(u, name, features); }, close() { if (family.opener || family.may.has("opened")) $.kin("close", [family.own], [], []); }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
@@ -663,13 +670,13 @@ const pseudoIn = (t) => {
 const customElements = new CustomElementRegistry();
 of(customElements).doc = () => document;
 {
-  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
+  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
   delete fixed.indexedDB;
   fixed.clientInformation = fixed.navigator;
   fixed.visualViewport = Object.defineProperties(new EventTarget(), Object.getOwnPropertyDescriptors({ get width() { return innerWidth; }, get height() { return innerHeight; }, offsetLeft: 0, offsetTop: 0, get pageLeft() { return scrollX; }, get pageTop() { return scrollY; }, scale: 1 }));
   for (const k in fixed) Object.defineProperty(window, k, { value: fixed[k], writable: !/^(document|window|top|location)$/.test(k), enumerable: true, configurable: $.worker() > 0 || !/^(document|window|top|location)$/.test(k) });
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
-  read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
+  read("innerWidth", () => Math.floor($.screen()[0])); read("innerHeight", () => Math.floor($.screen()[1])); read("outerWidth", () => Math.round($.screen()[0] * $.screen()[2])); read("outerHeight", () => Math.round($.screen()[1] * $.screen()[2])); read("devicePixelRatio", () => $.screen()[2]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
   $.hide(window, "WebAssembly", WebAssembly, 5);
   Object.defineProperty(window, "indexedDB", { get() { return indexedDB; }, enumerable: true, configurable: true });
@@ -882,7 +889,7 @@ const hooks = {
   choose(i) { if (farChoice) { $.kin("choose", [], [farChoice, i], []); farChoice = 0; return; } const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
-  title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
+  title() { return document.title; }, link() { const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
 dressAll();
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));

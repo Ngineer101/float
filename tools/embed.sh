@@ -12,12 +12,11 @@ cd "$(dirname "$0")/.." || exit 1
     done
 } > js/embedded.blood
 {
-    echo "/// Made by tools/embed.sh from ui/bar.html. Don't edit."
+    echo "/// Made by tools/embed.sh from ui/*.html. Don't edit."
     echo "namespace float.ui"
-    printf '\npub fn bar_text() -> str { r##"'
-    cat ui/bar.html
-    printf '"## }\n'
-    printf '\npub fn menu_text() -> str { r##"'
-    cat ui/menu.html
-    printf '"## }\n'
+    for f in ui/*.html; do
+        printf '\npub fn %s_text() -> str { r##"' "$(basename "$f" .html)"
+        cat "$f"
+        printf '"## }\n'
+    done
 } > ui/embedded.blood

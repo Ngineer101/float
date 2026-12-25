@@ -164,6 +164,16 @@ fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val need
     // A script may wait for something with everything else standing still.
     loop {
         let .Some(ask) = t.vm.pause else { return out }
+        if ask.method == "ASK" {
+            let (yes, text) = float.page.Web.ask(ask.url, std.text.from_utf8_lossy(ask.body), if ask.headers.is_empty() { "" } else { ask.headers[0].1.clone() })
+            t.vm.set_clock(float.page.Web.now() + t.ahead)
+            t.vm.budget = t.vm.steps_run + TURN
+            let list: Vec<float.js.Val> = [.Bool(yes)]
+            list.push(t.vm.str(text))
+            let v = t.vm.array(move list)
+            out = t.vm.unpause(t.hooks, v)
+            continue
+        }
         let a = t.load([ask.clone()])[0].clone()
         if a.header("float-baked") == "" { t.crumbs = true } else { t.bake(true) }
         if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
@@ -617,8 +627,8 @@ pub fn Tab.run(mut t: Tab, line: str) needs { float.page.Web } {
 }
 
 /// Gives the page another size.
-pub fn Tab.resize(mut t: Tab, w: f64, h: f64) needs { float.page.Web } {
-    t.vm.world[0].page.resize(w, h)
+pub fn Tab.resize(mut t: Tab, w: f64, h: f64, zoom: f64, dark: bool) needs { float.page.Web } {
+    t.vm.world[0].page.resize(w, h, zoom, dark)
     let _ = t.call("resized", [])
 }
 
@@ -640,6 +650,7 @@ pub fn Tab.refresh(mut t: Tab) { t.vm.world[0].page.refresh() }
 pub fn Tab.draw(mut t: Tab, mut c: float.paint.Canvas) {
     let x = t.vm.world[0].page.scroll_x
     let y = t.vm.world[0].page.scroll_y
+    c.zoom = t.vm.world[0].page.screen.zoom
     t.vm.world[0].page.draw(mut c, x, y)
 }
 

@@ -188,7 +188,7 @@ priv fn Artist.node(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.cs
     if look.opacity <= 0.0 || a.busy.contains(id) { return }
     a.busy.push(id)
     let all = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
-    let g = c.part(c.w, c.h)
+    let g = c.part(c.w.to_f64(), c.h.to_f64())
     a.element(mut g, d, st, mut s, faces, pics, id, look, m)
     for f in filters { g.filter(f) }
     let box = Rect {}
@@ -202,16 +202,16 @@ priv fn Artist.node(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.cs
         a.busy.push(one)
         let was = a.shape
         a.shape = one == clip
-        let hole = g.part(g.w, g.h)
+        let hole = g.part(g.w.to_f64(), g.h.to_f64())
         if one == clip { there = float.css.multiply(there, own_turn(d, s, one, a.vw, a.vh)) }
         a.kids(mut hole, d, st, mut s, faces, pics, one, there)
         a.shape = was
         a.busy.truncate(a.busy.len() - 1)
         if one == mask && attr(d, one, "mask-type") != "alpha" { hole.light() }
         g.keep(hole.opacity())
-        g.join(move hole, 0, 0, Rect {}, 0.0)
+        g.join(move hole, 0.0, 0.0, Rect {}, 0.0)
     }
-    c.join(move g, 0, 0, all, look.opacity)
+    c.join(move g, 0.0, 0.0, all, look.opacity)
     a.busy.truncate(a.busy.len() - 1)
 }
 
@@ -592,12 +592,12 @@ priv fn Artist.pattern(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float
     let k = scale_of(space)
     let tw = std.num.clamp(std.f64.ceil(w * k), 1.0, 2048.0)
     let th = std.num.clamp(std.f64.ceil(h * k), 1.0, 2048.0)
-    let tile = c.part(tw.to_u64(), th.to_u64())
+    let tile = c.part(tw, th)
     let turn: [f64; 6] = [tw / w, 0.0, 0.0, th / h, 0.0 - x * tw / w, 0.0 - y * th / h]
     let view = view_box(d, from)
     if view.len() == 4 { turn = fit_box(view, attr(d, from, "preserveAspectRatio"), tw, th) } else if a.passed(d, id, "patternContentUnits") == "objectBoundingBox" { turn = float.css.multiply(turn, [box.w, 0.0, 0.0, box.h, box.x, box.y]) }
     a.kids(mut tile, d, st, mut s, faces, pics, from, turn)
-    let g = tile.part(c.w, c.h)
+    let g = tile.part(c.w.to_f64(), c.h.to_f64())
     for py in area.y.to_u64()..(area.y + area.h).to_u64() {
         for px in area.x.to_u64()..(area.x + area.w).to_u64() {
             let fx = px.to_f64() + 0.5
@@ -610,7 +610,7 @@ priv fn Artist.pattern(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float
         }
     }
     g.keep(hole)
-    c.join(move g, 0, 0, all, alpha)
+    c.join(move g, 0.0, 0.0, all, alpha)
 }
 
 /// Draws the arrowheads and the like on a line's corners.

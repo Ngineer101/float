@@ -221,6 +221,24 @@ fn Window.answer(mut w: Window) -> Vec<u8> needs { std.sys.Net } {
     }
 }
 
+/// How many of the screen's pixels go into one of the window's, going by what the desktop says of
+/// its letters.
+pub fn Window.density(mut w: Window) -> f64 needs { std.sys.Net } {
+    let ask: Vec<u8> = []
+    // The root window's RESOURCE_MANAGER, up to 256 KB of it.
+    for v in [w.root, 23u32, 0u32, 0u32, 65536u32] { put32(mut ask, v.to_u64()) }
+    w.request(20, 0, ask)
+    let a = w.answer()
+    if a.len() < 32 { return 1.0 }
+    let text = std.text.from_utf8_lossy(a[32..])
+    for line in text.split("\n") {
+        if !line.starts_with("Xft.dpi:") { continue }
+        let dpi = (std.num.parse_u64(line[8..].trim()) ?? 96).to_f64()
+        return std.num.clamp(std.f64.round(dpi / 24.0) / 4.0, 1.0, 4.0)
+    }
+    1.0
+}
+
 pub fn Window.close(move w: Window) needs { std.sys.Net, std.sys.Poll } {
     let Window { fd, poller, .. } = move w
     std.sys.Poll.close(mut poller) ?? ()

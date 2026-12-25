@@ -164,11 +164,35 @@ pub struct Canvas {
     pub h: u64
     /// RGBA, opaque but in groups.
     pub px: Vec<u8>
+    /// How many of its pixels go into one of the page's, which are what everything here is measured in.
+    pub zoom: f64 = 1.0
     priv glyphs: Map<u64, Mask> = Map.new()
 }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas {
     Canvas { w, h, px: Vec.filled<u8>(w * h * 4, 255) }
+}
+
+/// The whole canvas, measured as the page is.
+pub fn Canvas.size(c: Canvas) -> Rect { Rect { w: c.w.to_f64() / c.zoom, h: c.h.to_f64() / c.zoom } }
+
+fn Canvas.floor(c: Canvas, v: f64) -> f64 { std.f64.floor(v * c.zoom) / c.zoom }
+
+fn Canvas.ceil(c: Canvas, v: f64) -> f64 { std.f64.ceil(v * c.zoom) / c.zoom }
+
+fn Canvas.round(c: Canvas, v: f64) -> f64 { std.f64.round(v * c.zoom) / c.zoom }
+
+/// Moves the edges of a box to where whole pixels meet.
+fn Canvas.snap(c: Canvas, r: Rect) -> Rect {
+    let x = c.round(r.x)
+    let y = c.round(r.y)
+    Rect { x, y, w: c.round(r.x + r.w) - x, h: c.round(r.y + r.h) - y }
+}
+
+/// The mask of a shape.
+fn Canvas.shape(c: Canvas, move shape: Vec<Vec<Point>>) -> Mask {
+    if c.zoom != 1.0 { for i in 0..shape.len() { for k in 0..shape[i].len() { shape[i][k].x *= c.zoom; shape[i][k].y *= c.zoom } } }
+    rasterize(shape)
 }
 
 priv fn mix(under: u8, over: u8, a: u32) -> u8 {
@@ -203,10 +227,10 @@ priv fn Canvas.blend(mut c: Canvas, i: u64, col: float.css.Rgba, cover: u32) {
 
 /// The whole pixels inside both the canvas and `r`, as x0, y0, x1, y1.
 priv fn Canvas.bounds(c: Canvas, r: Rect) -> (u64, u64, u64, u64) {
-    let x0 = std.num.clamp(std.f64.round(r.x), 0.0, c.w.to_f64()).to_u64()
-    let y0 = std.num.clamp(std.f64.round(r.y), 0.0, c.h.to_f64()).to_u64()
-    let x1 = std.num.clamp(std.f64.round(r.x + r.w), 0.0, c.w.to_f64()).to_u64()
-    let y1 = std.num.clamp(std.f64.round(r.y + r.h), 0.0, c.h.to_f64()).to_u64()
+    let x0 = std.num.clamp(std.f64.round(r.x * c.zoom), 0.0, c.w.to_f64()).to_u64()
+    let y0 = std.num.clamp(std.f64.round(r.y * c.zoom), 0.0, c.h.to_f64()).to_u64()
+    let x1 = std.num.clamp(std.f64.round((r.x + r.w) * c.zoom), 0.0, c.w.to_f64()).to_u64()
+    let y1 = std.num.clamp(std.f64.round((r.y + r.h) * c.zoom), 0.0, c.h.to_f64()).to_u64()
     (x0, y0, std.num.max(x0, x1), std.num.max(y0, y1))
 }
 
@@ -301,12 +325,16 @@ pub fn Ink.at(ink: Ink, px: f64, py: f64) -> float.css.Rgba {
 }
 
 /// Starts a see-through canvas for part of this one. `join` puts it back.
-fn Canvas.part(mut c: Canvas, w: u64, h: u64) -> Canvas {
-    Canvas { w, h, px: Vec.filled<u8>(w * h * 4, 0), glyphs: std.mem.replace(mut c.glyphs, Map.new()) }
+fn Canvas.part(mut c: Canvas, wide: f64, high: f64) -> Canvas {
+    let w = std.num.max(std.f64.round(wide * c.zoom), 0.0).to_u64()
+    let h = std.num.max(std.f64.round(high * c.zoom), 0.0).to_u64()
+    Canvas { w, h, zoom: c.zoom, px: Vec.filled<u8>(w * h * 4, 0), glyphs: std.mem.replace(mut c.glyphs, Map.new()) }
 }
 
 /// Lays a part over the canvas with its corner at `x`, `y`.
-fn Canvas.join(mut c: Canvas, move g: Canvas, x: i64, y: i64, clip: Rect, alpha: f64) {
+fn Canvas.join(mut c: Canvas, move g: Canvas, left: f64, top: f64, clip: Rect, alpha: f64) {
+    let x = std.f64.round(left * c.zoom).to_i64()
+    let y = std.f64.round(top * c.zoom).to_i64()
     let (x0, y0, x1, y1) = c.bounds(clip)
     let cover = std.num.clamp(std.f64.round(alpha * 255.0), 0.0, 255.0).to_u32()
     for row in 0..g.h {
@@ -338,7 +366,7 @@ fn Canvas.join_turned(mut c: Canvas, move g: Canvas, back: [f64; 6], over: Rect,
             for k in 0..n * n {
                 let px = x.to_f64() + ((k % n).to_f64() + 0.5) / taps
                 let py = y.to_f64() + ((k / n).to_f64() + 0.5) / taps
-                g.sample(back[0] * px + back[2] * py + back[4] - 0.5, back[1] * px + back[3] * py + back[5] - 0.5, mut sum)
+                g.sample(back[0] * px + back[2] * py + back[4] * c.zoom - 0.5, back[1] * px + back[3] * py + back[5] * c.zoom - 0.5, mut sum)
             }
             if sum[3] <= 0.0 { continue }
             c.blend((y * c.w + x) * 4, float.css.Rgba { r: (sum[0] / sum[3]).to_u8(), g: (sum[1] / sum[3]).to_u8(), b: (sum[2] / sum[3]).to_u8(), a: std.num.min(std.f64.round(sum[3] / (taps * taps) * alpha * 255.0), 255.0).to_u8() }, 255)
@@ -392,11 +420,11 @@ fn Canvas.opacity(c: Canvas) -> Mask {
 /// Changes every pixel by a CSS filter. Blurs and shadows stay within the canvas.
 fn Canvas.filter(mut c: Canvas, f: float.css.Filter) {
     match f {
-        .Blur(r) => c.blur(r),
+        .Blur(r) => c.blur(r * c.zoom),
         .Drop(s) => {
             let shade = Canvas { w: c.w, h: c.h, px: Vec.filled<u8>(c.px.len(), 0) }
-            let dx = std.f64.round(s.x).to_i64()
-            let dy = std.f64.round(s.y).to_i64()
+            let dx = std.f64.round(s.x * c.zoom).to_i64()
+            let dy = std.f64.round(s.y * c.zoom).to_i64()
             for y in 0..c.h {
                 for x in 0..c.w {
                     let tx = x.to_i64() + dx
@@ -406,7 +434,7 @@ fn Canvas.filter(mut c: Canvas, f: float.css.Filter) {
                     shade.blend((ty.to_u64() * c.w + tx.to_u64()) * 4, s.color, a)
                 }
             }
-            shade.blur(s.blur / 2.0)
+            shade.blur(s.blur / 2.0 * c.zoom)
             let over = std.mem.replace(mut c.px, move shade.px)
             for i in 0..c.w * c.h { c.blend(i * 4, float.css.Rgba { r: over[i * 4], g: over[i * 4 + 1], b: over[i * 4 + 2], a: over[i * 4 + 3] }, 255) }
         },
@@ -483,14 +511,17 @@ pub fn Canvas.fill_mask(mut c: Canvas, m: Mask, dx: i64, dy: i64, clip: Rect, in
             if v == 0 { continue }
             let x = m.x + dx + i.to_i64()
             if x < x0.to_i64() || x >= x1.to_i64() { continue }
-            let col = flat ?? ink.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let col = flat ?? ink.at((x.to_f64() + 0.5) / c.zoom, (y.to_f64() + 0.5) / c.zoom)
             c.blend((y.to_u64() * c.w + x.to_u64()) * 4, col, v.to_u32())
         }
     }
 }
 
 /// Draws one glyph with its origin at `x`, `y`, placed to a quarter pixel across.
-pub fn Canvas.glyph(mut c: Canvas, faces: Faces, face: u32, glyph: u32, size: f64, x: f64, y: f64, clip: Rect, col: float.css.Rgba) {
+pub fn Canvas.glyph(mut c: Canvas, faces: Faces, face: u32, glyph: u32, size_: f64, x_: f64, y_: f64, clip: Rect, col: float.css.Rgba) {
+    let size = size_ * c.zoom
+    let x = x_ * c.zoom
+    let y = y_ * c.zoom
     if glyph == 0 && faces.fonts.len() == 0 { return }
     let snapped = std.f64.floor(x * 4.0 + 0.5) / 4.0
     let whole = std.f64.floor(snapped)
@@ -509,9 +540,10 @@ pub fn Canvas.glyph(mut c: Canvas, faces: Faces, face: u32, glyph: u32, size: f6
 }
 
 /// Draws an image stretched over `to`, averaging when it shrinks and smoothing when it grows.
-pub fn Canvas.picture(mut c: Canvas, img: image.Image, to: Rect, clip: Rect, opacity: f64) {
-    if img.w == 0 || img.h == 0 || to.is_empty() { return }
-    let (x0, y0, x1, y1) = c.bounds(to.meet(clip))
+pub fn Canvas.picture(mut c: Canvas, img: image.Image, over: Rect, clip: Rect, opacity: f64) {
+    if img.w == 0 || img.h == 0 || over.is_empty() { return }
+    let (x0, y0, x1, y1) = c.bounds(over.meet(clip))
+    let to = Rect { x: over.x * c.zoom, y: over.y * c.zoom, w: over.w * c.zoom, h: over.h * c.zoom }
     let sx = img.w.to_f64() / to.w
     let sy = img.h.to_f64() / to.h
     let taps_x = std.num.clamp(std.f64.ceil(sx), 1.0, 8.0)

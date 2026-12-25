@@ -423,7 +423,7 @@ element("input", class HTMLInputElement extends HTMLElement {
   get list() { const id = this.getAttribute("list"); return id ? this.getRootNode().getElementById?.(id) ?? null : null; }
   get width() { return Math.round($.call($.rects, this)[2]); } set width(v) { this.setAttribute("width", v); } get height() { return Math.round($.call($.rects, this)[3]); } set height(v) { this.setAttribute("height", v); }
   stepUp(n = 1) { stepBy(this, n); } stepDown(n = 1) { stepBy(this, -n); }
-  showPicker() { }
+  showPicker() { if (disabledNow(this) || this.readOnly) oops("InvalidStateError", "This field can't be changed."); if (this.type === "file") pickFiles(this); }
 }, { text: "accept alt autocomplete dirName formEnctype formMethod formTarget max min name pattern placeholder step align useMap", link: "src formAction", flag: "defaultChecked=checked disabled multiple readOnly required formNoValidate", number: "size=size=20 maxLength=maxlength=-1 minLength=minlength=-1" });
 const stepBy = (e, n) => { const step = parseFloat(e.step) > 0 ? parseFloat(e.step) : 1; let v = (parseFloat(e.value) || 0) + n * step; if (e.min !== "" && v < +e.min) v = +e.min; if (e.max !== "" && v > +e.max) v = +e.max; e.value = str(+v.toFixed(10)); };
 const radiosOf = (e) => e.name ? $.call($.queryAll, e.getRootNode(), "input").filter((x) => x.type === "radio" && x.name === e.name && formOf(x) === formOf(e)) : [e];
@@ -539,10 +539,21 @@ const activate = (e, ev, changed) => {
       if (changed) { fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true }); return; }
       const f = formOf(e);
       if (e.type === "submit" || e.type === "image") { if (f) submitForm(f, e); } else if (e.type === "reset") { if (f) resetForm(f); }
+      if (e.type === "file") pickFiles(e);
       const pop = e.getAttribute("popovertarget");
       if (pop) document.getElementById(pop)?.togglePopover();
     }
   }
+};
+/** The field that files are being picked for. */
+let filling = null;
+const pickFiles = (e) => { filling = e; $.kin("files", [e.getAttribute("accept") ?? ""], [0, e.multiple ? 1 : 0, e.hasAttribute("webkitdirectory") ? 1 : 0], []); };
+/** What the user has picked: names, kinds and paths in a picked folder by turns, times, and contents. */
+const filesPicked = (words, times, parts) => {
+  const e = filling; filling = null; if (!e?.isConnected && !e) return;
+  if (!parts.length) { fire(e, "cancel", { bubbles: true }); return; }
+  of(e).files = fileList(parts.map((b, i) => { const f = new File([b], words[i * 3], { type: words[i * 3 + 1], lastModified: times[i] }); of(f).path = words[i * 3 + 2]; return f; }));
+  $.call($.setValue, e, e.files.length > 1 ? `${e.files.length} files` : e.files[0].name); fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true });
 };
 const follow = (a, ev) => {
   const p = partsOf(a);
