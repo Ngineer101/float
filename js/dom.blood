@@ -61,6 +61,8 @@ pub enum Dom {
     Version
     Rect
     Rects
+    VectorBox
+    VectorAt
     Metrics
     Style
     Pseudo
@@ -176,7 +178,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
         ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 1, .Parse), ("parseDoc", 1, .ParseDoc), ("charset", 2, .Charset),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
-        ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
+        ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 1, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
         ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("write", 1, .Write),
@@ -827,6 +829,16 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.page.refresh()
             let r = w.page.rects[id]
             vm.rect_value(float.paint.Rect { x: r.x - w.page.scroll_x, y: r.y - w.page.scroll_y, w: r.w, h: r.h })
+        },
+        .VectorBox => {
+            w.page.refresh()
+            let r = float.paint.vector_box(w.page.doc, w.page.styles, id)
+            vm.rect_value(r)
+        },
+        .VectorAt => {
+            w.page.refresh()
+            let (x, y) = float.paint.vector_at(w.page.doc, w.page.styles, id, vm.num_arg(a, 0))
+            vm.array([.Num(x), .Num(y)])
         },
         .Rects => {
             w.page.refresh()

@@ -108,6 +108,11 @@ pub struct Extras {
     pub backs: Vec<Backs> = []
     pub shadows: Vec<Vec<Shadow>> = []
     pub effects: Vec<Effects> = []
+    /// Names of grid areas, by row and column, and every name that lines go by.
+    pub areas: Vec<Vec<Vec<str>>> = []
+    pub names: Vec<str> = []
+    pub vectors: Vec<Vector> = []
+    pub links: Vec<Links> = []
     pub tracks: Vec<Tracks> = []
     pub texts: Vec<str> = []
     /// `content` as written, until the counters in it are known.
@@ -119,6 +124,8 @@ pub struct Extras {
     /// Where the lists stood when the current element's turn came. What is newer is its own.
     priv own_backs: u64 = 0
     priv own_effects: u64 = 0
+    own_vectors: u64 = 0
+    own_links: u64 = 0
 }
 
 struct Counting {
@@ -141,6 +148,8 @@ fn Extras.count(mut x: Extras, how: u8, t: Vec<Tok>) {
 fn Extras.begin(mut x: Extras) {
     x.own_backs = x.backs.len()
     x.own_effects = x.effects.len()
+    x.own_vectors = x.vectors.len()
+    x.own_links = x.links.len()
 }
 
 /// An index for layers the current element may change.
@@ -731,4 +740,10 @@ test "layers, gradients and transforms" {
     let .Some(i) = inverse(m) else { assert false; return }
     let one = multiply(m, i)
     assert std.f64.abs(one[0] - 1.0) < 0.001 && std.f64.abs(one[4]) < 0.001
+}
+
+fn Extras.name(mut x: Extras, n: str) -> u32 {
+    for i in 0..x.names.len() { if x.names[i] == n { return i.to_u32() } }
+    x.names.push(n.clone())
+    x.names.len().to_u32() - 1
 }

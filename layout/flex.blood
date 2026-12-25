@@ -399,7 +399,7 @@ priv fn Engine.auto_min_h(mut e: Engine, k: u32, ch: Option<f64>, natural: f64) 
     if s.height is .Auto { return std.num.min(natural, top) }
     if e.t.boxes[k].kind is .Replaced {
         let b: view Box = e.t.boxes[k]
-        let own = if b.natural_w > 0.0 { (b.w - e.side_w(k)) * b.natural_h / b.natural_w + e.side_h(k) } else { natural }
+        let own = if b.natural_w != 0.0 { (b.w - e.side_w(k)) * b.natural_h / b.natural_w + e.side_h(k) } else { natural }
         return std.num.min(std.num.min(own, natural), top)
     }
     // Lay the content out at its own height to see how little it needs.

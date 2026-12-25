@@ -100,6 +100,8 @@ pub struct Tree {
     pub boxes: Vec<Box> = []
     pub styles: Vec<float.css.Style> = []
     pub tracks: Vec<float.css.Tracks> = []
+    pub areas: Vec<Vec<Vec<str>>> = []
+    pub names: Vec<str> = []
 }
 
 @derive(Copy)
@@ -161,7 +163,9 @@ fn Tree.is_blank(t: Tree, id: u32) -> bool {
 pub fn build(d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>) -> Tree {
     let t = Tree {}
     for s in css.list { t.styles.push(s) }
-    for x in css.extras.tracks { t.tracks.push(float.css.Tracks { list: x.list.clone(), repeat: x.repeat }) }
+    for x in css.extras.tracks { t.tracks.push(float.css.Tracks { list: x.list.clone(), repeat: x.repeat, names: [(n.0.clone(), n.1) for n in x.names] }) }
+    t.areas = css.extras.areas.clone()
+    t.names = css.extras.names.clone()
     let root = t.add(NIL, Box { kind: .Block, node: float.dom.ROOT, style: 0 })
     t.grow(d, css, sizes, float.dom.ROOT, root)
     t.settle(root)
@@ -196,7 +200,9 @@ fn Tree.grow(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u3
     let kid = d.nodes[node].first
     while kid != float.dom.NIL {
         if d.nodes[kid].kind is .Text {
-            t.add_text(parent, d.nodes[kid].data, kid)
+            // Nothing but space between the items of a row or grid is no item, whatever keeps spaces.
+            let loose = t.style(parent).display is .Flex | .InlineFlex | .Grid | .InlineGrid && !(t.boxes[parent].kind is .Inline)
+            if !loose || !d.nodes[kid].data.trim().is_empty() { t.add_text(parent, d.nodes[kid].data, kid) }
         } else if d.nodes[kid].kind is .Element {
             let at = css.of[kid]
             let s = css.list[at]
@@ -455,7 +461,30 @@ fn Tree.wrap_cells(mut t: Tree, id: u32, kids: Vec<u32>, row: bool) {
         }
     }
     if solid { out.push(t.wrap_cell(id, run)) }
-    t.relink(id, out)
+    if row {
+        t.relink(id, out)
+        return
+    }
+    // Cells side by side without a row share one.
+    let rows: Vec<u32> = []
+    let cells: Vec<u32> = []
+    for k in out {
+        if t.style(k).display is .TableCell {
+            cells.push(k)
+            continue
+        }
+        if cells.len() > 0 { rows.push(t.wrap_row(id, cells)) }
+        cells.clear()
+        rows.push(k)
+    }
+    if cells.len() > 0 { rows.push(t.wrap_row(id, cells)) }
+    t.relink(id, rows)
+}
+
+fn Tree.wrap_row(mut t: Tree, id: u32, cells: Vec<u32>) -> u32 {
+    let w = t.wrapper(id, .TableRow)
+    t.relink(w, cells)
+    w
 }
 
 fn Tree.wrap_cell(mut t: Tree, id: u32, run: Vec<u32>) -> u32 {

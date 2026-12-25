@@ -1,0 +1,767 @@
+/// Drawing SVG from the document it stands in, with the page's own styles.
+namespace float.paint
+
+/// What stays the same all through one drawing.
+priv struct Artist {
+    ids: Map<str, u32> = Map.new()
+    /// The view's size in its own units, for percentages.
+    vw: f64 = 0.0
+    vh: f64 = 0.0
+    /// Elements now being drawn, which keeps references from going in circles.
+    busy: Vec<u32> = []
+    /// Only the shapes count, not their colors.
+    shape: bool = false
+    work: u64 = 0
+}
+
+/// The size an SVG says it has, with zeros where it doesn't, and its shape as width over height.
+pub fn svg_size(d: float.dom.Doc, id: u32) -> (f64, f64, f64) {
+    let w = plain_side(d, id, "width")
+    let h = plain_side(d, id, "height")
+    let box = view_box(d, id)
+    let ratio = if w > 0.0 && h > 0.0 { w / h } else if box.len() == 4 { box[2] / box[3] } else { 0.0 }
+    (w, h, ratio)
+}
+
+priv fn plain_side(d: float.dom.Doc, id: u32, name: str) -> f64 {
+    let v = attr(d, id, name)
+    if v.is_empty() || v.contains("%") { return 0.0 }
+    let t = float.css.tokenize(v)
+    if t.len() == 1 && t[0] is .Num(n) { return std.num.max(n, 0.0) }
+    if float.css.parse_length(t, float.css.Units { em: 16.0, rem: 16.0 }) is .Some(.Len { px, .. }) { std.num.max(px, 0.0) } else { 0.0 }
+}
+
+priv fn view_box(d: float.dom.Doc, id: u32) -> Vec<f64> {
+    let box = numbers(attr(d, id, "viewBox"))
+    if box.len() == 4 && box[2] > 0.0 && box[3] > 0.0 { box } else { [] }
+}
+
+priv fn attr(d: float.dom.Doc, id: u32, name: str) -> str { if d.attr(id, name) is .Some(v) { let t: str = v.to_owned(); t.trim().clone() } else { "" } }
+
+/// Draws the `<svg>` element `root` on a picture of `w` by `h` pixels.
+pub fn draw_svg(d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, root: u32, w: u64, h: u64) -> image.Image {
+    let c = Canvas { w, h, px: Vec.filled<u8>(w * h * 4, 0) }
+    let a = Artist { ids: ids_of(d) }
+    a.svg(mut c, d, st, mut s, faces, pics, root, IDENTITY, w.to_f64(), h.to_f64())
+    let Canvas { px, .. } = move c
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+}
+
+priv const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+priv fn put(m: [f64; 6], p: Point) -> Point { Point { x: m[0] * p.x + m[2] * p.y + m[4], y: m[1] * p.x + m[3] * p.y + m[5] } }
+
+priv fn scale_of(m: [f64; 6]) -> f64 { std.f64.sqrt(std.f64.abs(m[0] * m[3] - m[1] * m[2])) }
+
+/// How a view box fits a size, by `preserveAspectRatio`.
+priv fn fit_box(box: Vec<f64>, how: str, w: f64, h: f64) -> [f64; 6] {
+    let kx = w / box[2]
+    let ky = h / box[3]
+    if how.contains("none") { return [kx, 0.0, 0.0, ky, 0.0 - box[0] * kx, 0.0 - box[1] * ky] }
+    let k = if how.contains("slice") { std.num.max(kx, ky) } else { std.num.min(kx, ky) }
+    let fx: f64 = if how.contains("xMin") { 0.0 } else if how.contains("xMax") { 1.0 } else { 0.5 }
+    let fy: f64 = if how.contains("YMin") { 0.0 } else if how.contains("YMax") { 1.0 } else { 0.5 }
+    [k, 0.0, 0.0, k, (w - box[2] * k) * fx - box[0] * k, (h - box[3] * k) * fy - box[1] * k]
+}
+
+/// Reads a `transform` attribute.
+fn read_turns(v: str) -> [f64; 6] {
+    let m = IDENTITY
+    for part in v.split(")") {
+        let two = part.split("(")
+        if two.len() != 2 { continue }
+        let n = numbers(two[1])
+        let name = two[0].replace(",", " ").trim().clone()
+        if n.len() == 0 { continue }
+        let one: [f64; 6] = match name {
+            "translate" => [1.0, 0.0, 0.0, 1.0, n[0], if n.len() > 1 { n[1] } else { 0.0 }],
+            "scale" => [n[0], 0.0, 0.0, if n.len() > 1 { n[1] } else { n[0] }, 0.0, 0.0],
+            "rotate" => {
+                let sn = std.f64.sin(n[0] * PI / 180.0)
+                let cs = std.f64.cos(n[0] * PI / 180.0)
+                let x = if n.len() > 2 { n[1] } else { 0.0 }
+                let y = if n.len() > 2 { n[2] } else { 0.0 }
+                [cs, sn, 0.0 - sn, cs, x - cs * x + sn * y, y - sn * x - cs * y]
+            },
+            "skewX" => [1.0, 0.0, std.f64.sin(n[0] * PI / 180.0) / std.f64.cos(n[0] * PI / 180.0), 1.0, 0.0, 0.0],
+            "skewY" => [1.0, std.f64.sin(n[0] * PI / 180.0) / std.f64.cos(n[0] * PI / 180.0), 0.0, 1.0, 0.0, 0.0],
+            "matrix" => if n.len() == 6 { [n[0], n[1], n[2], n[3], n[4], n[5]] } else { IDENTITY },
+            _ => IDENTITY,
+        }
+        m = float.css.multiply(m, one)
+    }
+    m
+}
+
+/// A length in an attribute. `whole` is what a percentage is of.
+priv fn length(d: float.dom.Doc, id: u32, name: str, whole: f64, or: f64, em: f64) -> f64 {
+    let v = attr(d, id, name)
+    if v.is_empty() { return or }
+    let t = float.css.tokenize(v)
+    if t.len() == 0 { return or }
+    if t[0] is .Num(n) { return n }
+    if float.css.parse_length([t[0].clone()], float.css.Units { em, rem: 16.0 }) is .Some(l) { l.or_zero(whole) } else { or }
+}
+
+/// The element a link like `#id` leads to.
+priv fn Artist.linked(a: Artist, d: float.dom.Doc, id: u32) -> u32 {
+    let v = attr(d, id, "href")
+    if v.is_empty() { v = attr(d, id, "xlink:href") }
+    if v.is_empty() { for x in d.nodes[id].attrs { if x.name.ends_with("href") { v = x.value.clone() } } }
+    if !v.starts_with("#") { return float.dom.NIL }
+    a.ids.lookup(v[1..]) ?? float.dom.NIL
+}
+
+/// Styles something that isn't shown where it stands.
+priv fn ready(d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, id: u32) {
+    if s.of[id] != 0 { return }
+    let base = float.css.Style { display: .Block }
+    st.adopt(d, float.css.Scene {}, id, base, mut s)
+}
+
+/// Draws an `<svg>`, `<symbol>` or `<marker>` in a space `w` by `h`.
+priv fn Artist.svg(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, id: u32, m: [f64; 6], w: f64, h: f64) {
+    let (vw, vh) = (a.vw, a.vh)
+    let box = view_box(d, id)
+    let inner = m
+    a.vw = w
+    a.vh = h
+    if box.len() == 4 {
+        inner = float.css.multiply(m, fit_box(box, attr(d, id, "preserveAspectRatio"), w, h))
+        a.vw = box[2]
+        a.vh = box[3]
+    }
+    a.kids(mut c, d, st, mut s, faces, pics, id, inner)
+    a.vw = vw
+    a.vh = vh
+}
+
+priv fn Artist.kids(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, id: u32, m: [f64; 6]) {
+    let kid = d.nodes[id].first
+    while kid != float.dom.NIL {
+        if d.nodes[kid].kind is .Element { a.node(mut c, d, st, mut s, faces, pics, kid, m) }
+        kid = d.nodes[kid].next
+    }
+}
+
+/// An element's own transform.
+priv fn own_turn(d: float.dom.Doc, s: float.css.Styles, id: u32, vw: f64, vh: f64) -> [f64; 6] {
+    let st: view float.css.Style = s.list[s.of[id]]
+    if !st.moved && st.effects == float.css.NONE && st.slide_x == float.css.ZERO && st.slide_y == float.css.ZERO { return read_turns(attr(d, id, "transform")) }
+    let m: [f64; 6] = [1.0, 0.0, 0.0, 1.0, st.shift_x.or_zero(vw) + st.slide_x.or_zero(vw), st.shift_y.or_zero(vh) + st.slide_y.or_zero(vh)]
+    if st.effects != float.css.NONE {
+        let fx: view float.css.Effects = s.extras.effects[st.effects]
+        let half = float.css.Size.Len { px: 0.0, pct: 50.0 }
+        // Unless it says otherwise, a shape turns about the view's corner.
+        let plain = fx.origin_x == half && fx.origin_y == half
+        if fx.matrix(if plain { 0.0 } else { vw }, if plain { 0.0 } else { vh }) is .Some(r) { m = float.css.multiply(m, r) } else if !st.moved { return read_turns(attr(d, id, "transform")) }
+    }
+    m
+}
+
+priv fn Artist.node(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, id: u32, from: [f64; 6]) {
+    if !(d.nodes[id].ns is .Svg) || s.of[id] == 0 || a.busy.len() > 40 { return }
+    a.work += 1
+    if a.work > 200000 { return }
+    match d.nodes[id].name {
+        "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter" | "title" | "desc" | "metadata" | "style" | "script" => { return },
+        _ => {},
+    }
+    let look = s.list[s.of[id]]
+    if look.display is .None { return }
+    let m = float.css.multiply(from, own_turn(d, s, id, a.vw, a.vh))
+    let clip = float.dom.NIL
+    let mask = float.dom.NIL
+    if look.links != float.css.NONE {
+        let l: view float.css.Links = s.extras.links[look.links]
+        if !l.clip.is_empty() { clip = a.ids.lookup(l.clip) ?? float.dom.NIL }
+        if !l.mask.is_empty() { mask = a.ids.lookup(l.mask) ?? float.dom.NIL }
+    }
+    let filters: Vec<float.css.Filter> = []
+    if look.effects != float.css.NONE { for f in s.extras.effects[look.effects].filters { filters.push(f) } }
+    if look.links != float.css.NONE && !s.extras.links[look.links].filter.is_empty() { if a.ids.lookup(s.extras.links[look.links].filter) is .Some(f) { filters = read_filter(d, f, scale_of(m)) } }
+    let apart = look.opacity < 1.0 || clip != float.dom.NIL || mask != float.dom.NIL || filters.len() > 0
+    if !apart {
+        a.element(mut c, d, st, mut s, faces, pics, id, look, m)
+        return
+    }
+    if look.opacity <= 0.0 || a.busy.contains(id) { return }
+    a.busy.push(id)
+    let all = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    let g = c.part(c.w, c.h)
+    a.element(mut g, d, st, mut s, faces, pics, id, look, m)
+    for f in filters { g.filter(f) }
+    let box = Rect {}
+    if clip != float.dom.NIL && attr(d, clip, "clipPathUnits") == "objectBoundingBox" || (mask != float.dom.NIL && attr(d, mask, "maskContentUnits") == "objectBoundingBox") { box = a.bounds(d, s, id) }
+    for one in [clip, mask] {
+        if one == float.dom.NIL || a.busy.contains(one) { continue }
+        ready(d, st, mut s, one)
+        let there = m
+        let boxed = if one == clip { attr(d, one, "clipPathUnits") } else { attr(d, one, "maskContentUnits") }
+        if boxed == "objectBoundingBox" { there = float.css.multiply(m, [box.w, 0.0, 0.0, box.h, box.x, box.y]) }
+        a.busy.push(one)
+        let was = a.shape
+        a.shape = one == clip
+        let hole = g.part(g.w, g.h)
+        if one == clip { there = float.css.multiply(there, own_turn(d, s, one, a.vw, a.vh)) }
+        a.kids(mut hole, d, st, mut s, faces, pics, one, there)
+        a.shape = was
+        a.busy.truncate(a.busy.len() - 1)
+        if one == mask && attr(d, one, "mask-type") != "alpha" { hole.light() }
+        g.keep(hole.opacity())
+        g.join(move hole, 0, 0, Rect {}, 0.0)
+    }
+    c.join(move g, 0, 0, all, look.opacity)
+    a.busy.truncate(a.busy.len() - 1)
+}
+
+/// Turns how light each pixel is into how opaque it is.
+priv fn Canvas.light(mut c: Canvas) {
+    for i in 0..c.w * c.h {
+        let v = c.px[i * 4].to_f64() * 0.2126 + c.px[i * 4 + 1].to_f64() * 0.7152 + c.px[i * 4 + 2].to_f64() * 0.0722
+        c.px[i * 4 + 3] = std.f64.round(v * c.px[i * 4 + 3].to_f64() / 255.0).to_u8()
+    }
+}
+
+/// The parts of an SVG filter that CSS has too.
+priv fn read_filter(d: float.dom.Doc, id: u32, scale: f64) -> Vec<float.css.Filter> {
+    let out: Vec<float.css.Filter> = []
+    let kid = d.nodes[id].first
+    let moved = false
+    while kid != float.dom.NIL {
+        match d.nodes[kid].name {
+            "feOffset" | "feFlood" | "feMerge" | "feComposite" | "feBlend" => { moved = true },
+            "feDropShadow" => {
+                let n = numbers(attr(d, kid, "stdDeviation"))
+                let color = float.css.parse_color(float.css.tokenize(attr(d, kid, "flood-color")), float.css.BLACK) ?? float.css.BLACK
+                let alpha = numbers(attr(d, kid, "flood-opacity"))
+                if alpha.len() > 0 { color.a = (std.num.clamp(alpha[0], 0.0, 1.0) * color.a.to_f64()).to_u8() }
+                let x = numbers(attr(d, kid, "dx"))
+                let y = numbers(attr(d, kid, "dy"))
+                out.push(.Drop(float.css.Shadow { x: (if x.len() > 0 { x[0] } else { 2.0 }) * scale, y: (if y.len() > 0 { y[0] } else { 2.0 }) * scale, blur: (if n.len() > 0 { n[0] } else { 2.0 }) * 2.0 * scale, spread: 0.0, color }))
+            },
+            "feGaussianBlur" => {
+                let n = numbers(attr(d, kid, "stdDeviation"))
+                if n.len() > 0 { out.push(.Blur(n[0] * scale)) }
+            },
+            _ => {},
+        }
+        kid = d.nodes[kid].next
+    }
+    // Shadows put together by hand would blur the shape itself, so do without them.
+    if moved { [] } else { out }
+}
+
+/// A shape's lines in its own units.
+priv fn Artist.trails(a: Artist, d: float.dom.Doc, id: u32, scale: f64, em: f64) -> Vec<Trail> {
+    let across = std.f64.sqrt((a.vw * a.vw + a.vh * a.vh) / 2.0)
+    match d.nodes[id].name {
+        "path" => read_path(attr(d, id, "d"), scale),
+        "rect" => {
+            let r = Rect { x: length(d, id, "x", a.vw, 0.0, em), y: length(d, id, "y", a.vh, 0.0, em), w: length(d, id, "width", a.vw, 0.0, em), h: length(d, id, "height", a.vh, 0.0, em) }
+            if r.is_empty() { return [] }
+            let rx = length(d, id, "rx", a.vw, -1.0, em)
+            let ry = length(d, id, "ry", a.vh, -1.0, em)
+            if rx < 0.0 { rx = std.num.max(ry, 0.0) }
+            if ry < 0.0 { ry = rx }
+            rx = std.num.min(rx, r.w / 2.0)
+            ry = std.num.min(ry, r.h / 2.0)
+            if rx <= 0.0 || ry <= 0.0 { return [Trail { dots: [Point { x: r.x, y: r.y }, Point { x: r.x + r.w, y: r.y }, Point { x: r.x + r.w, y: r.y + r.h }, Point { x: r.x, y: r.y + r.h }], closed: true }] }
+            let line: Vec<Point> = [Point { x: r.x + rx, y: r.y }]
+            line.push(Point { x: r.x + r.w - rx, y: r.y })
+            sweep_arc(mut line, rx, ry, 0.0, false, true, Point { x: r.x + r.w, y: r.y + ry }, scale)
+            line.push(Point { x: r.x + r.w, y: r.y + r.h - ry })
+            sweep_arc(mut line, rx, ry, 0.0, false, true, Point { x: r.x + r.w - rx, y: r.y + r.h }, scale)
+            line.push(Point { x: r.x + rx, y: r.y + r.h })
+            sweep_arc(mut line, rx, ry, 0.0, false, true, Point { x: r.x, y: r.y + r.h - ry }, scale)
+            line.push(Point { x: r.x, y: r.y + ry })
+            sweep_arc(mut line, rx, ry, 0.0, false, true, Point { x: r.x + rx, y: r.y }, scale)
+            [Trail { dots: move line, closed: true }]
+        },
+        "circle" | "ellipse" => {
+            let round = d.nodes[id].name == "circle"
+            let rx = if round { length(d, id, "r", across, 0.0, em) } else { length(d, id, "rx", a.vw, -1.0, em) }
+            let ry = if round { rx } else { length(d, id, "ry", a.vh, rx, em) }
+            if rx < 0.0 { rx = ry }
+            if rx <= 0.0 || ry <= 0.0 { return [] }
+            let x = length(d, id, "cx", a.vw, 0.0, em)
+            let y = length(d, id, "cy", a.vh, 0.0, em)
+            let line: Vec<Point> = [Point { x: x + rx, y }]
+            sweep_arc(mut line, rx, ry, 0.0, false, true, Point { x: x - rx, y }, scale)
+            sweep_arc(mut line, rx, ry, 0.0, false, true, Point { x: x + rx, y }, scale)
+            [Trail { dots: move line, closed: true }]
+        },
+        "line" => [Trail { dots: [Point { x: length(d, id, "x1", a.vw, 0.0, em), y: length(d, id, "y1", a.vh, 0.0, em) }, Point { x: length(d, id, "x2", a.vw, 0.0, em), y: length(d, id, "y2", a.vh, 0.0, em) }] }],
+        "polyline" | "polygon" => {
+            let n = numbers(attr(d, id, "points"))
+            let line: Vec<Point> = []
+            for i in 0..n.len() / 2 { line.push(Point { x: n[2 * i], y: n[2 * i + 1] }) }
+            if line.len() == 0 { [] } else { [Trail { dots: move line, closed: d.nodes[id].name == "polygon" }] }
+        },
+        _ => [],
+    }
+}
+
+/// The box around the shapes in an element, in its own units.
+priv fn Artist.bounds(a: Artist, d: float.dom.Doc, s: float.css.Styles, id: u32) -> Rect {
+    let out: Option<Rect> = .None
+    let em = s.list[s.of[id]].font_size
+    let own = a.trails(d, id, 1.0, em)
+    for t in own { for p in t.dots { out = .Some(if out is .Some(r) { joined(r, Rect { x: p.x, y: p.y }) } else { Rect { x: p.x, y: p.y } }) } }
+    let kid = d.nodes[id].first
+    while kid != float.dom.NIL {
+        if d.nodes[kid].kind is .Element && d.nodes[kid].ns is .Svg && s.of[kid] != 0 && d.nodes[kid].name != "defs" {
+            let r = a.bounds(d, s, kid)
+            if r.w > 0.0 || r.h > 0.0 {
+                let there = around(own_turn(d, s, kid, a.vw, a.vh), r)
+                out = .Some(if out is .Some(o) { joined(o, there) } else { there })
+            }
+        }
+        kid = d.nodes[kid].next
+    }
+    out ?? Rect {}
+}
+
+priv fn Artist.element(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, id: u32, look: float.css.Style, m: [f64; 6]) {
+    let em = look.font_size
+    match d.nodes[id].name {
+        "g" | "a" => a.kids(mut c, d, st, mut s, faces, pics, id, m),
+        "switch" => {
+            let kid = d.nodes[id].first
+            while kid != float.dom.NIL {
+                if d.nodes[kid].kind is .Element && d.nodes[kid].ns is .Svg && d.nodes[kid].name != "foreignObject" { a.node(mut c, d, st, mut s, faces, pics, kid, m); return }
+                kid = d.nodes[kid].next
+            }
+        },
+        "svg" => {
+            let w = length(d, id, "width", a.vw, a.vw, em)
+            let h = length(d, id, "height", a.vh, a.vh, em)
+            a.svg(mut c, d, st, mut s, faces, pics, id, float.css.multiply(m, [1.0, 0.0, 0.0, 1.0, length(d, id, "x", a.vw, 0.0, em), length(d, id, "y", a.vh, 0.0, em)]), w, h)
+        },
+        "use" => {
+            let to = a.linked(d, id)
+            if to == float.dom.NIL {
+                a.use_sprite(mut c, s, faces, pics, d, id, look, m)
+                return
+            }
+            if to == float.dom.NIL || a.busy.contains(to) || d.inside(id, to) || !(d.nodes[to].ns is .Svg) { return }
+            let there = float.css.multiply(m, [1.0, 0.0, 0.0, 1.0, length(d, id, "x", a.vw, 0.0, em), length(d, id, "y", a.vh, 0.0, em)])
+            // The copy inherits from here, not from where the original stands.
+            let kept: Vec<(u32, u32)> = [(to, s.of[to])]
+            let at = d.next_in(to, to)
+            while at != float.dom.NIL {
+                kept.push((at, s.of[at]))
+                at = d.next_in(at, to)
+            }
+            st.adopt(d, float.css.Scene {}, to, look, mut s)
+            a.busy.push(to)
+            let name = d.nodes[to].name.clone()
+            if name == "symbol" || name == "svg" {
+                if name == "svg" { there = float.css.multiply(there, [1.0, 0.0, 0.0, 1.0, length(d, to, "x", a.vw, 0.0, em), length(d, to, "y", a.vh, 0.0, em)]) }
+                let w = length(d, id, "width", a.vw, if name == "svg" { length(d, to, "width", a.vw, a.vw, em) } else { a.vw }, em)
+                let h = length(d, id, "height", a.vh, if name == "svg" { length(d, to, "height", a.vh, a.vh, em) } else { a.vh }, em)
+                a.svg(mut c, d, st, mut s, faces, pics, to, there, w, h)
+            } else {
+                a.node(mut c, d, st, mut s, faces, pics, to, there)
+            }
+            a.busy.truncate(a.busy.len() - 1)
+            for k in kept { s.of[k.0] = k.1 }
+        },
+        "image" => {
+            let v = attr(d, id, "href")
+            if v.is_empty() { for x in d.nodes[id].attrs { if x.name.ends_with("href") { v = x.value.clone() } } }
+            let .Some(shot) = pics.by_url.get_view(v) else { return }
+            let w = length(d, id, "width", a.vw, shot.w, em)
+            let h = length(d, id, "height", a.vh, shot.h, em)
+            let at = float.css.multiply(m, [1.0, 0.0, 0.0, 1.0, length(d, id, "x", a.vw, 0.0, em), length(d, id, "y", a.vh, 0.0, em)])
+            let k = float.css.multiply(at, fit_box([0.0, 0.0, shot.img.w.to_f64(), shot.img.h.to_f64()], attr(d, id, "preserveAspectRatio"), w, h))
+            let all = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+            let r = around(k, Rect { w: shot.img.w.to_f64(), h: shot.img.h.to_f64() })
+            if k[1] == 0.0 && k[2] == 0.0 && k[0] > 0.0 && k[3] > 0.0 { c.picture(shot.img, r, around(at, Rect { w, h }).meet(all), 1.0) } else if float.css.inverse(k) is .Some(back) {
+                c.join_turned(Canvas { w: shot.img.w.to_u64(), h: shot.img.h.to_u64(), px: shot.img.pixels.clone(), glyphs: std.mem.replace(mut c.glyphs, Map.new()) }, back, r.meet(all), 1.0)
+            }
+        },
+        "text" => {
+            let pen = TextPen { x: length(d, id, "x", a.vw, 0.0, em), y: length(d, id, "y", a.vh, 0.0, em) }
+            let bits: Vec<Bit> = []
+            gather_text(d, s, id, a.vw, a.vh, mut pen, mut bits)
+            a.text(mut c, d, st, mut s, faces, pics, id, bits, m)
+        },
+        _ => {
+            if !look.visible { return }
+            let list = a.trails(d, id, scale_of(m), em)
+            if list.len() == 0 { return }
+            a.shape_with(mut c, d, st, mut s, faces, pics, list, look, m)
+            if look.vector != float.css.NONE { a.markers(mut c, d, st, mut s, faces, pics, id, list, look, m) }
+        },
+    }
+}
+
+/// Draws a part of another file.
+priv fn Artist.use_sprite(a: Artist, mut c: Canvas, s: float.css.Styles, faces: Faces, pics: Pictures, d: float.dom.Doc, id: u32, look: float.css.Style, m: [f64; 6]) {
+    let link = ""
+    for x in d.nodes[id].attrs { if x.name.ends_with("href") { link = x.value.clone() } }
+    let parts = link.split("#")
+    if parts.len() != 2 { return }
+    let .Some(url) = pics.names.get_view(link) else { return }
+    let .Some(file) = pics.sprites.get_view(url) else { return }
+    let b = Artist { ids: ids_of(file.doc), vw: a.vw, vh: a.vh, shape: a.shape }
+    let to = b.ids.lookup(parts[1]) ?? float.dom.NIL
+    if to == float.dom.NIL { return }
+    let own = file.st.compute(float.dom.Doc.new(), float.css.Scene {})
+    own.of = Vec.filled<u32>(file.doc.nodes.len(), 0)
+    let base = look
+    base.links = float.css.NONE
+    base.effects = float.css.NONE
+    base.vars = float.css.NONE
+    if look.vector != float.css.NONE {
+        own.extras.vectors.push(s.extras.vectors[look.vector].clone())
+        base.vector = own.extras.vectors.len().to_u32() - 1
+    }
+    file.st.adopt(file.doc, float.css.Scene {}, to, base, mut own)
+    let em = look.font_size
+    let there = float.css.multiply(m, [1.0, 0.0, 0.0, 1.0, length(d, id, "x", a.vw, 0.0, em), length(d, id, "y", a.vh, 0.0, em)])
+    let name = file.doc.nodes[to].name.clone()
+    if name == "symbol" || name == "svg" { b.svg(mut c, file.doc, file.st, mut own, faces, pics, to, there, length(d, id, "width", a.vw, a.vw, em), length(d, id, "height", a.vh, a.vh, em)) } else { b.node(mut c, file.doc, file.st, mut own, faces, pics, to, there) }
+}
+
+priv fn ids_of(d: float.dom.Doc) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL {
+        if d.attr(at, "id") is .Some(v) { if !out.contains(v.to_owned()) { out.insert(v.to_owned(), at) } }
+        at = d.next_in(at, float.dom.ROOT)
+    }
+    out
+}
+
+/// Fills and strokes a shape.
+priv fn Artist.shape_with(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, list: Vec<Trail>, look: float.css.Style, m: [f64; 6]) {
+    let v = if look.vector == float.css.NONE { float.css.Vector {} } else { s.extras.vectors[look.vector].clone() }
+    let all = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    let room = grown(all, 1.0)
+    let box: Option<Rect> = .None
+    for t in list { for p in t.dots { box = .Some(if box is .Some(r) { joined(r, Rect { x: p.x, y: p.y }) } else { Rect { x: p.x, y: p.y } }) } }
+    let rings = cut_to([[put(m, p) for p in t.dots] for t in list if t.dots.len() > 2], room)
+    if a.shape {
+        c.fill_mask(rasterize_as(rings, v.clip_even), 0, 0, all, .Flat(float.css.BLACK))
+        return
+    }
+    for turn in 0..2u64 {
+        if (turn == 0) != v.stroke_first {
+            if !(v.fill is .None) && rings.len() > 0 { a.ink(mut c, d, st, mut s, faces, pics, rasterize_as(rings, v.even), v.fill, v.fill_alpha, look, m, box ?? Rect {}) }
+            continue
+        }
+        if v.stroke is .None { continue }
+        let across = std.f64.sqrt((a.vw * a.vw + a.vh * a.vh) / 2.0)
+        let wide = v.width.or_zero(across)
+        let k = scale_of(m)
+        if look.links != float.css.NONE && s.extras.links[look.links].still && k > 0.0 { wide = wide / k }
+        let outline = stroke_of(list, v, wide, [x.or_zero(across) for x in v.dash], v.dash_from.or_zero(across), k)
+        let edge = cut_to([[put(m, p) for p in ring] for ring in outline], room)
+        a.ink(mut c, d, st, mut s, faces, pics, rasterize(edge), v.stroke, v.stroke_alpha, look, m, box ?? Rect {})
+    }
+}
+
+/// Lays a color, gradient or pattern through a mask.
+priv fn Artist.ink(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, hole: Mask, p: float.css.Paint, alpha: f64, look: float.css.Style, m: [f64; 6], box: Rect) {
+    let all = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    if hole.w == 0 { return }
+    let color: Option<float.css.Rgba> = match p { .None => .None, .Current => .Some(look.color), .Flat(v) => .Some(v), .Link { other, .. } => other }
+    if p is .Link { id, .. } && a.ids.lookup(id) is .Some(to) {
+        ready(d, st, mut s, to)
+        if d.nodes[to].name == "pattern" {
+            if a.busy.contains(to) { return }
+            a.busy.push(to)
+            a.pattern(mut c, d, st, mut s, faces, pics, hole, to, alpha, m, box)
+            a.busy.truncate(a.busy.len() - 1)
+            return
+        }
+        if a.gradient(d, st, mut s, to, m, box, alpha) is .Some(ink) {
+            c.fill_mask(hole, 0, 0, all, ink)
+            return
+        }
+    }
+    if color is .Some(v) { c.fill_mask(hole, 0, 0, all, .Flat(fade(v, alpha))) }
+}
+
+/// An attribute of a gradient or pattern, which may come from the one it links to.
+priv fn Artist.passed(a: Artist, d: float.dom.Doc, id: u32, name: str) -> str {
+    let at = id
+    for _ in 0..8u64 {
+        let v = attr(d, at, name)
+        if !v.is_empty() { return v }
+        at = a.linked(d, at)
+        if at == float.dom.NIL { break }
+    }
+    ""
+}
+
+priv fn Artist.reach_of(a: Artist, d: float.dom.Doc, id: u32, name: str, whole: f64, or: f64) -> f64 {
+    let v = a.passed(d, id, name)
+    let n = numbers(v)
+    if n.len() == 0 { or } else if v.contains("%") { n[0] / 100.0 * whole } else { n[0] }
+}
+
+/// A side of a pattern's tile. In a shape's box, plain numbers are parts of `whole` too.
+priv fn Artist.tile_of(a: Artist, d: float.dom.Doc, id: u32, boxed: bool, name: str, whole: f64, from: f64) -> f64 {
+    let v = a.passed(d, id, name)
+    let n = numbers(v)
+    if n.len() == 0 { return 0.0 }
+    let part = if v.contains("%") { n[0] / 100.0 } else { n[0] }
+    if boxed { from + part * whole } else if v.contains("%") { part * whole } else { part }
+}
+
+priv fn Artist.gradient(a: Artist, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, id: u32, m: [f64; 6], box: Rect, alpha: f64) -> Option<Ink> {
+    let round = d.nodes[id].name == "radialGradient"
+    if !round && d.nodes[id].name != "linearGradient" { return .None }
+    let stops: Vec<float.css.Stop> = []
+    let at = id
+    for _ in 0..8u64 {
+        ready(d, st, mut s, at)
+        let kid = d.nodes[at].first
+        while kid != float.dom.NIL {
+            if d.nodes[kid].name == "stop" && s.of[kid] != 0 {
+                let look = s.list[s.of[kid]]
+                let v = attr(d, kid, "offset")
+                let n = numbers(v)
+                let where = if n.len() == 0 { 0.0 } else if v.contains("%") { n[0] / 100.0 } else { n[0] }
+                let color = float.css.BLACK
+                if look.links != float.css.NONE {
+                    let l: view float.css.Links = s.extras.links[look.links]
+                    color = match l.stop { .Flat(c) => c, .Current => look.color, _ => float.css.BLACK }
+                    color = fade(color, l.stop_alpha)
+                }
+                let last = if stops.len() > 0 { stops[stops.len() - 1].at } else { 0.0 }
+                stops.push(float.css.Stop { at: std.num.max(std.num.clamp(where, 0.0, 1.0), last), color })
+            }
+            kid = d.nodes[kid].next
+        }
+        if stops.len() > 0 { break }
+        at = a.linked(d, at)
+        if at == float.dom.NIL { break }
+    }
+    if stops.len() == 0 { return .None }
+    let boxed = a.passed(d, id, "gradientUnits") != "userSpaceOnUse"
+    let space = m
+    if boxed {
+        if box.w <= 0.0 || box.h <= 0.0 { return .Some(.Flat(fade(stops[stops.len() - 1].color, alpha))) }
+        space = float.css.multiply(m, [box.w, 0.0, 0.0, box.h, box.x, box.y])
+    }
+    space = float.css.multiply(space, read_turns(a.passed(d, id, "gradientTransform")))
+    let .Some(back) = float.css.inverse(space) else { return .Some(.Flat(fade(stops[stops.len() - 1].color, alpha))) }
+    let vw = if boxed { 1.0 } else { a.vw }
+    let vh = if boxed { 1.0 } else { a.vh }
+    let spread: u8 = match a.passed(d, id, "spreadMethod") { "repeat" => 1, "reflect" => 2, _ => 0 }
+    if round {
+        let x0 = a.reach_of(d, id, "cx", vw, vw / 2.0)
+        let y0 = a.reach_of(d, id, "cy", vh, vh / 2.0)
+        let across = std.f64.sqrt((vw * vw + vh * vh) / 2.0)
+        return .Some(.Far { back, round, x0, y0, x1: a.reach_of(d, id, "fx", vw, x0), y1: a.reach_of(d, id, "fy", vh, y0), r: a.reach_of(d, id, "r", across, across / 2.0), stops, spread, alpha })
+    }
+    .Some(.Far { back, round, x0: a.reach_of(d, id, "x1", vw, 0.0), y0: a.reach_of(d, id, "y1", vh, 0.0), x1: a.reach_of(d, id, "x2", vw, vw), y1: a.reach_of(d, id, "y2", vh, 0.0), r: 0.0, stops, spread, alpha })
+}
+
+/// Fills a shape with copies of a pattern.
+priv fn Artist.pattern(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, hole: Mask, id: u32, alpha: f64, m: [f64; 6], box: Rect) {
+    let boxed = a.passed(d, id, "patternUnits") != "userSpaceOnUse"
+    let vw = if boxed { box.w } else { a.vw }
+    let vh = if boxed { box.h } else { a.vh }
+    let x = a.tile_of(d, id, boxed, "x", vw, if boxed { box.x } else { 0.0 })
+    let y = a.tile_of(d, id, boxed, "y", vh, if boxed { box.y } else { 0.0 })
+    let w = a.tile_of(d, id, boxed, "width", vw, 0.0)
+    let h = a.tile_of(d, id, boxed, "height", vh, 0.0)
+    if boxed && a.passed(d, id, "x").is_empty() { x = box.x }
+    if boxed && a.passed(d, id, "y").is_empty() { y = box.y }
+    if w <= 0.0 || h <= 0.0 { return }
+    let space = float.css.multiply(m, read_turns(a.passed(d, id, "patternTransform")))
+    let .Some(back) = float.css.inverse(space) else { return }
+    let all = Rect { w: c.w.to_f64(), h: c.h.to_f64() }
+    let area = Rect { x: hole.x.to_f64(), y: hole.y.to_f64(), w: hole.w.to_f64(), h: hole.h.to_f64() }.meet(all)
+    if area.is_empty() { return }
+    let need = around(back, area)
+    let x0 = std.f64.floor((need.x - x) / w)
+    let y0 = std.f64.floor((need.y - y) / h)
+    let nx = std.f64.ceil((need.x + need.w - x) / w) - x0
+    let ny = std.f64.ceil((need.y + need.h - y) / h) - y0
+    if nx * ny > 40000.0 { return }
+    let from = id
+    for _ in 0..8u64 { if d.nodes[from].first != float.dom.NIL { break }; let to = a.linked(d, from); if to == float.dom.NIL { break }; from = to }
+    ready(d, st, mut s, from)
+    // One tile, drawn once at the size it has here, then repeated.
+    let k = scale_of(space)
+    let tw = std.num.clamp(std.f64.ceil(w * k), 1.0, 2048.0)
+    let th = std.num.clamp(std.f64.ceil(h * k), 1.0, 2048.0)
+    let tile = c.part(tw.to_u64(), th.to_u64())
+    let turn: [f64; 6] = [tw / w, 0.0, 0.0, th / h, 0.0 - x * tw / w, 0.0 - y * th / h]
+    let view = view_box(d, from)
+    if view.len() == 4 { turn = fit_box(view, attr(d, from, "preserveAspectRatio"), tw, th) } else if a.passed(d, id, "patternContentUnits") == "objectBoundingBox" { turn = float.css.multiply(turn, [box.w, 0.0, 0.0, box.h, box.x, box.y]) }
+    a.kids(mut tile, d, st, mut s, faces, pics, from, turn)
+    let g = tile.part(c.w, c.h)
+    for py in area.y.to_u64()..(area.y + area.h).to_u64() {
+        for px in area.x.to_u64()..(area.x + area.w).to_u64() {
+            let fx = px.to_f64() + 0.5
+            let fy = py.to_f64() + 0.5
+            let u = (back[0] * fx + back[2] * fy + back[4] - x) / w
+            let v = (back[1] * fx + back[3] * fy + back[5] - y) / h
+            let tx = std.num.min(((u - std.f64.floor(u)) * tw).to_u64(), tile.w - 1)
+            let ty = std.num.min(((v - std.f64.floor(v)) * th).to_u64(), tile.h - 1)
+            for n in 0..4u64 { g.px[(py * g.w + px) * 4 + n] = tile.px[(ty * tile.w + tx) * 4 + n] }
+        }
+    }
+    g.keep(hole)
+    c.join(move g, 0, 0, all, alpha)
+}
+
+/// Draws the arrowheads and the like on a line's corners.
+priv fn Artist.markers(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, id: u32, list: Vec<Trail>, look: float.css.Style, m: [f64; 6]) {
+    match d.nodes[id].name { "path" | "line" | "polyline" | "polygon" => {}, _ => { return } }
+    for (name, first) in [("marker-start", true), ("marker-end", false)] {
+        let link = float.css.link_id(attr(d, id, name))
+        if link.is_empty() { continue }
+        let to = a.ids.lookup(link) ?? float.dom.NIL
+        if to == float.dom.NIL || a.busy.contains(to) || d.nodes[to].name != "marker" { continue }
+        let t: view Trail = if first { list[0] } else { list[list.len() - 1] }
+        if t.dots.len() < 2 { continue }
+        let p = if first { t.dots[0] } else { t.dots[t.dots.len() - 1] }
+        let q = if first { t.dots[1] } else { t.dots[t.dots.len() - 2] }
+        let angle = if first { std.f64.atan2(q.y - p.y, q.x - p.x) } else { std.f64.atan2(p.y - q.y, p.x - q.x) }
+        let orient = attr(d, to, "orient")
+        if orient == "auto-start-reverse" && first { angle += PI } else if !orient.starts_with("auto") { let n = numbers(orient); angle = if n.len() > 0 { n[0] * PI / 180.0 } else { 0.0 } }
+        ready(d, st, mut s, to)
+        let w = length(d, to, "markerWidth", a.vw, 3.0, 16.0)
+        let h = length(d, to, "markerHeight", a.vh, 3.0, 16.0)
+        let k: f64 = if attr(d, to, "markerUnits") == "userSpaceOnUse" { 1.0 } else { s.extras.vectors[look.vector].width.or_zero(a.vw) }
+        let sn = std.f64.sin(angle) * k
+        let cs = std.f64.cos(angle) * k
+        let ref = Point { x: length(d, to, "refX", w, 0.0, 16.0), y: length(d, to, "refY", h, 0.0, 16.0) }
+        let box = view_box(d, to)
+        if box.len() == 4 { ref = put(fit_box(box, attr(d, to, "preserveAspectRatio"), w, h), ref) }
+        let there = float.css.multiply(m, float.css.multiply([cs, sn, 0.0 - sn, cs, p.x, p.y], [1.0, 0.0, 0.0, 1.0, 0.0 - ref.x, 0.0 - ref.y]))
+        a.busy.push(to)
+        a.svg(mut c, d, st, mut s, faces, pics, to, there, w, h)
+        a.busy.truncate(a.busy.len() - 1)
+    }
+}
+
+/// Where the next piece of text goes.
+priv struct TextPen {
+    x: f64
+    y: f64
+    /// Set where a new place begins, which text lines up on.
+    fresh: bool = true
+    space: bool = true
+}
+
+/// A piece of text in one style.
+priv struct Bit {
+    words: str
+    style: u32
+    x: f64
+    y: f64
+    fresh: bool
+}
+
+priv fn gather_text(d: float.dom.Doc, s: float.css.Styles, id: u32, vw: f64, vh: f64, mut pen: TextPen, mut out: Vec<Bit>) {
+    let look = s.list[s.of[id]]
+    let em = look.font_size
+    if d.has_attr(id, "x") { pen.x = length(d, id, "x", vw, 0.0, em); pen.fresh = true }
+    if d.has_attr(id, "y") { pen.y = length(d, id, "y", vh, 0.0, em); pen.fresh = true }
+    let dx = length(d, id, "dx", vw, 0.0, em)
+    let dy = length(d, id, "dy", vh, 0.0, em)
+    pen.x += dx
+    pen.y += dy
+    let kid = d.nodes[id].first
+    while kid != float.dom.NIL {
+        if d.nodes[kid].kind is .Text {
+            let words = ""
+            for w in d.nodes[kid].data.replace("\n", " ").replace("\t", " ").split(" ") {
+                if w.is_empty() { if !pen.space { words.push(" "); pen.space = true }; continue }
+                if !words.is_empty() && !pen.space { words.push(" ") }
+                words.push(w)
+                pen.space = false
+            }
+            if !words.is_empty() {
+                out.push(Bit { words, style: s.of[id], x: if pen.fresh { pen.x } else { dx }, y: pen.y, fresh: pen.fresh })
+                pen.fresh = false
+                dx = 0.0
+            }
+        } else if d.nodes[kid].kind is .Element && s.of[kid] != 0 && !(s.list[s.of[kid]].display is .None) && (match d.nodes[kid].name { "tspan" | "a" | "textPath" => true, _ => false }) {
+            gather_text(d, s, kid, vw, vh, mut pen, mut out)
+        }
+        kid = d.nodes[kid].next
+    }
+}
+
+priv fn Artist.text(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.css.Stylist, mut s: float.css.Styles, faces: Faces, pics: Pictures, id: u32, bits: Vec<Bit>, m: [f64; 6]) {
+    if faces.fonts.len() == 0 { return }
+    let x: f64 = 0.0
+    for i in 0..bits.len() {
+        let look = s.list[bits[i].style]
+        if bits[i].fresh {
+            x = bits[i].x
+            let wide = faces.measure(look, bits[i].words)
+            for k in i + 1..bits.len() {
+                if bits[k].fresh { break }
+                wide += bits[k].x + faces.measure(s.list[bits[k].style], bits[k].words)
+            }
+            let anchor: u8 = if look.vector == float.css.NONE { 0 } else { s.extras.vectors[look.vector].anchor }
+            if anchor == 1 { x -= wide / 2.0 }
+            if anchor == 2 { x -= wide }
+        } else { x += bits[i].x }
+        let drop = if look.vector == float.css.NONE { 0.0 } else { s.extras.vectors[look.vector].drop }
+        let y = bits[i].y + drop * look.font_size
+        let b: [u8] = bits[i].words
+        let list: Vec<Trail> = []
+        let at: u64 = 0
+        let face = faces.face_of(look)
+        while at < b.len() {
+            let (ch, n) = decode(b, at)
+            at += n
+            let g = faces.look(face, ch)
+            // Outlines come finer than the size asks for, since the view may enlarge them.
+            for ring in faces.fonts[g.face.to_u64()].outline(g.glyph, look.font_size * 4.0) { list.push(Trail { dots: [Point { x: x + p.x / 4.0, y: y + p.y / 4.0 } for p in ring], closed: true }) }
+            x += g.advance * look.font_size + look.letter_spacing
+        }
+        if list.len() > 0 && look.visible { a.shape_with(mut c, d, st, mut s, faces, pics, list, look, m) }
+    }
+}
+
+/// The box around an SVG element's shapes, in its own units.
+pub fn vector_box(d: float.dom.Doc, s: float.css.Styles, id: u32) -> Rect { for_view(d, id).bounds(d, s, id) }
+
+/// How long a shape's line is, or with `at` the point that far along it.
+pub fn vector_at(d: float.dom.Doc, s: float.css.Styles, id: u32, at: f64) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let end = Point { x: 0.0, y: 0.0 }
+    // A finer line than the screen needs keeps the length honest.
+    for t in for_view(d, id).trails(d, id, 16.0, s.list[s.of[id]].font_size) {
+        let dots = t.dots.clone()
+        if t.closed && dots.len() > 0 { let first = dots[0]; dots.push(first) }
+        for i in 1..std.num.max(dots.len(), 1) {
+            let a = dots[i - 1]
+            let b = dots[i]
+            let len = std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y))
+            if at >= 0.0 && sum + len >= at {
+                let k = if len > 0.0 { (at - sum) / len } else { 0.0 }
+                return (a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k)
+            }
+            sum += len
+            end = b
+        }
+    }
+    if at >= 0.0 { (end.x, end.y) } else { (sum, 0.0) }
+}
+
+priv fn for_view(d: float.dom.Doc, id: u32) -> Artist {
+    let a = Artist { vw: 100.0, vh: 100.0 }
+    let top = d.nodes[id].parent
+    while top != float.dom.NIL && d.nodes[top].name != "svg" { top = d.nodes[top].parent }
+    if top != float.dom.NIL {
+        let box = view_box(d, top)
+        let (w, h, _) = svg_size(d, top)
+        a.vw = if box.len() == 4 { box[2] } else if w > 0.0 { w } else { 300.0 }
+        a.vh = if box.len() == 4 { box[3] } else if h > 0.0 { h } else { 150.0 }
+    }
+    a
+}

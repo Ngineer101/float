@@ -219,6 +219,12 @@ fn Engine.replaced(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> (f64, f6
     let eh = e.side_h(id)
     let nw = e.t.boxes[id].natural_w
     let nh = e.t.boxes[id].natural_h
+    if nw < 0.0 {
+        // A shape without a size takes the room there is.
+        let shape = 0.0 - nw
+        nw = if cw > 1.0e8 { 300.0 } else { std.num.max(cw - ew - e.t.boxes[id].margin[1] - e.t.boxes[id].margin[3], 0.0) }
+        nh = nw / shape
+    }
     let ratio = if s.ratio > 0.0 { s.ratio } else if nw > 0.0 && nh > 0.0 { nw / nh } else { 0.0 }
     let w: Option<f64> = if s.width is .Len { .. } { e.width_of(id, s.width, cw) } else { .None }
     let h = e.height_of(id, s.height, ch)
@@ -592,6 +598,17 @@ fn Engine.absolute(mut e: Engine, id: u32) {
         }
     } else if d is .Some(v) {
         y = ch - v - mb - h
+    }
+    let home = e.t.boxes[id].parent
+    let hs = e.t.style(home)
+    if hs.display is .Flex | .InlineFlex | .Grid | .InlineGrid && !(s.position is .Fixed) {
+        // An item without a place of its own lines up as if it were the only one.
+        let grid = hs.display is .Grid | .InlineGrid
+        let cross = own_align(s.self_align, hs.items)
+        let main = if grid { own_align(s.justify_self, hs.justify_items) } else { hs.justify }
+        let (ax, ay) = if !grid && hs.column { (cross, main) } else { (main, cross) }
+        if l is .None && r is .None { x += spread(ax, e.t.boxes[home].w - e.side_w(home) - w - ml - mr, 1).0 }
+        if t is .None && d is .None { y += spread(ay, e.t.boxes[home].h - e.side_h(home) - h - mt - mb, 1).0 }
     }
     e.t.boxes[id].x = x + bx - px
     e.t.boxes[id].y = y + by - py

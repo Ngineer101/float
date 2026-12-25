@@ -86,6 +86,8 @@ pub enum What {
     Sheet
     Picture
     Font
+    /// An SVG that holds drawings for others to use.
+    Sprite
 }
 
 /// A file the page needs before it looks right.
@@ -277,6 +279,7 @@ pub fn Page.refresh(mut p: Page) {
         if b != float.layout.NIL { let _ = e.scroll_box(b, at.w, at.h) }
     }
     p.rects = e.rects(p.doc.nodes.len())
+    p.draw_vectors(e)
     p.engine = .Some(move e)
     p.dirty = CLEAN
     p.looks += 1
@@ -295,7 +298,7 @@ pub fn Page.scroll_to(mut p: Page, x: f64, y: f64) {
 }
 
 pub fn Page.want(mut p: Page, url: str, what: What) {
-    let key = "${match what { .Sheet => "s", .Picture => "p", .Font => "f" }}$url"
+    let key = "${match what { .Sheet => "s", .Picture => "p", .Font => "f", .Sprite => "v" }}$url"
     if url.is_empty() || p.asked.contains(key) { return }
     p.asked.insert(key, true)
     p.wanted.push(Want { url: url.clone(), what })
@@ -318,7 +321,8 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
             p.touch(SHEETS)
         },
         .Picture => {
-            let .Some(img) = picture(got) else {
+            let made = if p.engine is .Some(e) { picture(got, e.faces) } else { picture(got, p.faces) }
+            let .Some(img) = made else {
                 p.missing.push("${short(w.url)} isn't a picture Float can read")
                 return false
             }
@@ -326,6 +330,10 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
             p.touch(STYLE)
         },
         .Font => {},
+        .Sprite => {
+            p.pics.sprites.insert(w.url.clone(), sprite(got.body))
+            p.touch(LAYOUT)
+        },
     }
     true
 }
@@ -407,56 +415,41 @@ priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, mut sheets: 
 }
 
 /// Decodes a picture, drawing an SVG at its own size.
-pub fn picture(a: Answer) -> Option<float.paint.Shot> {
+pub fn picture(a: Answer, faces: float.paint.Faces) -> Option<float.paint.Shot> {
     let head = std.text.from_utf8_lossy(a.body[0..std.num.min(a.body.len(), 512)])
-    if a.kind.contains("svg") || head.contains("<svg") { return svg_shot(a.body) }
+    if a.kind.contains("svg") || head.contains("<svg") { return svg_shot(a.body, faces) }
     let img = image.decode(a.body, image.Caps.default()) catch { _ => return .None }
     .Some(float.paint.shot(img))
 }
 
 /// An SVG file, drawn larger than it says when it is small, since backgrounds stretch them.
-priv fn svg_shot(data: Vec<u8>) -> Option<float.paint.Shot> {
+priv fn svg_shot(data: Vec<u8>, faces: float.paint.Faces) -> Option<float.paint.Shot> {
     let d = float.html.parse(std.text.from_utf8_lossy(data), false)
+    let root = float.dom.NIL
+    let inside = float.paint.Pictures {}
     let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
-    while at != float.dom.NIL && !(d.nodes[at].ns is .Svg) { at = d.next_in(at, float.dom.ROOT) }
-    let w: f64 = 0.0
-    let h: f64 = 0.0
-    let ratio: f64 = 0.0
-    if at != float.dom.NIL {
-        w = side_of(d, at, "width")
-        h = side_of(d, at, "height")
-        ratio = shape_of(d, at)
+    while at != float.dom.NIL {
+        if d.nodes[at].ns is .Svg {
+            if root == float.dom.NIL { root = at }
+            if d.nodes[at].name == "image" {
+                // A picture in a picture may not ask for anything more.
+                for x in d.nodes[at].attrs {
+                    if x.name.ends_with("href") && x.value.starts_with("data:") && !x.value.contains("svg") { if picture(read_data(x.value), faces) is .Some(shot) { inside.by_url.insert(x.value.clone(), move shot) } }
+                }
+            }
+        }
+        at = d.next_in(at, float.dom.ROOT)
     }
-    if w > 0.0 && h > 0.0 { ratio = w / h }
+    if root == float.dom.NIL { return .None }
+    let (w, h, ratio) = float.paint.svg_size(d, root)
     let wide = if w > 0.0 { w } else if h > 0.0 && ratio > 0.0 { h * ratio } else { 300.0 }
     let tall = if h > 0.0 { h } else if ratio > 0.0 { wide / ratio } else { 150.0 }
-    let k = std.num.clamp(std.f64.floor(1024.0 / std.num.max(std.num.max(wide, tall), 1.0)), 1.0, 3.0)
-    let img = draw_svg(data, std.f64.ceil(wide * k).to_u64(), std.f64.ceil(tall * k).to_u64())?
+    let most = std.num.max(std.num.max(wide, tall), 1.0)
+    let k = if most > 4096.0 { 4096.0 / most } else { std.num.clamp(std.f64.floor(1024.0 / most), 1.0, 3.0) }
+    let st = float.css.Stylist.new(inner_sheets(d), float.css.Screen {})
+    let styles = st.compute(d, float.css.Scene {})
+    let img = float.paint.draw_svg(d, st, mut styles, faces, inside, root, std.num.max(std.f64.ceil(wide * k), 1.0).to_u64(), std.num.max(std.f64.ceil(tall * k), 1.0).to_u64())
     .Some(float.paint.Shot { img, w, h, ratio })
-}
-
-/// Width over height by an SVG's `viewBox`, or zero.
-priv fn shape_of(d: float.dom.Doc, id: u32) -> f64 {
-    let .Some(v) = d.attr(id, "viewBox") else { return 0.0 }
-    let text: str = v.to_owned()
-    let box: Vec<f64> = []
-    for part in text.replace(",", " ").split(" ") { if !part.is_empty() { box.push(std.num.parse_f64(part) ?? 0.0) } }
-    if box.len() == 4 && box[2] > 0.0 && box[3] > 0.0 { box[2] / box[3] } else { 0.0 }
-}
-
-priv fn side_of(d: float.dom.Doc, id: u32, name: str) -> f64 {
-    let .Some(v) = d.attr(id, name) else { return 0.0 }
-    let text: str = v.to_owned()
-    if text.contains("%") { return 0.0 }
-    let raw: [u8] = text.trim()
-    float.css.read_number(raw, 0).0
-}
-
-priv fn draw_svg(data: [u8], w: u64, h: u64) -> Option<image.Image> {
-    let v = svg.probe_svg_viewport(data, w, h) catch { _ => return .None }
-    if v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 { return .None }
-    let s = svg.render(data, v.width, v.height) catch { _ => return .None }
-    .Some(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: s.pixels.clone() })
 }
 
 /// Finds the pictures the page shows: `<img>`, inline SVGs and backgrounds.
@@ -509,37 +502,99 @@ priv fn Page.source_of(p: Page, id: u32) -> str {
     ""
 }
 
+/// Notes the size an `<svg>` in the page would have. A negative width stands for all there is.
 priv fn Page.inline_svg(mut p: Page, id: u32) {
-    let s = p.styles.list[p.styles.of[id]]
-    let markup = float.html.outer_html(p.doc, id)
-    let c = s.color
-    markup = markup.replace("currentColor", "rgb(${c.r},${c.g},${c.b})").replace("currentcolor", "rgb(${c.r},${c.g},${c.b})")
-    if !markup.contains("xmlns=") { markup = markup.replace("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"") }
-    let w = p.svg_side(id, "width", s.width)
-    let h = p.svg_side(id, "height", s.height)
-    if w == 0.0 && h == 0.0 { w = 300.0 }
-    let ratio = shape_of(p.doc, id)
-    if ratio > 0.0 {
-        if h == 0.0 { h = w / ratio }
-        if w == 0.0 { w = h * ratio }
-    }
-    if h == 0.0 { h = 150.0 }
-    if w == 0.0 { w = 300.0 }
-    p.sizes.insert(id, float.layout.Extent { w, h })
-    let key = "svg:$w,$h:$markup"
-    if p.pics.by_url.contains(key) {
-        p.pics.of.insert(id, key)
-        return
-    }
-    if draw_svg(markup, std.num.clamp(w, 1.0, 4096.0).to_u64(), std.num.clamp(h, 1.0, 4096.0).to_u64()) is .Some(img) {
-        p.pics.by_url.insert(key.clone(), float.paint.shot(img))
-        p.pics.of.insert(id, key)
+    let (w, h, ratio) = float.paint.svg_size(p.doc, id)
+    let size = if w > 0.0 && h > 0.0 { float.layout.Extent { w, h } } else if ratio > 0.0 {
+        if w > 0.0 { float.layout.Extent { w, h: w / ratio } } else if h > 0.0 { float.layout.Extent { w: h * ratio, h } } else { float.layout.Extent { w: -ratio, h: -1.0 } }
+    } else { float.layout.Extent { w: if w > 0.0 { w } else { 300.0 }, h: if h > 0.0 { h } else { 150.0 } } }
+    p.sizes.insert(id, size)
+    let at = p.doc.next_in(id, id)
+    while at != float.dom.NIL {
+        if p.doc.nodes[at].name == "image" { for x in p.doc.nodes[at].attrs.clone() { if x.name.ends_with("href") && !p.pics.by_url.contains(x.value) { p.want(absolute(p.base(), x.value), .Picture) } } }
+        if p.doc.nodes[at].name == "use" {
+            for x in p.doc.nodes[at].attrs.clone() {
+                if !x.name.ends_with("href") || x.value.starts_with("#") || !x.value.contains("#") { continue }
+                let url = absolute(p.base(), x.value.split("#")[0])
+                // Drawings only come from the page's own site.
+                if !url.is_empty() && !p.pics.sprites.contains(url) && float.url.same_origin(url, p.url) { p.want(url, .Sprite) }
+                p.pics.names.insert(x.value.clone(), url)
+            }
+        }
+        at = p.doc.next_in(at, id)
     }
 }
 
-priv fn Page.svg_side(p: Page, id: u32, name: str, set: float.css.Size) -> f64 {
-    if set is .Len { px, pct } && pct == 0.0 { return px }
-    side_of(p.doc, id, name)
+/// Reads an SVG and the stylesheets in it.
+priv fn sprite(data: Vec<u8>) -> float.paint.Sprite {
+    let d = float.html.parse(std.text.from_utf8_lossy(data), false)
+    let st = float.css.Stylist.new(inner_sheets(d), float.css.Screen {})
+    float.paint.Sprite { doc: move d, st: move st }
+}
+
+priv fn inner_sheets(d: float.dom.Doc) -> Vec<float.css.Sheet> {
+    let out: Vec<float.css.Sheet> = []
+    let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL {
+        if d.nodes[at].name == "style" {
+            let sheet = float.css.Sheet {}
+            sheet.add(d.text_content(at), float.css.Screen {})
+            out.push(move sheet)
+        }
+        at = d.next_in(at, float.dom.ROOT)
+    }
+    out
+}
+
+/// Draws the page's own SVGs at the size the layout gave them.
+priv fn Page.draw_vectors(mut p: Page, e: float.layout.Engine) {
+    let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)
+    let used: Map<str, bool> = Map.new()
+    while at != float.dom.NIL {
+        if p.doc.nodes[at].name == "svg" && p.doc.nodes[at].ns is .Svg && !(p.doc.nodes[p.doc.nodes[at].parent].ns is .Svg) && p.sizes.contains(at) {
+            let b = e.box_of(at)
+            if b != float.layout.NIL {
+                let box: view float.layout.Box = e.t.boxes[b]
+                let w = std.num.clamp(std.f64.round(box.w - box.border[1] - box.border[3] - box.pad[1] - box.pad[3]), 0.0, 4096.0)
+                let h = std.num.clamp(std.f64.round(box.h - box.border[0] - box.border[2] - box.pad[0] - box.pad[2]), 0.0, 4096.0)
+                if w >= 1.0 && h >= 1.0 {
+                    let key = "svg:$w,$h:${p.pics.sprites.len()}"
+                    let seen: Map<str, bool> = Map.new()
+                    p.describe(at, mut key, mut seen)
+                    if !p.pics.by_url.contains(key) {
+                        let img = float.paint.draw_svg(p.doc, p.stylist, mut p.styles, e.faces, p.pics, at, w.to_u64(), h.to_u64())
+                        p.pics.by_url.insert(key.clone(), float.paint.shot(img))
+                    }
+                    let _ = used.insert(key.clone(), true)
+                    p.pics.of.insert(at, key)
+                }
+            }
+        }
+        at = p.doc.next_in(at, float.dom.ROOT)
+    }
+    // Drawings that changed leave nothing behind.
+    for key in p.pics.by_url.keys() { if key.starts_with("svg:") && !used.contains(key) { let _ = p.pics.by_url.remove(key) } }
+}
+
+/// Everything an SVG's looks depend on.
+priv fn Page.describe(p: Page, id: u32, mut out: str, mut seen: Map<str, bool>) {
+    out.push(float.html.outer_html(p.doc, id))
+    let at = id
+    while at != float.dom.NIL {
+        let s: view float.css.Style = p.styles.list[p.styles.of[at]]
+        out.push("|${s.color.r},${s.color.g},${s.color.b},${s.color.a},${s.opacity},${s.visible},${s.font_size},${s.shift_x},${s.shift_y},${s.slide_x},${s.slide_y}")
+        if s.vector != float.css.NONE { out.push("${p.styles.extras.vectors[s.vector]}") }
+        if s.links != float.css.NONE { out.push("${p.styles.extras.links[s.links]}") }
+        if s.effects != float.css.NONE { out.push("${p.styles.extras.effects[s.effects]}") }
+        for x in p.doc.nodes[at].attrs {
+            let to = if x.name.ends_with("href") && x.value.starts_with("#") { x.value[1..].clone() } else { float.css.link_id(x.value) }
+            if to.is_empty() || seen.contains(to) { continue }
+            let _ = seen.insert(to.clone(), true)
+            let other = p.doc.by_id(to)
+            if other != float.dom.NIL && !p.doc.inside(other, id) { p.describe(other, mut out, mut seen) }
+        }
+        at = p.doc.next_in(at, id)
+    }
 }
 
 test "data addresses" {

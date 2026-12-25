@@ -6,6 +6,14 @@ pub struct Pictures {
     /// Keys into `by_url`.
     pub of: Map<u32, str> = Map.new()
     pub by_url: Map<str, Shot> = Map.new()
+    /// SVG files whose parts the page's own SVGs use, and the addresses of links into them.
+    pub sprites: Map<str, Sprite> = Map.new()
+    pub names: Map<str, str> = Map.new()
+}
+
+pub struct Sprite {
+    pub doc: float.dom.Doc
+    pub st: float.css.Stylist
 }
 
 /// A picture, and the size it wants to have.

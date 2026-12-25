@@ -60,6 +60,9 @@ pub struct Style {
     pub shadow: u32 = NONE
     pub text_shadow: u32 = NONE
     pub effects: u32 = NONE
+    /// Indexes for shapes: what they inherit and what is their own.
+    pub vector: u32 = NONE
+    pub links: u32 = NONE
     /// What text is filled with, when not `color`.
     pub ink: Option<Rgba> = .None
     /// How a picture fills its box: 0 stretches, 1 covers, 2 fits, 3 keeps its size, 4 only shrinks.
@@ -131,6 +134,13 @@ pub struct Style {
     /// Line numbers, zero for automatic; the spans apply when an end isn't fixed.
     pub grid_column: Lines = Lines {}
     pub grid_row: Lines = Lines {}
+    /// Index into `Extras.areas`.
+    pub areas: u32 = NONE
+    pub auto_columns: u32 = NONE
+    pub auto_rows: u32 = NONE
+    /// Whether items fill columns before rows.
+    pub flow_down: bool = false
+    pub dense: bool = false
     // Tables
     pub collapse: bool = false
     pub spacing: f64 = 0.0
@@ -145,6 +155,9 @@ pub struct Style {
 pub struct Lines {
     pub start: i64 = 0
     pub end: i64 = 0
+    /// Names in place of those numbers, as indexes into `Extras.names`.
+    pub from: u32 = NONE
+    pub to: u32 = NONE
     pub span: u64 = 1
 }
 
@@ -160,6 +173,8 @@ pub struct Tracks {
     pub list: Vec<Track>
     /// The size to repeat as often as fits, for `repeat(auto-fill, ...)`.
     pub repeat: Option<Track> = .None
+    /// Names for lines, which count from one.
+    pub names: Vec<(str, i64)> = []
 }
 
 /// The style a child starts from: inherited properties kept, the rest reset.
@@ -190,6 +205,7 @@ pub fn Style.inherit(p: Style) -> Style {
         vars: p.vars
         no_pointer: p.no_pointer
         hand: p.hand
+        vector: p.vector
     }
 }
 
@@ -474,7 +490,10 @@ priv fn parse_track(t: Vec<Tok>, u: Units) -> Option<Track> {
 priv fn parse_tracks(t: Vec<Tok>, u: Units) -> Option<Tracks> {
     let out = Tracks { list: [] }
     for w in words(t) {
-        if w[0] is .Open { continue }
+        if w[0] is .Open {
+            out.name(w)
+            continue
+        }
         if w[0] is .Func(f) && f == "repeat" {
             let parts = split_commas(inside(w))
             if parts.len() < 2 { return .None }
@@ -485,10 +504,12 @@ priv fn parse_tracks(t: Vec<Tok>, u: Units) -> Option<Tracks> {
             }
             if parts[0].len() > 0 && parts[0][0] is .Num(n) {
                 for _ in 0..std.num.clamp(n, 0.0, 1000.0).to_u64() {
-                    for b in words(body) { if !(b[0] is .Open) { out.list.push(parse_track(b, u)?) } }
+                    for b in words(body) { if b[0] is .Open { out.name(b) } else { out.list.push(parse_track(b, u)?) } }
                 }
             } else {
-                out.repeat = .Some(parse_track(body, u)?)
+                let plain: Vec<Tok> = []
+                for b in words(body) { if !(b[0] is .Open) { for y in b { plain.push(y.clone()) } } }
+                out.repeat = .Some(parse_track(plain, u)?)
             }
         } else {
             out.list.push(parse_track(w, u)?)
@@ -498,14 +519,24 @@ priv fn parse_tracks(t: Vec<Tok>, u: Units) -> Option<Tracks> {
     .Some(out)
 }
 
-priv fn parse_lines(t: Vec<Tok>) -> Lines {
+/// Names the line after the tracks so far.
+priv fn Tracks.name(mut x: Tracks, w: Vec<Tok>) {
+    for t in w { if t is .Ident(n) { x.names.push((n.clone(), x.list.len().to_i64() + 1)) } }
+}
+
+priv fn parse_lines(t: Vec<Tok>, mut x: Extras) -> Lines {
     let out = Lines {}
     let after = false
     let spanning = false
-    for x in t {
-        match x {
+    for v in t {
+        match v {
             .Delim(c) => { if c == '/' { after = true } },
-            .Ident(k) => { if k == "span" { spanning = true } },
+            .Ident(k) => {
+                if k == "span" { spanning = true } else if k != "auto" {
+                    let at = x.name(k)
+                    if after { out.to = at } else { out.from = at }
+                }
+            },
             .Num(n) => {
                 if spanning {
                     out.span = std.num.clamp(n, 1.0, 1000.0).to_u64()
@@ -519,7 +550,37 @@ priv fn parse_lines(t: Vec<Tok>) -> Lines {
             _ => {},
         }
     }
+    // One name alone stands for both ends of its area.
+    if !after { out.to = out.from }
     out
+}
+
+/// Reads `grid-template-areas`: the names in each row.
+priv fn parse_areas(t: Vec<Tok>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for v in t { if v is .Str(row) { out.push([w.clone() for w in row.replace("\n", " ").split(" ") if !w.is_empty()]) } }
+    out
+}
+
+priv fn Style.set_areas(mut s: Style, t: Vec<Tok>, mut x: Extras) {
+    s.areas = NONE
+    let list = parse_areas(t)
+    if list.len() == 0 { return }
+    s.areas = x.areas.len().to_u32()
+    x.areas.push(move list)
+}
+
+/// Tokens on each side of the slashes.
+priv fn split_slashes(t: Vec<Tok>) -> Vec<Vec<Tok>> {
+    let out: Vec<Vec<Tok>> = [[]]
+    for v in t { if v is .Delim(c) && c == '/' { out.push([]) } else { out[out.len() - 1].push(v.clone()) } }
+    [trimmed(v) for v in out]
+}
+
+fn add_tracks(t: Vec<Tok>, u: Units, mut x: Extras) -> u32 {
+    let .Some(v) = parse_tracks(t, u) else { return NONE }
+    x.tracks.push(move v)
+    x.tracks.len().to_u32() - 1
 }
 
 /// Sets the properties other units depend on, so they have to come first.
@@ -602,6 +663,7 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
     let u = Units { em: s.font_size, ..units }
     let k = keyword(t)
     if k == "inherit" || k == "initial" || k == "unset" || k == "revert" || k == "revert-layer" {
+        if k == "inherit" && s.apply_vector(prop, t, k, parent, u, mut x) { return }
         s.apply_wide(prop, k, parent)
         return
     }
@@ -832,26 +894,55 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         },
         "row-gap" | "grid-row-gap" => { if parse_length(t, u) is .Some(v) { s.row_gap = v } },
         "column-gap" | "grid-column-gap" => { if parse_length(t, u) is .Some(v) { s.column_gap = v } },
-        "grid-template-columns" => {
+        "grid-template-columns" => { s.columns = add_tracks(t, u, mut x) },
+        "grid-template-rows" => { s.rows = add_tracks(t, u, mut x) },
+        "grid-auto-columns" => { s.auto_columns = add_tracks(t, u, mut x) },
+        "grid-auto-rows" => { s.auto_rows = add_tracks(t, u, mut x) },
+        "grid-template-areas" => s.set_areas(t, mut x),
+        "grid-auto-flow" => s.set_flow(t),
+        "grid-template" | "grid" => {
             s.columns = NONE
-            if parse_tracks(t, u) is .Some(v) {
-                s.columns = x.tracks.len().to_u32()
-                x.tracks.push(move v)
-            }
-        },
-        "grid-template-rows" => {
             s.rows = NONE
-            if parse_tracks(t, u) is .Some(v) {
-                s.rows = x.tracks.len().to_u32()
-                x.tracks.push(move v)
+            s.areas = NONE
+            if prop == "grid" { s.auto_columns = NONE; s.auto_rows = NONE; s.flow_down = false; s.dense = false }
+            let two = split_slashes(t)
+            let flows = [(keyword_in(v, "auto-flow")) for v in two]
+            if flows.len() > 1 && flows[0] { s.auto_rows = add_tracks(without_flow(two[0]), u, mut x); s.columns = add_tracks(two[1], u, mut x); s.set_flow(two[0]); s.flow_down = false; return }
+            if flows.len() > 1 && flows[1] { s.auto_columns = add_tracks(without_flow(two[1]), u, mut x); s.rows = add_tracks(two[0], u, mut x); s.set_flow(two[1]); s.flow_down = true; return }
+            if two.len() > 1 { s.columns = add_tracks(two[1], u, mut x) }
+            s.set_areas(two[0], mut x)
+            if s.areas == NONE { s.rows = add_tracks(two[0], u, mut x); return }
+            // Each row's names are followed by its size, or nothing.
+            let sizes: Vec<Tok> = []
+            let bare = false
+            for w in words(two[0]) {
+                if w[0] is .Str { if bare { sizes.push(.Ident("auto")); sizes.push(.Space) }; bare = true } else {
+                    if !(w[0] is .Open) { bare = false }
+                    for y in w { sizes.push(y.clone()) }
+                    sizes.push(.Space)
+                }
             }
+            if bare { sizes.push(.Ident("auto")) }
+            s.rows = add_tracks(trimmed(sizes), u, mut x)
         },
-        "grid-column" => { s.grid_column = parse_lines(t) },
-        "grid-row" => { s.grid_row = parse_lines(t) },
-        "grid-column-start" => { s.grid_column.start = parse_lines(t).start },
-        "grid-column-end" => { let l = parse_lines(t); s.grid_column.end = l.start; s.grid_column.span = l.span },
-        "grid-row-start" => { s.grid_row.start = parse_lines(t).start },
-        "grid-row-end" => { let l = parse_lines(t); s.grid_row.end = l.start; s.grid_row.span = l.span },
+        "grid-area" => {
+            let parts = split_slashes(t)
+            let l = [parse_lines(v, mut x) for v in parts]
+            let one = l[0]
+            let n = l.len()
+            let named = one.from != NONE
+            s.grid_row = Lines { start: one.start, from: one.from, span: one.span }
+            s.grid_column = Lines { from: if named { one.from } else { NONE } }
+            if n > 1 { s.grid_column = Lines { start: l[1].start, from: l[1].from, span: l[1].span } }
+            if n > 2 { s.grid_row.end = l[2].start; s.grid_row.to = l[2].from; if l[2].span > 1 { s.grid_row.span = l[2].span } } else { s.grid_row.to = one.from }
+            if n > 3 { s.grid_column.end = l[3].start; s.grid_column.to = l[3].from; if l[3].span > 1 { s.grid_column.span = l[3].span } } else { s.grid_column.to = s.grid_column.from }
+        },
+        "grid-column" => { s.grid_column = parse_lines(t, mut x) },
+        "grid-row" => { s.grid_row = parse_lines(t, mut x) },
+        "grid-column-start" => { let l = parse_lines(t, mut x); s.grid_column.start = l.start; s.grid_column.from = l.from; if l.span > 1 { s.grid_column.span = l.span } },
+        "grid-column-end" => { let l = parse_lines(t, mut x); s.grid_column.end = l.start; s.grid_column.to = l.from; if l.span > 1 { s.grid_column.span = l.span } },
+        "grid-row-start" => { let l = parse_lines(t, mut x); s.grid_row.start = l.start; s.grid_row.from = l.from; if l.span > 1 { s.grid_row.span = l.span } },
+        "grid-row-end" => { let l = parse_lines(t, mut x); s.grid_row.end = l.start; s.grid_row.to = l.from; if l.span > 1 { s.grid_row.span = l.span } },
         "counter-reset" => x.count(0, t),
         "counter-increment" => x.count(1, t),
         "counter-set" => x.count(2, t),
@@ -868,6 +959,7 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         },
         _ => {
             let bare: str = if prop.starts_with("-webkit-") { prop[8..].clone() } else { prop.clone() }
+            if s.apply_vector(bare, t, k, parent, u, mut x) { return }
             if s.apply_art(bare, t, k, u, mut x) { return }
             if bare != prop { s.apply(bare, t, parent, units, mut x) } else { s.apply_side(prop, t, u) }
         },
@@ -898,4 +990,16 @@ priv fn Style.apply_side(mut s: Style, prop: str, t: Vec<Tok>, u: Units) {
             if side_of(rest[..rest.len() - 6]) is .Some(i) && parse_color(t, s.color) is .Some(v) { s.border_color[i] = .Some(v) }
         }
     }
+}
+
+priv fn keyword_in(t: Vec<Tok>, k: str) -> bool {
+    for v in t { if v is .Ident(n) && n == k { return true } }
+    false
+}
+
+priv fn without_flow(t: Vec<Tok>) -> Vec<Tok> { trimmed([v.clone() for v in t if !(v is .Ident(n) && (n == "auto-flow" || n == "dense"))]) }
+
+priv fn Style.set_flow(mut s: Style, t: Vec<Tok>) {
+    s.flow_down = keyword_in(t, "column")
+    s.dense = keyword_in(t, "dense")
 }

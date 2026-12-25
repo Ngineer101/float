@@ -67,6 +67,55 @@ priv fn placed(l: float.css.Lines, tracks: u64) -> (Option<u64>, u64) {
     (.None, l.span)
 }
 
+/// Puts numbers in place of the names an item's lines go by.
+priv fn Engine.numbered(e: Engine, grid: u32, l: float.css.Lines, down: bool) -> float.css.Lines {
+    if l.from == float.css.NONE && l.to == float.css.NONE { return l }
+    let s = e.t.style(grid)
+    let out = l
+    for end in [false, true] {
+        let which = if end { l.to } else { l.from }
+        if which == float.css.NONE { continue }
+        let name: view str = e.t.names[which]
+        let at: i64 = 0
+        if s.areas != float.css.NONE {
+            let rows: view Vec<Vec<str>> = e.t.areas[s.areas]
+            for y in 0..rows.len() {
+                for x in 0..rows[y].len() {
+                    if rows[y][x] != name { continue }
+                    let n = (if down { y } else { x }).to_i64() + 1
+                    if at == 0 || end { at = std.num.max(at, if end { n + 1 } else { n }) }
+                    if !end { at = std.num.min(at, n) }
+                }
+            }
+        }
+        let tracks = if down { s.rows } else { s.columns }
+        if at == 0 && tracks != float.css.NONE {
+            let whole = "$name-${if end { "end" } else { "start" }}"
+            for n in e.t.tracks[tracks].names { if at == 0 && n.0 == whole { at = n.1 } }
+            // A name on both sides alone means the line, and no second one.
+            if !(end && l.from == l.to) { for n in e.t.tracks[tracks].names { if at == 0 && n.0 == name { at = n.1 } } }
+        }
+        if end { out.end = at } else { out.start = at }
+    }
+    out
+}
+
+/// How many tracks the named areas make.
+priv fn Engine.area_count(e: Engine, id: u32, down: bool) -> u64 {
+    let s = e.t.style(id)
+    if s.areas == float.css.NONE { return 0 }
+    if down { return e.t.areas[s.areas].len() }
+    let n: u64 = 0
+    for row in e.t.areas[s.areas] { n = std.num.max(n, row.len()) }
+    n
+}
+
+/// The size of the track `i` places after the ones the page lists.
+priv fn Engine.spare(e: Engine, at: u32, i: u64) -> float.css.Track {
+    if at == float.css.NONE || e.t.tracks[at].list.len() == 0 { return AUTO }
+    e.t.tracks[at].list[i % e.t.tracks[at].list.len()]
+}
+
 priv fn is_free(taken: Set<u64>, row: u64, col: u64, rows: u64, cols: u64) -> bool {
     for r in row..row + rows {
         for c in col..col + cols { if taken.contains(r * 0x10000 + c) { return false } }
@@ -74,23 +123,40 @@ priv fn is_free(taken: Set<u64>, row: u64, col: u64, rows: u64, cols: u64) -> bo
     true
 }
 
-priv fn Engine.place_items(e: Engine, kids: Vec<u32>, cols: u64, rows: u64) -> (Vec<Cell>, u64) {
+/// Gives every item its cells, and answers how many columns that takes.
+priv fn Engine.place_items(e: Engine, id: u32, kids: Vec<u32>, cols: u64, rows: u64) -> (Vec<Cell>, u64) {
+    let s = e.t.style(id)
+    let c = [e.numbered(id, e.t.style(k).grid_column, false) for k in kids]
+    let r = [e.numbered(id, e.t.style(k).grid_row, true) for k in kids]
+    if !s.flow_down { return place_all(kids, c, r, cols, rows, s.dense) }
+    // Filling columns first is the same with the axes traded.
+    let (flipped, _) = place_all(kids, r, c, rows, cols, s.dense)
+    let wide = std.num.max(cols, 1)
+    let out: Vec<Cell> = []
+    for x in flipped {
+        wide = std.num.max(wide, x.row + x.rows)
+        out.push(Cell { box: x.box, row: x.col, col: x.row, rows: x.cols, cols: x.rows })
+    }
+    (out, wide)
+}
+
+priv fn place_all(kids: Vec<u32>, across: Vec<float.css.Lines>, along: Vec<float.css.Lines>, cols: u64, rows: u64, dense: bool) -> (Vec<Cell>, u64) {
     let out: Vec<Cell> = []
     let taken: Set<u64> = Set.new()
     let wide = std.num.max(cols, 1)
-    for k in kids {
-        let s = e.t.style(k)
-        let (c, cs) = placed(s.grid_column, cols)
+    for l in across {
+        let (c, cs) = placed(l, cols)
         wide = std.num.max(wide, (c ?? 0) + cs)
     }
     // Items with both lines given go first, so the others flow around them.
     for pass in 0..2u64 {
         let row: u64 = 0
         let col: u64 = 0
-        for k in kids {
-            let s = e.t.style(k)
-            let (c, cs) = placed(s.grid_column, cols)
-            let (r, rs) = placed(s.grid_row, rows)
+        for i in 0..kids.len() {
+            let k = kids[i]
+            if dense { row = 0; col = 0 }
+            let (c, cs) = placed(across[i], cols)
+            let (r, rs) = placed(along[i], rows)
             let fixed = !(c is .None) && !(r is .None)
             if fixed != (pass == 0) { continue }
             let at_row = r ?? row
@@ -241,8 +307,9 @@ fn Engine.grid_widths(mut e: Engine, id: u32) -> (f64, f64) {
     let kids = [k for k in e.t.kids(id) if !e.t.is_abs(k)]
     let gap = s.column_gap.or_zero(0.0)
     let tracks = e.explicit(s.columns, .None, gap)
-    let (cells, wide) = e.place_items(kids, tracks.len(), 0)
-    while tracks.len() < wide { tracks.push(AUTO) }
+    let listed = tracks.len()
+    let (cells, wide) = e.place_items(id, kids, std.num.max(listed, e.area_count(id, false)), std.num.max(e.explicit(s.rows, .None, 0.0).len(), e.area_count(id, true)))
+    while tracks.len() < wide { tracks.push(e.spare(s.auto_columns, tracks.len() - listed)) }
     let lows: Vec<Need> = []
     let highs: Vec<Need> = []
     for c in cells {
@@ -263,11 +330,14 @@ fn Engine.grid(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> f64 {
     let row_gap = s.row_gap.or_zero(ch ?? 0.0)
     let cols = e.explicit(s.columns, .Some(cw), gap)
     let rows = e.explicit(s.rows, ch, row_gap)
-    let (cells, wide) = e.place_items(kids, cols.len(), rows.len())
-    while cols.len() < wide { cols.push(AUTO) }
+    let listed = cols.len()
+    let below = rows.len()
+    let (cells, wide) = e.place_items(id, kids, std.num.max(listed, e.area_count(id, false)), std.num.max(below, e.area_count(id, true)))
+    while cols.len() < wide { cols.push(e.spare(s.auto_columns, cols.len() - listed)) }
+    while rows.len() < e.area_count(id, true) { rows.push(e.spare(s.auto_rows, rows.len() - below)) }
     let needs: Vec<Need> = []
     for c in cells {
-        while rows.len() < c.row + c.rows { rows.push(AUTO) }
+        while rows.len() < c.row + c.rows { rows.push(e.spare(s.auto_rows, rows.len() - below)) }
         let (lo, hi) = e.outer_widths(c.box)
         if e.t.style(c.box).overflow_hidden { lo = 0.0 }
         needs.push(Need { at: c.col, span: c.cols, min: lo, max: hi })

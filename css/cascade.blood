@@ -6,8 +6,9 @@ priv const DEFAULTS: str = """
     html, address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption,
     figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup,
     option, p, plaintext, pre, search, section, summary, ul, xmp { display: block }
-    area, base, basefont, datalist, head, link, meta, noembed, noframes, noscript, param, rp, script, style, template, title,
+    area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
     source, track, dialog:not([open]), [hidden], input[type=hidden] { display: none }
+    noscript { display: none !important }
     body { margin: 8px }
     p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
     blockquote, figure { margin: 1em 40px }
@@ -291,6 +292,9 @@ pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene) -> Styles {
     s
 }
 
+/// Styles an element and what is in it as if it were a child of something else.
+pub fn Stylist.adopt(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, parent: Style, mut s: Styles) { c.element(d, scene, id, parent, 16.0, mut s) }
+
 pub struct Stylist {
     rules: Vec<Rule>
     ua: Vec<Rule>
@@ -454,8 +458,17 @@ priv fn blockify(d: Display) -> Display {
 
 priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, parent: Style, rem: f64, mut s: Styles) {
     let decls: Vec<Decl> = []
-    gather(c.ua, c.ua_index.find(c.ua, d, scene, id, .None), false, mut decls)
+    let own = c.ua_index.find(c.ua, d, scene, id, .None)
+    gather(c.ua, own, false, mut decls)
     if d.nodes[id].ns is .Html { hints(d, id, mut decls) }
+    if d.nodes[id].ns is .Svg {
+        for a in d.nodes[id].attrs {
+            if !is_drawn(a.name) { continue }
+            let value = tokenize(a.value)
+            if a.name == "font-size" && value.len() == 1 && value[0] is .Num(n) { value = [Tok.Dim { n, unit: "px" }] }
+            decls.push(Decl { prop: a.name.clone(), value: trimmed(value) })
+        }
+    }
     let hits = c.doc_index.find(c.rules, d, scene, id, .None)
     gather(c.rules, hits, false, mut decls)
     let inline: Vec<Decl> = []
@@ -466,6 +479,7 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
     }
     gather(c.rules, hits, true, mut decls)
     for x in inline { if x.important { decls.push(x.clone()) } }
+    gather(c.ua, own, true, mut decls)
     let st = c.resolve(decls, parent, rem, mut s, parent.inherit())
     let is_root = d.nodes[d.nodes[id].parent].kind is .Document
     if is_root || st.position is .Absolute | .Fixed || !(st.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid {

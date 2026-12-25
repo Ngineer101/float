@@ -644,6 +644,76 @@ const setFocus = (e, o = undefined) => {
   fire(e, "focusin", { relatedTarget: old, bubbles: true, composed: true }, FocusEvent);
 };
 
+// Geometry
+
+class DOMPointReadOnly {
+  constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x: +x, y: +y, z: +z, w: +w }); }
+  static fromPoint(p = {}) { return new this(p.x ?? 0, p.y ?? 0, p.z ?? 0, p.w ?? 1); }
+  matrixTransform(m) { const t = DOMMatrix.fromMatrix(m).toFloat64Array(), v = [this.x, this.y, this.z, this.w]; return new DOMPoint(...[0, 1, 2, 3].map((r) => v.reduce((sum, n, c) => sum + n * t[c * 4 + r], 0))); }
+  toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
+}
+class DOMPoint extends DOMPointReadOnly { }
+const flat = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
+/** The sixteen numbers of each matrix, column by column. */
+const cells = new WeakMap();
+const still = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const times = (p, q) => { const out = []; for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let sum = 0; for (let k = 0; k < 4; k++) sum += p[k * 4 + r] * q[c * 4 + k]; out.push(sum); } return out; };
+const readMatrix = (v) => {
+  if (v === undefined || v === "" || v === "none") return [...still];
+  if (typeof v === "string") {
+    const m = /^\s*matrix(3d)?\(([^)]*)\)\s*$/.exec(v);
+    if (!m) { const box = document.createElement("div"); box.style.transform = v; if (!box.style.transform) throw new DOMException("That is not a transform.", "SyntaxError"); let out = [...still]; for (const [, name, args] of v.matchAll(/(\w+)\(([^)]*)\)/g)) { const n = args.split(",").map((x) => parseFloat(x) * (/turn/.test(x) ? 360 : /\drad/.test(x) ? 180 / Math.PI : 1)); let t = new DOMMatrix(); if (/^translate/.test(name)) t = name === "translateY" ? t.translate(0, n[0]) : name === "translateZ" ? t.translate(0, 0, n[0]) : t.translate(...n); else if (/^scale/.test(name)) t = name === "scaleY" ? t.scale(1, n[0]) : name === "scaleX" ? t.scale(n[0], 1) : t.scale(...n); else if (/^rotate/.test(name)) t = t.rotate(n[0]); else if (name === "skewX") t = t.skewX(n[0]); else if (name === "skewY") t = t.skewY(n[0]); out = times(out, cells.get(t)); } return out; }
+    v = m[2].split(",").map(Number);
+  }
+  const n = [...v].map(Number);
+  if (n.length === 16) return n;
+  if (n.length !== 6) throw new TypeError("A matrix has 6 or 16 numbers.");
+  const out = [...still]; Object.values(flat).forEach((at, i) => { out[at] = n[i]; }); return out;
+};
+class DOMMatrixReadOnly {
+  constructor(v) { cells.set(this, readMatrix(v)); }
+  static fromMatrix(o = {}) { if (cells.has(o)) return new this(cells.get(o)); const n = [...still]; for (const k in flat) if (o[k] !== undefined) n[flat[k]] = +o[k]; for (let i = 0; i < 16; i++) { const k = `m${(i >> 2) + 1}${(i & 3) + 1}`; if (o[k] !== undefined) n[i] = +o[k]; } return new this(n); }
+  static fromFloat32Array(v) { return new this(v); } static fromFloat64Array(v) { return new this(v); }
+  get is2D() { const n = cells.get(this); return [2, 3, 6, 7, 8, 9, 11, 14].every((i) => n[i] === 0) && n[10] === 1 && n[15] === 1; }
+  get isIdentity() { return cells.get(this).every((n, i) => n === still[i]); }
+  multiply(o) { return new DOMMatrix(times(cells.get(this), cells.get(DOMMatrix.fromMatrix(o)))); }
+  translate(x = 0, y = 0, z = 0) { return this.multiply({ m41: x, m42: y, m43: z }); }
+  scale(x = 1, y = x, z = 1, ox = 0, oy = 0, oz = 0) { return this.translate(ox, oy, oz).multiply({ m11: x, m22: y, m33: z }).translate(-ox, -oy, -oz); }
+  scale3d(k = 1, ox = 0, oy = 0, oz = 0) { return this.scale(k, k, k, ox, oy, oz); } scaleNonUniform(x = 1, y = 1) { return this.scale(x, y); }
+  rotate(x = 0, y, z) { if (y === undefined && z === undefined) { z = x; x = 0; } return this.rotateAxisAngle(0, 0, 1, z ?? 0).rotateAxisAngle(0, 1, 0, y ?? 0).rotateAxisAngle(1, 0, 0, x); }
+  rotateFromVector(x = 0, y = 0) { return this.rotate(Math.atan2(y, x) * 180 / Math.PI); }
+  rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) {
+    const len = Math.hypot(x, y, z); if (!len || !angle) return new DOMMatrix(cells.get(this));
+    x /= len; y /= len; z /= len; const s = Math.sin(angle * Math.PI / 180), c = Math.cos(angle * Math.PI / 180), k = 1 - c;
+    return this.multiply({ m11: x * x * k + c, m12: x * y * k + z * s, m13: x * z * k - y * s, m21: x * y * k - z * s, m22: y * y * k + c, m23: y * z * k + x * s, m31: x * z * k + y * s, m32: y * z * k - x * s, m33: z * z * k + c });
+  }
+  skewX(a = 0) { return this.multiply({ c: Math.tan(a * Math.PI / 180) }); } skewY(a = 0) { return this.multiply({ b: Math.tan(a * Math.PI / 180) }); }
+  flipX() { return this.multiply({ a: -1 }); } flipY() { return this.multiply({ d: -1 }); }
+  inverse() {
+    const a = [0, 1, 2, 3].map((r) => [...[0, 1, 2, 3].map((c) => cells.get(this)[c * 4 + r]), ...[0, 1, 2, 3].map((c) => +(c === r))]);
+    for (let i = 0; i < 4; i++) {
+      let p = i; for (let r = i; r < 4; r++) if (Math.abs(a[r][i]) > Math.abs(a[p][i])) p = r;
+      if (!a[p][i]) return new DOMMatrix(Array(16).fill(NaN));
+      [a[i], a[p]] = [a[p], a[i]]; const d = a[i][i]; a[i] = a[i].map((v) => v / d);
+      for (let r = 0; r < 4; r++) if (r !== i) { const k = a[r][i]; a[r] = a[r].map((v, c) => v - k * a[i][c]); }
+    }
+    return new DOMMatrix(Array.from({ length: 16 }, (_, i) => a[i & 3][4 + (i >> 2)]));
+  }
+  transformPoint(p = {}) { return DOMPoint.fromPoint(p).matrixTransform(this); }
+  toFloat64Array() { return new Float64Array(cells.get(this)); } toFloat32Array() { return new Float32Array(cells.get(this)); }
+  toString() { const n = cells.get(this); return this.is2D ? `matrix(${Object.values(flat).map((i) => n[i]).join(", ")})` : `matrix3d(${n.join(", ")})`; }
+  toJSON() { const out = {}; for (const k in flat) out[k] = this[k]; for (let i = 0; i < 16; i++) { const k = `m${(i >> 2) + 1}${(i & 3) + 1}`; out[k] = this[k]; } out.is2D = this.is2D; out.isIdentity = this.isIdentity; return out; }
+}
+class DOMMatrix extends DOMMatrixReadOnly {
+  setMatrixValue(v) { cells.set(this, readMatrix(v)); return this; }
+  invertSelf() { cells.set(this, cells.get(this.inverse())); return this; }
+  preMultiplySelf(o) { cells.set(this, cells.get(DOMMatrix.fromMatrix(o).multiply(this))); return this; }
+}
+for (const n of ["multiply", "translate", "scale", "scale3d", "rotate", "rotateFromVector", "rotateAxisAngle", "skewX", "skewY"]) Object.defineProperty(DOMMatrix.prototype, `${n}Self`, { value(...a) { cells.set(this, cells.get(this[n](...a))); return this; }, writable: true, configurable: true, enumerable: true });
+for (let i = 0; i < 16; i++) for (const k of [`m${(i >> 2) + 1}${(i & 3) + 1}`, ...Object.keys(flat).filter((f) => flat[f] === i)]) { const get = function () { return cells.get(this)[i]; }; Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get, enumerable: true, configurable: true }); Object.defineProperty(DOMMatrix.prototype, k, { get, set(v) { cells.get(this)[i] = +v; }, enumerable: true, configurable: true }); }
+expose(DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix);
+$.hide(window, "WebKitCSSMatrix", DOMMatrix, 5); $.hide(window, "SVGMatrix", DOMMatrix, 5); $.hide(window, "SVGPoint", DOMPoint, 5);
+
 // SVG
 
 class SVGElement extends Element {
@@ -654,14 +724,33 @@ class SVGElement extends Element {
   focus() { } blur() { }
 }
 mix(SVGElement, inlineStyle); handlers(SVGElement.prototype, globalEvents);
-class SVGGraphicsElement extends SVGElement { getBBox() { const r = rectOf(this); return new DOMRect(0, 0, r.width, r.height); } getScreenCTM() { const r = rectOf(this); return { a: 1, b: 0, c: 0, d: 1, e: r.x, f: r.y, inverse() { return { a: 1, b: 0, c: 0, d: 1, e: -r.x, f: -r.y }; } }; } getCTM() { return this.getScreenCTM(); } }
-class SVGSVGElement extends SVGGraphicsElement { createSVGPoint() { return { x: 0, y: 0, matrixTransform(m) { return { x: this.x * m.a + this.y * m.c + m.e, y: this.x * m.b + this.y * m.d + m.f }; } }; } getElementById(id) { return $.call($.byId, this, str(id)); } }
-class SVGGeometryElement extends SVGGraphicsElement { getTotalLength() { return 0; } getPointAtLength() { return { x: 0, y: 0 }; } }
-class SVGPathElement extends SVGGeometryElement { }
-expose(SVGElement, SVGGraphicsElement, SVGSVGElement, SVGGeometryElement, SVGPathElement);
+/** The numbers behind `x`, `width` and the like, as SVG wraps them. */
+const measured = (e, name) => { const get = () => parseFloat(e.getAttribute(name)) || 0; const one = { get value() { return get(); }, set value(v) { e.setAttribute(name, v); }, get valueInSpecifiedUnits() { return get(); }, get valueAsString() { return e.getAttribute(name) ?? "0"; }, unitType: 1 }; return { baseVal: one, animVal: one }; };
+const measures = (c, names) => { for (const n of names.split(" ")) Object.defineProperty(c.prototype, n, { get() { return measured(this, n); }, enumerable: true, configurable: true }); };
+class SVGGraphicsElement extends SVGElement {
+  getBBox() { const [x, y, w, h] = $.call($.vectorBox, this); return new DOMRect(x, y, w, h); }
+  getScreenCTM() { const r = rectOf(this.ownerSVGElement ?? this); const v = (this.ownerSVGElement ?? this).getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number); const k = v?.length === 4 && v[2] > 0 && v[3] > 0 ? Math.min(r.width / v[2], r.height / v[3]) : 1; return new DOMMatrix([k, 0, 0, k, r.x - (v?.[0] || 0) * k, r.y - (v?.[1] || 0) * k]); }
+  getCTM() { const m = this.getScreenCTM(), r = rectOf(this.ownerSVGElement ?? this); return new DOMMatrix([m.a, m.b, m.c, m.d, m.e - r.x, m.f - r.y]); }
+}
+class SVGSVGElement extends SVGGraphicsElement {
+  createSVGPoint() { return new DOMPoint(); } createSVGMatrix() { return new DOMMatrix(); }
+  getElementById(id) { return $.call($.byId, this, str(id)); }
+  get viewBox() { const v = (this.getAttribute("viewBox") ?? "0 0 0 0").trim().split(/[\s,]+/).map(Number); const r = new DOMRect(...v); return { baseVal: r, animVal: r }; }
+}
+class SVGGeometryElement extends SVGGraphicsElement { getTotalLength() { return $.call($.vectorAt, this, -1)[0]; } getPointAtLength(n) { const [x, y] = $.call($.vectorAt, this, Math.max(+n || 0, 0)); return new DOMPoint(x, y); } }
+expose(SVGElement, SVGGraphicsElement, SVGSVGElement, SVGGeometryElement);
+measures(SVGSVGElement, "x y width height");
+/** The classes that add nothing of their own but a name, by the tags they stand for. */
+const shapes = {};
+const shapeClasses = (up, list) => { for (const name of list.split(" ")) { const c = class extends up { }; Object.defineProperty(c, "name", { value: `SVG${name[0].toUpperCase()}${name.slice(1)}Element` }); expose(c); shapes[`svg:${name}`] = c.prototype; } };
+shapeClasses(SVGGeometryElement, "path rect circle ellipse line polyline polygon");
+shapeClasses(SVGGraphicsElement, "a defs foreignObject g image switch symbol text use");
+shapeClasses(SVGElement, "animate animateMotion animateTransform clipPath desc filter linearGradient marker mask metadata pattern radialGradient script set stop style title view");
+measures(shapes["svg:rect"].constructor, "x y width height rx ry"); measures(shapes["svg:circle"].constructor, "cx cy r"); measures(shapes["svg:ellipse"].constructor, "cx cy rx ry"); measures(shapes["svg:line"].constructor, "x1 y1 x2 y2"); measures(shapes["svg:image"].constructor, "x y width height"); measures(shapes["svg:use"].constructor, "x y width height");
+shapes["svg:tspan"] = shapes["svg:text"];
 const plainTags = "abbr acronym address article aside b basefont bdi bdo bgsound big center cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav nobr noembed noframes noscript plaintext rb rp rt rtc ruby s samp search section small strike strong sub summary sup tt u var wbr";
 for (const n of plainTags.split(" ")) tags[n] = HTMLElement.prototype;
-$.protos({ ...tags, image: HTMLUnknownElement.prototype, "#htmlelement": HTMLElement.prototype, "#html": HTMLUnknownElement.prototype, "#element": Element.prototype, "#math": Element.prototype, "#svg": SVGElement.prototype, "svg:svg": SVGSVGElement.prototype, "svg:path": SVGPathElement.prototype, "svg:g": SVGGraphicsElement.prototype, "svg:rect": SVGGeometryElement.prototype, "svg:circle": SVGGeometryElement.prototype, "svg:line": SVGGeometryElement.prototype, "svg:text": SVGGraphicsElement.prototype, "#text": Text.prototype, "#comment": Comment.prototype, "#pi": ProcessingInstruction.prototype, "#fragment": DocumentFragment.prototype, "#doctype": DocumentType.prototype });
+$.protos({ ...tags, image: HTMLUnknownElement.prototype, "#htmlelement": HTMLElement.prototype, "#html": HTMLUnknownElement.prototype, "#element": Element.prototype, "#math": Element.prototype, "#svg": SVGElement.prototype, "svg:svg": SVGSVGElement.prototype, ...shapes, "#text": Text.prototype, "#comment": Comment.prototype, "#pi": ProcessingInstruction.prototype, "#fragment": DocumentFragment.prototype, "#doctype": DocumentType.prototype });
 
 // Ranges and walkers
 

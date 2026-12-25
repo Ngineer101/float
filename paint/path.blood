@@ -1,0 +1,395 @@
+/// Paths: reading SVG's path language, and turning lines into outlines.
+namespace float.paint
+
+/// A line made of straight pieces, and whether it ends where it began.
+struct Trail {
+    dots: Vec<Point> = []
+    closed: bool = false
+}
+
+priv struct Reader {
+    at: u64 = 0
+}
+
+priv fn Reader.skip(mut r: Reader, b: [u8]) { while r.at < b.len() && (b[r.at] <= 32 || b[r.at] == ',') { r.at += 1 } }
+
+priv fn Reader.number(mut r: Reader, b: [u8]) -> Option<f64> {
+    r.skip(b)
+    let from = r.at
+    let i = from
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let digits = false
+    while i < b.len() && float.html.is_digit(b[i]) { i += 1; digits = true }
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        while i < b.len() && float.html.is_digit(b[i]) { i += 1; digits = true }
+    }
+    if !digits { return .None }
+    if i + 1 < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        let j = i + 1
+        if b[j] == '-' || b[j] == '+' { j += 1 }
+        if j < b.len() && float.html.is_digit(b[j]) {
+            while j < b.len() && float.html.is_digit(b[j]) { j += 1 }
+            i = j
+        }
+    }
+    r.at = i
+    let text = std.text.from_utf8_lossy(b[from..i])
+    if text.starts_with("+") { text = text[1..].clone() }
+    .Some(std.num.parse_f64(text) catch { _ => 0.0 })
+}
+
+/// A flag is one digit, which the next number may follow at once.
+priv fn Reader.flag(mut r: Reader, b: [u8]) -> Option<f64> {
+    r.skip(b)
+    if r.at >= b.len() || (b[r.at] != '0' && b[r.at] != '1') { return .None }
+    r.at += 1
+    .Some(if b[r.at - 1] == '1' { 1.0 } else { 0.0 })
+}
+
+/// All the numbers in a list.
+pub fn numbers(v: str) -> Vec<f64> {
+    let b: [u8] = v
+    let r = Reader {}
+    let out: Vec<f64> = []
+    while r.at < b.len() {
+        if r.number(b) is .Some(n) { out.push(n) } else { r.at += 1 }
+    }
+    out
+}
+
+/// Adds a cubic curve. `scale` is how many pixels a unit is.
+priv fn bend(mut line: Vec<Point>, b: Point, c: Point, d: Point, scale: f64) {
+    let a = line[line.len() - 1]
+    let off = std.f64.abs(a.x - 2.0 * b.x + c.x) + std.f64.abs(a.y - 2.0 * b.y + c.y) + std.f64.abs(b.x - 2.0 * c.x + d.x) + std.f64.abs(b.y - 2.0 * c.y + d.y)
+    let steps = std.num.clamp(std.f64.ceil(std.f64.sqrt(off * scale * 2.5)), 1.0, 60.0)
+    let k: f64 = 1.0
+    while k <= steps {
+        let t = k / steps
+        let s = 1.0 - t
+        line.push(Point {
+            x: s * s * s * a.x + 3.0 * s * s * t * b.x + 3.0 * s * t * t * c.x + t * t * t * d.x
+            y: s * s * s * a.y + 3.0 * s * s * t * b.y + 3.0 * s * t * t * c.y + t * t * t * d.y
+        })
+        k += 1.0
+    }
+}
+
+priv const PI: f64 = 3.141592653589793
+
+priv fn sweep_arc(mut line: Vec<Point>, rx: f64, ry: f64, turn: f64, big: bool, way: bool, to: Point, scale: f64) {
+    let from = line[line.len() - 1]
+    let a = std.f64.abs(rx)
+    let b = std.f64.abs(ry)
+    if a < 1.0e-9 || b < 1.0e-9 || (from.x == to.x && from.y == to.y) {
+        line.push(to)
+        return
+    }
+    let sn = std.f64.sin(turn * PI / 180.0)
+    let cs = std.f64.cos(turn * PI / 180.0)
+    let dx = (from.x - to.x) / 2.0
+    let dy = (from.y - to.y) / 2.0
+    let px = cs * dx + sn * dy
+    let py = cs * dy - sn * dx
+    let over = px * px / (a * a) + py * py / (b * b)
+    if over > 1.0 {
+        a *= std.f64.sqrt(over)
+        b *= std.f64.sqrt(over)
+    }
+    let den = a * a * py * py + b * b * px * px
+    let k = std.f64.sqrt(std.num.max((a * a * b * b - den) / den, 0.0))
+    if big == way { k = 0.0 - k }
+    let ex = k * a * py / b
+    let ey = 0.0 - k * b * px / a
+    let cx = cs * ex - sn * ey + (from.x + to.x) / 2.0
+    let cy = sn * ex + cs * ey + (from.y + to.y) / 2.0
+    let t0 = std.f64.atan2((py - ey) / b, (px - ex) / a)
+    let t1 = std.f64.atan2((0.0 - py - ey) / b, (0.0 - px - ex) / a)
+    let span = t1 - t0
+    if way && span < 0.0 { span += 2.0 * PI }
+    if !way && span > 0.0 { span -= 2.0 * PI }
+    let steps = std.num.clamp(std.f64.ceil(std.f64.abs(span) * std.f64.sqrt(std.num.max(a, b) * scale) * 1.2), 2.0, 160.0)
+    let i: f64 = 1.0
+    while i < steps {
+        let t = t0 + span * i / steps
+        let x = a * std.f64.cos(t)
+        let y = b * std.f64.sin(t)
+        line.push(Point { x: cx + cs * x - sn * y, y: cy + sn * x + cs * y })
+        i += 1.0
+    }
+    line.push(to)
+}
+
+/// Reads a path as far as it makes sense.
+fn read_path(v: str, scale: f64) -> Vec<Trail> {
+    let b: [u8] = v
+    let r = Reader {}
+    let out: Vec<Trail> = []
+    let line: Vec<Point> = []
+    let start = Point { x: 0.0, y: 0.0 }
+    let at = start
+    // The last control point, for the curves that go on smoothly.
+    let near = at
+    let last: u8 = 0
+    let op: u8 = 0
+    loop {
+        r.skip(b)
+        if r.at >= b.len() { break }
+        let c = b[r.at]
+        if float.html.is_alpha(c) {
+            op = c
+            r.at += 1
+        } else if op == 0 || op == 'z' || op == 'Z' { break }
+        let small = op >= 'a'
+        let kind = if small { op } else { op + 32 }
+        if kind == 'z' {
+            if line.len() > 0 { out.push(Trail { dots: std.mem.replace(mut line, []), closed: true }) }
+            at = start
+            last = kind
+            continue
+        }
+        let count: u64 = match kind { 'm' | 'l' | 't' => 2, 'h' | 'v' => 1, 'c' => 6, 's' | 'q' => 4, 'a' => 7, _ => 0 }
+        if count == 0 { break }
+        let n: Vec<f64> = []
+        while n.len() < count {
+            let v = if kind == 'a' && (n.len() == 3 || n.len() == 4) { r.flag(b) } else { r.number(b) }
+            if v is .Some(x) { n.push(x) } else { break }
+        }
+        if n.len() < count { break }
+        let ox = if small { at.x } else { 0.0 }
+        let oy = if small { at.y } else { 0.0 }
+        if kind == 'm' {
+            if line.len() > 0 { out.push(Trail { dots: std.mem.replace(mut line, []) }) }
+            at = Point { x: ox + n[0], y: oy + n[1] }
+            start = at
+            line.push(at)
+            // More pairs after a move are lines.
+            op = if small { 'l' } else { 'L' }
+            last = 'm'
+            continue
+        }
+        if line.len() == 0 { line.push(at) }
+        let from = at
+        let curved = last == 'c' || last == 's'
+        let bowed = last == 'q' || last == 't'
+        match kind {
+            'l' => { at = Point { x: ox + n[0], y: oy + n[1] }; line.push(at) },
+            'h' => { at.x = ox + n[0]; line.push(at) },
+            'v' => { at.y = oy + n[0]; line.push(at) },
+            'c' | 's' => {
+                let smooth = kind == 's'
+                let i: u64 = if smooth { 0 } else { 2 }
+                let one = if !smooth { Point { x: ox + n[0], y: oy + n[1] } } else if curved { Point { x: 2.0 * at.x - near.x, y: 2.0 * at.y - near.y } } else { at }
+                near = Point { x: ox + n[i], y: oy + n[i + 1] }
+                at = Point { x: ox + n[i + 2], y: oy + n[i + 3] }
+                bend(mut line, one, near, at, scale)
+            },
+            'q' | 't' => {
+                let i: u64 = if kind == 't' { 0 } else { 2 }
+                near = if kind == 'q' { Point { x: ox + n[0], y: oy + n[1] } } else if bowed { Point { x: 2.0 * at.x - near.x, y: 2.0 * at.y - near.y } } else { at }
+                at = Point { x: ox + n[i], y: oy + n[i + 1] }
+                bend(mut line, Point { x: from.x + (near.x - from.x) * 2.0 / 3.0, y: from.y + (near.y - from.y) * 2.0 / 3.0 }, Point { x: at.x + (near.x - at.x) * 2.0 / 3.0, y: at.y + (near.y - at.y) * 2.0 / 3.0 }, at, scale)
+            },
+            _ => {
+                at = Point { x: ox + n[5], y: oy + n[6] }
+                sweep_arc(mut line, n[0], n[1], n[2], n[3] == 1.0, n[4] == 1.0, at, scale)
+            },
+        }
+        last = kind
+    }
+    if line.len() > 0 { out.push(Trail { dots: move line }) }
+    out
+}
+
+/// Cuts trails into dashes.
+priv fn dashed(list: Vec<Trail>, dash: Vec<f64>, from: f64) -> Vec<Trail> {
+    let sum: f64 = 0.0
+    for d in dash { sum += std.num.max(d, 0.0) }
+    let out: Vec<Trail> = []
+    if dash.len() % 2 == 1 { sum *= 2.0 }
+    for t in list {
+        let p = from - std.f64.floor(from / sum) * sum
+        let i: u64 = 0
+        while p >= dash[i % dash.len()] && i < 1000 {
+            p -= dash[i % dash.len()]
+            i += 1
+        }
+        let left = dash[i % dash.len()] - p
+        let dots = t.dots.clone()
+        if t.closed && dots.len() > 0 { let first = dots[0]; dots.push(first) }
+        let line: Vec<Point> = []
+        if dots.len() > 0 && i % 2 == 0 { line.push(dots[0]) }
+        for k in 1..std.num.max(dots.len(), 1) {
+            let a = dots[k - 1]
+            let b = dots[k]
+            let len = std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y))
+            let done: f64 = 0.0
+            while len - done > left && out.len() < 20000 {
+                done += left
+                let q = Point { x: a.x + (b.x - a.x) * done / len, y: a.y + (b.y - a.y) * done / len }
+                if i % 2 == 0 {
+                    line.push(q)
+                    out.push(Trail { dots: std.mem.replace(mut line, []) })
+                } else {
+                    line = [q]
+                }
+                i += 1
+                left = dash[i % dash.len()]
+            }
+            left -= len - done
+            if i % 2 == 0 { line.push(b) }
+        }
+        if line.len() > 1 { out.push(Trail { dots: move line }) }
+    }
+    out
+}
+
+/// Adds a shape, turned so that all of a stroke's pieces go the same way round.
+priv fn piece(mut out: Vec<Vec<Point>>, move ring: Vec<Point>) {
+    let area: f64 = 0.0
+    let last = ring[ring.len() - 1]
+    for p in ring {
+        area += last.x * p.y - p.x * last.y
+        last = p
+    }
+    if area < 0.0 { ring.reverse() }
+    if area != 0.0 { out.push(move ring) }
+}
+
+priv fn disc(mut out: Vec<Vec<Point>>, p: Point, r: f64, scale: f64) {
+    let n = std.num.clamp(std.f64.ceil(std.f64.sqrt(r * scale) * 6.0), 8.0, 64.0)
+    let ring: Vec<Point> = []
+    let i: f64 = 0.0
+    while i < n {
+        let t = 2.0 * PI * i / n
+        ring.push(Point { x: p.x + r * std.f64.cos(t), y: p.y + r * std.f64.sin(t) })
+        i += 1.0
+    }
+    piece(mut out, move ring)
+}
+
+/// The outline of lines drawn with a pen. The pieces may lie over each other.
+fn stroke_of(list: Vec<Trail>, v: float.css.Vector, wide: f64, dash: Vec<f64>, from: f64, scale: f64) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    let r = wide / 2.0
+    if r <= 0.0 { return out }
+    let sum: f64 = 0.0
+    for d in dash { sum += d }
+    let cut: Vec<Trail> = if sum * scale > 0.05 { dashed(list, dash, from) } else { [] }
+    let whole = sum * scale <= 0.05
+    for turn in 0..(if whole { list.len() } else { cut.len() }) {
+        let t: view Trail = if whole { list[turn] } else { cut[turn] }
+        let dots: Vec<Point> = []
+        for p in t.dots {
+            if dots.len() == 0 || std.f64.abs(p.x - dots[dots.len() - 1].x) + std.f64.abs(p.y - dots[dots.len() - 1].y) > 1.0e-7 { dots.push(p) }
+        }
+        let closed = t.closed
+        if closed && dots.len() > 1 && std.f64.abs(dots[0].x - dots[dots.len() - 1].x) + std.f64.abs(dots[0].y - dots[dots.len() - 1].y) < 1.0e-7 { dots.truncate(dots.len() - 1) }
+        let n = dots.len()
+        if n == 0 { continue }
+        if n == 1 {
+            // A line without length still leaves its caps.
+            let p = dots[0]
+            if v.cap is .Round { disc(mut out, p, r, scale) }
+            if v.cap is .Square { piece(mut out, [Point { x: p.x - r, y: p.y - r }, Point { x: p.x + r, y: p.y - r }, Point { x: p.x + r, y: p.y + r }, Point { x: p.x - r, y: p.y + r }]) }
+            continue
+        }
+        if n == 2 { closed = false }
+        let last = if closed { n } else { n - 1 }
+        for i in 0..last {
+            let a = dots[i]
+            let b = dots[(i + 1) % n]
+            let len = std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y))
+            let ux = (b.x - a.x) / len
+            let uy = (b.y - a.y) / len
+            if !closed && i == 0 {
+                if v.cap is .Round { disc(mut out, a, r, scale) }
+                if v.cap is .Square { a = Point { x: a.x - ux * r, y: a.y - uy * r } }
+            }
+            if !closed && i == last - 1 {
+                if v.cap is .Round { disc(mut out, b, r, scale) }
+                if v.cap is .Square { b = Point { x: b.x + ux * r, y: b.y + uy * r } }
+            }
+            piece(mut out, [Point { x: a.x - uy * r, y: a.y + ux * r }, Point { x: b.x - uy * r, y: b.y + ux * r }, Point { x: b.x + uy * r, y: b.y - ux * r }, Point { x: a.x + uy * r, y: a.y - ux * r }])
+            if !closed && i == last - 1 { continue }
+            // The corner to the next piece.
+            let c = dots[(i + 2) % n]
+            let p = dots[(i + 1) % n]
+            let more = std.f64.sqrt((c.x - p.x) * (c.x - p.x) + (c.y - p.y) * (c.y - p.y))
+            let wx = (c.x - p.x) / more
+            let wy = (c.y - p.y) / more
+            let cross = ux * wy - uy * wx
+            let dot = ux * wx + uy * wy
+            if std.f64.abs(cross) < 1.0e-4 && dot > 0.0 { continue }
+            if v.join is .Round && std.f64.abs(cross) > 0.2 || (v.join is .Round && dot < 0.0) {
+                disc(mut out, p, r, scale)
+                continue
+            }
+            let side: f64 = if cross > 0.0 { -1.0 } else { 1.0 }
+            let e = Point { x: p.x - uy * r * side, y: p.y + ux * r * side }
+            let f = Point { x: p.x - wy * r * side, y: p.y + wx * r * side }
+            // How far the point of the corner reaches, in half widths.
+            let half = std.f64.sqrt(std.num.max((1.0 + dot) / 2.0, 0.0))
+            if v.join is .Miter && half > 1.0e-6 && 1.0 / half <= v.miter {
+                let mx = e.x + f.x - 2.0 * p.x
+                let my = e.y + f.y - 2.0 * p.y
+                let ml = std.f64.sqrt(mx * mx + my * my)
+                piece(mut out, [p, e, Point { x: p.x + mx / ml * r / half, y: p.y + my / ml * r / half }, f])
+            } else {
+                piece(mut out, [p, e, f])
+            }
+        }
+    }
+    out
+}
+
+/// Cuts rings to a rectangle, since what is far outside needs no pixels.
+fn cut_to(shape: Vec<Vec<Point>>, b: Rect) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for ring in shape {
+        let inside = true
+        for p in ring { if p.x < b.x || p.y < b.y || p.x > b.x + b.w || p.y > b.y + b.h { inside = false; break } }
+        if inside {
+            if ring.len() > 2 { out.push(ring.clone()) }
+            continue
+        }
+        let now = ring.clone()
+        for side in 0..4u64 {
+            if now.len() == 0 { break }
+            let next: Vec<Point> = []
+            let last = now[now.len() - 1]
+            for p in now {
+                let d0 = beyond(last, side, b)
+                let d1 = beyond(p, side, b)
+                if (d0 > 0.0) != (d1 > 0.0) {
+                    let t = d0 / (d0 - d1)
+                    next.push(Point { x: last.x + (p.x - last.x) * t, y: last.y + (p.y - last.y) * t })
+                }
+                if d1 <= 0.0 { next.push(p) }
+                last = p
+            }
+            now = move next
+        }
+        if now.len() > 2 { out.push(move now) }
+    }
+    out
+}
+
+priv fn beyond(p: Point, side: u64, b: Rect) -> f64 {
+    match side { 0 => b.x - p.x, 1 => p.x - b.x - b.w, 2 => b.y - p.y, _ => p.y - b.y - b.h }
+}
+
+test "paths and strokes" {
+    let p = read_path("M1 1h2v2H1zm5,0l.5.5-1-1M0 0a5 5 0 1110 0", 1.0)
+    assert p.len() == 3 && p[0].closed && p[0].dots.len() == 4 && !p[1].closed
+    assert p[1].dots[0] == Point { x: 6.0, y: 1.0 } && p[1].dots[2] == Point { x: 5.5, y: 0.5 }
+    assert p[2].dots[p[2].dots.len() - 1] == Point { x: 10.0, y: 0.0 }
+    let line: Vec<Trail> = [Trail { dots: [Point { x: 0.0, y: 0.0 }, Point { x: 10.0, y: 0.0 }] }]
+    let m = rasterize(stroke_of(line, float.css.Vector {}, 2.0, [], 0.0, 1.0))
+    assert m.h == 2 && m.cover[0] == 255 && m.cover[9] == 255
+    let d = rasterize(stroke_of(line, float.css.Vector {}, 2.0, [2.0, 3.0], 0.0, 1.0))
+    assert d.cover[1] == 255 && d.cover[2] == 0 && d.cover[4] == 0 && d.cover[5] == 255
+    let ring = rasterize_as([[Point { x: 0.0, y: 0.0 }, Point { x: 6.0, y: 0.0 }, Point { x: 6.0, y: 6.0 }, Point { x: 0.0, y: 6.0 }], [Point { x: 2.0, y: 2.0 }, Point { x: 4.0, y: 2.0 }, Point { x: 4.0, y: 4.0 }, Point { x: 2.0, y: 4.0 }]], true)
+    assert ring.cover[0] == 255 && ring.cover[2 * ring.w + 2] == 0
+    assert numbers("0 0,24-3.5.5") == [0.0, 0.0, 24.0, -3.5, 0.5]
+}

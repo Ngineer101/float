@@ -1,0 +1,168 @@
+/// The properties that only shapes in SVG have.
+namespace float.css
+
+@derive(Eq, Show)
+pub enum Paint {
+    None
+    Current
+    Flat(Rgba)
+    /// Whatever has this id, or else the color.
+    Link { id: str, other: Option<Rgba> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cap { Butt, Round, Square }
+@derive(Copy, Eq, Show)
+pub enum Corner { Miter, Round, Bevel }
+
+/// What an element's children inherit.
+@derive(Eq, Show)
+pub struct Vector {
+    pub fill: Paint = .Flat(BLACK)
+    pub stroke: Paint = .None
+    pub fill_alpha: f64 = 1.0
+    pub stroke_alpha: f64 = 1.0
+    pub width: Size = .Len { px: 1.0, pct: 0.0 }
+    pub cap: Cap = .Butt
+    pub join: Corner = .Miter
+    pub miter: f64 = 4.0
+    pub dash: Vec<Size> = []
+    pub dash_from: Size = ZERO
+    /// Whether shapes that overlap themselves have holes.
+    pub even: bool = false
+    pub clip_even: bool = false
+    /// Where text stands: 0 starts at its place, 1 is about it, 2 ends there.
+    pub anchor: u8 = 0
+    /// Moves text down, in ems.
+    pub drop: f64 = 0.0
+    pub stroke_first: bool = false
+}
+
+/// What belongs to one element alone.
+@derive(Eq, Show)
+pub struct Links {
+    pub clip: str = ""
+    pub mask: str = ""
+    pub filter: str = ""
+    pub stop: Paint = .Flat(BLACK)
+    pub stop_alpha: f64 = 1.0
+    pub still: bool = false
+}
+
+/// The id in `url(#id)`, or nothing.
+pub fn link_id(v: str) -> str {
+    let t = v.trim().replace("\"", "").replace("'", "")
+    if t.starts_with("url(") && t.ends_with(")") { t = t[4..t.len() - 1].trim() }
+    let parts = t.split("#")
+    if parts.len() == 2 && (parts[0].is_empty()) { parts[1].clone() } else { "" }
+}
+
+priv fn link_in(t: Vec<Tok>) -> str {
+    for w in words(t) {
+        match w[0] {
+            .Url(u) => { return link_id(u) },
+            .Func(f) => { if f == "url" { for x in w { if x is .Str(u) { return link_id(u) } } } },
+            _ => {},
+        }
+    }
+    ""
+}
+
+priv fn paint_of(t: Vec<Tok>, k: str, current: Rgba) -> Option<Paint> {
+    match k {
+        "none" => { return .Some(.None) },
+        "currentcolor" | "context-fill" | "context-stroke" => { return .Some(.Current) },
+        _ => {},
+    }
+    let id = link_in(t)
+    if !id.is_empty() {
+        let w = words(t)
+        return .Some(.Link { id, other: if w.len() > 1 { parse_color(w[1], current) } else { .None } })
+    }
+    .Some(.Flat(parse_color(t, current)?))
+}
+
+/// A length, which in an attribute needs no unit.
+priv fn loose(t: Vec<Tok>, u: Units) -> Option<Size> {
+    if t.len() == 1 && t[0] is .Num(n) { return .Some(px(n)) }
+    parse_length(t, u)
+}
+
+priv fn part_of_one(t: Vec<Tok>) -> Option<f64> {
+    if t.len() == 0 { return .None }
+    match t[0] { .Num(n) => .Some(std.num.clamp(n, 0.0, 1.0)), .Pct(n) => .Some(std.num.clamp(n / 100.0, 0.0, 1.0)), _ => .None }
+}
+
+/// The attributes that are also properties.
+pub fn is_drawn(name: str) -> bool {
+    match name {
+        "fill" | "stroke" | "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" | "fill-rule" | "clip-rule" | "text-anchor" | "dominant-baseline" | "paint-order" | "clip-path" | "mask" | "stop-color" | "stop-opacity" | "vector-effect"
+        | "opacity" | "display" | "visibility" | "color" | "font-size" | "font-family" | "font-weight" | "font-style" | "letter-spacing" | "filter" | "transform-origin" => true,
+        _ => false,
+    }
+}
+
+fn Style.apply_vector(mut s: Style, prop: str, t: Vec<Tok>, k: str, parent: Style, u: Units, mut x: Extras) -> bool {
+    match prop {
+        "clip-path" | "mask" | "filter" => {
+            let id = link_in(t)
+            if id.is_empty() {
+                if s.links != NONE {
+                    s.links = x.link(s.links)
+                    match prop { "mask" => { x.links[s.links].mask = "" }, "filter" => { x.links[s.links].filter = "" }, _ => { x.links[s.links].clip = "" } }
+                }
+                return false
+            }
+            s.links = x.link(s.links)
+            match prop { "mask" => { x.links[s.links].mask = id }, "filter" => { x.links[s.links].filter = id }, _ => { x.links[s.links].clip = id } }
+            return true
+        },
+        "stop-color" => { if paint_of(t, k, s.color) is .Some(v) { s.links = x.link(s.links); x.links[s.links].stop = v }; return true },
+        "stop-opacity" => { if part_of_one(t) is .Some(v) { s.links = x.link(s.links); x.links[s.links].stop_alpha = v }; return true },
+        "vector-effect" => { s.links = x.link(s.links); x.links[s.links].still = k == "non-scaling-stroke"; return true },
+        "fill" | "stroke" | "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" | "fill-rule" | "clip-rule" | "text-anchor" | "dominant-baseline" | "paint-order" => {},
+        _ => return false,
+    }
+    if k == "inherit" || k == "unset" {
+        s.vector = parent.vector
+        return true
+    }
+    s.vector = x.vector(s.vector)
+    let v = std.mem.replace(mut x.vectors[s.vector], Vector {})
+    match prop {
+        "fill" => { if paint_of(t, k, s.color) is .Some(p) { v.fill = p } },
+        "stroke" => { if paint_of(t, k, s.color) is .Some(p) { v.stroke = p } },
+        "fill-opacity" => { v.fill_alpha = part_of_one(t) ?? v.fill_alpha },
+        "stroke-opacity" => { v.stroke_alpha = part_of_one(t) ?? v.stroke_alpha },
+        "stroke-width" => { v.width = loose(t, u) ?? v.width },
+        "stroke-linecap" => { v.cap = match k { "round" => .Round, "square" => .Square, _ => .Butt } },
+        "stroke-linejoin" => { v.join = match k { "round" => .Round, "bevel" => .Bevel, _ => .Miter } },
+        "stroke-miterlimit" => { if t.len() > 0 && t[0] is .Num(n) { v.miter = n } },
+        "stroke-dasharray" => {
+            v.dash = []
+            for w in words(t) { if loose([y.clone() for y in w if !(y is .Comma)], u) is .Some(d) { v.dash.push(d) } }
+        },
+        "stroke-dashoffset" => { v.dash_from = loose(t, u) ?? v.dash_from },
+        "fill-rule" => { v.even = k == "evenodd" },
+        "clip-rule" => { v.clip_even = k == "evenodd" },
+        "text-anchor" => { v.anchor = match k { "middle" => 1, "end" => 2, _ => 0 } },
+        "dominant-baseline" => { v.drop = match k { "middle" => 0.25, "central" => 0.3, "hanging" | "text-before-edge" | "text-top" => 0.8, _ => 0.0 } },
+        "paint-order" => { v.stroke_first = k == "stroke" || k == "markers" },
+        _ => {},
+    }
+    x.vectors[s.vector] = move v
+    true
+}
+
+fn Extras.vector(mut x: Extras, at: u32) -> u32 {
+    if at != NONE && at.to_u64() >= x.own_vectors { return at }
+    let v = if at == NONE { Vector {} } else { x.vectors[at].clone() }
+    x.vectors.push(move v)
+    x.vectors.len().to_u32() - 1
+}
+
+fn Extras.link(mut x: Extras, at: u32) -> u32 {
+    if at != NONE && at.to_u64() >= x.own_links { return at }
+    x.links.push(if at == NONE { Links {} } else { x.links[at].clone() })
+    x.links.len().to_u32() - 1
+}

@@ -385,3 +385,10 @@ test "addresses" {
     assert join("", "mailto:me@example.com") == "mailto:me@example.com"
     assert join("http://a/", "http:\\\\b\\c") == "http://b/c"
 }
+
+/// Whether two addresses belong to the same site. Those that say nothing about where they are never do.
+pub fn same_origin(a: str, b: str) -> bool {
+    let .Some(x) = parse(a, .None) else { return false }
+    let .Some(y) = parse(b, .None) else { return false }
+    x.origin() != "null" && x.origin() == y.origin()
+}
