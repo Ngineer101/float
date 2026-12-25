@@ -101,6 +101,8 @@ pub struct Keeper {
     /// When the user last did something here, and whether pages may open windows regardless.
     touched: f64 = 0.0
     popups: bool = false
+    /// Whether this tab is for the user's own files, which the others can't read.
+    local: bool = false
 }
 
 /// How a page comes into the history.
@@ -116,24 +118,38 @@ priv enum Errand {
     Save { got: float.page.Answer, path: str, size: u64 }
 }
 
-/// Runs a tab for the window listening at `path`.
-pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>) needs { float.page.Web, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
+/// Shuts the keeper in, before it starts anything. `fonts` is where the user's own are and `trust` whom
+/// they trust besides the system's list.
+pub fn enter(home: str, saves: str, user: str, notes: str, trust: str, local: bool) -> bool needs { Cage, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     die_with_parent()
     write_privately()
+    // It holds everybody's cookies.
+    hide_memory()
+    std.sys.Fs.make_dir_all(saves) ?? ()
+    let program = std.sys.Process.self_path() ?? ""
+    let seen: Vec<str> = ["$user/.fonts", "$user/.local/share/fonts", "$user/Library/Fonts", "$notes/float", trust.clone()]
+    if local { seen.push("/") }
+    let why = lock_keeper([home.clone(), saves.clone()], seen, program)
+    if !why.is_empty() { std.sys.Stdio.eprintln("float: no tab can open, because there would be no sandbox around its keeper: $why") }
+    why.is_empty()
+}
+
+/// Runs a tab for the window listening at `path`.
+///
+/// With `local` it shows the user's own files, and leaves the web to others.
+pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { float.page.Web, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
     let o = float.net.office()
     scope {
         let hands = fork { o.work() }
-        keep_tab(o, path, home, saves, told) catch { e => std.sys.Stdio.eprintln("float: $e") }
+        keep_tab(o, path, home, saves, told, local) catch { e => std.sys.Stdio.eprintln("float: $e") }
         o.stop()
         let _ = hands.join()
     }
     (move o).close()
 }
 
-fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str>) needs { Cage, float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let program = std.sys.Process.self_path()?
-    // It holds everybody's cookies.
-    hide_memory()
     let fd = std.sys.Unix.connect(path)?
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let own = "$path-${std.sys.Process.pid()}"
@@ -141,7 +157,7 @@ fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str
     let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close(move fd) ?? (); std.sys.Net.close(move listener) ?? (); fail e } }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
     o.listen(mut poller)
-    let k = Keeper { shell: wire(move fd), poller: move poller, listener: move listener, path: own.clone(), program, home: home.clone(), saves: saves.clone(), told: told.clone(), popups: std.sys.Fs.exists("$home/popups") ?? false }
+    let k = Keeper { shell: wire(move fd), poller: move poller, listener: move listener, path: own.clone(), program, home: home.clone(), saves: saves.clone(), told: told.clone(), local, popups: std.sys.Fs.exists("$home/popups") ?? false }
     while !k.quitting && !k.shell.broken { k.round(o) }
     k.clear(o)
     let Keeper { shell, rooms, poller: p, listener: l, .. } = move k
@@ -261,7 +277,7 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
         'B' => k.travel(o, g.num().to_i64()),
         'i' => { if k.rooms.len() > 0 { k.rooms[0].wire.queue(msg('i')) } },
         'b' => { if k.waits(.Close) { return }; k.quitting = true },
-        'f' => k.picked(g.texts()),
+        'f' => { let r = k.room(std.mem.replace(mut k.picking, 0)); if r < k.rooms.len() { let m = msg('>'); m.b.push_bytes(g.b); k.rooms[r].wire.queue(move m) } },
         'q' => { let id = g.whole(); let yes = g.flag(); let text = g.text(); k.answered(o, id, yes, text, g.text()) },
         'X' => { k.quitting = true },
         'P' => { k.halt(o); if k.rooms.len() > 0 { k.rooms[0].wire.queue(msg('w')) } },
@@ -717,41 +733,6 @@ fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text:
     k.rooms[r].wire.queue(move m)
 }
 
-/// How much of the user's files a page can be given at once.
-priv const ARMFUL: u64 = 1 << 30
-
-/// Hands the files the user has picked to the page that asked for them.
-fn Keeper.picked(mut k: Keeper, paths: Vec<str>) needs { std.sys.Net, std.sys.Fs } {
-    let r = k.room(std.mem.replace(mut k.picking, 0))
-    if r == k.rooms.len() { return }
-    let words: Vec<str> = []
-    let times: Vec<f64> = []
-    let parts: Vec<Vec<u8>> = []
-    let left = ARMFUL
-    let queue: Vec<(str, str)> = [(p.clone(), "") for p in paths]
-    let i: u64 = 0
-    while i < queue.len() {
-        let path = queue[i].0.clone()
-        let within = queue[i].1.clone()
-        i += 1
-        let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { continue }
-        let .Some(s) = (try std.sys.Fs.stat(real)).ok() else { continue }
-        let name = last_of(path)
-        let inside = if within.is_empty() { name.clone() } else { "$within/$name" }
-        if s.kind is .Dir { if queue.len() < 10000 { for e in std.sys.Fs.list(real) ?? [] { if !(e.kind is .Symlink) { queue.push(("$path/${e.name}", inside.clone())) } } }; continue }
-        if !(s.kind is .File) { continue }
-        if s.len > left { k.note("$name is too large to be handed over"); continue }
-        let .Some(b) = (try std.sys.Fs.read(real)).ok() else { k.note("$name can't be read"); continue }
-        left -= std.num.min(b.len(), left)
-        words.push(name.clone())
-        words.push(float.page.kind_of(name))
-        words.push(if within.is_empty() { "" } else { inside })
-        times.push(std.f64.floor(s.modified.ns.to_f64() / 1.0e6))
-        parts.push(move b)
-    }
-    k.rooms[r].wire.queue(kin("files", words, times, parts))
-}
-
 /// What a frame's process says about its page, which goes to the page around it.
 fn Keeper.framed(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let up = k.room(k.rooms[r].parent)
@@ -901,6 +882,8 @@ fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) 
     k.login = .None
     // The browser's own pages are for the user, and not for others to lead to.
     if own_page(ask.url, k.home, ask.from.starts_with("about:")) is .Some(a) { if ask.from.is_empty() || ask.from.starts_with("about:") { k.show(o, a, way) }; return }
+    // The user's own files and the web are kept apart: the window starts another tab for the other kind.
+    if at_home(ask.url) is .Some(home) && home != k.local { k.shell.queue(kin("apart", [ask.url.clone()], [], [])); return }
     let a = ask.clone()
     let source = a.url.starts_with("view-source:")
     if source { a.url = a.url[12..].clone() }

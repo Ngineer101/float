@@ -1,0 +1,83 @@
+name: check
+
+# Builds and tests Float on Linux and macOS. It uses no actions made by others: what runs here is this
+# file, the system's packages, and a Blood release whose installer is known by its hash.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BLOOD: 0.0.22
+  BLOOD_COMMIT: 0b5a499189e438eced1814438e5e86db7d12b752
+  BLOOD_INSTALLER: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Get the source
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
+
+      - name: Get what it is built with
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld libssl-dev fontconfig fonts-dejavu-core
+          else
+            brew list openssl@3 > /dev/null 2>&1 || brew install -q openssl@3
+          fi
+          curl -sfL --proto '=https' -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          echo "$BLOOD_INSTALLER  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check
+
+      - name: Build
+        run: |
+          blood build -o float
+          blood build float.tools.cage.main -o cage
+
+      - name: Try to break out of the sandboxes
+        if: success() || failure()
+        run: ./cage
+
+      - name: Test
+        if: success() || failure()
+        run: blood test
+
+      - name: Connect to servers that can't be trusted
+        if: success() || failure()
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
+          python3 tools/badtls.py ./float
+
+      - name: Show a page from the web
+        if: success() || failure()
+        run: |
+          ./float --text https://example.com | tee page.txt
+          grep -q "Example Domain" page.txt
+          ./float --png page.png https://example.com
+          test -s page.png

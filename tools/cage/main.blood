@@ -1,31 +1,82 @@
-/// Checks the sandbox from the inside: everything a page's process must not be able to do is tried.
+/// Checks the sandboxes from the inside: everything a page's process, or a keeper, must not be able to do
+/// is tried. Without arguments it checks both.
 namespace float.tools.cage
 
 pub fn main() fails { std.sys.IoError } {
+    let args: Vec<str> = []
+    provide { std.sys.Host } { args = std.os.args() }
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    let bad: Vec<str> = []
     provide { std.sys.Host, float.host.Cage } {
-        let (a, b) = std.sys.Unix.pair()?
-        let why = float.host.lock()
-        let bad: Vec<str> = []
-        if !why.is_empty() { bad.push("has no sandbox: $why") }
-        if (try std.sys.Fs.read("/etc/passwd")).ok() is .Some(_) { bad.push("read a file") }
-        if (try std.sys.Fs.write("/tmp/float-cage", [1])).ok() is .Some(_) { bad.push("wrote a file") }
-        if (try std.sys.Fs.list("/")).ok() is .Some(_) { bad.push("listed a folder") }
-        if (try std.sys.Unix.connect("/tmp/.X11-unix/X0")).ok() is .Some(fd) { bad.push("reached the display"); std.sys.Net.close(move fd) ?? () }
-        if (try std.sys.Net.socket(.V4, .Stream)).ok() is .Some(fd) { bad.push("made a socket"); std.sys.Net.close(move fd) ?? () }
-        if (try std.sys.Process.run_status(std.sys.command("/bin/true"))).ok() is .Some(_) { bad.push("started a program") }
-        if (try std.sys.Process.kill(1, 0)).ok() is .Some(_) { bad.push("signalled another process") }
-        // What a page needs must still work.
-        std.sys.Net.send(a, [1, 2, 3]) ?? ()
-        let got = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(b, mut got, 8) ?? 0
-        if got.len() != 3 { bad.push("lost its own socket") }
-        if (std.sys.Random.bytes(8) ?? []).len() != 8 { bad.push("lost its randomness") }
-        let many: Vec<u64> = []
-        for i in 0..5_000_000u64 { many.push(i) }
-        if many.len() != 5_000_000 { bad.push("lost its memory") }
-        for t in bad { std.sys.Stdio.eprintln("a page's process $t") }
-        std.sys.Net.close(move a) ?? ()
-        std.sys.Net.close(move b) ?? ()
-        if bad.is_empty() { std.sys.Stdio.eprintln("the sandbox holds") } else { std.sys.Process.exit(1) }
+        match what {
+            "page" => { bad = page()? },
+            "keeper" => { bad = keeper(args[1])? },
+            "nothing" => return,
+            _ => {
+                let me = std.sys.Process.self_path()?
+                let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/float-cage-${std.sys.Process.pid()}"
+                for d in [base.clone(), "$base/own"] { std.sys.Fs.create_dir_mode(d, 0o700)? }
+                std.sys.Fs.write("$base/secret", [1])?
+                for role in ["page", "keeper"] {
+                    let c = std.sys.command(me)
+                    c.args = [role.clone(), base.clone()]
+                    c.stderr = .Inherit
+                    if (try std.sys.Process.run(c)).ok() is .None { bad.push("($role) isn't held") }
+                }
+                std.sys.Fs.remove_tree(base) ?? ()
+            },
+        }
+        for t in bad { std.sys.Stdio.eprintln("the process $t") }
+        if bad.is_empty() { if what.is_empty() { std.sys.Stdio.eprintln("the sandboxes hold") } } else { std.sys.Process.exit(1) }
     }
+}
+
+/// What neither may do.
+priv fn common() -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let bad: Vec<str> = []
+    if (try std.sys.Unix.connect("/tmp/.X11-unix/X0")).ok() is .Some(fd) { bad.push("reached the display"); std.sys.Net.close(move fd) ?? () }
+    if (try std.sys.Fs.write("/tmp/float-cage", [1])).ok() is .Some(_) { bad.push("wrote a file") }
+    if (try std.sys.Fs.list("/")).ok() is .Some(_) { bad.push("listed a folder") }
+    if (try std.sys.Process.run_status(std.sys.command("/bin/ls"))).ok() is .Some(_) { bad.push("started a program") }
+    bad
+}
+
+priv fn page() -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, float.host.Cage } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let why = float.host.lock()
+    let bad = common()
+    if !why.is_empty() { bad.push("has no sandbox: $why") }
+    if (try std.sys.Fs.read("/etc/passwd")).ok() is .Some(_) { bad.push("read a file") }
+    if (try std.sys.Net.socket(.V4, .Stream)).ok() is .Some(fd) { bad.push("made a socket"); std.sys.Net.close(move fd) ?? () }
+    if (try std.sys.Process.kill(1, 0)).ok() is .Some(_) { bad.push("signalled another process") }
+    // What a page needs must still work.
+    std.sys.Net.send(a, [1, 2, 3]) ?? ()
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(b, mut got, 8) ?? 0
+    if got.len() != 3 { bad.push("lost its own socket") }
+    if (std.sys.Random.bytes(8) ?? []).len() != 8 { bad.push("lost its randomness") }
+    let many: Vec<u64> = []
+    for i in 0..5_000_000u64 { many.push(i) }
+    if many.len() != 5_000_000 { bad.push("lost its memory") }
+    std.sys.Net.close(move a) ?? ()
+    std.sys.Net.close(move b) ?? ()
+    bad
+}
+
+priv fn keeper(base: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, float.host.Cage } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let why = float.host.lock_keeper(["$base/own"], [], me)
+    let bad = common()
+    if !why.is_empty() { bad.push("has no sandbox: $why") }
+    if (try std.sys.Fs.read("$base/secret")).ok() is .Some(_) { bad.push("read the user's file") }
+    if (try std.sys.Fs.write("$base/new", [1])).ok() is .Some(_) { bad.push("wrote outside its folder") }
+    if (try std.sys.Fs.rename("$base/secret", "$base/own/secret")).ok() is .Some(_) { bad.push("took the user's file") }
+    // Its own work must go on.
+    if (try std.sys.Fs.write("$base/own/x", [1])).ok() is .None || (try std.sys.Fs.read("$base/own/x")).ok() is .None { bad.push("lost its folder") }
+    if (try std.sys.Net.socket(.V4, .Stream)).ok() is .Some(fd) { std.sys.Net.close(move fd) ?? () } else { bad.push("lost the network") }
+    if (try std.sys.Fs.read("/etc/hosts")).ok() is .None { bad.push("lost the names") }
+    let c = std.sys.command(me)
+    c.args = ["nothing"]
+    if (try std.sys.Process.run(c)).ok() is .None { bad.push("can't start pages") }
+    bad
 }

@@ -5,7 +5,8 @@ Package {
     entry: "float.main"
     ffi: Ffi {
         symbols: [
-            "prctl", "setrlimit", "memchr", "umask", "chmod",
+            // Float's own, in native.
+            "float_*",
             // OpenSSL 3, for safe connections: see net/pipe.blood.
             "TLS_client_method",
             "SSL_CTX_new",
@@ -49,8 +50,9 @@ Package {
             "ERR_clear_error",
             "ERR_get_error",
         ]
+        common: Link { c_sources: ["native/cage.c"] }
         linux: Link { libs: ["ssl", "crypto"] }
-        macos: Link { libs: ["ssl", "crypto"] }
+        macos: Link { libs: ["ssl", "crypto", "sandbox"], ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"] }
     }
     toolchain: "0.0.22"
     deps: [

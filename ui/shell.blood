@@ -17,6 +17,8 @@ priv struct Pane {
     title: str = ""
     cursor: str = ""
     url: str = ""
+    /// Whether it shows the user's own files.
+    local: bool
     /// What other tabs know it by, the window that opened it, and whether it wants to go.
     name: str
     opener: str
@@ -251,9 +253,12 @@ fn Shell.high(s: Shell) -> f64 { s.win.h.to_f64() / s.scale }
 fn Shell.below(s: Shell) -> f64 { std.num.max(s.high() - s.top(), 1.0) }
 
 /// Opens an address in a tab of its own.
+/// The user's own files are shown by tabs that can read them, and the web by tabs that can't.
 fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let c = std.sys.command(s.program)
     c.args = ["--tab-process", s.path.clone(), s.home.clone(), s.saves.clone()]
+    let local = float.host.at_home(url) == .Some(true)
+    if local { c.args.push("local") }
     let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return }
     let fd = std.sys.Unix.accept(s.listener) catch { _ => { child.abort(); return } }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
@@ -262,7 +267,7 @@ fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.
     let w = float.host.wire(move fd)
     w.watch(mut s.win.poller, id, true)
     let i = std.num.min(s.at + 1, s.panes.len())
-    s.panes.push(Pane { id, wire: move w, child: move child, name: if you.is_empty() { "$id" } else { you[0].clone() }, opener: if you.is_empty() { "" } else { you[1].clone() } })
+    s.panes.push(Pane { id, local, wire: move w, child: move child, name: if you.is_empty() { "$id" } else { you[0].clone() }, opener: if you.is_empty() { "" } else { you[1].clone() } })
     for k in 0..s.panes.len() - 1 - i { let a = s.panes.len() - 1 - k; s.panes.swap(a, a - 1) }
     s.at = i
     s.on_bar = false
@@ -276,7 +281,16 @@ fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.
 
 fn Shell.say(mut s: Shell, move m: float.host.Msg) needs { std.sys.Net } { s.panes[s.at].wire.queue(move m) }
 
-fn Shell.go(mut s: Shell, url: str, again: bool) needs { std.sys.Net } {
+fn Shell.go(mut s: Shell, url: str, again: bool) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    if float.host.at_home(url) is .Some(home) && home != s.panes[s.at].local {
+        // Another kind of tab has to do that. One that shows nothing yet isn't worth keeping.
+        let old = s.at
+        let empty = s.panes[old].url.is_empty() || s.panes[old].url == BLANK
+        let id = s.panes[old].id
+        s.add(url, [])
+        if empty { for i in 0..s.panes.len() { if s.panes[i].id == id { s.panes[i].done = true } } }
+        return
+    }
     let m = float.host.msg('G')
     m.text(url)
     m.flag(again)
@@ -461,7 +475,9 @@ fn Shell.passed(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.
     let nums = g.nums()
     let parts = g.parts()
     match what {
-        "open" if words.len() == 6 => {
+        // A page among the user's files may lead to the web, but never the other way.
+        "apart" if words.len() == 1 && s.panes[i].local && float.host.at_home(words[0]) == .Some(false) => s.add(words[0], []),
+        "open" if words.len() == 6 && (s.panes[i].local || float.host.at_home(words[1]) != .Some(true)) => {
             for p in s.panes { if p.name == words[0] { return } }
             if s.panes.len() >= 100 { return }
             s.add(words[1], [words[0].clone(), words[2].clone(), words[3].clone(), words[4].clone(), words[5].clone()])
@@ -575,9 +591,9 @@ fn Shell.gave(mut s: Shell, paths: Vec<str>) needs { std.sys.Net, std.sys.Fs } {
     s.unpop()
     if s.panes[s.at].asks.is_empty() { return }
     let _ = try s.panes[s.at].asks.remove(0)
-    let m = float.host.msg('f')
-    m.texts(paths)
+    let (m, note) = float.host.pick(paths)
     s.say(move m)
+    if !note.is_empty() { s.note = note }
     if !s.private_ && !paths.is_empty() { s.memory.change("folder", s.folder.clone()) }
 }
 
@@ -800,7 +816,7 @@ fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.
     true
 }
 
-fn Shell.again(mut s: Shell) needs { std.sys.Net } { let url = s.panes[s.at].url.clone(); s.go(url, true) }
+fn Shell.again(mut s: Shell) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } { let url = s.panes[s.at].url.clone(); s.go(url, true) }
 
 /// Does what a choice of a menu or a key stands for.
 fn Shell.act(mut s: Shell, a: Act) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
@@ -819,7 +835,8 @@ fn Shell.act(mut s: Shell, a: Act) needs { float.page.Web, std.sys.Fs, std.sys.U
         .Go(url) => { if s.panes[s.at].url is "" | "about:blank" || s.panes[s.at].url == url { s.on_bar = false; s.go(url, false) } else { s.add(url, []) } },
         .Source => { let url = "view-source:${s.panes[s.at].url}"; s.add(url, []) },
         .Quit => s.leave(),
-        .Open(url) => s.add(url, []),
+        // Links on the web don't lead to the user's files.
+        .Open(url) => { if s.panes[s.at].local || float.host.at_home(url) != .Some(true) { s.add(url, []) } },
         .Offer(text) => s.win.offer(text),
         .Save(url) => { let m = float.host.msg('V'); m.text(url); s.say(move m) },
         .Travel(n) => s.travel(n),

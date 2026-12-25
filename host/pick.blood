@@ -1,0 +1,48 @@
+/// The user's own files, which only they can hand to a page.
+namespace float.host
+
+/// How much of the user's files a page can be given at once.
+priv const ARMFUL: u64 = 1 << 30
+
+/// Reads the files the user has picked, for the page that asked. The window does it, since nobody else
+/// may see the user's files. Also answers what to tell the user, if anything went wrong.
+pub fn pick(paths: Vec<str>) -> (Msg, str) needs { std.sys.Fs } {
+    let note = ""
+    let words: Vec<str> = []
+    let times: Vec<f64> = []
+    let parts: Vec<Vec<u8>> = []
+    let left = ARMFUL
+    let queue: Vec<(str, str)> = [(p.clone(), "") for p in paths]
+    let i: u64 = 0
+    while i < queue.len() {
+        let path = queue[i].0.clone()
+        let within = queue[i].1.clone()
+        i += 1
+        let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { continue }
+        let .Some(s) = (try std.sys.Fs.stat(real)).ok() else { continue }
+        let name = last_of(path)
+        let inside = if within.is_empty() { name.clone() } else { "$within/$name" }
+        if s.kind is .Dir { if queue.len() < 10000 { for e in std.sys.Fs.list(real) ?? [] { if !(e.kind is .Symlink) { queue.push(("$path/${e.name}", inside.clone())) } } }; continue }
+        if !(s.kind is .File) { continue }
+        if s.len > left { note = "$name is too large to be handed over"; continue }
+        let .Some(b) = (try std.sys.Fs.read(real)).ok() else { note = "$name can't be read"; continue }
+        left -= std.num.min(b.len(), left)
+        words.push(name.clone())
+        words.push(float.page.kind_of(name))
+        words.push(if within.is_empty() { "" } else { inside })
+        times.push(std.f64.floor(s.modified.ns.to_f64() / 1.0e6))
+        parts.push(move b)
+    }
+    (kin_as('f', "files", words, times, parts), note)
+}
+
+/// Whether an address is one of the user's own files, or on the web; nothing when it is neither.
+pub fn at_home(url: str) -> Option<bool> {
+    let low = std.text.ascii_lower_str(url.trim())
+    if low.starts_with("view-source:") { low = low[12..].clone() }
+    if low.starts_with("file:") { .Some(true) } else if low.starts_with("http:") || low.starts_with("https:") { .Some(false) } else { .None }
+}
+
+test "home and away" {
+    assert at_home("view-source:FILE:///x") == .Some(true) && at_home(" https://a.test/") == .Some(false) && at_home("about:blank") is .None
+}

@@ -31,8 +31,11 @@ pub fn Msg.answer(mut m: Msg, a: float.page.Answer) {
 }
 
 /// Something about a window: a word for what it is, then what belongs to it.
-pub fn kin(what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) -> Msg {
-    let m = msg('>')
+pub fn kin(what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) -> Msg { kin_as('>', what, words, nums, parts) }
+
+/// The same under another letter.
+fn kin_as(kind: u8, what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) -> Msg {
+    let m = msg(kind)
     m.text(what)
     m.texts(words)
     m.nums(nums)

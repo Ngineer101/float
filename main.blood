@@ -111,9 +111,14 @@ pub fn main() fails { std.sys.IoError } {
         provide { std.sys.Host, float.host.Cage } { float.host.page_main(args[1]) }
         return
     }
-    if args.len() == 4 && args[0] == "--tab-process" {
+    if (args.len() == 4 || args.len() == 5) && args[0] == "--tab-process" {
+        let local = args.len() == 5 && args[4] == "local"
+        provide { std.sys.Host, float.host.Cage } {
+            let user = std.sys.Env.var("HOME") ?? "/"
+            if !float.host.enter(args[2], args[3], user, std.sys.Env.var("XDG_CACHE_HOME") ?? "$user/.cache", trust, local) { return }
+        }
         provide { std.sys.Host, float.host.Cage, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
-            provide { float.net.Live(pool) } { float.host.keeper_main(args[1], args[2], args[3], told) }
+            provide { float.net.Live(pool) } { float.host.keeper_main(args[1], args[2], args[3], told, local) }
         }
         return
     }
