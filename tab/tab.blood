@@ -93,7 +93,7 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
 }
 
 /// A tab for a worker's script, with a blank document that no script can see.
-pub fn helper(url: str, name: str, mode: u32, source: str) -> Tab needs { float.page.Web } {
+pub fn helper(url: str, name: str, mode: u32, text: str, parts: Vec<Vec<u8>>) -> Tab needs { float.page.Web } {
     let vm = float.js.start()
     let secret = float.page.Web.secret()
     vm.seed = 1
@@ -110,9 +110,13 @@ pub fn helper(url: str, name: str, mode: u32, source: str) -> Tab needs { float.
     vm.hold(hooks)
     let t = Tab { vm: move vm, hooks, stage: .Loaded }
     let own = t.vm.str(name.clone())
-    let _ = t.call("becomeWorker", [.Num(mode.to_f64()), own])
+    let list: Vec<float.js.Val> = []
+    for p in parts { list.push(t.vm.bytes(p.clone())) }
+    let args: Vec<float.js.Val> = [.Num(mode.to_f64()), own, t.vm.str(text.clone())]
+    args.push(t.vm.array(move list))
+    let _ = t.call("becomeWorker", args)
     let at = t.vm.str(url.clone())
-    if mode >= 2 { let _ = t.call("workModule", [at]); t.serve_modules() } else { let text = t.vm.str(source.clone()); let _ = t.call("work", [text, at]) }
+    if mode >= 2 { let _ = t.call("workModule", [at]); t.serve_modules() } else { let _ = t.call("work", [at]) }
     t
 }
 
@@ -141,7 +145,7 @@ fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val need
     // A script may wait for something with everything else standing still.
     loop {
         let .Some(ask) = t.vm.pause else { return out }
-        let a = t.vm.world[0].net.load([ask.clone()])[0].clone()
+        let a = t.load([ask.clone()])[0].clone()
         if t.vm.world[0].net.far { t.crumbs = true }
         if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
         let list: Vec<float.js.Val> = [.Bool(a.status != 0), .Num(a.status.to_f64())]
@@ -260,14 +264,23 @@ priv fn Tab.need_sheets(mut t: Tab) needs { float.page.Web } {
 
 priv fn sent_for(w: float.page.Want, from: str) -> float.page.Ask { float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] } }
 
+/// Fetches files, some of which the page may have made itself.
+priv fn Tab.load(mut t: Tab, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { float.page.Web } {
+    let far: Vec<float.page.Ask> = []
+    for a in asks { if !t.vm.world[0].blobs.contains(a.url) { far.push(a.clone()) } }
+    let got = if far.is_empty() { [] } else { t.vm.world[0].net.load(far) }
+    let i: u64 = 0
+    let out: Vec<float.page.Answer> = []
+    for a in asks { if t.vm.world[0].blobs.get_view(a.url) is .Some(b) { let x = b.to_owned(); x.status = 200; out.push(x) } else { out.push(got[i].clone()); i += 1 } }
+    out
+}
+
 /// Fetches files the page wants and hands them over.
 priv fn Tab.give(mut t: Tab, list: Vec<float.page.Want>) needs { float.page.Web } {
     let from = t.vm.world[0].page.url.clone()
     let asks: Vec<float.page.Ask> = []
     for w in list { asks.push(sent_for(w, from)) }
-    let got: Vec<float.page.Answer> = []
-    for a in asks { if t.vm.world[0].blobs.get_view(a.url) is .Some(b) { got.push(b.to_owned()) } }
-    if got.len() != asks.len() { got = t.vm.world[0].net.load(asks) }
+    let got = t.load(asks)
     for i in 0..list.len() { t.hand(list[i], got[i]) }
 }
 
@@ -297,7 +310,7 @@ priv fn Tab.serve_modules(mut t: Tab) needs { float.page.Web } {
         let local = from.starts_with("file:")
         let asks: Vec<float.page.Ask> = []
         for u in urls { asks.push(float.page.Ask { url: u.clone(), from: from.clone(), script: !local, headers: [("float-kind", "script")] }) }
-        let got = t.vm.world[0].net.load(asks)
+        let got = t.load(asks)
         for i in 0..urls.len() {
             let m = t.vm.module_at(urls[i])
             if got[i].ok() { t.vm.provide_module(m, .Some(float.charset.text_of(got[i].body, "UTF-8"))) } else {
@@ -391,10 +404,10 @@ priv fn Tab.grant(mut t: Tab, list: Vec<float.js.Wish>) needs { float.page.Web }
             .Talk { id, url, protocols } => { if !float.page.Web.talk(id, float.page.Ask { url: url.clone(), from: from.clone() }, protocols) { t.hung_up(id, 1006.0, "", false) } },
             .Write { id, text, data } => float.page.Web.write(id, text, data),
             .HangUp { id, code, reason } => float.page.Web.hang_up(id, code, reason),
-            .Hire { id, url, name, mode, source } => { if !float.page.Web.hire(id, url, name, mode, source) { t.lost(id) } },
+            .Hire { id, url, name, mode, text, parts } => { if !float.page.Web.hire(id, url, name, mode, text, parts) { t.lost(id) } },
             .Dismiss { id } => float.page.Web.dismiss(id),
             .Post { way, key, text, parts } => float.page.Web.post(way, key, text, parts),
-            .Quit => { t.quit = true; return },
+            .Quit => { t.quit = true },
         }
     }
 }

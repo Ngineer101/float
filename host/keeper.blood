@@ -173,7 +173,8 @@ fn Keeper.hire(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { s
     k.rooms[new].parent = parent
     k.rooms[new].helper = helper
     let m = msg('U')
-    m.text(url); m.text(g.text()); m.num(g.num()); m.text(g.text())
+    m.text(url)
+    m.b.push_bytes(g.b[std.num.min(g.at, g.b.len())..])
     k.rooms[new].wire.queue(move m)
 }
 

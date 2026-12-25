@@ -36,7 +36,7 @@ const packUp = (value, moved = []) => {
       const i = add(v);
       if (v instanceof MessagePort) { cores.push(null); gone.set(v, cores.length - 1); nodes[i] = ["port", cores.length - 1]; }
       else if (v instanceof ArrayBuffer) { parts.push(null); gone.set(v, parts.length - 1); nodes[i] = ["b", parts.length - 1, v.resizable ? v.maxByteLength : -1]; }
-      else nodes[i] = ["stream", part(v)];
+      else { const c = new MessageChannel(); pourInto(v, c.port1); cores.push(coreOf(c.port2)); nodes[i] = ["stream", cores.length - 1]; }
       return [i];
     }
     if (typeof v === "function") uncloned(`${v.name || "A function"} could not be cloned.`);
@@ -72,6 +72,20 @@ const packUp = (value, moved = []) => {
   // Which of the ports the receiver sees as `ports`, in the order they were given.
   return { root, nodes, parts, cores, ports: moved.filter((x) => x instanceof MessagePort).map((x) => gone.get(x)) };
 };
+const coreOf = (p) => { const c = of(p).core; of(p).core = null; c.port = null; c.on = false; return c; };
+/** Reads a stream for someone at the other end of a port, piece by piece as they ask for more. */
+const pourInto = (stream, port) => {
+  const r = stream.getReader();
+  port.onmessage = async ({ data }) => {
+    if (data[0] === "stop") { r.cancel(data[1]).catch(() => { }); port.close(); return; }
+    try { const { done, value } = await r.read(); if (done) { port.postMessage(["end"]); return; } try { port.postMessage(["piece", value]); } catch (e) { port.postMessage(["fail", e]); r.cancel(e).catch(() => { }); } }
+    catch (e) { try { port.postMessage(["fail", e]); } catch { port.postMessage(["fail"]); } }
+  };
+};
+const streamFrom = (port) => new ReadableStream({
+  pull(c) { return new Promise((ok) => { port.onmessage = ({ data: [k, v] }) => { if (k === "piece") c.enqueue(v); else if (k === "end") c.close(); else c.error(v); ok(); }; port.postMessage(["more"]); }); },
+  cancel(why) { try { port.postMessage(["stop", why]); } catch { port.postMessage(["stop"]); } },
+}, { highWaterMark: 0 });
 /** Whether a view grows with its buffer. */
 const viewFollows = (v, k) => { try { const b = v.buffer, was = b.byteLength; if (was >= b.maxByteLength) return false; const n = v[k]; b.resize(b.maxByteLength); const more = v[k] !== n; b.resize(was); return more; } catch { return false; } };
 /** Puts a value together again, answering it and the ports that came along. */
@@ -83,7 +97,7 @@ const unpack = (m) => {
     if (i in made) return made[i];
     const [k, a, b, c, d] = m.nodes[i], put = (o) => made[i] = o, l = m.nodes[i];
     switch (k) {
-      case "": return fill(put({}), l.slice(1)); case "a": return fill(put(new Array(a)), l.slice(2)); case "port": return put(ports[a]); case "stream": case "shared": return put(m.parts[a]);
+      case "": return fill(put({}), l.slice(1)); case "a": return fill(put(new Array(a)), l.slice(2)); case "port": return put(ports[a]); case "stream": return put(streamFrom(ports[a])); case "shared": return put(m.parts[a]);
       case "b": { const x = m.parts[a]; if (b < 0) return put(x); const r = new ArrayBuffer(x.byteLength, { maxByteLength: b }); new Uint8Array(r).set(new Uint8Array(x)); return put(r); }
       case "v": { const o = value(b), C = a === "DataView" ? DataView : globalThis[a]; return put(d < 0 ? new C(o, c) : new C(o, c, d)); }
       case "d": return put(new Date(value(a))); case "r": return put(new RegExp(a, b)); case "o": return put(Object(value(a)));
@@ -100,8 +114,9 @@ const unpack = (m) => {
 };
 const bytesIn = (x) => x instanceof Blob ? of(x).bytes : x;
 const structuredClone = function structuredClone(v, options = undefined) { need(arguments, 1, "structuredClone"); return unpack(packUp(v, movedIn(options))).data; };
+const onlyObjects = (l) => { for (const x of l) if (!isObj(x)) throw new TypeError("Only objects can be moved"); return l; };
 /** What the last argument of a `postMessage` says is to be moved. */
-const movedIn = (o) => { if (o === undefined || o === null) return []; if (!isObj(o)) throw new TypeError("The options are not an object"); if (o[Symbol.iterator]) return [...o]; const l = o.transfer; if (l === undefined) return []; if (!isObj(l) || !l[Symbol.iterator]) throw new TypeError("transfer is not a list"); return [...l]; };
+const movedIn = (o) => { if (o === undefined || o === null) return []; if (!isObj(o)) throw new TypeError("The options are not an object"); if (o[Symbol.iterator]) return onlyObjects([...o]); const l = o.transfer; if (l === undefined) return []; if (!isObj(l) || !l[Symbol.iterator]) throw new TypeError("transfer is not a list"); return onlyObjects([...l]); };
 /** `postMessage` of a window: only for the origin it names, if it names one. */
 const postTo = (w, v, to, moved, origin) => {
   let list = []; if (isObj(to)) { list = movedIn(to); to = to.targetOrigin; } else list = movedIn(moved);
@@ -110,7 +125,7 @@ const postTo = (w, v, to, moved, origin) => {
   const m = packUp(v, list); queueTask(() => { if (only !== null && origin() !== only) return; handOver(w, m, { origin: location.origin, source: window }); });
 };
 /** Hands a packed message to a target as an event. */
-const handOver = (target, m, init = {}) => { let x; try { x = unpack(m); } catch { fire(target, "messageerror", { ...init, data: null }, MessageEvent); return; } fire(target, "message", { ...init, data: x.data, ports: x.ports }, MessageEvent); };
+const handOver = (target, m, init = {}) => { let x; try { x = unpack(m); } catch { fire(target, "messageerror", { ...init, data: null }, MessageEvent); return; } const e = new MessageEvent("message", { ...init, ports: x.ports }); of(e).more.data = x.data; of(e).trusted = true; dispatch(target, e); };
 
 // Ports. A port that stays put is a `port` of a `core`; the core moves, with what is still to be
 // read and whom it talks to: another core here, or one elsewhere, which is a way out and a key.
@@ -176,7 +191,9 @@ const hire = (url, options, shared, x) => {
   if (kind !== "classic" && kind !== "module") throw new TypeError(`'${kind}' is not a type of worker`);
   workers.set(id, x); x.early = [];
   // What is said to it before it is there has to wait.
-  const start = (...a) => { $.hire(id, ...a); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+  const start = (at, name, mode, source) => {
+    const seeds = new Map(); for (const [u, b] of blobs) if (b instanceof Blob && b.size < 32 << 20) seeds.set(u, b);
+    const m = packUp([source, seeds]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
   if (kind === "module") { start(url, str(options.name ?? ""), 2 + shared, ""); return id; }
   const from = $.url(url), here_ = here().origin;
   if (from[5] !== "data:" && !url.startsWith("data:") && !url.startsWith("blob:") && from[10] !== here_) { queueTask(() => x.lost()); return id; }
@@ -193,7 +210,7 @@ class Worker extends EventTarget {
   constructor(url, options = {}) {
     super(); need(arguments, 1, "Worker"); const s = of(this); url = workerUrl(url); options ??= {};
     s.held = [];
-    s.id = hire(url, options, 0, { lost: () => { fire(this, "error", { cancelable: true }); }, said: (m) => handOver(this, m), error: (e) => workerFailed(this, e) });
+    s.id = hire(url, options, 0, { lost: () => { fire(this, "error", { cancelable: true }); }, said: (m) => handOver(this, m), error: (e) => { if (e.lost) fire(this, "error", { cancelable: true }); else workerFailed(this, e); } });
   }
   postMessage(v, options = undefined) { need(arguments, 1, "postMessage"); const s = of(this), m = packUp(v, movedIn(options)); if (!s.over) sendOut(s.id, "", m); }
   terminate() { const s = of(this); if (s.over) return; s.over = true; const x = workers.get(s.id); workers.delete(s.id); if (x && !x.early) $.dismiss(s.id); }
@@ -206,16 +223,17 @@ class SharedWorker extends EventTarget {
     super(); need(arguments, 1, "SharedWorker"); if (!isObj(options)) options = { name: options }; url = workerUrl(url);
     const key = `${url} ${str(options.name ?? "")}`, c = new MessageChannel(); of(this).port = c.port1;
     let x = sharedWorkers.get(key);
-    if (!x) { x = { all: [] }; sharedWorkers.set(key, x); x.id = hire(url, options, 1, { lost: () => { sharedWorkers.delete(key); for (const w of x.all) fire(w, "error", { cancelable: true }); }, said() { }, error() { } }); }
+    if (!x) { x = { all: [] }; sharedWorkers.set(key, x); x.id = hire(url, options, 1, { lost: () => { sharedWorkers.delete(key); for (const w of x.all) fire(w, "error", { cancelable: true }); }, said() { }, error(e) { if (e.lost) this.lost(); } }); }
     x.all.push(this); sendOut(x.id, "connect", packUp(null, [c.port2]));
   }
   get port() { return of(this).port; }
 }
 handlers(SharedWorker.prototype, ["error"]);
-if ($.worker() !== 1) { const list = [Worker]; if (!$.worker()) list.push(SharedWorker); expose(...list); }
+expose(Worker); if (!$.worker()) expose(SharedWorker);
 
 /** What has come from another process: from the parent on way 0, or from a worker. */
 const heardFrom = (way, key, text, parts) => {
+  if (closing) return;
   if (key === "!") { workers.get(way)?.error(JSON.parse(text)); return; }
   const m = comeIn(way, text, parts), door = doors.get(`${way}:${key}`);
   if (door) { deliver(door, m); return; }
@@ -223,7 +241,7 @@ const heardFrom = (way, key, text, parts) => {
   if (key === "connect") { const { ports } = unpack(m); fire(window, "connect", { data: "", ports, source: ports[0] }, MessageEvent); return; }
   if (key === "") handOver(window, m);
 };
-const failUp = (e) => $.post(0, "!", JSON.stringify({ message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno }), []);
+const failUp = (e) => $.post(0, "!", JSON.stringify({ lost: e.lost, message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno }), []);
 
 class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError("Illegal constructor"); } }
 class DedicatedWorkerGlobalScope extends WorkerGlobalScope { }
@@ -239,8 +257,14 @@ const IN_WORKERS = ("EventTarget Event CustomEvent MessageEvent ErrorEvent Promi
   "ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy " +
   "Crypto CryptoKey SubtleCrypto Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming DOMPoint DOMPointReadOnly DOMRect DOMRectReadOnly DOMQuad DOMMatrix DOMMatrixReadOnly ImageData ImageBitmap OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics FontFace " +
   "console crypto performance atob btoa fetch setTimeout clearTimeout setInterval clearInterval queueMicrotask structuredClone reportError isSecureContext origin crossOriginIsolated createImageBitmap").split(" ");
+let workText = "", closing = false;
+/** Runs a worker's own script. What can't even be read is the business of whoever started it. */
+const work = (url) => { let f; try { f = $.script(workText, url, window); } catch (e) { failUp({ lost: true }); return; } try { f(); } catch (e) { report(e); } };
+const workModule = (url) => { $.module(url).then(() => { }, (e) => { if (e instanceof SyntaxError || e instanceof TypeError && /^Failed to fetch/.test(e.message)) { $.log(e.message); failUp({ lost: true }); } else report(e); }); };
 /** Makes the global a worker's instead of a window's. */
-const becomeWorker = (mode, name) => {
+const becomeWorker = (mode, name, text, parts) => {
+  const [source, seeds] = unpack(comeIn(0, text, parts)).data; workText = source;
+  for (const [u, b] of seeds) { blobs.set(u, b); $.keepBlob(u, of(b).bytes, b.type); }
   const keep = new Set([...beforeWeb, ...IN_WORKERS]), shared = $.worker() === 1;
   for (const k of Object.getOwnPropertyNames(window)) if (!keep.has(k)) delete window[k];
   const C = shared ? SharedWorkerGlobalScope : DedicatedWorkerGlobalScope;
@@ -250,7 +274,7 @@ const becomeWorker = (mode, name) => {
   const loc = Object.create(WorkerLocation.prototype), nav = Object.create(WorkerNavigator.prototype), u = here();
   for (const k of ["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash"]) { Object.defineProperty(WorkerLocation.prototype, k, { get() { return u[k]; }, enumerable: true, configurable: true }); }
   for (const k of ["appCodeName", "appName", "appVersion", "platform", "product", "userAgent", "language", "languages", "onLine", "hardwareConcurrency", "storage", "locks", "permissions"]) if (k in Navigator.prototype) Object.defineProperty(WorkerNavigator.prototype, k, Object.getOwnPropertyDescriptor(Navigator.prototype, k));
-  put("self", window); put("location", loc); put("navigator", nav);
+  for (const [k, v] of [["self", window], ["location", loc], ["navigator", nav]]) Object.defineProperty(WorkerGlobalScope.prototype, k, { get() { return v; }, set: undefined, enumerable: true, configurable: true });
   handlers(WorkerGlobalScope.prototype, ["error", "languagechange", "offline", "online", "rejectionhandled", "unhandledrejection"]);
   const fn = (o, list) => { for (const k in list) $.hide(o, k, list[k], 7); };
   fn(WorkerGlobalScope.prototype, { importScripts(...urls) {
@@ -258,15 +282,15 @@ const becomeWorker = (mode, name) => {
     const list = urls.map((x) => { const p = $.url(str(x), $.pageUrl(), "UTF-8"); if (!p) oops("SyntaxError", `'${x}' is not a valid address.`); return p[0]; });
     for (const url of list) {
       const a = local(url) ?? askNow("GET", url, ["float-kind", "script", "float-plain", "1"], "");
-      if (!a || !a.ok || a.status >= 400 || !/^(blob|data):/.test(url) && !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim())) oops("NetworkError", `The script at '${url}' failed to load.`);
+      if (!a || !a.ok || a.status >= 400 || !url.startsWith("blob:") && !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim())) oops("NetworkError", `The script at '${url}' failed to load.`);
       $.script(textIn(a.bytes, "text/javascript;charset=utf-8"), a.url, window)();
     }
   } });
   put("name", name, C.prototype);
-  if (shared) { handlers(C.prototype, ["connect"]); fn(C.prototype, { close() { $.quit(); } }); }
+  if (shared) { handlers(C.prototype, ["connect"]); fn(C.prototype, { close() { closing = true; timers.clear(); $.quit(); } }); }
   else {
     handlers(C.prototype, ["message", "messageerror"]);
-    fn(C.prototype, { postMessage(v, options = undefined) { need(arguments, 1, "postMessage"); sendOut(0, "", packUp(v, movedIn(options))); }, close() { $.quit(); }, requestAnimationFrame: functions.requestAnimationFrame, cancelAnimationFrame: functions.cancelAnimationFrame });
+    fn(C.prototype, { postMessage(v, options = undefined) { need(arguments, 1, "postMessage"); sendOut(0, "", packUp(v, movedIn(options))); }, close() { closing = true; timers.clear(); $.quit(); }, requestAnimationFrame: functions.requestAnimationFrame, cancelAnimationFrame: functions.cancelAnimationFrame });
   }
   Object.defineProperty(window, Symbol.toStringTag, { value: C.name, configurable: true });
 };

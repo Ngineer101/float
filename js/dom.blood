@@ -174,7 +174,7 @@ pub enum Wish {
     Write { id: u32, text: bool, data: Vec<u8> }
     HangUp { id: u32, code: f64, reason: str }
     /// A worker to start; one way or the other, what follows goes by its number.
-    Hire { id: u32, url: str, name: str, mode: u32, source: str }
+    Hire { id: u32, url: str, name: str, mode: u32, text: str, parts: Vec<Vec<u8>> }
     Dismiss { id: u32 }
     /// Something for a worker, or for whoever started this one, which is 0.
     Post { way: u32, key: str, text: str, parts: Vec<Vec<u8>> }
@@ -236,7 +236,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 5, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
@@ -659,7 +659,12 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .Drop => { w.wishes.push(.Drop { id: vm.num_arg(a, 0).to_u32() }); return .Undef },
         .Worker => return .Num(w.worker.to_f64()),
-        .Hire => { w.wishes.push(.Hire { id: vm.num_arg(a, 0).to_u32(), url: vm.str_arg(a, 1), name: vm.str_arg(a, 2), mode: vm.num_arg(a, 3).to_u32(), source: vm.str_arg(a, 4) }); return .Undef },
+        .Hire => {
+            let parts: Vec<Vec<u8>> = []
+            for x in vm.list_of(vm.arg(a, 5))? { parts.push(vm.bytes_from(x)) }
+            w.wishes.push(.Hire { id: vm.num_arg(a, 0).to_u32(), url: vm.str_arg(a, 1), name: vm.str_arg(a, 2), mode: vm.num_arg(a, 3).to_u32(), text: vm.str_arg(a, 4), parts: move parts })
+            return .Undef
+        },
         .Dismiss => { w.wishes.push(.Dismiss { id: vm.num_arg(a, 0).to_u32() }); return .Undef },
         .Post => {
             let parts: Vec<Vec<u8>> = []
@@ -763,6 +768,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .KeepBlob => {
             let url = vm.str_arg(a, 0)
+            if vm.arg(a, 1) is .Null { let _ = w.blobs.remove(url); return .Undef }
             w.blobs.insert(url.clone(), float.page.Answer { url: url.clone(), kind: vm.str_arg(a, 2), body: vm.bytes_arg(a, 1) })
             return .Undef
         },

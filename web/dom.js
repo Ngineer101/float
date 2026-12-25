@@ -28,15 +28,18 @@ const expose = (...list) => {
   }
 };
 const constants = (c, list) => { for (const k in list) for (const o of [c, c.prototype]) Object.defineProperty(o, k, { value: list[k], enumerable: true }); };
-/** Reports an error nobody caught, first to the page. */
+/** Reports an error nobody caught, first to the page; what goes wrong meanwhile is only noted. */
+let telling = false;
 const report = (e, w = window) => {
+  if (telling) { $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e))); return; }
+  telling = true;
   try {
     const at = /\((\S+):(\d+):(\d+)\)|at (\S+):(\d+):(\d+)/.exec(isObj(e) && typeof e.stack === "string" ? e.stack : "");
     const init = { message: isObj(e) && "message" in e ? `Uncaught ${e.name}: ${e.message}` : `Uncaught ${str(e)}`, error: e, cancelable: true, filename: at?.[1] ?? at?.[4] ?? $.pageUrl(), lineno: +(at?.[2] ?? at?.[5] ?? 0), colno: +(at?.[3] ?? at?.[6] ?? 0) }, ev = new ErrorEvent("error", init);
     of(ev).trusted = true;
     if (!dispatch(w, ev)) return;
     if ($.worker()) { failUp(init); return; }
-  } catch { }
+  } catch { } finally { telling = false; }
   $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e)));
 };
 const guard = (f, self, ...args) => { try { return Reflect.apply(f, self, args); } catch (e) { report(e); } };

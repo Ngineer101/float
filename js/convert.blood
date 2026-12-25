@@ -105,11 +105,19 @@ pub fn number_of(text: str) -> f64 {
     decimal_value(t)
 }
 
+/// Whether these very bytes stand there.
+pub fn stands_at(b: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+
 /// How much of the start of some text is a decimal number.
 pub fn decimal_length(b: [u8]) -> u64 {
     let i: u64 = 0
     if b.len() > 0 && (b[0] == '+' || b[0] == '-') { i = 1 }
-    if float.html.matches_at(b, i, "Infinity") { return i + 8 }
+    if stands_at(b, i, "Infinity") { return i + 8 }
     let digits: u64 = 0
     while i < b.len() && float.html.is_digit(b[i]) { i += 1; digits += 1 }
     if i < b.len() && b[i] == '.' {

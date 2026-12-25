@@ -220,7 +220,7 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
         let why = ""
         loop {
             if !o.wanted(room, id) { http.Client.close_body(move body) ?? (); return }
-            let c = http.Client.read_body(mut body, 64 * 1024) catch { e => { why = reason(e); break } }
+            let c = http.Client.read_body(mut body, 64 * 1024) catch { e => { if !ends_so(headers, e) { why = reason(e) }; break } }
             if small && a.method == "GET" { if keep.len() + c.data.len() > WORTH_KEEPING { small = false; keep = [] } else { for b in c.data { keep.push(b) } } }
             let last = c.done
             if c.data.len() > 0 { o.report(room, id, .Piece { data: c.data.clone() }) }

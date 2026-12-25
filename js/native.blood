@@ -1131,7 +1131,7 @@ fn Vm.find_text(mut vm: Vm, s: u32, t: u32, from: u32, last: bool) -> f64 {
         let a: [u8] = vm.text(s)
         let b = vm.text(t)
         loop {
-            if start + b.len() <= a.len() && float.html.matches_at(a, start, b) { return units_before(vm.text(s), start) }
+            if start + b.len() <= a.len() && stands_at(a, start, b) { return units_before(vm.text(s), start) }
             if start == 0 { return -1.0 }
             start -= 1
             while start > 0 && (a[start] & 0xc0) == 0x80 { start -= 1 }
@@ -1456,9 +1456,9 @@ fn Vm.json_value(mut vm: Vm, s: str, mut i: u64, depth: u32) -> Val fails { Thro
             }
         },
         '"' => { let t = vm.json_string(s, mut i)?; return vm.short(t) },
-        't' => { if float.html.matches_at(b, i, "true") { i += 4; return .Bool(true) } },
-        'f' => { if float.html.matches_at(b, i, "false") { i += 5; return .Bool(false) } },
-        'n' => { if float.html.matches_at(b, i, "null") { i += 4; return .Null } },
+        't' => { if stands_at(b, i, "true") { i += 4; return .Bool(true) } },
+        'f' => { if stands_at(b, i, "false") { i += 5; return .Bool(false) } },
+        'n' => { if stands_at(b, i, "null") { i += 4; return .Null } },
         _ => {
             let from = i
             let j = i

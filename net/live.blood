@@ -24,12 +24,13 @@ fn fetch_all(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.C
     let reqs: Vec<http.ClientRequest> = []
     for a in asks { if is_web(a.url) { reqs.push(request(a)) } }
     let got = if reqs.is_empty() { [] } else { http.Client.execute_all(reqs, AT_ONCE) }
-    for k in 0..got.len() { if got[k] is .Err(e) && worth_another(reqs[k], e) { got[k] = try http.Client.execute(reqs[k].clone()) } }
+    let again: Map<u64, float.page.Answer> = Map.new()
+    for k in 0..got.len() { if got[k] is .Err(e) && worth_another(reqs[k], e) { let _ = again.insert(k, once_more(reqs[k])) } }
     let out: Vec<float.page.Answer> = []
     let i: u64 = 0
     for a in asks {
         if !is_web(a.url) { out.push(float.page.read_file(a.url)); continue }
-        out.push(answer(a.url, got[i]))
+        if again.remove(i) is .Some(x) { x.url = a.url.clone(); out.push(x) } else { out.push(answer(a.url, got[i])) }
         i += 1
     }
     out
@@ -50,6 +51,27 @@ fn request(a: float.page.Ask) -> http.ClientRequest {
     }
     if !named { r.headers.append("User-Agent", AGENT) catch { _ => () } }
     r
+}
+
+/// Whether the end of a connection is also the end of what came over it: that is so where the site
+/// hasn't said how much there would be.
+fn ends_so(heads: http.ClientHeaders, e: http.ClientError) -> bool {
+    e is .Request { kind: .Tls { kind: .Closed | .Protocol | .Handshake, .. } | .BodyRead { .. } | .Transport { .. }, .. } && heads.get("content-length") is .None && heads.get("transfer-encoding") is .None
+}
+
+/// Sends a request again, and takes what comes until the connection ends.
+fn once_more(r: http.ClientRequest) -> float.page.Answer needs { http.Client } {
+    let opened = http.Client.open(r.clone()) catch { e => return float.page.failed(r.url, reason(e)) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    let out = head_of(r.url, status.to_u64(), headers)
+    loop {
+        let c = http.Client.read_body(mut body, 256 * 1024) catch { e => { if !ends_so(headers, e) { out = float.page.failed(r.url, reason(e)) }; break } }
+        out.body.append_copy(c.data)
+        if out.body.len() > LARGEST { out = float.page.failed(r.url, "This is too large"); break }
+        if c.done { break }
+    }
+    http.Client.close_body(move body) ?? ()
+    out
 }
 
 /// Whether a request just met a connection that the site was closing, and can go out once more.

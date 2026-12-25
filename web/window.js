@@ -21,6 +21,7 @@ let frames = [], frameId = 0;
 const idle = [];
 /** Runs what is due, answering how many milliseconds remain until the next, or -1 for never. */
 const tick = (paint) => {
+  if (closing) return -1;
   const now = $.clock(), due = [...timers.values()].filter((t) => t.at <= now).sort((a, b) => a.at - b.at || a.id - b.id);
   for (const t of due) {
     if (!timers.has(t.id)) continue;
@@ -51,7 +52,7 @@ class URL {
   static canParse(text, base = undefined) { return $.url(str(text), base === undefined ? undefined : str(base)) !== null; }
   static parse(text, base = undefined) { return URL.canParse(text, base) ? new URL(text, base) : null; }
   static createObjectURL(b) { const id = `blob:${location.origin}/${crypto.randomUUID()}`; blobs.set(id, b); if (b instanceof Blob) $.keepBlob(id, of(b).bytes, b.type); return id; }
-  static revokeObjectURL(id) { blobs.delete(str(id)); }
+  static revokeObjectURL(id) { id = str(id); if (blobs.delete(id)) $.keepBlob(id, null, ""); }
   get href() { return of(this).p[0]; } set href(v) { const p = $.url(str(v)); if (!p) throw new TypeError("Invalid URL"); of(this).p = p; refreshQuery(this); }
   get origin() { return of(this).p[10]; }
   get protocol() { return of(this).p[1]; } set protocol(v) { change(this, 1, v); }
@@ -734,8 +735,7 @@ const hooks = {
   halt() { for (const [id, x] of [...asks]) { dropAsk(id); if (x.stop) x.stop(); else x.over("stopped"); } },
   picture(url, ok) { settlePicture(url, ok); }, sheet(url, ok) { const l = sheets.get(url); sheets.delete(url); for (const f of l ?? []) f(ok); },
   heardFrom, becomeWorker,
-  work(text, url) { try { $.script(text, url, window)(); } catch (e) { report(e); } },
-  workModule(url) { $.module(url).then(() => {}, (e) => { if (isObj(e)) report(e); else failUp({ message: str(e), filename: url, lineno: 0, colno: 0 }); }); },
+  work, workModule,
   workerLost(id) { const x = workers.get(id); workers.delete(id); x?.lost(); },
   settled() { if (framesPending(document) || readerIn(document)) return false; for (const x of asks.values()) if (x.holds) return false; return true; },
   waiting() { return asks.size + pictures.size; },

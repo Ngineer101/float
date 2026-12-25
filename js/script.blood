@@ -146,8 +146,9 @@ fn Vm.adopt(mut vm: Vm, move c: Compiler) {
 fn Vm.syntax(mut vm: Vm, e: SyntaxError, source: str, name: str) -> Thrown {
     let b: [u8] = source
     let line: u64 = 1
-    for i in 0..std.num.min(e.at.to_u64(), b.len()) { if b[i] == '\n' { line += 1 } }
-    vm.fault(.Syntax, "${e.why} ($name:$line)")
+    let column: u64 = 1
+    for i in 0..std.num.min(e.at.to_u64(), b.len()) { if b[i] == '\n' { line += 1; column = 1 } else { column += 1 } }
+    vm.fault(.Syntax, "${e.why} ($name:$line:$column)")
 }
 
 /// Runs a script and answers its last value.
