@@ -46,14 +46,29 @@ pub fn unseal(key: [u8], name: str, data: [u8]) -> Option<Vec<u8>> needs { Safe 
 /// The key of this Float, and whether the system's keychain holds it.
 pub struct Key { pub all: Vec<u8>, pub chained: bool }
 
+/// The folder for the key, the passwords and the passkeys. It lies beside that for all the rest, since
+/// each tab's keeper may read in there; this one is for the window alone.
+pub fn secrets(home: str) -> str { "$home-keys" }
+
+/// Makes that folder. What an older version has put elsewhere moves there, but only this once: later a
+/// tab that has been broken into may have left it.
+priv fn make_secrets(home: str) needs { Cage, std.sys.Fs } {
+    let own = secrets(home)
+    if std.sys.Fs.exists(own) ?? true { close_folder(own); return }
+    close_folder(own)
+    for name in ["key", "keychain", "passwords", "passkeys"] { std.sys.Fs.rename("$home/$name", "$own/$name") ?? () }
+}
+
 /// Gets the key, or makes one the first time. There is none at all if it is in a keychain that
 /// doesn't open now; then nothing is kept, lest what is there gets lost.
-pub fn open_key(home: str, private_: bool) -> Key needs { Safe, std.sys.Env, std.sys.Fs, std.sys.Random } {
+pub fn open_key(home: str, private_: bool) -> Key needs { Cage, Safe, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let made = std.sys.Random.bytes(32) ?? []
     // What a private window leaves on the disk can't be read once it is gone.
     if private_ { return Key { all: made, chained: false } }
-    let own = std.sys.Fs.read("$home/key") ?? []
-    let chained = std.sys.Fs.exists("$home/keychain") ?? false
+    make_secrets(home)
+    let dir = secrets(home)
+    let own = std.sys.Fs.read("$dir/key") ?? []
+    let chained = std.sys.Fs.exists("$dir/keychain") ?? false
     let plain = (std.sys.Env.var("FLOAT_KEYCHAIN") ?? "") == "off"
     if plain && !chained { if own.len() == 32 { return Key { all: own, chained: false } }; return lay_down(home, made) }
     let got = [0u8; 32]
@@ -63,8 +78,8 @@ pub fn open_key(home: str, private_: bool) -> Key needs { Safe, std.sys.Env, std
     // A key that lay next to the files moves into the keychain as soon as there is one.
     let key = if own.len() == 32 { own.clone() } else { made }
     if found == 0 && Safe.keep("$home\0", key) == 1 {
-        std.sys.Fs.write("$home/keychain", std.bytes.of_str("The key to these files is in the system's keychain.\n")) ?? ()
-        std.sys.Fs.remove("$home/key") ?? ()
+        std.sys.Fs.write("$dir/keychain", std.bytes.of_str("The key to these files is in the system's keychain.\n")) ?? ()
+        std.sys.Fs.remove("$dir/key") ?? ()
         return Key { all: key, chained: true }
     }
     if own.len() == 32 { return Key { all: own, chained: false } }
@@ -72,7 +87,7 @@ pub fn open_key(home: str, private_: bool) -> Key needs { Safe, std.sys.Env, std
 }
 
 priv fn lay_down(home: str, move key: Vec<u8>) -> Key needs { std.sys.Fs } {
-    std.sys.Fs.write("$home/key", key) catch { _ => return Key { all: [], chained: false } }
+    std.sys.Fs.write("${secrets(home)}/key", key) catch { _ => return Key { all: [], chained: false } }
     Key { all: key, chained: false }
 }
 

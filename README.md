@@ -10,7 +10,8 @@ protects you and what doesn't yet.
 
 ## Build and run
 
-With Blood 0.0.22 and OpenSSL 3 (`apt install libssl-dev`), on Linux with X11:
+With Blood 0.0.22 and OpenSSL 3 (`apt install libssl-dev`, or `brew install openssl@3`), on Linux with
+X11, or on macOS without a window:
 
     blood build -o float
     ./float https://example.com
@@ -18,7 +19,8 @@ With Blood 0.0.22 and OpenSSL 3 (`apt install libssl-dev`), on Linux with X11:
     ./float --png page.png --full https://example.com
     ./float --text https://example.com
 
-`./float --help` lists the rest. What it remembers is in `~/.local/share/float`.
+`./float --help` lists the rest. What it remembers is in `~/.local/share/float`,
+and passwords are in `~/.local/share/float-keys`.
 
 | Keys | |
 | --- | --- |
@@ -28,6 +30,7 @@ With Blood 0.0.22 and OpenSSL 3 (`apt install libssl-dev`), on Linux with X11:
 | Ctrl+F, Ctrl+G | find, next |
 | Ctrl++, Ctrl+-, Ctrl+0 | zoom |
 | Ctrl+D, Ctrl+H, Ctrl+U | bookmark, history, source |
+| Ctrl+Shift+L | fill in a password, on a page that asks for one |
 | Ctrl+Shift+N, Ctrl+Q | private window, quit |
 
 ## How it is put together
@@ -40,7 +43,8 @@ frames from other sites:
                                         └── frame of another site
 
 Pages run in a sandbox: the kernel lets them compute and talk to their keeper, and nothing else. The
-keeper alone reaches the network and the disk. It knows which site each process belongs to, and goes
+keeper alone reaches the network and its folder on the disk, in a wider sandbox. The window holds the
+passwords and passkeys. It knows which site each process belongs to, and goes
 by that instead of by what the page claims.
 
 | | |
@@ -51,7 +55,8 @@ by that instead of by what the page claims.
 | `js`, `wasm` | JavaScript's parser, compiler and machine; WebAssembly |
 | `web` | the web's interfaces, in JavaScript over a few natives in `js/dom.blood` |
 | `page`, `tab` | a page with all it needs, and one being run |
-| `net`, `host`, `ui` | loading and cookies, processes and the sandbox, the window |
+| `net`, `host`, `ui` | loading and cookies, processes and what is kept secret, the window |
+| `native` | what needs C: the sandboxes, keyrings, and OpenSSL's certificates and keys |
 
 After a change to `web/*.js` or `ui/*.html`, run `tools/embed.sh`.
 
@@ -95,8 +100,9 @@ and tests that stop early count only what they reported. It is no score for all 
 
 ## What is missing
 
-- **Security**: no audit, no updates, and more in [SECURITY.md](SECURITY.md).
-- **macOS**: planned; neither the window nor the sandbox exists for it yet.
+- **Security**: no audit, updates that wait for keys, and more in [SECURITY.md](SECURITY.md).
+- **macOS**: it builds, passes its tests and has its sandbox there, but no window of its own yet: only
+  `--png` and `--text` are tried on it.
 - **Media**: no audio, video, AVIF or WebGL.
 - **Network**: HTTP/1.1 only; no service workers or WebRTC.
 - **Layout**: no vertical writing, 3D transforms or printing; tables and some of grid differ from
@@ -113,4 +119,7 @@ and tests that stop early count only what they reported. It is no score for all 
 - `web/editor.js`: from web-platform-tests (3-Clause BSD; its text is in the file).
 - `net/suffixes.blood`: the [Public Suffix List](https://publicsuffix.org) (MPL 2.0), by way of
   `tools/suffixes.py`.
+- `native/lists.dat`: sites that want HTTPS only, from Chromium's list; logs of certificates, from
+  Google's; authorities, from Mozilla's, by way of curl. The workflow `lists` fetches them, and with
+  them lists of dangerous sites by malware-filter (URLhaus) and the Phishing Database.
 - `testdata`: see `testdata/README.md`.

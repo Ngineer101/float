@@ -202,9 +202,9 @@ pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Rando
     let key = float.host.open_key(home, b.private_)
     if key.all.is_empty() { std.sys.Stdio.eprintln("float: the keychain with the key to your cookies and passwords doesn't open, so none are used or kept this time") }
     let tabs_key = float.host.key_for(key.all, "tabs")
-    let logins = float.host.logins(home, key.all)
+    let logins = float.host.logins(float.host.secrets(home), key.all)
     if b.private_ { logins = float.host.logins(home, []) }
-    let passkeys = float.host.passkeys(home, key.all)
+    let passkeys = float.host.passkeys(float.host.secrets(home), key.all)
     if b.private_ { passkeys = float.host.passkeys(home, []) }
     logins.refresh()
     forget("$home/cookies", tabs_key)
@@ -1016,7 +1016,7 @@ fn Shell.main_menu(mut s: Shell) needs { float.page.Web } {
         (if s.closed.is_empty() { "\u{1}Reopen closed tab\tCtrl+Shift+T" } else { "Reopen closed tab\tCtrl+Shift+T" }, .Reopen),
         ("Find in page\tCtrl+F", .Find),
         ("Larger\tCtrl++", .Zoom(s.next_size(true))), ("Smaller\tCtrl+-", .Zoom(s.next_size(false))), ("Actual size (${std.f64.round(zoom * 100.0).to_u64()}%)\tCtrl+0", .Zoom(1.0)),
-        ("Bookmarks", .Go("about:bookmarks")), ("History\tCtrl+H", .Go("about:history")), ("Passwords", .Logins), ("Settings", .Go("about:settings")),
+        ("Bookmarks", .Go("about:bookmarks")), ("History\tCtrl+H", .Go("about:history")), ("Passwords and passkeys", .Logins), ("Settings", .Go("about:settings")),
         ("View source\tCtrl+U", .Source), ("Quit\tCtrl+Q", .Quit),
     ]
     let items: Vec<str> = []

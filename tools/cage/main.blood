@@ -15,8 +15,9 @@ pub fn main() fails { std.sys.IoError } {
             _ => {
                 let me = std.sys.Process.self_path()?
                 let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/float-cage-${std.sys.Process.pid()}"
-                for d in [base.clone(), "$base/own"] { std.sys.Fs.create_dir_mode(d, 0o700)? }
+                for d in [base.clone(), "$base/own", float.host.secrets("$base/own")] { std.sys.Fs.create_dir_mode(d, 0o700)? }
                 std.sys.Fs.write("$base/secret", [1])?
+                std.sys.Fs.write("${float.host.secrets("$base/own")}/key", [1])?
                 let there = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
                 let port = std.sys.Net.local_port(there) ?? 0
                 for role in ["page", "keeper"] {
@@ -78,6 +79,7 @@ priv fn keeper(base: str, port: str) -> Vec<str> needs { std.sys.Unix, std.sys.N
     let bad = common(base)
     if !why.is_empty() { bad.push("has no sandbox: $why") }
     if (try std.sys.Fs.read("$base/secret")).ok() is .Some(_) { bad.push("read the user's file") }
+    if (try std.sys.Fs.read("${float.host.secrets("$base/own")}/key")).ok() is .Some(_) { bad.push("read the key to the passwords") }
     if (try std.sys.Fs.write("$base/new", [1])).ok() is .Some(_) { bad.push("wrote outside its folder") }
     if (try std.sys.Fs.rename("$base/secret", "$base/own/secret")).ok() is .Some(_) { bad.push("took the user's file") }
     // Its own work must go on.

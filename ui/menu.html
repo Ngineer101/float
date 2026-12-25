@@ -108,13 +108,13 @@
       return make("div", { className: "login" }, make("div", { className: "who" }, make("b", { textContent: site.replace(/^https:\/\//, "") }), make("span", { textContent: passkey ? `Passkey for ${user}` : user })), ...(passkey ? [] : [copy]), make("button", { type: "button", textContent: "Forget", onclick: () => tell("drop", i) }));
     });
     const none = open ? "None are kept yet. Float asks when you sign in somewhere." : "None are kept in a private window, or while the system's keychain is closed.";
-    panel(make("h1", { textContent: "Passwords" }), rows.length ? make("div", { id: "logins" }, ...rows) : make("p", { textContent: none }), make("div", { className: "foot" }, make("button", { className: "main", type: "button", textContent: "Done", onclick: () => tell("done") })));
+    panel(make("h1", { textContent: "Passwords and passkeys" }), rows.length ? make("div", { id: "logins" }, ...rows) : make("p", { textContent: none }), make("div", { className: "foot" }, make("button", { className: "main", type: "button", textContent: "Done", onclick: () => tell("done") })));
     keys = (e) => { if (e.key !== "Escape" && e.key !== "Enter") return false; tell("done"); return true; };
     fit();
   }
   /** Whether a site may have a passkey: a new one for the only name there is, or one of those it has already. */
   function passkey(fresh, site, names, state, wrong) {
-    const no = { closed: "Passkeys can't be used in a private window, or while the system's keychain is closed.", shut: "The PIN was wrong too often. To start anew, forget the passkeys under Passwords in the menu; the sites will then need another way to sign you in.", none: `There is no passkey for ${site} here.` }[state];
+    const no = { closed: "Passkeys can't be used in a private window, or while the system's keychain is closed.", shut: "The PIN was wrong too often. To start anew, forget them under Passwords and passkeys in the menu; the sites will then need another way to sign you in.", none: `There is no passkey for ${site} here.` }[state];
     const answer = (i) => tell("passkey", [i, pin?.value ?? ""].join("\n"));
     const pin = no || !state ? null : make("input", { type: "password", placeholder: state === "make" ? "Make up a PIN for all your passkeys" : "PIN" });
     let at = 0; const rows = no || fresh ? [] : names.map((name, i) => make("label", { className: "account" }, make("input", { type: "radio", name: "account", checked: i === 0, onchange: () => { at = i; } }), " " + name));
