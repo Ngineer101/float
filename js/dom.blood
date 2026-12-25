@@ -571,9 +571,9 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .PictureSize => {
             let url = vm.str_arg(a, 0)
-            let size: Option<(u32, u32)> = .None
+            let size: Option<(f64, f64)> = .None
             if w.page.pics.by_url.get_view(url) is .Some(img) { size = .Some((img.w, img.h)) }
-            return if size is .Some(x) { vm.array([.Num(x.0.to_f64()), .Num(x.1.to_f64())]) } else { .Null }
+            return if size is .Some(x) { vm.array([.Num(x.0), .Num(x.1)]) } else { .Null }
         },
         .Want => { let url = vm.str_arg(a, 0); w.page.want(url, .Picture); return .Undef },
         .WantSheet => { let url = vm.str_arg(a, 0); w.page.want(url, .Sheet); return .Undef },

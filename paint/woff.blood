@@ -1,0 +1,287 @@
+/// Web fonts: unpacks WOFF and WOFF2 into the plain tables `Font` reads.
+namespace float.paint
+
+priv const TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+priv const GLYF: u32 = 0x676c7966
+priv const LOCA: u32 = 0x6c6f6361
+priv const HMTX: u32 = 0x686d7478
+priv const HHEA: u32 = 0x68686561
+priv const HEAD: u32 = 0x68656164
+/// More than any font has any business being.
+priv const LARGEST: u64 = 64 * 1024 * 1024
+
+priv struct Table {
+    tag: u32
+    data: Vec<u8>
+}
+
+priv struct Slot {
+    tag: u32
+    size: u64
+    changed: bool
+}
+
+/// The font in a file, whatever it is packed in.
+pub fn unpack(move file: Vec<u8>) -> Vec<u8> fails { NotAFont } {
+    match u32_at(file, 0) {
+        0x774f4646 => unpack_one(file)?,
+        0x774f4632 => unpack_two(file)?,
+        _ => file,
+    }
+}
+
+priv fn put16(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 8 & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn put32(mut out: Vec<u8>, v: u32) {
+    put16(mut out, v >> 16)
+    put16(mut out, v & 0xffff)
+}
+
+priv fn add_all(mut out: Vec<u8>, b: [u8]) { for c in b { out.push(c) } }
+
+/// Puts tables together into a font file.
+priv fn pack_tables(flavor: u32, list: Vec<Table>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put32(mut out, flavor)
+    put16(mut out, list.len().to_u32())
+    for _ in 0..3u64 { put16(mut out, 0) }
+    let at = 12 + 16 * list.len()
+    for t in list {
+        put32(mut out, t.tag)
+        put32(mut out, 0)
+        put32(mut out, at.to_u32())
+        put32(mut out, t.data.len().to_u32())
+        at += (t.data.len() + 3) / 4 * 4
+    }
+    for t in list {
+        add_all(mut out, t.data)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+priv fn unpack_one(b: Vec<u8>) -> Vec<u8> fails { NotAFont } {
+    let list: Vec<Table> = []
+    for i in 0..u16_at(b, 12).to_u64() {
+        let at = 44 + 20 * i
+        let from = u32_at(b, at + 4).to_u64()
+        let packed = u32_at(b, at + 8).to_u64()
+        let size = u32_at(b, at + 12).to_u64()
+        if from + packed > b.len() || size > LARGEST { fail NotAFont {} }
+        let raw: [u8] = b.view_of()[from..from + packed]
+        let data: Vec<u8> = []
+        if packed < size {
+            data = std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: size, ..std.compress.deflate.Options.default() }) catch { _ => fail NotAFont {} }
+        } else {
+            add_all(mut data, raw)
+        }
+        list.push(Table { tag: u32_at(b, at), data: move data })
+    }
+    pack_tables(u32_at(b, 4), list)
+}
+
+/// Reads a number of one to five bytes, seven bits in each.
+priv fn base128(b: [u8], mut p: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..5u64 {
+        if p >= b.len() { break }
+        let c = b[p].to_u64()
+        p += 1
+        v = v << 7 | c & 127
+        if c & 128 == 0 { break }
+    }
+    v & 0xffff_ffff
+}
+
+/// Reads a number that takes one byte when it is small.
+priv fn short255(b: [u8], mut p: u64) -> u64 {
+    if p >= b.len() { return 0 }
+    let c = b[p].to_u64()
+    p += 1
+    if c == 253 {
+        p += 2
+        return u16_at(b, p - 2).to_u64()
+    }
+    if c == 254 || c == 255 {
+        let v: u64 = if p < b.len() { b[p].to_u64() } else { 0 }
+        p += 1
+        return v + (if c == 255 { 253 } else { 506 })
+    }
+    c
+}
+
+priv fn unpack_two(b: Vec<u8>) -> Vec<u8> fails { NotAFont } {
+    let flavor = u32_at(b, 4)
+    if flavor == 0x74746366 { fail NotAFont {} }
+    let p: u64 = 48
+    let slots: Vec<Slot> = []
+    let total: u64 = 0
+    for _ in 0..u16_at(b, 12).to_u64() {
+        if p >= b.len() { fail NotAFont {} }
+        let flags = b[p]
+        p += 1
+        let tag: u32 = 0
+        if flags & 63 == 63 {
+            tag = u32_at(b, p)
+            p += 4
+        } else {
+            tag = u32_at(TAGS, 4 * (flags & 63).to_u64())
+        }
+        let how = flags >> 6
+        let size = base128(b, mut p)
+        let changed = if tag == GLYF || tag == LOCA { how == 0 } else { how != 0 }
+        if changed { size = base128(b, mut p) }
+        total += size
+        slots.push(Slot { tag, size, changed })
+    }
+    if p > b.len() || total > LARGEST { fail NotAFont {} }
+    let packed = std.num.min(u32_at(b, 20).to_u64(), b.len() - p)
+    let all = brotli.decompress(b.view_of()[p..p + packed], total) catch { _ => fail NotAFont {} }
+    if all.len() < total { fail NotAFont {} }
+    let list: Vec<Table> = []
+    let widths: u64 = 0
+    let at: u64 = 0
+    for s in slots {
+        if s.tag == HHEA { widths = u16_at(all, at + 34).to_u64() }
+        at += s.size
+    }
+    at = 0
+    let long = false
+    for s in slots {
+        let raw: [u8] = all.view_of()[at..at + s.size]
+        at += s.size
+        if s.changed && s.tag == GLYF {
+            let (glyf, loca) = rebuild(raw)?
+            list.push(Table { tag: GLYF, data: move glyf })
+            list.push(Table { tag: LOCA, data: move loca })
+            long = true
+            continue
+        }
+        if s.changed && s.tag == LOCA { continue }
+        let data: Vec<u8> = []
+        if s.changed && s.tag == HMTX {
+            // The side bearings left out are of no use here.
+            for i in 0..widths {
+                put16(mut data, u16_at(raw, 1 + 2 * i))
+                put16(mut data, 0)
+            }
+        } else {
+            add_all(mut data, raw)
+        }
+        list.push(Table { tag: s.tag, data: move data })
+    }
+    if long { for i in 0..list.len() { if list[i].tag == HEAD && list[i].data.len() > 51 { list[i].data[51] = 1 } } }
+    pack_tables(flavor, list)
+}
+
+priv fn signed(flag: u32, v: i64) -> i64 { if flag & 1 != 0 { v } else { 0 - v } }
+
+/// Turns WOFF2's own arrangement of the outlines back into `glyf` and `loca`.
+priv fn rebuild(b: [u8]) -> (Vec<u8>, Vec<u8>) fails { NotAFont } {
+    let n = u16_at(b, 4).to_u64()
+    // Where each stream starts.
+    let at: Vec<u64> = []
+    let p: u64 = 36
+    for i in 0..7u64 {
+        at.push(p)
+        p += u32_at(b, 8 + 4 * i).to_u64()
+    }
+    if p > b.len() { fail NotAFont {} }
+    let counts = at[0]
+    let points = at[1]
+    let flags = at[2]
+    let coords = at[3]
+    let parts = at[4]
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    for _ in 0..n {
+        put32(mut loca, glyf.len().to_u32())
+        let contours = i16_at(b, counts)
+        counts += 2
+        if contours == 0 { continue }
+        if glyf.len() > LARGEST { fail NotAFont {} }
+        put16(mut glyf, (contours & 0xffff).to_u32())
+        for _ in 0..4u64 { put16(mut glyf, 0) }
+        if contours < 0 {
+            let hints = false
+            loop {
+                let f = u16_at(b, parts)
+                let size: u64 = 4 + (if f & 1 != 0 { 4 } else { 2 }) + (if f & 8 != 0 { 2 } else if f & 0x40 != 0 { 4 } else if f & 0x80 != 0 { 8 } else { 0 })
+                if parts + size > b.len() { fail NotAFont {} }
+                add_all(mut glyf, b[parts..parts + size])
+                parts += size
+                if f & 0x100 != 0 { hints = true }
+                if f & 0x20 == 0 { break }
+            }
+            if hints { let _ = short255(b, mut coords) }
+        } else {
+            let total: u64 = 0
+            for _ in 0..contours.to_u64() {
+                total += short255(b, mut points)
+                put16(mut glyf, (total + 0xffff & 0xffff).to_u32())
+            }
+            if flags + total > b.len() { fail NotAFont {} }
+            put16(mut glyf, 0)
+            let on: Vec<u8> = []
+            let xs: Vec<u8> = []
+            let ys: Vec<u8> = []
+            for i in 0..total {
+                let f = b[flags + i].to_u32()
+                on.push(if f & 128 == 0 { 1 } else { 0 })
+                let k = (f & 127).to_i64()
+                let b0 = u16_at(b, coords).to_i64() >> 8
+                let b1 = u16_at(b, coords).to_i64() & 255
+                let b2 = u16_at(b, coords + 2).to_i64() >> 8
+                let b3 = u16_at(b, coords + 2).to_i64() & 255
+                let dx: i64 = 0
+                let dy: i64 = 0
+                if k < 10 {
+                    dy = signed(f, ((k & 14) << 7) + b0)
+                    coords += 1
+                } else if k < 20 {
+                    dx = signed(f, ((k - 10 & 14) << 7) + b0)
+                    coords += 1
+                } else if k < 84 {
+                    dx = signed(f, 1 + (k - 20 & 0x30) + (b0 >> 4))
+                    dy = signed(f >> 1, 1 + ((k - 20 & 0x0c) << 2) + (b0 & 15))
+                    coords += 1
+                } else if k < 120 {
+                    dx = signed(f, 1 + ((k - 84) / 12 << 8) + b0)
+                    dy = signed(f >> 1, 1 + ((k - 84) % 12 >> 2 << 8) + b1)
+                    coords += 2
+                } else if k < 124 {
+                    dx = signed(f, (b0 << 4) + (b1 >> 4))
+                    dy = signed(f >> 1, ((b1 & 15) << 8) + b2)
+                    coords += 3
+                } else {
+                    dx = signed(f, (b0 << 8) + b1)
+                    dy = signed(f >> 1, (b2 << 8) + b3)
+                    coords += 4
+                }
+                put16(mut xs, (dx & 0xffff).to_u32())
+                put16(mut ys, (dy & 0xffff).to_u32())
+            }
+            flags += total
+            // How long the hints are, which are dropped.
+            let _ = short255(b, mut coords)
+            add_all(mut glyf, on)
+            add_all(mut glyf, xs)
+            add_all(mut glyf, ys)
+        }
+        while glyf.len() % 4 != 0 { glyf.push(0) }
+    }
+    put32(mut loca, glyf.len().to_u32())
+    (move glyf, move loca)
+}
+
+test "numbers in web fonts" {
+    let p: u64 = 0
+    assert base128([0x81, 0x00], mut p) == 128 && p == 2
+    p = 0
+    assert short255([253, 1, 2], mut p) == 258
+    p = 0
+    assert short255([255, 3], mut p) == 256
+}

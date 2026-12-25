@@ -257,7 +257,7 @@ fn Engine.line_widths(mut e: Engine, id: u32) -> (f64, f64) {
 
 /// Ascent and descent of a line of text, with the leading split between them.
 fn Engine.strut(e: Engine, s: float.css.Style) -> (f64, f64) {
-    let m = e.faces.metrics(float.paint.face_of(s), s.font_size)
+    let m = e.faces.metrics(e.faces.face_of(s), s.font_size)
     let a = m.ascent
     let d = m.descent
     let up = a + std.f64.floor((e.line_height(s) - a - d) / 2.0)
@@ -265,7 +265,7 @@ fn Engine.strut(e: Engine, s: float.css.Style) -> (f64, f64) {
 }
 
 pub fn Engine.line_height(e: Engine, s: float.css.Style) -> f64 {
-    if !s.line_px && s.line_height < 0.0 { e.faces.metrics(float.paint.face_of(s), s.font_size).line } else { s.line() }
+    if !s.line_px && s.line_height < 0.0 { e.faces.metrics(e.faces.face_of(s), s.font_size).line } else { s.line() }
 }
 
 @derive(Copy)
@@ -559,7 +559,7 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
                         w = 0.0
                     }
                     if to > bit.from { e.put_text(at.id, Bit { to, w, ..bit }, st, x, w, base) }
-                    let m = e.faces.metrics(float.paint.face_of(st), st.font_size)
+                    let m = e.faces.metrics(e.faces.face_of(st), st.font_size)
                     e.t.boxes[at.id].frags.push(Frag { part: .Ellipsis, box: bit.box, x: x + w, y: base - m.ascent, w: dots, h: m.ascent + m.descent, baseline: base })
                     break
                 }
@@ -603,7 +603,7 @@ fn Engine.push_raise(mut e: Engine, mut stack: Vec<Raise>, b: u32) {
 
 fn Engine.open_span(mut e: Engine, id: u32, b: u32, x: f64, base: f64, starts: bool) {
     let st = e.t.style(b)
-    let m = e.faces.metrics(float.paint.face_of(st), st.font_size)
+    let m = e.faces.metrics(e.faces.face_of(st), st.font_size)
     let top = e.t.boxes[b].border[0] + e.t.boxes[b].pad[0]
     let bottom = e.t.boxes[b].border[2] + e.t.boxes[b].pad[2]
     e.t.boxes[id].frags.push(Frag { part: .Span, box: b, x, y: base - m.ascent - top, w: 0.0, h: m.ascent + m.descent + top + bottom, baseline: base, starts })
@@ -620,7 +620,7 @@ fn Engine.put_text(mut e: Engine, id: u32, bit: Bit, st: float.css.Style, x: f64
             return
         }
     }
-    let m = e.faces.metrics(float.paint.face_of(st), st.font_size)
+    let m = e.faces.metrics(e.faces.face_of(st), st.font_size)
     // A stretched space ends its fragment, so later words keep their places.
     e.t.boxes[id].frags.push(Frag { part: .Text, box: bit.box, from: bit.from, to: bit.to, x, y: base - m.ascent, w, h: m.ascent + m.descent, baseline: base })
 }

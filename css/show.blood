@@ -175,7 +175,7 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         "border-radius" => sides([show_size(st.radius[0], "0px"), show_size(st.radius[1], "0px"), show_size(st.radius[2], "0px"), show_size(st.radius[3], "0px")]),
         "color" => show_color(st.color),
         "background-color" => show_color(st.background),
-        "background-image" => if st.image == NONE { "none" } else if s.extras.images[st.image] is .Url(u) { "url(\"$u\")" } else { "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))" },
+        "background-image" => if st.back == NONE { "none" } else { shown_pictures(s.extras.backs[st.back]) },
         "opacity" => show_number(st.opacity),
         "z-index" => if st.z is .Some(z) { "$z" } else { "auto" },
         "overflow" | "overflow-x" | "overflow-y" => if st.scrolls { "auto" } else if st.overflow_hidden { "hidden" } else { "visible" },
@@ -212,7 +212,20 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         "border-spacing" => show_px(st.spacing),
         "table-layout" => if st.fixed_table { "fixed" } else { "auto" },
         "outline-width" => show_px(st.outline),
-        "transform" => if st.shift_x == ZERO && st.shift_y == ZERO { "none" } else { "matrix(1, 0, 0, 1, ${show_number(st.shift_x.or_zero(0.0))}, ${show_number(st.shift_y.or_zero(0.0))})" },
+        "transform" => {
+            let w: f64 = if used is .Some(v) { v[0] } else { 0.0 }
+            let h: f64 = if used is .Some(v) { v[1] } else { 0.0 }
+            let m = if st.effects != NONE { s.extras.effects[st.effects].matrix(w, h) } else { Option<[f64; 6]>.None }
+            if m is .None && !st.moved { return "none" }
+            let v = m ?? [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            if st.effects != NONE {
+                // Computed values are about the origin.
+                let e: view Effects = s.extras.effects[st.effects]
+                let (ox, oy) = (e.origin_x.or_zero(w), e.origin_y.or_zero(h))
+                v = multiply(multiply([1.0, 0.0, 0.0, 1.0, 0.0 - ox, 0.0 - oy], v), [1.0, 0.0, 0.0, 1.0, ox, oy])
+            }
+            "matrix(${show_number(v[0])}, ${show_number(v[1])}, ${show_number(v[2])}, ${show_number(v[3])}, ${show_number(v[4] + st.shift_x.or_zero(w))}, ${show_number(v[5] + st.shift_y.or_zero(h))})"
+        },
         "cursor" => if st.hand { "pointer" } else { "auto" },
         "pointer-events" => if st.no_pointer { "none" } else { "auto" },
         "user-select" => "auto",
@@ -220,7 +233,16 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         "transition-property" => "all",
         "animation-name" | "filter" | "box-shadow" | "clip-path" | "float-none" => "none",
         "direction" => "ltr",
-        "content" => if st.generated == NONE { "normal" } else { "\"${s.extras.texts[st.generated]}\"" },
+        "content" => if st.generated == NONE { "normal" } else { "\"${s.texts[st.generated]}\"" },
         _ => "",
     }
+}
+
+priv fn shown_pictures(b: Backs) -> str {
+    let out = ""
+    for p in b.pictures {
+        if !out.is_empty() { out.push(", ") }
+        out.push(match p { .None => "none", .Some(.Url(u)) => "url(\"$u\")", _ => "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))" })
+    }
+    out
 }

@@ -56,8 +56,8 @@ fn Engine.edges(mut e: Engine, id: u32, cw: f64) {
         e.t.boxes[id].border[i] = s.edge(i)
         e.t.boxes[id].pad[i] = if joined { 0.0 } else { std.num.max(s.padding[i].or_zero(cw), 0.0) }
     }
-    e.t.boxes[id].dx = s.shift_x.of(0.0) ?? 0.0
-    e.t.boxes[id].dy = s.shift_y.of(0.0) ?? 0.0
+    e.t.boxes[id].dx = s.shift_x.or_zero(0.0) + s.slide_x.or_zero(0.0)
+    e.t.boxes[id].dy = s.shift_y.or_zero(0.0) + s.slide_y.or_zero(0.0)
     if s.position is .Relative {
         let x = if s.inset[3].of(cw) is .Some(v) { v } else { -(s.inset[1].of(cw) ?? 0.0) }
         let y = if s.inset[0].of(0.0) is .Some(v) { v } else { -(s.inset[2].of(0.0) ?? 0.0) }
@@ -70,6 +70,8 @@ fn Engine.edges(mut e: Engine, id: u32, cw: f64) {
 fn Engine.settle_shift(mut e: Engine, id: u32) {
     let s = e.t.style(id)
     if s.shift_x.has_pct() { e.t.boxes[id].dx += s.shift_x.or_zero(e.t.boxes[id].w) - s.shift_x.or_zero(0.0) }
+    if s.slide_x.has_pct() { e.t.boxes[id].dx += s.slide_x.or_zero(e.t.boxes[id].w) - s.slide_x.or_zero(0.0) }
+    if s.slide_y.has_pct() { e.t.boxes[id].dy += s.slide_y.or_zero(e.t.boxes[id].h) - s.slide_y.or_zero(0.0) }
     if s.shift_y.has_pct() { e.t.boxes[id].dy += s.shift_y.or_zero(e.t.boxes[id].h) - s.shift_y.or_zero(0.0) }
 }
 

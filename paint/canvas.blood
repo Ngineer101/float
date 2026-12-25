@@ -153,7 +153,7 @@ pub fn rounded(b: Rect, r: [f64; 4]) -> Vec<Vec<Point>> {
 pub struct Canvas {
     pub w: u64
     pub h: u64
-    /// RGBA, always opaque.
+    /// RGBA, opaque but in groups.
     pub px: Vec<u8>
     priv glyphs: Map<u64, Mask> = Map.new()
 }
@@ -169,15 +169,27 @@ priv fn mix(under: u8, over: u8, a: u32) -> u8 {
 priv fn Canvas.blend(mut c: Canvas, i: u64, col: float.css.Rgba, cover: u32) {
     let a = (col.a.to_u32() * cover + 127) / 255
     if a == 0 { return }
-    if a == 255 {
+    let under = c.px[i + 3].to_u32()
+    if a == 255 || under == 0 {
         c.px[i] = col.r
         c.px[i + 1] = col.g
         c.px[i + 2] = col.b
+        c.px[i + 3] = a.to_u8()
         return
     }
-    c.px[i] = mix(c.px[i], col.r, a)
-    c.px[i + 1] = mix(c.px[i + 1], col.g, a)
-    c.px[i + 2] = mix(c.px[i + 2], col.b, a)
+    if under == 255 {
+        c.px[i] = mix(c.px[i], col.r, a)
+        c.px[i + 1] = mix(c.px[i + 1], col.g, a)
+        c.px[i + 2] = mix(c.px[i + 2], col.b, a)
+        return
+    }
+    let mine = a * 255
+    let its = under * (255 - a)
+    let all = mine + its
+    c.px[i] = ((col.r.to_u32() * mine + c.px[i].to_u32() * its) / all).to_u8()
+    c.px[i + 1] = ((col.g.to_u32() * mine + c.px[i + 1].to_u32() * its) / all).to_u8()
+    c.px[i + 2] = ((col.b.to_u32() * mine + c.px[i + 2].to_u32() * its) / all).to_u8()
+    c.px[i + 3] = ((all + 127) / 255).to_u8()
 }
 
 /// The whole pixels inside both the canvas and `r`, as x0, y0, x1, y1.
@@ -201,19 +213,31 @@ pub fn Canvas.fill(mut c: Canvas, r: Rect, clip: Rect, col: float.css.Rgba) {
 /// What a mask is filled with.
 pub enum Ink {
     Flat(float.css.Rgba)
-    /// Along a line at `angle` through `box`.
-    Linear { box: Rect, angle: f64, stops: Vec<float.css.Stop> }
-    Radial { box: Rect, stops: Vec<float.css.Stop> }
+    /// Along a line of `len` pixels at `angle` radians through a point.
+    Linear { x: f64, y: f64, angle: f64, len: f64, stops: Vec<float.css.Stop>, again: bool }
+    Radial { x: f64, y: f64, rx: f64, ry: f64, stops: Vec<float.css.Stop>, again: bool }
+    Conic { x: f64, y: f64, from: f64, stops: Vec<float.css.Stop>, again: bool }
 }
 
-priv fn color_at(stops: Vec<float.css.Stop>, t: f64) -> float.css.Rgba {
+priv fn color_at(stops: Vec<float.css.Stop>, where: f64, again: bool) -> float.css.Rgba {
+    let t = where
+    if again {
+        let a = stops[0].at
+        let span = stops[stops.len() - 1].at - a
+        if span > 0.0 { t = a + (t - a) - std.f64.floor((t - a) / span) * span }
+    }
     if t <= stops[0].at { return stops[0].color }
     for i in 1..stops.len() {
         let b = stops[i]
         if t <= b.at {
             let a = stops[i - 1]
             let k = if b.at <= a.at { 1.0 } else { (t - a.at) / (b.at - a.at) }
-            return float.css.Rgba { r: lerp(a.color.r, b.color.r, k), g: lerp(a.color.g, b.color.g, k), b: lerp(a.color.b, b.color.b, k), a: lerp(a.color.a, b.color.a, k) }
+            // What is see-through lends no color.
+            let wa = a.color.a.to_f64() * (1.0 - k)
+            let wb = b.color.a.to_f64() * k
+            let all = wa + wb
+            if all < 0.5 { return float.css.CLEAR }
+            return float.css.Rgba { r: lerp(a.color.r, b.color.r, wb / all), g: lerp(a.color.g, b.color.g, wb / all), b: lerp(a.color.b, b.color.b, wb / all), a: std.f64.round(all).to_u8() }
         }
     }
     stops[stops.len() - 1].color
@@ -221,22 +245,191 @@ priv fn color_at(stops: Vec<float.css.Stop>, t: f64) -> float.css.Rgba {
 
 priv fn lerp(a: u8, b: u8, t: f64) -> u8 { std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_u8() }
 
-priv fn Ink.at(ink: Ink, x: f64, y: f64) -> float.css.Rgba {
+pub fn Ink.at(ink: Ink, px: f64, py: f64) -> float.css.Rgba {
     match ink {
         .Flat(c) => c,
-        .Linear { box, angle, stops } => {
-            let a = angle * 0.017453292519943295
-            let dx = std.f64.sin(a)
-            let dy = -std.f64.cos(a)
-            let len = std.f64.abs(box.w * dx) + std.f64.abs(box.h * dy)
-            let d = (x - box.x - box.w / 2.0) * dx + (y - box.y - box.h / 2.0) * dy
-            color_at(stops, d / std.num.max(len, 0.001) + 0.5)
+        .Linear { x, y, angle, len, stops, again } => color_at(stops, ((px - x) * std.f64.sin(angle) - (py - y) * std.f64.cos(angle)) / len + 0.5, again),
+        .Radial { x, y, rx, ry, stops, again } => {
+            let dx = (px - x) / rx
+            let dy = (py - y) / ry
+            color_at(stops, std.f64.sqrt(dx * dx + dy * dy), again)
         },
-        .Radial { box, stops } => {
-            let dx = (x - box.x - box.w / 2.0) / std.num.max(box.w * 0.7071, 0.001)
-            let dy = (y - box.y - box.h / 2.0) / std.num.max(box.h * 0.7071, 0.001)
-            color_at(stops, std.f64.sqrt(dx * dx + dy * dy))
+        .Conic { x, y, from, stops, again } => {
+            let t = std.f64.atan2(px - x, y - py) / 6.283185307179586 - from / 360.0
+            color_at(stops, t - std.f64.floor(t), again)
         },
+    }
+}
+
+/// Starts a see-through canvas for part of this one. `join` puts it back.
+fn Canvas.part(mut c: Canvas, w: u64, h: u64) -> Canvas {
+    Canvas { w, h, px: Vec.filled<u8>(w * h * 4, 0), glyphs: std.mem.replace(mut c.glyphs, Map.new()) }
+}
+
+/// Lays a part over the canvas with its corner at `x`, `y`.
+fn Canvas.join(mut c: Canvas, move g: Canvas, x: i64, y: i64, clip: Rect, alpha: f64) {
+    let (x0, y0, x1, y1) = c.bounds(clip)
+    let cover = std.num.clamp(std.f64.round(alpha * 255.0), 0.0, 255.0).to_u32()
+    for row in 0..g.h {
+        let to = y + row.to_i64()
+        if to < y0.to_i64() || to >= y1.to_i64() { continue }
+        for col in 0..g.w {
+            let i = (row * g.w + col) * 4
+            if g.px[i + 3] == 0 { continue }
+            let at = x + col.to_i64()
+            if at < x0.to_i64() || at >= x1.to_i64() { continue }
+            c.blend((to.to_u64() * c.w + at.to_u64()) * 4, float.css.Rgba { r: g.px[i], g: g.px[i + 1], b: g.px[i + 2], a: g.px[i + 3] }, cover)
+        }
+    }
+    let Canvas { glyphs, .. } = move g
+    c.glyphs = move glyphs
+}
+
+/// Lays a part over the canvas through a transform, which `back` undoes. `back` goes from the
+/// canvas to the part.
+fn Canvas.join_turned(mut c: Canvas, move g: Canvas, back: [f64; 6], over: Rect, alpha: f64) {
+    let (x0, y0, x1, y1) = c.bounds(over)
+    // How many of the part's pixels go into one.
+    let shrink = std.num.max(std.f64.abs(back[0]) + std.f64.abs(back[2]), std.f64.abs(back[1]) + std.f64.abs(back[3]))
+    let taps = std.num.clamp(std.f64.ceil(shrink - 0.01), 1.0, 4.0)
+    let n = taps.to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for k in 0..n * n {
+                let px = x.to_f64() + ((k % n).to_f64() + 0.5) / taps
+                let py = y.to_f64() + ((k / n).to_f64() + 0.5) / taps
+                g.sample(back[0] * px + back[2] * py + back[4] - 0.5, back[1] * px + back[3] * py + back[5] - 0.5, mut sum)
+            }
+            if sum[3] <= 0.0 { continue }
+            c.blend((y * c.w + x) * 4, float.css.Rgba { r: (sum[0] / sum[3]).to_u8(), g: (sum[1] / sum[3]).to_u8(), b: (sum[2] / sum[3]).to_u8(), a: std.num.min(std.f64.round(sum[3] / (taps * taps) * alpha * 255.0), 255.0).to_u8() }, 255)
+        }
+    }
+    let Canvas { glyphs, .. } = move g
+    c.glyphs = move glyphs
+}
+
+/// Adds the smoothed pixel at a point, with nothing beyond the edges.
+priv fn Canvas.sample(g: Canvas, u: f64, v: f64, mut sum: [f64; 4]) {
+    if u <= -1.0 || v <= -1.0 || u >= g.w.to_f64() || v >= g.h.to_f64() { return }
+    let ix = std.f64.floor(u)
+    let iy = std.f64.floor(v)
+    let fx = u - ix
+    let fy = v - iy
+    for k in 0..4u64 {
+        let px = ix.to_i64() + (k & 1).to_i64()
+        let py = iy.to_i64() + (k >> 1).to_i64()
+        if px < 0 || py < 0 || px >= g.w.to_i64() || py >= g.h.to_i64() { continue }
+        let i = (py.to_u64() * g.w + px.to_u64()) * 4
+        let a = (if k & 1 == 1 { fx } else { 1.0 - fx }) * (if k >> 1 == 1 { fy } else { 1.0 - fy }) * g.px[i + 3].to_f64() / 255.0
+        sum[0] += g.px[i].to_f64() * a
+        sum[1] += g.px[i + 1].to_f64() * a
+        sum[2] += g.px[i + 2].to_f64() * a
+        sum[3] += a
+    }
+}
+
+/// Keeps only what a shape covers.
+fn Canvas.keep(mut c: Canvas, m: Mask) {
+    for y in 0..c.h {
+        let row = y.to_i64() - m.y
+        for x in 0..c.w {
+            let i = (y * c.w + x) * 4 + 3
+            if c.px[i] == 0 { continue }
+            let col = x.to_i64() - m.x
+            let v: u32 = if row < 0 || col < 0 || row >= m.h.to_i64() || col >= m.w.to_i64() { 0 } else { m.cover[row.to_u64() * m.w + col.to_u64()].to_u32() }
+            if v < 255 { c.px[i] = ((c.px[i].to_u32() * v + 127) / 255).to_u8() }
+        }
+    }
+}
+
+/// How opaque each pixel is, as a mask.
+fn Canvas.opacity(c: Canvas) -> Mask {
+    let cover = Vec.with_capacity<u8>(c.w * c.h)
+    for i in 0..c.w * c.h { cover.push(c.px[i * 4 + 3]) }
+    Mask { x: 0, y: 0, w: c.w, h: c.h, cover: move cover }
+}
+
+/// Changes every pixel by a CSS filter. Blurs and shadows stay within the canvas.
+fn Canvas.filter(mut c: Canvas, f: float.css.Filter) {
+    match f {
+        .Blur(r) => c.blur(r),
+        .Drop(s) => {
+            let shade = Canvas { w: c.w, h: c.h, px: Vec.filled<u8>(c.px.len(), 0) }
+            let dx = std.f64.round(s.x).to_i64()
+            let dy = std.f64.round(s.y).to_i64()
+            for y in 0..c.h {
+                for x in 0..c.w {
+                    let tx = x.to_i64() + dx
+                    let ty = y.to_i64() + dy
+                    let a = c.px[(y * c.w + x) * 4 + 3].to_u32()
+                    if a == 0 || tx < 0 || ty < 0 || tx >= c.w.to_i64() || ty >= c.h.to_i64() { continue }
+                    shade.blend((ty.to_u64() * c.w + tx.to_u64()) * 4, s.color, a)
+                }
+            }
+            shade.blur(s.blur / 2.0)
+            let over = std.mem.replace(mut c.px, move shade.px)
+            for i in 0..c.w * c.h { c.blend(i * 4, float.css.Rgba { r: over[i * 4], g: over[i * 4 + 1], b: over[i * 4 + 2], a: over[i * 4 + 3] }, 255) }
+        },
+        .Fade(k) => { for i in 0..c.w * c.h { c.px[i * 4 + 3] = std.f64.round(c.px[i * 4 + 3].to_f64() * k).to_u8() } },
+        .Bright(k) => c.recolor([k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0]),
+        .Contrast(k) => { let o = 127.5 * (1.0 - k); c.recolor([k, 0.0, 0.0, o, 0.0, k, 0.0, o, 0.0, 0.0, k, o]) },
+        .Invert(k) => { let v = 1.0 - 2.0 * k; let o = 255.0 * k; c.recolor([v, 0.0, 0.0, o, 0.0, v, 0.0, o, 0.0, 0.0, v, o]) },
+        .Gray(k) => c.saturate(1.0 - k),
+        .Saturate(k) => c.saturate(k),
+        .Sepia(k) => {
+            let j = 1.0 - k
+            c.recolor([0.393 + 0.607 * j, 0.769 - 0.769 * j, 0.189 - 0.189 * j, 0.0, 0.349 - 0.349 * j, 0.686 + 0.314 * j, 0.168 - 0.168 * j, 0.0, 0.272 - 0.272 * j, 0.534 - 0.534 * j, 0.131 + 0.869 * j, 0.0])
+        },
+        .Hue(d) => {
+            let a = std.f64.cos(d * 0.017453292519943295)
+            let b = std.f64.sin(d * 0.017453292519943295)
+            c.recolor([
+                0.213 + a * 0.787 - b * 0.213, 0.715 - a * 0.715 - b * 0.715, 0.072 - a * 0.072 + b * 0.928, 0.0,
+                0.213 - a * 0.213 + b * 0.143, 0.715 + a * 0.285 + b * 0.14, 0.072 - a * 0.072 - b * 0.283, 0.0,
+                0.213 - a * 0.213 - b * 0.787, 0.715 - a * 0.715 + b * 0.715, 0.072 + a * 0.928 + b * 0.072, 0.0,
+            ])
+        },
+    }
+}
+
+priv fn Canvas.saturate(mut c: Canvas, k: f64) {
+    let j = 1.0 - k
+    c.recolor([0.213 * j + k, 0.715 * j, 0.072 * j, 0.0, 0.213 * j, 0.715 * j + k, 0.072 * j, 0.0, 0.213 * j, 0.715 * j, 0.072 * j + k, 0.0])
+}
+
+priv fn Canvas.recolor(mut c: Canvas, m: [f64; 12]) {
+    for i in 0..c.w * c.h {
+        if c.px[i * 4 + 3] == 0 { continue }
+        let r = c.px[i * 4].to_f64()
+        let g = c.px[i * 4 + 1].to_f64()
+        let b = c.px[i * 4 + 2].to_f64()
+        for k in 0..3u64 { c.px[i * 4 + k] = std.num.clamp(std.f64.round(m[k * 4] * r + m[k * 4 + 1] * g + m[k * 4 + 2] * b + m[k * 4 + 3]), 0.0, 255.0).to_u8() }
+    }
+}
+
+/// A Gaussian blur, or three box blurs that come close to one.
+priv fn Canvas.blur(mut c: Canvas, sigma: f64) {
+    if sigma < 0.3 || c.w == 0 || c.h == 0 { return }
+    let half = std.num.max(std.f64.round(sigma * 0.94).to_u64(), 1)
+    let n = c.w * c.h
+    let planes: Vec<Vec<u8>> = []
+    for k in 0..4u64 {
+        let plane = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            let a = c.px[i * 4 + 3].to_u32()
+            plane.push(if k == 3 { a.to_u8() } else { ((c.px[i * 4 + k].to_u32() * a + 127) / 255).to_u8() })
+        }
+        for _ in 0..3u64 {
+            plane = box_blur(plane, c.w, c.h, 1, c.w, half)
+            plane = box_blur(plane, c.h, c.w, c.w, 1, half)
+        }
+        planes.push(move plane)
+    }
+    for i in 0..n {
+        let a = planes[3][i].to_u32()
+        c.px[i * 4 + 3] = a.to_u8()
+        if a > 0 { for k in 0..3u64 { c.px[i * 4 + k] = std.num.min(planes[k][i].to_u32() * 255 / a, 255).to_u8() } }
     }
 }
 

@@ -6,7 +6,7 @@ priv const DEFAULTS: str = """
     html, address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption,
     figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup,
     option, p, plaintext, pre, search, section, summary, ul, xmp { display: block }
-    area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
+    area, base, basefont, datalist, head, link, meta, noembed, noframes, noscript, param, rp, script, style, template, title,
     source, track, dialog:not([open]), [hidden], input[type=hidden] { display: none }
     body { margin: 8px }
     p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
@@ -38,8 +38,8 @@ priv const DEFAULTS: str = """
     pre, listing, xmp, plaintext { white-space: pre }
     nobr { white-space: nowrap }
     mark { background: yellow; color: black }
-    q::before { content: "\\201c" }
-    q::after { content: "\\201d" }
+    q::before { content: open-quote }
+    q::after { content: close-quote }
     center { text-align: center }
     hr { border: 1px solid gray; margin: .5em auto; color: gray }
     table { display: table; border-spacing: 2px; text-indent: 0 }
@@ -51,7 +51,7 @@ priv const DEFAULTS: str = """
     col, colgroup { display: table-column }
     img, svg, video, canvas, iframe, object, embed, audio { display: inline-block }
     audio:not([controls]) { display: none }
-    input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-indent: 0; text-transform: none; letter-spacing: 0 }
+    input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-align: left; text-shadow: none; text-indent: 0; text-transform: none; letter-spacing: 0 }
     input, textarea, select { background: white; border: 2px -float-native #767676; padding: 1px 2px }
     select { background: #efefef; border-width: 1px; padding: 0 17px 1px 4px }
     textarea { font-family: monospace; white-space: pre-wrap; border-width: 1px; padding: 2px }
@@ -79,6 +79,15 @@ priv const DEFAULTS: str = """
 priv struct Vars {
     names: Vec<str>
     values: Vec<Vec<Tok>>
+    /// Whether any of these stay with their element.
+    own: bool = false
+}
+
+/// A counter in scope, made by an element so many levels deep.
+priv struct Count {
+    name: str
+    depth: u64
+    value: i64
 }
 
 /// Computed styles for a document. `of[node]` indexes `list`.
@@ -88,7 +97,11 @@ pub struct Styles {
     pub before: Map<u32, u32> = Map.new()
     pub after: Map<u32, u32> = Map.new()
     pub extras: Extras = Extras {}
+    /// The text of generated boxes, by `Style.generated`.
+    pub texts: Vec<str> = []
     priv vars: Vec<Vars> = []
+    priv counts: Vec<Count> = []
+    priv depth: u64 = 0
 }
 
 pub fn Styles.empty() -> Styles { Styles {} }
@@ -236,16 +249,34 @@ pub fn Stylist.new(sheets: Vec<Sheet>, screen: Screen) -> Stylist {
     for sheet in sheets {
         for r in sheet.rules { rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: r.layer }) }
     }
-    Stylist { doc_index: Index.of(rules), ua_index: Index.of(ua.rules), rules: move rules, ua: move ua.rules, screen }
+    let frames: Map<str, Vec<Decl>> = Map.new()
+    let kept: Map<str, bool> = Map.new()
+    let names: Vec<str> = []
+    let values: Vec<Vec<Tok>> = []
+    let fonts: Vec<FontFace> = []
+    for sheet in sheets {
+        for f in sheet.fonts { fonts.push(f.clone()) }
+        for f in sheet.frames { let _ = frames.insert(f.name.clone(), f.end.clone()) }
+        for p in sheet.properties {
+            if !p.inherits { let _ = kept.insert(p.name.clone(), true) }
+            if p.value.len() > 0 {
+                names.push(p.name.clone())
+                values.push(p.value.clone())
+            }
+        }
+    }
+    Stylist { doc_index: Index.of(rules), ua_index: Index.of(ua.rules), rules: move rules, ua: move ua.rules, screen, frames: move frames, kept: move kept, names: move names, values: move values, fonts: move fonts }
 }
 
 pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene) -> Styles {
     let s = Styles {}
     s.of = Vec.filled<u32>(d.nodes.len(), 0)
     s.list.push(Style { display: .Block })
+    let base = Style { display: .Block }
+    if c.names.len() > 0 { base.vars = s.define(NONE, c.names, c.values) }
     let kid = d.nodes[float.dom.ROOT].first
     while kid != float.dom.NIL {
-        if d.nodes[kid].kind is .Element { c.element(d, scene, kid, Style { display: .Block }, 16.0, mut s) }
+        if d.nodes[kid].kind is .Element { c.element(d, scene, kid, base, 16.0, mut s) }
         kid = d.nodes[kid].next
     }
     s
@@ -257,6 +288,13 @@ pub struct Stylist {
     doc_index: Index
     ua_index: Index
     screen: Screen
+    /// How each animation ends.
+    frames: Map<str, Vec<Decl>>
+    /// Custom properties that aren't inherited, and the values the registered ones start with.
+    kept: Map<str, bool>
+    names: Vec<str>
+    values: Vec<Vec<Tok>>
+    pub fonts: Vec<FontFace>
 }
 
 /// Copies the declarations of `hits` that are, or aren't, important.
@@ -277,7 +315,11 @@ priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, m
             values.push(x.value.clone())
         }
     }
-    if names.len() > 0 { st.vars = s.define(st.vars, names, values) }
+    if st.vars != NONE && s.vars[st.vars].own { st.vars = c.disown(st.vars, mut s) }
+    if names.len() > 0 {
+        st.vars = s.define(st.vars, names, values)
+        for n in names { if c.kept.contains(n) { s.vars[st.vars].own = true } }
+    }
     let ready: Vec<Decl> = []
     for x in decls {
         if x.prop.starts_with("--") { continue }
@@ -288,7 +330,11 @@ priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, m
         }
     }
     let u = Units { em: parent.font_size, rem, vw: c.screen.width, vh: c.screen.height }
-    for x in ready { let _ = st.apply_font(x.prop, x.value, parent, u) }
+    s.extras.begin()
+    if c.ends_of(ready) is .Some(end) {
+        for x in end { if uses_var(x.value) { if s.substitute(x.value, st.vars, 0) is .Some(v) { ready.push(Decl { prop: x.prop.clone(), value: trimmed(v) }) } } else { ready.push(x.clone()) } }
+    }
+    for x in ready { let _ = st.apply_font(x.prop, x.value, parent, u, mut s.extras) }
     for x in ready {
         match x.prop {
             "font-size" | "font" | "color" => {},
@@ -296,6 +342,94 @@ priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, m
         }
     }
     st
+}
+
+/// Resets the custom properties an element's children don't get to see.
+priv fn Stylist.disown(c: Stylist, vars: u32, mut s: Styles) -> u32 {
+    let names: Vec<str> = []
+    let values: Vec<Vec<Tok>> = []
+    for i in 0..s.vars[vars].names.len() {
+        let n = s.vars[vars].names[i].clone()
+        if c.kept.contains(n) {
+            for k in 0..c.names.len() { if c.names[k] == n { values.push(c.values[k].clone()); names.push(n.clone()); break } }
+        } else {
+            names.push(move n)
+            values.push(s.vars[vars].values[i].clone())
+        }
+    }
+    s.define(NONE, names, values)
+}
+
+/// Where a finite animation leaves the element, if it stays there.
+priv fn Stylist.ends_of(c: Stylist, decls: Vec<Decl>) -> Option<Vec<Decl>> {
+    if c.frames.len() == 0 { return .None }
+    let name = ""
+    let stays = false
+    let endless = false
+    for x in decls {
+        let shorthand = x.prop == "animation" || x.prop == "-webkit-animation"
+        if !shorthand && !x.prop.starts_with("animation-") { continue }
+        if shorthand { name = ""; stays = false; endless = false }
+        for w in x.value {
+            let k = if w is .Ident(n) { n.clone() } else if w is .Str(n) { n.clone() } else { "" }
+            if k == "forwards" || k == "both" { stays = true } else if k == "backwards" || (k == "none" && x.prop == "animation-fill-mode") { stays = false } else if k == "infinite" || k == "reverse" { endless = true } else if c.frames.contains(k) { name = move k }
+        }
+    }
+    if name.is_empty() || !stays || endless { return .None }
+    if c.frames.get_view(name) is .Some(d) { .Some(d.to_owned()) } else { .None }
+}
+
+/// Carries out what the last styled element does to counters.
+priv fn Styles.count(mut s: Styles) {
+    let list = std.mem.replace(mut s.extras.counting, [])
+    list.sort_by { a, b => a.how.cmp(b.how) }
+    for c in list {
+        let at = s.counts.len()
+        for i in 0..s.counts.len() { if s.counts[i].name == c.name && (c.how != 0 || s.counts[i].depth == s.depth) { at = i } }
+        if at == s.counts.len() { s.counts.push(Count { name: c.name.clone(), depth: s.depth, value: 0 }) }
+        if c.how == 1 { s.counts[at].value += c.by } else { s.counts[at].value = c.by }
+    }
+}
+
+/// The text of a `content` property.
+priv fn Styles.write(s: Styles, d: float.dom.Doc, id: u32, t: Vec<Tok>) -> str {
+    let out = ""
+    for w in words(t) {
+        match w[0] {
+            .Str(v) => { out.push(v) },
+            .Ident(k) => { match k { "open-quote" => { out.push("\u{201c}") }, "close-quote" => { out.push("\u{201d}") }, _ => {} } },
+            .Delim(c) => { if c == '/' { break } },
+            .Func(f) => {
+                let a = split_commas(inside(w))
+                if a.len() == 0 || a[0].len() == 0 { continue }
+                let .Ident(name) = a[0][0] else { continue }
+                if f == "attr" { if d.attr(id, name) is .Some(v) { out.push(v) } else if a.len() > 1 && a[1][0] is .Str(v) { out.push(v) } }
+                if f == "counter" || f == "counters" {
+                    let between = if f == "counters" && a.len() > 1 && a[1].len() > 0 && a[1][0] is .Str(v) { v.clone() } else { "" }
+                    let last: u64 = if f == "counters" { 2 } else { 1 }
+                    let style = if a.len() > last { keyword(a[last]) } else { "decimal" }
+                    let all: Vec<str> = []
+                    for c in s.counts { if c.name == name { all.push(numbered(style, c.value)) } }
+                    if all.len() == 0 { all.push(numbered(style, 0)) }
+                    if f == "counter" { out.push(all[all.len() - 1]) } else { for i in 0..all.len() { if i > 0 { out.push(between) }; out.push(all[i]) } }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// A number in one of the list styles.
+priv fn numbered(style: str, n: i64) -> str {
+    let m: Marker = match style {
+        "none" => .None, "disc" => .Disc, "circle" => .Circle, "square" => .Square,
+        "lower-alpha" | "lower-latin" => .LowerAlpha, "upper-alpha" | "upper-latin" => .UpperAlpha,
+        "lower-roman" => .LowerRoman, "upper-roman" => .UpperRoman, _ => .Decimal,
+    }
+    let text = float.layout.marker_text(m, n)
+    if style == "decimal-leading-zero" && n >= 0 && n < 10 { return "0$n" }
+    if text.ends_with(".") { text[..text.len() - 1].clone() } else { text }
 }
 
 /// Turns inline-level boxes into block-level ones where the layout mode calls for it.
@@ -333,29 +467,46 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
     if d.nodes[id].name == "body" && d.nodes[d.nodes[id].parent].name == "html" && !parent.overflow_hidden { st.overflow_hidden = false }
     s.of[id] = s.list.len().to_u32()
     s.list.push(st)
-    if st.display is .None { return }
-    let root_size = if is_root { st.font_size } else { rem }
-    for pseudo in [Pseudo.Before, Pseudo.After] {
-        let own: Vec<Decl> = []
-        gather(c.ua, c.ua_index.find(c.ua, d, scene, id, pseudo), false, mut own)
-        let found = c.doc_index.find(c.rules, d, scene, id, pseudo)
-        gather(c.rules, found, false, mut own)
-        gather(c.rules, found, true, mut own)
-        if own.len() == 0 { continue }
-        let made = c.resolve(own, st, root_size, mut s, st.inherit())
-        if made.generated == NONE || made.display is .None { continue }
-        if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
-        let at = s.list.len().to_u32()
-        s.list.push(made)
-        if pseudo is .Before { s.before.insert(id, at) } else { s.after.insert(id, at) }
+    if st.display is .None {
+        s.extras.counting = []
+        return
     }
+    let root_size = if is_root { st.font_size } else { rem }
+    s.count()
+    s.depth += 1
+    c.generated(d, scene, id, st, root_size, .Before, mut s)
     let kid = d.nodes[id].first
     while kid != float.dom.NIL {
-        if d.nodes[kid].kind is .Element {
-            c.element(d, scene, kid, st, root_size, mut s)
-        }
+        if d.nodes[kid].kind is .Element { c.element(d, scene, kid, st, root_size, mut s) }
         kid = d.nodes[kid].next
     }
+    c.generated(d, scene, id, st, root_size, .After, mut s)
+    // Counters end with the element whose children made them.
+    while s.counts.len() > 0 && s.counts[s.counts.len() - 1].depth >= s.depth { s.counts.truncate(s.counts.len() - 1) }
+    s.depth -= 1
+}
+
+/// Styles what an element generates before or after its contents.
+priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, rem: f64, pseudo: Pseudo, mut s: Styles) {
+    let own: Vec<Decl> = []
+    gather(c.ua, c.ua_index.find(c.ua, d, scene, id, pseudo), false, mut own)
+    let found = c.doc_index.find(c.rules, d, scene, id, pseudo)
+    gather(c.rules, found, false, mut own)
+    gather(c.rules, found, true, mut own)
+    if own.len() == 0 { return }
+    let made = c.resolve(own, st, rem, mut s, st.inherit())
+    if made.generated == NONE || made.display is .None {
+        s.extras.counting = []
+        return
+    }
+    s.count()
+    let words = s.extras.contents[made.generated].clone()
+    made.generated = s.texts.len().to_u32()
+    s.texts.push(s.write(d, id, words))
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    let at = s.list.len().to_u32()
+    s.list.push(made)
+    if pseudo is .Before { s.before.insert(id, at) } else { s.after.insert(id, at) }
 }
 
 priv fn add_hint(mut out: Vec<Decl>, prop: str, value: str) {

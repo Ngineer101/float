@@ -85,6 +85,7 @@ priv fn kind_of(path: str) -> str {
 pub enum What {
     Sheet
     Picture
+    Font
 }
 
 /// A file the page needs before it looks right.
@@ -135,6 +136,8 @@ pub struct Page {
     pub scrolls: Map<u32, float.layout.Extent> = Map.new()
     /// Where text is being typed.
     pub caret: Option<Caret> = .None
+    /// Fonts that came in and wait for the layout to be over.
+    priv fonts: Vec<(str, Option<Vec<u8>>)> = []
     priv faces: float.paint.Faces = float.paint.Faces.fixed()
     priv stylist: float.css.Stylist
     priv sizes: Map<u32, float.layout.Extent> = Map.new()
@@ -261,8 +264,12 @@ pub fn Page.refresh(mut p: Page) {
     }
     if std.mem.take(mut p.engine) is .Some(e) { p.faces = (move e).into_faces() }
     let faces = std.mem.replace(mut p.faces, float.paint.Faces.fixed())
+    faces.declare(p.stylist.fonts)
+    for f in std.mem.replace(mut p.fonts, []) { faces.give(f.0, f.1) }
+    faces.use_stacks(p.styles.extras.stacks)
     let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, p.screen.width, p.screen.height)
     p.tall = e.run()
+    for url in std.mem.replace(mut e.faces.wanted, []) { p.want(url, .Font) }
     e.index(p.doc.nodes.len())
     for node in p.scrolls.keys() {
         let at = p.scrolls.lookup(node) ?? float.layout.Extent { w: 0.0, h: 0.0 }
@@ -288,7 +295,7 @@ pub fn Page.scroll_to(mut p: Page, x: f64, y: f64) {
 }
 
 pub fn Page.want(mut p: Page, url: str, what: What) {
-    let key = "${if what is .Sheet { "s" } else { "p" }}$url"
+    let key = "${match what { .Sheet => "s", .Picture => "p", .Font => "f" }}$url"
     if url.is_empty() || p.asked.contains(key) { return }
     p.asked.insert(key, true)
     p.wanted.push(Want { url: url.clone(), what })
@@ -296,6 +303,11 @@ pub fn Page.want(mut p: Page, url: str, what: What) {
 
 /// Takes in a file the page wanted, answering whether it was of any use.
 pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
+    if w.what is .Font {
+        p.fonts.push((w.url.clone(), if got.ok() { .Some(got.body.clone()) } else { .None }))
+        p.touch(LAYOUT)
+        return got.ok()
+    }
     if !got.ok() {
         p.missing.push(if got.status == 0 { "${short(w.url)}: ${got.why}" } else { "${short(w.url)} answered ${got.status}" })
         return false
@@ -313,6 +325,7 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
             p.pics.by_url.insert(w.url.clone(), move img)
             p.touch(STYLE)
         },
+        .Font => {},
     }
     true
 }
@@ -394,10 +407,48 @@ priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, mut sheets: 
 }
 
 /// Decodes a picture, drawing an SVG at its own size.
-pub fn picture(a: Answer) -> Option<image.Image> {
+pub fn picture(a: Answer) -> Option<float.paint.Shot> {
     let head = std.text.from_utf8_lossy(a.body[0..std.num.min(a.body.len(), 512)])
-    if a.kind.contains("svg") || head.contains("<svg") { return draw_svg(a.body, 0, 0) }
-    try image.decode(a.body, image.Caps.default())
+    if a.kind.contains("svg") || head.contains("<svg") { return svg_shot(a.body) }
+    let img = image.decode(a.body, image.Caps.default()) catch { _ => return .None }
+    .Some(float.paint.shot(img))
+}
+
+/// An SVG file, drawn larger than it says when it is small, since backgrounds stretch them.
+priv fn svg_shot(data: Vec<u8>) -> Option<float.paint.Shot> {
+    let d = float.html.parse(std.text.from_utf8_lossy(data), false)
+    let at = d.find("svg")
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    let ratio: f64 = 0.0
+    if at != float.dom.NIL {
+        w = side_of(d, at, "width")
+        h = side_of(d, at, "height")
+        ratio = shape_of(d, at)
+    }
+    if w > 0.0 && h > 0.0 { ratio = w / h }
+    let wide = if w > 0.0 { w } else if h > 0.0 && ratio > 0.0 { h * ratio } else { 300.0 }
+    let tall = if h > 0.0 { h } else if ratio > 0.0 { wide / ratio } else { 150.0 }
+    let k = std.num.clamp(std.f64.floor(1024.0 / std.num.max(std.num.max(wide, tall), 1.0)), 1.0, 3.0)
+    let img = draw_svg(data, std.f64.ceil(wide * k).to_u64(), std.f64.ceil(tall * k).to_u64())?
+    .Some(float.paint.Shot { img, w, h, ratio })
+}
+
+/// Width over height by an SVG's `viewBox`, or zero.
+priv fn shape_of(d: float.dom.Doc, id: u32) -> f64 {
+    let .Some(v) = d.attr(id, "viewBox") else { return 0.0 }
+    let text: str = v.to_owned()
+    let box: Vec<f64> = []
+    for part in text.replace(",", " ").split(" ") { if !part.is_empty() { box.push(std.num.parse_f64(part) ?? 0.0) } }
+    if box.len() == 4 && box[2] > 0.0 && box[3] > 0.0 { box[2] / box[3] } else { 0.0 }
+}
+
+priv fn side_of(d: float.dom.Doc, id: u32, name: str) -> f64 {
+    let .Some(v) = d.attr(id, name) else { return 0.0 }
+    let text: str = v.to_owned()
+    if text.contains("%") { return 0.0 }
+    let raw: [u8] = text.trim()
+    float.css.read_number(raw, 0).0
 }
 
 priv fn draw_svg(data: [u8], w: u64, h: u64) -> Option<image.Image> {
@@ -424,18 +475,20 @@ priv fn Page.find_pictures(mut p: Page) {
         }
         at = p.doc.next_in(at, float.dom.ROOT)
     }
-    for i in 0..p.styles.extras.images.len() {
-        if p.styles.extras.images[i] is .Url(u) {
-            let url = absolute(base, u)
-            if u != url { p.styles.extras.images[i] = .Url(url.clone()) }
-            if !p.pics.by_url.contains(url) { p.want(url, .Picture) }
+    for i in 0..p.styles.extras.backs.len() {
+        for k in 0..p.styles.extras.backs[i].pictures.len() {
+            if p.styles.extras.backs[i].pictures[k] is .Some(.Url(u)) {
+                let url = absolute(base, u)
+                if u != url { p.styles.extras.backs[i].pictures[k] = .Some(.Url(url.clone())) }
+                if !p.pics.by_url.contains(url) { p.want(url, .Picture) }
+            }
         }
     }
 }
 
 priv fn Page.show_picture(mut p: Page, id: u32, url: str) {
     if p.pics.by_url.get_view(url) is .Some(img) {
-        p.sizes.insert(id, float.layout.Extent { w: img.w.to_f64(), h: img.h.to_f64() })
+        p.sizes.insert(id, float.layout.Extent { w: if img.w > 0.0 { img.w } else { 300.0 }, h: if img.h > 0.0 { img.h } else if img.ratio > 0.0 { 300.0 / img.ratio } else { 150.0 } })
         p.pics.of.insert(id, url.clone())
     } else {
         let _ = p.sizes.remove(id)
@@ -463,17 +516,11 @@ priv fn Page.inline_svg(mut p: Page, id: u32) {
     if !markup.contains("xmlns=") { markup = markup.replace("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"") }
     let w = p.svg_side(id, "width", s.width)
     let h = p.svg_side(id, "height", s.height)
-    let box: Vec<f64> = []
-    if p.doc.attr(id, "viewBox") is .Some(v) {
-        let text: str = v.to_owned()
-        for part in text.replace(",", " ").split(" ") {
-            if !part.is_empty() { box.push(std.num.parse_f64(part) ?? 0.0) }
-        }
-    }
     if w == 0.0 && h == 0.0 { w = 300.0 }
-    if box.len() == 4 && box[2] > 0.0 && box[3] > 0.0 {
-        if h == 0.0 { h = w * box[3] / box[2] }
-        if w == 0.0 { w = h * box[2] / box[3] }
+    let ratio = shape_of(p.doc, id)
+    if ratio > 0.0 {
+        if h == 0.0 { h = w / ratio }
+        if w == 0.0 { w = h * ratio }
     }
     if h == 0.0 { h = 150.0 }
     if w == 0.0 { w = 300.0 }
@@ -484,20 +531,14 @@ priv fn Page.inline_svg(mut p: Page, id: u32) {
         return
     }
     if draw_svg(markup, std.num.clamp(w, 1.0, 4096.0).to_u64(), std.num.clamp(h, 1.0, 4096.0).to_u64()) is .Some(img) {
-        p.pics.by_url.insert(key.clone(), img)
+        p.pics.by_url.insert(key.clone(), float.paint.shot(img))
         p.pics.of.insert(id, key)
     }
 }
 
 priv fn Page.svg_side(p: Page, id: u32, name: str, set: float.css.Size) -> f64 {
     if set is .Len { px, pct } && pct == 0.0 { return px }
-    if p.doc.attr(id, name) is .Some(v) {
-        let text: str = v.to_owned()
-        if text.contains("%") { return 0.0 }
-        let raw: [u8] = text.trim()
-        return float.css.read_number(raw, 0).0
-    }
-    0.0
+    side_of(p.doc, id, name)
 }
 
 test "data addresses" {

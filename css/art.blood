@@ -1,0 +1,734 @@
+/// Everything drawn on and around a box: background and mask layers, gradients, shadows, filters,
+/// transforms and clip paths. They live beside the styles, which only hold indexes to them.
+namespace float.css
+
+@derive(Eq, Show)
+pub enum Picture {
+    Url(str)
+    /// Along a line at `angle` degrees, or towards a corner when `x` and `y` name one.
+    Linear { angle: f64, x: f64, y: f64, marks: Vec<Mark>, again: bool }
+    Radial { round: bool, reach: Reach, x: Size, y: Size, marks: Vec<Mark>, again: bool }
+    Conic { from: f64, x: Size, y: Size, marks: Vec<Mark>, again: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reach { NearSide, FarSide, NearCorner, FarCorner, Set { w: Size, h: Size } }
+
+/// A color stop as written. `at` is `.Auto` when it says no place.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub color: Rgba
+    pub at: Size = .Auto
+}
+
+/// A color stop in its place, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Stop {
+    pub at: f64
+    pub color: Rgba
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Border, Padding, Content, Text }
+
+@derive(Copy, Eq, Show)
+pub enum Fill { Cover, Contain, Sized { w: Size, h: Size } }
+
+/// Background layers, the first on top. Lists shorter than `pictures` start over.
+@derive(Eq, Show)
+pub struct Backs {
+    pub pictures: Vec<Option<Picture>> = [.None]
+    pub x: Vec<Size> = [ZERO]
+    pub y: Vec<Size> = [ZERO]
+    pub fills: Vec<Fill> = [.Sized { w: .Auto, h: .Auto }]
+    pub across: Vec<bool> = [true]
+    pub down: Vec<bool> = [true]
+    pub clip: Vec<Edge> = [.Border]
+    pub origin: Vec<Edge> = [.Padding]
+}
+
+/// Whether there is a picture in any layer.
+pub fn Backs.any(b: Backs) -> bool {
+    for p in b.pictures { if p is .Some { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shadow {
+    pub x: f64
+    pub y: f64
+    pub blur: f64
+    pub spread: f64
+    pub color: Rgba
+    pub inner: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Move {
+    Shift { x: Size, y: Size }
+    Matrix([f64; 6])
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Blur(f64)
+    Bright(f64)
+    Contrast(f64)
+    Gray(f64)
+    Sepia(f64)
+    Saturate(f64)
+    Invert(f64)
+    Fade(f64)
+    Hue(f64)
+    Drop(Shadow)
+}
+
+@derive(Eq, Show)
+pub enum Shape {
+    Inset { by: [Size; 4], round: [Size; 4] }
+    Ellipse { round: bool, reach: Reach, x: Size, y: Size }
+    Polygon(Vec<(Size, Size)>)
+}
+
+@derive(Eq, Show)
+pub struct Effects {
+    pub moves: Vec<Move> = []
+    pub scale: Option<Move> = .None
+    pub rotate: Option<Move> = .None
+    pub origin_x: Size = .Len { px: 0.0, pct: 50.0 }
+    pub origin_y: Size = .Len { px: 0.0, pct: 50.0 }
+    pub filters: Vec<Filter> = []
+    /// Filters for what is behind the box.
+    pub behind: Vec<Filter> = []
+    pub shape: Option<Shape> = .None
+}
+
+/// Values too large to copy into every `Style`.
+pub struct Extras {
+    pub backs: Vec<Backs> = []
+    pub shadows: Vec<Vec<Shadow>> = []
+    pub effects: Vec<Effects> = []
+    pub tracks: Vec<Tracks> = []
+    pub texts: Vec<str> = []
+    /// `content` as written, until the counters in it are known.
+    pub contents: Vec<Vec<Tok>> = []
+    /// Font names asked for ahead of the built-in families.
+    pub stacks: Vec<Vec<str>> = []
+    /// What the element being styled does to counters.
+    counting: Vec<Counting> = []
+    /// Where the lists stood when the current element's turn came. What is newer is its own.
+    priv own_backs: u64 = 0
+    priv own_effects: u64 = 0
+}
+
+struct Counting {
+    /// 0 makes a counter, 1 adds to one, 2 sets one.
+    how: u8
+    name: str
+    by: i64
+}
+
+/// Takes in `counter-reset`, `counter-increment` or `counter-set`, in place of any before it.
+fn Extras.count(mut x: Extras, how: u8, t: Vec<Tok>) {
+    let i: u64 = 0
+    while i < x.counting.len() { if x.counting[i].how == how { let _ = x.counting.remove(i) ?? Counting { how, name: "", by: 0 } } else { i += 1 } }
+    for w in t {
+        if w is .Ident(n) && n != "none" { x.counting.push(Counting { how, name: n.clone(), by: if how == 1 { 1 } else { 0 } }) }
+        if w is .Num(n) && x.counting.len() > 0 { x.counting[x.counting.len() - 1].by = n.to_i64() }
+    }
+}
+
+fn Extras.begin(mut x: Extras) {
+    x.own_backs = x.backs.len()
+    x.own_effects = x.effects.len()
+}
+
+/// An index for layers the current element may change.
+fn Extras.back(mut x: Extras, at: u32) -> u32 {
+    if at != NONE && at.to_u64() >= x.own_backs { return at }
+    let b = if at == NONE { Backs {} } else { x.backs[at].clone() }
+    x.backs.push(move b)
+    x.backs.len().to_u32() - 1
+}
+
+fn Extras.effect(mut x: Extras, at: u32) -> u32 {
+    if at != NONE && at.to_u64() >= x.own_effects { return at }
+    let e = if at == NONE { Effects {} } else { x.effects[at].clone() }
+    x.effects.push(move e)
+    x.effects.len().to_u32() - 1
+}
+
+priv fn degrees(t: Tok) -> Option<f64> {
+    match t {
+        .Dim { n, unit } => match unit { "deg" => .Some(n), "turn" => .Some(n * 360.0), "rad" => .Some(n * 57.29577951308232), "grad" => .Some(n * 0.9), _ => .None },
+        .Num(n) => if n == 0.0 { .Some(0.0) } else { .None },
+        _ => .None,
+    }
+}
+
+/// An angle, which may be inside a `calc()`.
+priv fn angle_of(t: Vec<Tok>) -> Option<f64> {
+    if t.len() == 1 { return degrees(t[0]) }
+    if t.len() > 1 && t[0] is .Func(f) && f == "calc" {
+        // Turn the angles into pixels, which the calculation knows how to add.
+        let flat = [if degrees(x) is .Some(d) && x is .Dim { Tok.Dim { n: d, unit: "px" } } else { x.clone() } for x in t]
+        return parse_length(flat, Units {})?.of(0.0)
+    }
+    .None
+}
+
+priv fn marks_of(parts: Vec<Vec<Tok>>, from: u64, current: Rgba, u: Units) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for i in from..parts.len() {
+        let col: Option<Rgba> = .None
+        let spots: Vec<Size> = []
+        for w in words(parts[i]) {
+            if parse_color(w, current) is .Some(c) { col = .Some(c) } else if w.len() == 1 && degrees(w[0]) is .Some(d) && w[0] is .Dim { spots.push(.Len { px: 0.0, pct: d / 3.6 }) } else if parse_length(w, u) is .Some(v) { spots.push(v) }
+        }
+        let .Some(c) = col else { continue }
+        if spots.len() == 0 { out.push(Mark { color: c }) }
+        for p in spots { out.push(Mark { color: c, at: p }) }
+    }
+    out
+}
+
+/// Puts the marks along a line of `len` pixels.
+pub fn place_marks(marks: Vec<Mark>, len: f64) -> Vec<Stop> {
+    let n = marks.len()
+    let at = Vec.filled<f64>(n, -1.0e9)
+    let last: f64 = -1.0e8
+    for i in 0..n {
+        let v = if marks[i].at is .Len { px, pct } { px / std.num.max(len, 0.001) + pct / 100.0 } else if i == 0 { 0.0 } else if i == n - 1 { 1.0 } else { continue }
+        last = std.num.max(last, v)
+        at[i] = last
+    }
+    let out: Vec<Stop> = []
+    for i in 0..n {
+        if at[i] < -1.0e8 {
+            // Unplaced stops spread evenly between their placed neighbours.
+            let j = i
+            while at[j] < -1.0e8 { j += 1 }
+            at[i] = at[i - 1] + (at[j] - at[i - 1]) / (j - i + 1).to_f64()
+        }
+        out.push(Stop { at: at[i], color: marks[i].color })
+    }
+    out
+}
+
+/// A position such as `left 10px top 20%` or `center`.
+priv fn spot_of(w: Vec<Vec<Tok>>, u: Units) -> Option<(Size, Size)> {
+    let half = Size.Len { px: 0.0, pct: 50.0 }
+    let x: Option<Size> = .None
+    let y: Option<Size> = .None
+    let i: u64 = 0
+    while i < w.len() {
+        let k = keyword(w[i])
+        i += 1
+        let off = ZERO
+        if (k == "left" || k == "right" || k == "top" || k == "bottom") && w.len() > 2 && i < w.len() && parse_length(w[i], u) is .Some(v) {
+            off = v
+            i += 1
+        }
+        let far: Size = if off is .Len { px, pct } { .Len { px: 0.0 - px, pct: 100.0 - pct } } else { ZERO }
+        match k {
+            "left" => { x = .Some(off) },
+            "right" => { x = .Some(far) },
+            "top" => { y = .Some(off) },
+            "bottom" => { y = .Some(far) },
+            "center" => { if x is .None && !(w.len() == 2 && i == 1 && (keyword(w[1]) == "left" || keyword(w[1]) == "right")) { x = .Some(half) } else { y = .Some(half) } },
+            _ => {
+                let v = parse_length(w[i - 1], u)?
+                if x is .None { x = .Some(v) } else if y is .None { y = .Some(v) } else { return .None }
+            },
+        }
+    }
+    if x is .None && y is .None { return .None }
+    .Some((x ?? half, y ?? half))
+}
+
+/// The part of a gradient's first words after `at`.
+priv fn center_of(head: Vec<Vec<Tok>>, u: Units) -> (Size, Size) {
+    for i in 0..head.len() {
+        if keyword(head[i]) == "at" {
+            let rest: Vec<Vec<Tok>> = []
+            for j in i + 1..head.len() {
+                if keyword(head[j]) == "in" { break }
+                rest.push(head[j].clone())
+            }
+            if spot_of(rest, u) is .Some(v) { return v }
+        }
+    }
+    (.Len { px: 0.0, pct: 50.0 }, .Len { px: 0.0, pct: 50.0 })
+}
+
+priv fn reach_of(head: Vec<Vec<Tok>>, u: Units) -> (bool, Reach) {
+    let round = false
+    let reach: Reach = .FarCorner
+    let sizes: Vec<Size> = []
+    for w in head {
+        match keyword(w) {
+            "circle" => { round = true },
+            "ellipse" => {},
+            "closest-side" => { reach = .NearSide },
+            "farthest-side" => { reach = .FarSide },
+            "closest-corner" => { reach = .NearCorner },
+            "farthest-corner" => { reach = .FarCorner },
+            "at" | "in" => { break },
+            _ => { if parse_length(w, u) is .Some(v) { sizes.push(v) } },
+        }
+    }
+    if sizes.len() == 1 { round = true }
+    if sizes.len() > 0 { reach = .Set { w: sizes[0], h: sizes[sizes.len() - 1] } }
+    (round, reach)
+}
+
+priv fn parse_picture(t: Vec<Tok>, current: Rgba, u: Units) -> Option<Picture> {
+    if t.len() == 0 { return .None }
+    if t[0] is .Url(a) { return .Some(.Url(a.clone())) }
+    let .Func(full) = t[0] else { return .None }
+    let args = inside(t)
+    if full == "url" {
+        if args.len() > 0 && args[0] is .Str(a) { return .Some(.Url(a.clone())) }
+        return .None
+    }
+    if full == "image-set" || full == "-webkit-image-set" {
+        for w in words(split_commas(args)[0]) {
+            if w[0] is .Str(a) { return .Some(.Url(a.clone())) }
+            return parse_picture(w, current, u)
+        }
+        return .None
+    }
+    let name: str = if full.starts_with("-webkit-") { full[8..].clone() } else { full.clone() }
+    let again = name.starts_with("repeating-")
+    if again { name = name[10..].clone() }
+    if !name.ends_with("-gradient") { return .None }
+    let parts = split_commas(args)
+    let head = words(parts[0])
+    let from: u64 = if head.len() == 0 || parse_color(head[0], current) is .Some { 0 } else { 1 }
+    let marks = marks_of(parts, from, current, u)
+    if marks.len() == 1 { marks.push(marks[0]) }
+    if marks.len() < 2 { return .None }
+    match name {
+        "linear-gradient" => {
+            let angle: f64 = 180.0
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            if from == 1 {
+                let back = if full.starts_with("-webkit-") { -1.0 } else { 1.0 }
+                for w in head {
+                    match keyword(w) {
+                        "left" => { x = 0.0 - back },
+                        "right" => { x = back },
+                        "top" => { y = back },
+                        "bottom" => { y = 0.0 - back },
+                        "in" => { break },
+                        _ => { if angle_of(w) is .Some(d) { angle = if back < 0.0 { 90.0 - d } else { d } } },
+                    }
+                }
+                if x != 0.0 && y == 0.0 { angle = 90.0 * x; x = 0.0 } else if y != 0.0 && x == 0.0 { angle = 90.0 - 90.0 * y; y = 0.0 }
+            }
+            .Some(.Linear { angle, x, y, marks: move marks, again })
+        },
+        "radial-gradient" => {
+            let (round, reach) = if from == 1 { reach_of(head, u) } else { (false, Reach.FarCorner) }
+            let (x, y) = if from == 1 { center_of(head, u) } else { center_of([], u) }
+            .Some(.Radial { round, reach, x, y, marks: move marks, again })
+        },
+        "conic-gradient" => {
+            let (x, y) = if from == 1 { center_of(head, u) } else { center_of([], u) }
+            let start: f64 = 0.0
+            for i in 1..std.num.max(head.len(), 1) { if from == 1 && keyword(head[i - 1]) == "from" { start = angle_of(head[i]) ?? 0.0 } }
+            .Some(.Conic { from: start, x, y, marks: move marks, again })
+        },
+        _ => .None,
+    }
+}
+
+priv fn edge_of(k: str) -> Option<Edge> {
+    match k { "border-box" => .Some(.Border), "padding-box" => .Some(.Padding), "content-box" => .Some(.Content), "text" => .Some(.Text), _ => .None }
+}
+
+priv fn fill_of(w: Vec<Vec<Tok>>, u: Units) -> Option<Fill> {
+    if w.len() == 0 { return .None }
+    match keyword(w[0]) { "cover" => return .Some(.Cover), "contain" => return .Some(.Contain), _ => {} }
+    let a = parse_size(w[0], u)?
+    .Some(.Sized { w: a, h: if w.len() > 1 { parse_size(w[1], u)? } else { .Auto } })
+}
+
+priv fn repeats(k: str, second: str) -> Option<(bool, bool)> {
+    match k {
+        "repeat-x" => .Some((true, false)),
+        "repeat-y" => .Some((false, true)),
+        "repeat" | "no-repeat" | "space" | "round" => .Some((k != "no-repeat", if second.is_empty() { k != "no-repeat" } else { second != "no-repeat" })),
+        _ => .None,
+    }
+}
+
+/// The `background` and `mask` shorthands. Answers the color too.
+priv fn read_layers(t: Vec<Tok>, current: Rgba, u: Units) -> (Backs, Rgba) {
+    let b = Backs { pictures: [], x: [], y: [], fills: [], across: [], down: [], clip: [], origin: [] }
+    let color = CLEAR
+    for layer in split_commas(t) {
+        let picture: Option<Picture> = .None
+        let place: Vec<Vec<Tok>> = []
+        let size: Vec<Vec<Tok>> = []
+        let turns: Vec<str> = []
+        let edges: Vec<Edge> = []
+        let sizing = false
+        for w in words(layer) {
+            let k = keyword(w)
+            if w.len() == 1 && w[0] is .Delim(c) && c == '/' {
+                sizing = true
+            } else if edge_of(k) is .Some(e) {
+                edges.push(e)
+            } else if repeats(k, "") is .Some {
+                turns.push(k)
+            } else if picture is .None && parse_picture(w, current, u) is .Some(p) {
+                picture = .Some(p)
+            } else if parse_color(w, current) is .Some(c) {
+                color = c
+            } else if sizing && size.len() < 2 && (k == "cover" || k == "contain" || parse_size(w, u) is .Some) {
+                size.push(w.clone())
+            } else {
+                place.push(w.clone())
+            }
+        }
+        let (x, y) = spot_of([w.clone() for w in place if !(match keyword(w) { "none" | "scroll" | "fixed" | "local" | "add" | "subtract" | "intersect" | "exclude" | "alpha" | "luminance" | "match-source" => true, _ => false })], u) ?? (ZERO, ZERO)
+        let (across, down) = if turns.len() == 0 { (true, true) } else { repeats(turns[0], if turns.len() > 1 { turns[1] } else { "" }) ?? (true, true) }
+        b.pictures.push(move picture)
+        b.x.push(x)
+        b.y.push(y)
+        b.fills.push(fill_of(size, u) ?? Fill.Sized { w: .Auto, h: .Auto })
+        b.across.push(across)
+        b.down.push(down)
+        b.origin.push(if edges.len() > 0 && edges[0] != .Text { edges[0] } else { .Padding })
+        b.clip.push(if edges.len() > 0 { edges[edges.len() - 1] } else { .Border })
+    }
+    (move b, color)
+}
+
+/// One of the `background-` or `mask-` longhands, by what follows the dash.
+fn Backs.set(mut b: Backs, part: str, t: Vec<Tok>, current: Rgba, u: Units) {
+    let list = split_commas(t)
+    match part {
+        "image" => { b.pictures = [parse_picture(l, current, u) for l in list] },
+        "position" | "position-x" | "position-y" => {
+            let xs: Vec<Size> = []
+            let ys: Vec<Size> = []
+            for l in list {
+                let .Some(v) = spot_of(words(l), u) else { return }
+                xs.push(v.0)
+                // On its own, a place along the side reads as the first of two.
+                ys.push(if part == "position-y" && !(match keyword(l) { "top" | "bottom" | "center" => true, _ => false }) { v.0 } else { v.1 })
+            }
+            if part != "position-y" { b.x = move xs }
+            if part != "position-x" { b.y = move ys }
+        },
+        "size" => {
+            let out: Vec<Fill> = []
+            for l in list { let .Some(v) = fill_of(words(l), u) else { return }; out.push(v) }
+            b.fills = move out
+        },
+        "repeat" => {
+            let xs: Vec<bool> = []
+            let ys: Vec<bool> = []
+            for l in list {
+                let w = words(l)
+                if w.len() == 0 { return }
+                let .Some(v) = repeats(keyword(w[0]), if w.len() > 1 { keyword(w[1]) } else { "" }) else { return }
+                xs.push(v.0)
+                ys.push(v.1)
+            }
+            b.across = move xs
+            b.down = move ys
+        },
+        "clip" | "origin" => {
+            let out: Vec<Edge> = []
+            for l in list { let .Some(v) = edge_of(keyword(l)) else { return }; out.push(v) }
+            if part == "clip" { b.clip = move out } else { b.origin = move out }
+        },
+        _ => {},
+    }
+}
+
+priv fn parse_shadows(t: Vec<Tok>, current: Rgba, u: Units) -> Vec<Shadow> {
+    let out: Vec<Shadow> = []
+    for part in split_commas(t) {
+        let nums: Vec<f64> = []
+        let col = current
+        let inner = false
+        for w in words(part) {
+            if keyword(w) == "inset" { inner = true } else if parse_length(w, u) is .Some(v) { nums.push(v.or_zero(0.0)) } else if parse_color(w, current) is .Some(c) { col = c }
+        }
+        if nums.len() < 2 || col.a == 0 { continue }
+        out.push(Shadow { x: nums[0], y: nums[1], blur: if nums.len() > 2 { nums[2] } else { 0.0 }, spread: if nums.len() > 3 { nums[3] } else { 0.0 }, color: col, inner })
+    }
+    out
+}
+
+priv fn amount(w: Vec<Tok>, u: Units, fallback: f64) -> f64 {
+    if w.len() == 1 && w[0] is .Pct(n) { return n / 100.0 }
+    parse_number(w, u) ?? fallback
+}
+
+priv fn parse_filters(t: Vec<Tok>, current: Rgba, u: Units) -> Vec<Filter> {
+    let out: Vec<Filter> = []
+    for w in words(t) {
+        let .Func(f) = w[0] else { continue }
+        let a = inside(w)
+        match f {
+            "blur" => { out.push(.Blur(if parse_length(a, u) is .Some(v) { v.or_zero(0.0) } else { 0.0 })) },
+            "brightness" => { out.push(.Bright(amount(a, u, 1.0))) },
+            "contrast" => { out.push(.Contrast(amount(a, u, 1.0))) },
+            "grayscale" => { out.push(.Gray(std.num.min(amount(a, u, 1.0), 1.0))) },
+            "sepia" => { out.push(.Sepia(std.num.min(amount(a, u, 1.0), 1.0))) },
+            "saturate" => { out.push(.Saturate(amount(a, u, 1.0))) },
+            "invert" => { out.push(.Invert(std.num.min(amount(a, u, 1.0), 1.0))) },
+            "opacity" => { out.push(.Fade(std.num.min(amount(a, u, 1.0), 1.0))) },
+            "hue-rotate" => { out.push(.Hue(angle_of(a) ?? 0.0)) },
+            "drop-shadow" => { for s in parse_shadows(a, current, u) { out.push(.Drop(s)) } },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn turned(degrees: f64) -> Move {
+    let a = degrees * 0.017453292519943295
+    .Matrix([std.f64.cos(a), std.f64.sin(a), 0.0 - std.f64.sin(a), std.f64.cos(a), 0.0, 0.0])
+}
+
+priv fn parse_moves(t: Vec<Tok>, u: Units) -> Vec<Move> {
+    let out: Vec<Move> = []
+    for w in words(t) {
+        let .Func(f) = w[0] else { continue }
+        let a = split_commas(inside(w))
+        let n = [amount(x, u, 1.0) for x in a]
+        let d = angle_of(a[0]) ?? 0.0
+        let first = parse_length(a[0], u) ?? ZERO
+        let second = if a.len() > 1 { parse_length(a[1], u) ?? ZERO } else { ZERO }
+        match std.text.ascii_lower_str(f) {
+            "translate" | "translate3d" => { out.push(.Shift { x: first, y: second }) },
+            "translatex" => { out.push(.Shift { x: first, y: ZERO }) },
+            "translatey" => { out.push(.Shift { x: ZERO, y: first }) },
+            "scale" | "scale3d" => { out.push(.Matrix([n[0], 0.0, 0.0, n[std.num.min(1, n.len() - 1)], 0.0, 0.0])) },
+            "scalex" => { out.push(.Matrix([n[0], 0.0, 0.0, 1.0, 0.0, 0.0])) },
+            "scaley" => { out.push(.Matrix([1.0, 0.0, 0.0, n[0], 0.0, 0.0])) },
+            "rotate" | "rotatez" => { out.push(turned(d)) },
+            // Seen from straight ahead, turning about these only narrows.
+            "rotatex" => { out.push(.Matrix([1.0, 0.0, 0.0, std.f64.cos(d * 0.017453292519943295), 0.0, 0.0])) },
+            "rotatey" => { out.push(.Matrix([std.f64.cos(d * 0.017453292519943295), 0.0, 0.0, 1.0, 0.0, 0.0])) },
+            "rotate3d" => { if a.len() == 4 { out.push(turned((angle_of(a[3]) ?? 0.0) * n[2])) } },
+            "skew" | "skewx" => {
+                let e = if a.len() > 1 { angle_of(a[1]) ?? 0.0 } else { 0.0 }
+                out.push(.Matrix([1.0, std.f64.tan(e * 0.017453292519943295), std.f64.tan(d * 0.017453292519943295), 1.0, 0.0, 0.0]))
+            },
+            "skewy" => { out.push(.Matrix([1.0, std.f64.tan(d * 0.017453292519943295), 0.0, 1.0, 0.0, 0.0])) },
+            "matrix" => { if n.len() == 6 { out.push(.Matrix([n[0], n[1], n[2], n[3], n[4], n[5]])) } },
+            "matrix3d" => { if n.len() == 16 { out.push(.Matrix([n[0], n[1], n[4], n[5], n[12], n[13]])) } },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn multiply(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+/// What the box's own transform does to points measured from its corner, or `.None` when nothing
+/// but moves the layout has already made.
+pub fn Effects.matrix(e: Effects, w: f64, h: f64) -> Option<[f64; 6]> {
+    if e.moves.len() == 0 && e.scale is .None && e.rotate is .None { return .None }
+    let m: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let ox = e.origin_x.or_zero(w)
+    let oy = e.origin_y.or_zero(h)
+    m[4] = ox
+    m[5] = oy
+    if e.rotate is .Some(.Matrix(r)) { m = multiply(m, r) }
+    if e.scale is .Some(.Matrix(r)) { m = multiply(m, r) }
+    for v in e.moves {
+        m = match v {
+            .Shift { x, y } => multiply(m, [1.0, 0.0, 0.0, 1.0, x.or_zero(w), y.or_zero(h)]),
+            .Matrix(r) => multiply(m, r),
+        }
+    }
+    .Some(multiply(m, [1.0, 0.0, 0.0, 1.0, 0.0 - ox, 0.0 - oy]))
+}
+
+/// The transform that undoes another, or `.None` when that flattens everything.
+pub fn inverse(m: [f64; 6]) -> Option<[f64; 6]> {
+    let d = m[0] * m[3] - m[1] * m[2]
+    if std.f64.abs(d) < 1.0e-9 { return .None }
+    .Some([
+        m[3] / d, 0.0 - m[1] / d, 0.0 - m[2] / d, m[0] / d,
+        (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d,
+    ])
+}
+
+priv fn parse_shape(t: Vec<Tok>, u: Units) -> Option<Shape> {
+    for w in words(t) {
+        let .Func(f) = w[0] else { continue }
+        let args = inside(w)
+        let parts = words(args)
+        match f {
+            "inset" => {
+                let round: [Size; 4] = [ZERO, ZERO, ZERO, ZERO]
+                let i: u64 = 0
+                while i < parts.len() && keyword(parts[i]) != "round" { i += 1 }
+                let by: Vec<Size> = []
+                for k in 0..i { by.push(parse_length(parts[k], u)?) }
+                let r: Vec<Size> = []
+                for k in i + 1..std.num.max(parts.len(), i + 1) { if parse_length(parts[k], u) is .Some(v) { r.push(v) } else { break } }
+                if four(r) is .Some(v) { round = v }
+                return .Some(.Inset { by: four(by)?, round })
+            },
+            "circle" | "ellipse" => {
+                let (_, reach) = reach_of(parts, u)
+                if reach is .FarCorner { reach = .NearSide }
+                let (x, y) = center_of(parts, u)
+                return .Some(.Ellipse { round: f == "circle", reach, x, y })
+            },
+            "polygon" => {
+                let out: Vec<(Size, Size)> = []
+                for p in split_commas(args) {
+                    let at = words(p)
+                    if at.len() == 2 { out.push((parse_length(at[0], u)?, parse_length(at[1], u)?)) }
+                }
+                if out.len() < 3 { return .None }
+                return .Some(.Polygon(move out))
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Applies the properties this file is about, answering whether this was one.
+fn Style.apply_art(mut s: Style, prop: str, t: Vec<Tok>, k: str, u: Units, mut x: Extras) -> bool {
+    match prop {
+        "background" => {
+            let (b, color) = read_layers(t, s.color, u)
+            s.background = color
+            s.back = NONE
+            let text = b.clip[0] == .Text
+            if b.any() || text || b.clip[b.clip.len() - 1] != .Border { s.back = x.back(NONE); x.backs[s.back] = move b }
+        },
+        "background-color" => { if parse_color(t, s.color) is .Some(c) { s.background = c } },
+        "background-image" | "background-position" | "background-position-x" | "background-position-y" | "background-size" | "background-repeat" | "background-clip" | "background-origin" => {
+            if s.back == NONE && k == "none" { return true }
+            s.back = x.back(s.back)
+            x.backs[s.back].set(prop[11..], t, s.color, u)
+        },
+        "mask" => {
+            s.mask = NONE
+            let (b, _) = read_layers(t, s.color, u)
+            if b.any() {
+                s.mask = x.back(NONE)
+                for i in 0..b.origin.len() { if b.origin[i] == .Padding { b.origin[i] = .Border } }
+                x.backs[s.mask] = move b
+            }
+        },
+        "mask-image" | "mask-position" | "mask-size" | "mask-repeat" | "mask-clip" | "mask-origin" => {
+            if s.mask == NONE && k == "none" { return true }
+            let fresh = s.mask == NONE
+            s.mask = x.back(s.mask)
+            if fresh { x.backs[s.mask].origin = [.Border] }
+            x.backs[s.mask].set(prop[5..], t, s.color, u)
+        },
+        "box-shadow" | "text-shadow" => {
+            let list = parse_shadows(t, s.color, u)
+            let at = NONE
+            if list.len() > 0 {
+                at = x.shadows.len().to_u32()
+                x.shadows.push(move list)
+            }
+            if prop == "box-shadow" { s.shadow = at } else { s.text_shadow = at }
+        },
+        "transform" => {
+            s.shift_x = ZERO
+            s.shift_y = ZERO
+            let list = parse_moves(t, u)
+            // The layout makes the moves up front, which don't disturb the pixels.
+            let i: u64 = 0
+            while i < list.len() && list[i] is .Shift { x: dx, y: dy } {
+                s.shift_x = sum(s.shift_x, dx)
+                s.shift_y = sum(s.shift_y, dy)
+                i += 1
+            }
+            s.moved = list.len() > 0
+            if i < list.len() || s.effects != NONE {
+                s.effects = x.effect(s.effects)
+                x.effects[s.effects].moves = [list[j] for j in i..list.len()]
+            }
+        },
+        "translate" => {
+            let w = words(t)
+            s.slide_x = if w.len() > 0 && k != "none" { parse_length(w[0], u) ?? ZERO } else { ZERO }
+            s.slide_y = if w.len() > 1 { parse_length(w[1], u) ?? ZERO } else { ZERO }
+        },
+        "scale" | "rotate" => {
+            if k == "none" && s.effects == NONE { return true }
+            s.effects = x.effect(s.effects)
+            let w = words(t)
+            if prop == "scale" {
+                let a = amount(w[0], u, 1.0)
+                x.effects[s.effects].scale = if k == "none" { .None } else { .Some(.Matrix([a, 0.0, 0.0, if w.len() > 1 { amount(w[1], u, 1.0) } else { a }, 0.0, 0.0])) }
+            } else {
+                x.effects[s.effects].rotate = if k == "none" { .None } else { .Some(turned(angle_of(w[w.len() - 1]) ?? 0.0)) }
+            }
+        },
+        "transform-origin" => {
+            let w = words(t)
+            if w.len() > 2 { w.truncate(2) }
+            if spot_of(w, u) is .Some(v) {
+                s.effects = x.effect(s.effects)
+                x.effects[s.effects].origin_x = v.0
+                x.effects[s.effects].origin_y = v.1
+            }
+        },
+        "filter" | "backdrop-filter" => {
+            let list = parse_filters(t, s.color, u)
+            if list.len() == 0 && s.effects == NONE { return true }
+            s.effects = x.effect(s.effects)
+            if prop == "filter" { x.effects[s.effects].filters = move list } else { x.effects[s.effects].behind = move list }
+        },
+        "clip-path" => {
+            let shape = parse_shape(t, u)
+            if shape is .None && s.effects == NONE { return true }
+            s.effects = x.effect(s.effects)
+            x.effects[s.effects].shape = move shape
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn sum(a: Size, b: Size) -> Size {
+    let .Len { px: ax, pct: ap } = a else { return b }
+    let .Len { px: bx, pct: bp } = b else { return a }
+    .Len { px: ax + bx, pct: ap + bp }
+}
+
+test "layers, gradients and transforms" {
+    let u = Units {}
+    let (b, c) = read_layers(tokenize("url(a.png) no-repeat right 10px center / 20px auto, linear-gradient(to right, red, 10px, blue 50%, lime) #123"), BLACK, u)
+    assert c == Rgba { r: 0x11, g: 0x22, b: 0x33 }
+    assert b.pictures.len() == 2 && b.x[0] == .Len { px: -10.0, pct: 100.0 } && b.y[0] == .Len { px: 0.0, pct: 50.0 }
+    assert b.fills[0] == .Sized { w: px(20.0), h: .Auto } && !b.across[0] && b.down[1]
+    let .Some(.Linear { angle, marks, .. }) = b.pictures[1] else { assert false; return }
+    assert angle == 90.0 && marks.len() == 3
+    let stops = place_marks([Mark { color: BLACK }, Mark { color: BLACK }, Mark { color: BLACK, at: px(50.0) }], 100.0)
+    assert stops[1].at == 0.25 && stops[2].at == 0.5
+    let e = Effects { moves: parse_moves(tokenize("rotate(90deg) translate(50%, 0)"), u) }
+    let .Some(m) = e.matrix(10.0, 20.0) else { assert false; return }
+    // The corner turns about the middle, then slides down half the width.
+    assert std.f64.abs(m[4] - 15.0) < 0.001 && std.f64.abs(m[5] - 10.0) < 0.001
+    let .Some(i) = inverse(m) else { assert false; return }
+    let one = multiply(m, i)
+    assert std.f64.abs(one[0] - 1.0) < 0.001 && std.f64.abs(one[4]) < 0.001
+}

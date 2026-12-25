@@ -6,6 +6,7 @@ Package {
     ffi: Ffi { symbols: ["prctl", "setrlimit", "memchr"] }
     toolchain: "0.0.22"
     deps: [
+        Dep { name: "brotli", source: .Blood }
         Dep { name: "color", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }

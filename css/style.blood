@@ -54,21 +54,30 @@ pub struct Style {
     pub border_color: [Option<Rgba>; 4] = [.None, .None, .None, .None]
     pub radius: [Size; 4] = [ZERO, ZERO, ZERO, ZERO]
     pub background: Rgba = CLEAR
-    /// Index into `Styles.images`.
-    pub image: u32 = NONE
-    pub image_repeat: bool = true
-    pub image_cover: u8 = 0
-    pub image_center: bool = false
+    /// Indexes into the lists of `Extras`.
+    pub back: u32 = NONE
+    pub mask: u32 = NONE
+    pub shadow: u32 = NONE
+    pub text_shadow: u32 = NONE
+    pub effects: u32 = NONE
+    /// What text is filled with, when not `color`.
+    pub ink: Option<Rgba> = .None
+    /// How a picture fills its box: 0 stretches, 1 covers, 2 fits, 3 keeps its size, 4 only shrinks.
+    pub fit: u8 = 0
+    pub fit_x: Size = .Len { px: 0.0, pct: 50.0 }
+    pub fit_y: Size = .Len { px: 0.0, pct: 50.0 }
     pub overflow_hidden: bool = false
     /// Whether people can scroll it.
     pub scrolls: bool = false
     pub opacity: f64 = 1.0
     pub z: Option<i64> = .None
-    pub shadow: Option<Shadow> = .None
     pub outline: f64 = 0.0
     pub outline_color: Option<Rgba> = .None
     pub shift_x: Size = ZERO
     pub shift_y: Size = ZERO
+    pub slide_x: Size = ZERO
+    pub slide_y: Size = ZERO
+    pub moved: bool = false
     pub clipped: bool = false
     // Text
     pub color: Rgba = BLACK
@@ -76,6 +85,8 @@ pub struct Style {
     pub weight: f64 = 400.0
     pub italic: bool = false
     pub family: Family = .Serif
+    /// Index into `Extras.stacks`: fonts to try before the family.
+    pub stack: u32 = NONE
     /// A multiple of the font size when `line_px` is false, and negative for `normal`.
     pub line_height: f64 = -1.0
     pub line_px: bool = false
@@ -131,33 +142,10 @@ pub struct Style {
 }
 
 @derive(Copy, Eq, Show)
-pub struct Shadow {
-    pub x: f64
-    pub y: f64
-    pub blur: f64
-    pub spread: f64
-    pub color: Rgba
-}
-
-@derive(Copy, Eq, Show)
 pub struct Lines {
     pub start: i64 = 0
     pub end: i64 = 0
     pub span: u64 = 1
-}
-
-@derive(Eq, Show)
-pub enum Picture {
-    Url(str)
-    /// A linear gradient: its angle in degrees and its stops, placed from 0 to 1.
-    Linear { angle: f64, stops: Vec<Stop> }
-    Radial { stops: Vec<Stop> }
-}
-
-@derive(Copy, Eq, Show)
-pub struct Stop {
-    pub at: f64
-    pub color: Rgba
 }
 
 @derive(Copy, Eq, Show)
@@ -174,13 +162,6 @@ pub struct Tracks {
     pub repeat: Option<Track> = .None
 }
 
-/// Values too large to copy into every `Style`.
-pub struct Extras {
-    pub images: Vec<Picture> = []
-    pub tracks: Vec<Tracks> = []
-    pub texts: Vec<str> = []
-}
-
 /// The style a child starts from: inherited properties kept, the rest reset.
 pub fn Style.inherit(p: Style) -> Style {
     Style {
@@ -189,6 +170,9 @@ pub fn Style.inherit(p: Style) -> Style {
         weight: p.weight
         italic: p.italic
         family: p.family
+        stack: p.stack
+        ink: p.ink
+        text_shadow: p.text_shadow
         line_height: p.line_height
         line_px: p.line_px
         align: p.align
@@ -219,7 +203,7 @@ pub fn Style.edge(s: Style, side: u64) -> f64 { if s.border_line[side] is .None 
 /// Whether Float does anything with a property, for `@supports`.
 pub fn knows(p: str) -> bool {
     match p {
-        "backdrop-filter" | "filter" | "mask" | "mask-image" | "clip-path" | "animation" | "transition" | "container-type" | "writing-mode" | "shape-outside" | "anchor-name" | "columns" | "column-count" => false,
+        "transition" | "container-type" | "writing-mode" | "shape-outside" | "anchor-name" | "columns" | "column-count" => false,
         _ => true,
     }
 }
@@ -356,21 +340,32 @@ priv fn font_size_of(t: Vec<Tok>, parent: f64, u: Units) -> Option<f64> {
     }
 }
 
-priv fn family_of(t: Vec<Tok>) -> Family {
+/// Reads a list of fonts: the names to try, up to one that is always here.
+priv fn Style.set_family(mut s: Style, t: Vec<Tok>, mut x: Extras) {
+    let names: Vec<str> = []
+    let found: Option<Family> = .None
     for part in split_commas(t) {
         let name = ""
-        for x in part {
-            if x is .Ident(s) { name.push("$s ") }
-            if x is .Str(s) { name.push("$s ") }
+        for w in part {
+            if w is .Ident(v) { name.push("$v ") }
+            if w is .Str(v) { name.push("$v ") }
         }
-        match std.text.ascii_lower_str(name.trim()) {
-            "serif" | "times" | "times new roman" | "georgia" | "palatino" | "garamond" | "cambria" | "ui-serif" | "liberation serif" => return .Serif,
-            "monospace" | "courier" | "courier new" | "menlo" | "monaco" | "consolas" | "ui-monospace" | "sfmono-regular" | "liberation mono" => return .Mono,
-            "sans-serif" | "arial" | "helvetica" | "helvetica neue" | "verdana" | "tahoma" | "segoe ui" | "roboto" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "inter" | "liberation sans" => return .Sans,
-            _ => {},
+        let low: str = std.text.ascii_lower_str(name.trim())
+        found = match low {
+            "serif" | "times" | "times new roman" | "ui-serif" | "liberation serif" => .Some(.Serif),
+            "monospace" | "courier" | "courier new" | "ui-monospace" | "liberation mono" => .Some(.Mono),
+            "sans-serif" | "arial" | "helvetica" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "liberation sans" => .Some(.Sans),
+            _ => .None,
         }
+        if found is .Some { break }
+        if !low.is_empty() { names.push(move low) }
     }
-    .Sans
+    s.family = found ?? .Serif
+    s.stack = NONE
+    if names.len() == 0 { return }
+    for i in 0..x.stacks.len() { if x.stacks[i] == names { s.stack = i.to_u32(); return } }
+    s.stack = x.stacks.len().to_u32()
+    x.stacks.push(move names)
 }
 
 priv fn Style.set_line_height(mut s: Style, t: Vec<Tok>, u: Units) {
@@ -386,7 +381,7 @@ priv fn Style.set_line_height(mut s: Style, t: Vec<Tok>, u: Units) {
     }
 }
 
-priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: f64, u: Units) {
+priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: f64, u: Units, mut x: Extras) {
     let w = words(t)
     let i: u64 = 0
     let italic = false
@@ -417,11 +412,11 @@ priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: f64, u: Units) {
     }
     let rest: Vec<Tok> = []
     while i < w.len() {
-        for x in w[i] { rest.push(x.clone()) }
+        for v in w[i] { rest.push(v.clone()) }
         rest.push(.Space)
         i += 1
     }
-    s.family = family_of(rest)
+    s.set_family(rest, mut x)
 }
 
 priv fn Style.set_decoration(mut s: Style, t: Vec<Tok>) {
@@ -460,127 +455,6 @@ priv fn Style.set_border(mut s: Style, t: Vec<Tok>, from: u64, to: u64, u: Units
         s.border_line[i] = line
         s.border_color[i] = col
     }
-}
-
-priv fn parse_stops(parts: Vec<Vec<Tok>>, from: u64, current: Rgba) -> Vec<Stop> {
-    let raw: Vec<(Rgba, Option<f64>)> = []
-    for i in from..parts.len() {
-        let col: Option<Rgba> = .None
-        let spots: Vec<f64> = []
-        for w in words(parts[i]) {
-            if w[0] is .Pct(n) { spots.push(n / 100.0) } else if parse_color(w, current) is .Some(c) { col = .Some(c) }
-        }
-        let .Some(c) = col else { continue }
-        if spots.len() == 0 { raw.push((c, .None)) }
-        for p in spots { raw.push((c, .Some(p))) }
-    }
-    let out: Vec<Stop> = []
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
-        if raw[i].1 is .Some(p) {
-            out.push(Stop { at: p, color: raw[i].0 })
-            i += 1
-            continue
-        }
-        // Spread unplaced stops evenly between their placed neighbours.
-        let j = i
-        while j < n && raw[j].1 is .None { j += 1 }
-        let a = if i == 0 { 0.0 } else { out[i - 1].at }
-        let b = if j == n { 1.0 } else { raw[j].1 ?? 1.0 }
-        let first = i == 0
-        let last = j == n
-        let gaps = (j - i).to_f64() + 1.0 - (if first { 1.0 } else { 0.0 }) - (if last { 1.0 } else { 0.0 })
-        for k in i..j {
-            let step = (k - i).to_f64() + (if first { 0.0 } else { 1.0 })
-            out.push(Stop { at: a + (b - a) * step / std.num.max(gaps, 1.0), color: raw[k].0 })
-        }
-        i = j
-    }
-    out
-}
-
-priv fn parse_picture(t: Vec<Tok>, current: Rgba) -> Option<Picture> {
-    if t.len() == 0 { return .None }
-    if t[0] is .Url(u) { return .Some(.Url(u.clone())) }
-    let .Func(name) = t[0] else { return .None }
-    let args = inside(t)
-    if name == "url" {
-        if args.len() > 0 && args[0] is .Str(u) { return .Some(.Url(u.clone())) }
-        return .None
-    }
-    let parts = split_commas(args)
-    match name {
-        "linear-gradient" | "repeating-linear-gradient" | "-webkit-linear-gradient" => {
-            let angle: f64 = 180.0
-            let from: u64 = 0
-            if parts[0].len() > 0 {
-                if parts[0][0] is .Dim { n, unit } {
-                    angle = match unit { "turn" => n * 360.0, "rad" => n * 57.29577951308232, _ => n }
-                    from = 1
-                } else if parts[0][0] is .Ident(k) && k == "to" {
-                    from = 1
-                    let x: i64 = 0
-                    let y: i64 = 0
-                    for w in parts[0] {
-                        if w is .Ident(d) { match d { "left" => { x = -1 }, "right" => { x = 1 }, "top" => { y = 1 }, "bottom" => { y = -1 }, _ => {} } }
-                    }
-                    angle = std.f64.atan2(x.to_f64(), y.to_f64()) * 57.29577951308232
-                }
-            }
-            let stops = parse_stops(parts, from, current)
-            if stops.len() < 2 { return .None }
-            .Some(.Linear { angle, stops: move stops })
-        },
-        "radial-gradient" | "repeating-radial-gradient" => {
-            let head = words(parts[0])
-            let from: u64 = if head.len() > 0 && parse_color(head[0], current) is .Some { 0 } else { 1 }
-            let stops = parse_stops(parts, from, current)
-            if stops.len() < 2 { return .None }
-            .Some(.Radial { stops: move stops })
-        },
-        _ => .None,
-    }
-}
-
-priv fn Style.set_background(mut s: Style, t: Vec<Tok>, mut x: Extras) {
-    s.background = CLEAR
-    s.image = NONE
-    s.image_repeat = true
-    s.image_cover = 0
-    s.image_center = false
-    let layers = split_commas(t)
-    let last = layers.len() - 1
-    for i in 0..layers.len() {
-        for w in words(layers[i]) {
-            if s.image == NONE && parse_picture(w, s.color) is .Some(p) {
-                s.image = x.images.len().to_u32()
-                x.images.push(p.clone())
-            } else if i == last && parse_color(w, s.color) is .Some(c) {
-                s.background = c
-            } else {
-                match keyword(w) {
-                    "no-repeat" => { s.image_repeat = false },
-                    "cover" => { s.image_cover = 1 },
-                    "contain" => { s.image_cover = 2 },
-                    "center" => { s.image_center = true },
-                    _ => {},
-                }
-            }
-        }
-    }
-}
-
-priv fn parse_shadow(t: Vec<Tok>, current: Rgba, u: Units) -> Option<Shadow> {
-    let parts = split_commas(t)
-    let nums: Vec<f64> = []
-    let col = current
-    for w in words(parts[0]) {
-        if keyword(w) == "inset" || keyword(w) == "none" { return .None }
-        if parse_length(w, u) is .Some(v) { nums.push(v.or_zero(0.0)) } else if parse_color(w, current) is .Some(c) { col = c }
-    }
-    if nums.len() < 2 { return .None }
-    .Some(Shadow { x: nums[0], y: nums[1], blur: if nums.len() > 2 { nums[2] } else { 0.0 }, spread: if nums.len() > 3 { nums[3] } else { 0.0 }, color: col })
 }
 
 priv fn parse_track(t: Vec<Tok>, u: Units) -> Option<Track> {
@@ -649,7 +523,7 @@ priv fn parse_lines(t: Vec<Tok>) -> Lines {
 }
 
 /// Sets the properties other units depend on, so they have to come first.
-pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: Units) -> bool {
+pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: Units, mut x: Extras) -> bool {
     let k = keyword(t)
     match prop {
         "font-size" => {
@@ -659,7 +533,7 @@ pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: 
                 s.font_size = std.num.max(v, 0.0)
             }
         },
-        "font" => { if k == "inherit" { s.copy_font(parent) } else { s.set_font(t, parent.font_size, u) } },
+        "font" => { if k == "inherit" { s.copy_font(parent) } else { s.set_font(t, parent.font_size, u, mut x) } },
         "color" => {
             if k == "inherit" || k == "unset" { s.color = parent.color } else if k == "initial" { s.color = BLACK } else if parse_color(t, parent.color) is .Some(c) { s.color = c }
         },
@@ -673,6 +547,7 @@ priv fn Style.copy_font(mut s: Style, p: Style) {
     s.weight = p.weight
     s.italic = p.italic
     s.family = p.family
+    s.stack = p.stack
     s.line_height = p.line_height
     s.line_px = p.line_px
 }
@@ -697,7 +572,7 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style) {
         "max-height" => { s.max_height = f.max_height },
         "margin" => { s.margin = f.margin },
         "padding" => { s.padding = f.padding },
-        "background" | "background-color" => { s.background = f.background; s.image = f.image },
+        "background" | "background-color" => { s.background = f.background; s.back = f.back },
         "border" => { s.border = f.border; s.border_line = f.border_line; s.border_color = f.border_color },
         "border-radius" => { s.radius = f.radius },
         "box-sizing" => { s.border_box = f.border_box },
@@ -706,7 +581,7 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style) {
         "opacity" => { s.opacity = f.opacity },
         "text-decoration" => { s.underline = f.underline; s.strike = f.strike; s.overline = f.overline },
         "vertical-align" => { s.vertical = f.vertical },
-        "font-family" => { s.family = f.family },
+        "font-family" => { s.family = f.family; s.stack = f.stack },
         "font-weight" => { s.weight = f.weight },
         "font-style" => { s.italic = f.italic },
         "line-height" => { s.line_height = f.line_height; s.line_px = f.line_px },
@@ -814,19 +689,6 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
                 if keyword(w) == "none" { s.outline = 0.0 } else if line_width(w, u) is .Some(n) { s.outline = n } else if parse_color(w, s.color) is .Some(c) { s.outline_color = .Some(c) }
             }
         },
-        "background" => s.set_background(t, mut x),
-        "background-color" => { if parse_color(t, s.color) is .Some(c) { s.background = c } },
-        "background-image" => {
-            if k == "none" {
-                s.image = NONE
-            } else if parse_picture(split_commas(t)[0], s.color) is .Some(p) {
-                s.image = x.images.len().to_u32()
-                x.images.push(p.clone())
-            }
-        },
-        "background-repeat" => { s.image_repeat = k != "no-repeat" },
-        "background-size" => { s.image_cover = match k { "cover" => 1, "contain" => 2, _ => 0 } },
-        "background-position" => { s.image_center = t.len() > 0 && t[0] is .Ident(w) && w == "center" },
         "overflow" | "overflow-x" | "overflow-y" => {
             s.overflow_hidden = !(t.len() > 0 && t[0] is .Ident(w) && w == "visible")
             s.scrolls = false
@@ -836,21 +698,10 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "cursor" => { s.hand = k == "pointer" },
         "opacity" => { if parse_number(t, u) is .Some(n) { s.opacity = std.num.clamp(n, 0.0, 1.0) } },
         "z-index" => { s.z = if t.len() > 0 && t[0] is .Num(n) { .Some(n.to_i64()) } else { .None } },
-        "box-shadow" => { s.shadow = parse_shadow(t, s.color, u) },
         "clip" => { s.clipped = t.len() > 0 && t[0] is .Func },
-        "clip-path" => { s.clipped = t.len() > 0 && t[0] is .Func(f) && f == "inset" && inside(t).len() > 0 && inside(t)[0] is .Pct(n) && n >= 50.0 },
-        "transform" | "translate" => {
-            s.shift_x = ZERO
-            s.shift_y = ZERO
-            for w in words(t) {
-                if w[0] is .Func(f) {
-                    let a = split_commas(inside(w))
-                    if f == "translate" || f == "translatex" || f == "translate3d" { s.shift_x = parse_length(a[0], u) ?? ZERO }
-                    if f == "translatey" { s.shift_y = parse_length(a[0], u) ?? ZERO }
-                    if (f == "translate" || f == "translate3d") && a.len() > 1 { s.shift_y = parse_length(a[1], u) ?? ZERO }
-                }
-            }
-        },
+        "-webkit-text-fill-color" => { if parse_color(t, s.color) is .Some(c) { s.ink = .Some(c) } },
+        "object-fit" => { s.fit = match k { "cover" => 1, "contain" => 2, "none" => 3, "scale-down" => 4, _ => 0 } },
+        "object-position" => { if spot_of(words(t), u) is .Some(v) { s.fit_x = v.0; s.fit_y = v.1 } },
         "font-weight" => {
             match k {
                 "bold" => { s.weight = 700.0 },
@@ -861,7 +712,7 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             }
         },
         "font-style" => { s.italic = k == "italic" || k == "oblique" },
-        "font-family" => { s.family = family_of(t) },
+        "font-family" => s.set_family(t, mut x),
         "line-height" => s.set_line_height(t, u),
         "text-align" => {
             if align_of(k) is .Some(a) { s.align = match a { .Left => .Start, .Right => .End, _ => a } }
@@ -1001,6 +852,9 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "grid-column-end" => { let l = parse_lines(t); s.grid_column.end = l.start; s.grid_column.span = l.span },
         "grid-row-start" => { s.grid_row.start = parse_lines(t).start },
         "grid-row-end" => { let l = parse_lines(t); s.grid_row.end = l.start; s.grid_row.span = l.span },
+        "counter-reset" => x.count(0, t),
+        "counter-increment" => x.count(1, t),
+        "counter-set" => x.count(2, t),
         "border-collapse" => { s.collapse = k == "collapse" },
         "border-spacing" => { if words(t).len() > 0 && parse_length(words(t)[0], u) is .Some(v) { s.spacing = v.or_zero(0.0) } },
         "table-layout" => { s.fixed_table = k == "fixed" },
@@ -1008,13 +862,15 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             if k == "none" || k == "normal" {
                 s.generated = NONE
             } else {
-                let text = ""
-                for w in t { if w is .Str(v) { text.push(v) } }
-                s.generated = x.texts.len().to_u32()
-                x.texts.push(move text)
+                s.generated = x.contents.len().to_u32()
+                x.contents.push(t.clone())
             }
         },
-        _ => s.apply_side(prop, t, u),
+        _ => {
+            let bare: str = if prop.starts_with("-webkit-") { prop[8..].clone() } else { prop.clone() }
+            if s.apply_art(bare, t, k, u, mut x) { return }
+            if bare != prop { s.apply(bare, t, parent, units, mut x) } else { s.apply_side(prop, t, u) }
+        },
     }
 }
 

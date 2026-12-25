@@ -24,6 +24,8 @@ pub struct Parser {
     /// Where the first `{ a = 1 }` was read that must still become a pattern.
     cover: u32 = NIL
     in_field: bool = false
+    /// Inside an async arrow function that a field holds.
+    wait_in_field: bool = false
     depth: u32 = 0
 }
 
@@ -810,10 +812,13 @@ priv fn Parser.body(mut x: Parser, name: u32, move params: Vec<u32>, from: u32, 
 /// An arrow function, whose `=>` is next.
 priv fn Parser.arrow(mut x: Parser, move params: Vec<u32>, from: u32, wait: bool) -> u32 fails { SyntaxError } {
     if x.t.nl { fail x.bad("=> can't start a line") }
+    let was_waiting = x.wait_in_field
     let (in_func, in_gen, in_async, no_in) = (x.in_func, x.in_gen, x.in_async, x.no_in)
     x.step()?
     x.in_gen = false
     x.in_async = wait
+    // `arguments` stays out of reach in a field's arrow functions, but `await` means itself again.
+    x.wait_in_field = wait
     let f: u32 = 0
     if x.is("{") {
         x.no_in = false
@@ -837,6 +842,7 @@ priv fn Parser.arrow(mut x: Parser, move params: Vec<u32>, from: u32, wait: bool
     x.in_gen = in_gen
     x.in_async = in_async
     x.no_in = no_in
+    x.wait_in_field = was_waiting
     x.node(.Func(f), from)
 }
 
@@ -1227,7 +1233,7 @@ priv fn Parser.unary(mut x: Parser) -> u32 fails { SyntaxError } {
                 if w == K_TYPEOF { op = .Some(.Typeof) }
                 if w == K_VOID { op = .Some(.Void) }
                 if w == K_DELETE { op = .Some(.Delete) }
-                if w == A_AWAIT && x.in_async && !x.in_field {
+                if w == A_AWAIT && x.in_async && (!x.in_field || x.wait_in_field) {
                     x.step()?
                     x.enter()?
                     let a = x.unary()?

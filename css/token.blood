@@ -105,6 +105,15 @@ pub fn read_number(b: [u8], from: u64) -> (f64, u64) {
     (std.num.parse_f64(full) ?? 0.0, i)
 }
 
+/// Where a `U+4??-5FF` starting at `i` ends, or `i`. In `u+a{` the same letters are a selector.
+priv fn range_end(b: [u8], i: u64) -> u64 {
+    if (b[i] != 'U' && b[i] != 'u') || at_or_zero(b, i + 1) != '+' { return i }
+    let at = i + 2
+    while at < b.len() && (b[at] == '?' || b[at] == '-' || hex_value(b[at]) is .Some) { at += 1 }
+    let c = at_or_zero(b, at)
+    if at > i + 2 && (c == ',' || c == ';' || c == '}' || c == 0) { at } else { i }
+}
+
 pub fn tokenize(src: str) -> Vec<Tok> {
     let b: [u8] = src
     let out: Vec<Tok> = []
@@ -152,6 +161,10 @@ pub fn tokenize(src: str) -> Vec<Tok> {
             let (name, end) = read_name(b, i + 1)
             i = end
             out.push(.At(std.text.ascii_lower_str(name)))
+        } else if range_end(b, i) > i {
+            let end = range_end(b, i)
+            out.push(.Ident(std.text.from_utf8_lossy(b[i..end])))
+            i = end
         } else if starts_ident(b, i) {
             let (name, end) = read_name(b, i)
             i = end

@@ -231,7 +231,7 @@ fn Tree.pseudo(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, 
     let at = map.get(node) catch { NotFound {} => return }
     let s = css.list[at]
     let id = t.add(parent, Box { kind: if s.display is .Inline { .Inline } else { .Block }, node, style: at })
-    let text: view str = css.extras.texts[s.generated]
+    let text: view str = css.texts[s.generated]
     if !text.is_empty() { t.add_text(id, text, NIL) }
     t.settle(id)
 }
@@ -241,6 +241,8 @@ fn Tree.add_text(mut t: Tree, parent: u32, text: str, node: u32) {
     if !(t.boxes[parent].kind is .Inline) { style = t.anonymous_style(style) }
     let _ = t.add(parent, Box { kind: .Text, node, style, text: text.clone() })
 }
+
+priv fn Tree.style_at(t: Tree, i: u32) -> float.css.Style { t.styles[i] }
 
 /// The style of a box that inherits from `of` and sets nothing.
 fn Tree.anonymous_style(mut t: Tree, of: u32) -> u32 {
@@ -255,8 +257,10 @@ fn Tree.anonymous_style(mut t: Tree, of: u32) -> u32 {
 }
 
 fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>, node: u32, style: u32, parent: u32) -> u32 {
-    let s = css.list[style]
     let name: view str = d.nodes[node].name
+    // Fields and buttons are boxes even where the page says `inline`.
+    if t.styles[style].display is .Inline && d.nodes[node].ns is .Html && (match name { "input" | "button" | "select" | "textarea" => true, _ => false }) { t.styles[style].display = .InlineBlock }
+    let s = t.style_at(style)
     // Text decoration reaches descendants that are not inline-blocks or out of flow.
     let up = t.style(parent)
     if t.boxes[parent].kind is .Inline | .Block && s.display is .Inline | .Block | .ListItem && s.float is .None {

@@ -26,6 +26,9 @@ pub struct Sheet {
     pub rules: Vec<Rule> = []
     pub imports: Vec<str> = []
     pub layers: Vec<str> = []
+    pub fonts: Vec<FontFace> = []
+    pub frames: Vec<Frames> = []
+    pub properties: Vec<Property> = []
 }
 
 pub const UNLAYERED: u64 = 0xfff
@@ -83,8 +86,9 @@ priv fn read_decl(t: [Tok], i: u64, mut out: Vec<Decl>) -> u64 {
 }
 
 /// Parses the contents of a `style` attribute.
-pub fn parse_decls(src: str) -> Vec<Decl> {
-    let t = tokenize(src)
+pub fn parse_decls(src: str) -> Vec<Decl> { read_decls(tokenize(src)) }
+
+priv fn read_decls(t: [Tok]) -> Vec<Decl> {
     let out: Vec<Decl> = []
     let i: u64 = 0
     while i < t.len() {
@@ -135,6 +139,22 @@ priv fn Sheet.block(mut s: Sheet, t: [Tok], parent: Vec<Selector>, screen: Scree
                             let args = inside(prelude)
                             if args.len() > 0 && args[0] is .Str(u) { s.imports.push(u.clone()) }
                         }
+                    }
+                },
+                "font-face" => { if font_face(read_decls(body)) is .Some(f) { s.fonts.push(move f) } },
+                "keyframes" | "-webkit-keyframes" => {
+                    if last_frame(body) is .Some(d) {
+                        let what = if prelude.len() > 0 && prelude[0] is .Str(n) { n.clone() } else if prelude.len() > 0 && prelude[0] is .Ident(n) { n.clone() } else { "" }
+                        s.frames.push(Frames { name: move what, end: move d })
+                    }
+                },
+                "property" => {
+                    if prelude.len() > 0 && prelude[0] is .Ident(n) {
+                        let own = Property { name: n.clone() }
+                        for d in read_decls(body) {
+                            match d.prop { "inherits" => { own.inherits = keyword(d.value) == "true" }, "initial-value" => { own.value = d.value.clone() }, _ => {} }
+                        }
+                        s.properties.push(move own)
                     }
                 },
                 _ => {},
@@ -327,8 +347,115 @@ test "sheets" {
     assert parse_decls("a:b;;c d;e:f(;)").len() == 2
 }
 
+/// A font a sheet brings along.
+@derive(Eq)
+pub struct FontFace {
+    /// In small letters.
+    pub family: str = ""
+    pub urls: Vec<str> = []
+    pub light: f64 = 400.0
+    pub heavy: f64 = 400.0
+    pub italic: bool = false
+    /// The characters it is for, or every one when empty.
+    pub ranges: Vec<(u32, u32)> = []
+}
+
+/// An animation, of which Float shows only how it ends.
+pub struct Frames {
+    pub name: str
+    pub end: Vec<Decl>
+}
+
+/// What `@property` says about a custom property.
+pub struct Property {
+    pub name: str
+    pub value: Vec<Tok> = []
+    pub inherits: bool = false
+}
+
+priv fn font_face(list: Vec<Decl>) -> Option<FontFace> {
+    let f = FontFace {}
+    for d in list {
+        match d.prop {
+            "font-family" => { for x in d.value { if x is .Str(n) { f.family = std.text.ascii_lower_str(n) } else if x is .Ident(n) { f.family = "${f.family} ${std.text.ascii_lower_str(n)}".trim().clone() } } },
+            "src" => {
+                for part in split_commas(d.value) {
+                    let url = ""
+                    let fine = true
+                    for w in words(part) {
+                        if w[0] is .Url(u) { url = u.clone() }
+                        if w[0] is .Func(n) {
+                            let a = inside(w)
+                            if a.len() == 0 { continue }
+                            let word = if a[0] is .Str(v) { v.clone() } else { keyword(a) }
+                            if n == "url" { url = move word } else if n == "format" { fine = !(word == "svg" || word == "embedded-opentype") }
+                        }
+                    }
+                    if fine && !url.is_empty() { f.urls.push(move url) }
+                }
+            },
+            "font-weight" => {
+                let n: Vec<f64> = []
+                for w in words(d.value) { n.push(match keyword(w) { "bold" => 700.0, "normal" => 400.0, _ => parse_number(w, Units {}) ?? 400.0 }) }
+                if n.len() > 0 {
+                    f.light = n[0]
+                    f.heavy = n[n.len() - 1]
+                }
+            },
+            "font-style" => { let k = words(d.value); f.italic = k.len() > 0 && keyword(k[0]) != "normal" },
+            "unicode-range" => {
+                for x in d.value { if x is .Ident(r) && ranges_of(r) is .Some(v) { f.ranges.push(v) } }
+            },
+            _ => {},
+        }
+    }
+    if f.family.is_empty() || f.urls.len() == 0 { .None } else { .Some(f) }
+}
+
+/// Reads `U+20-7F` or `U+4??`.
+priv fn ranges_of(r: str) -> Option<(u32, u32)> {
+    let b: [u8] = r
+    let from: u32 = 0
+    let to: u32 = 0
+    let first: Option<u32> = .None
+    for i in 2..b.len() {
+        if b[i] == '-' {
+            first = .Some(from)
+            from = 0
+            to = 0
+            continue
+        }
+        let v = if b[i] == '?' { 0 } else { hex_value(b[i])? }
+        from = (from << 4 | v) & 0xffffff
+        to = (to << 4 | (if b[i] == '?' { 15 } else { v })) & 0xffffff
+    }
+    .Some((first ?? from, to))
+}
+
+/// The declarations an animation ends with.
+priv fn last_frame(t: [Tok]) -> Option<Vec<Decl>> {
+    let i: u64 = 0
+    while i < t.len() {
+        let end = prelude_end(t, i)
+        if end >= t.len() { break }
+        let stop = skip_value(t, end)
+        for part in split_commas(trimmed(t[i..end])) {
+            if keyword(part) == "to" || (part.len() == 1 && part[0] is .Pct(n) && n == 100.0) { return .Some(read_decls(inside(t[end..stop]))) }
+        }
+        i = skip_space(t, stop)
+    }
+    .None
+}
+
 /// Makes every `url()` in the sheet absolute.
 pub fn Sheet.rebase(mut s: Sheet, base: str) {
+    for f in 0..s.fonts.len() {
+        for i in 0..s.fonts[f].urls.len() {
+            if s.fonts[f].urls[i].starts_with("data:") { continue }
+            let full = std.url.resolve(base, s.fonts[f].urls[i]) catch { _ => continue }
+            s.fonts[f].urls[i] = full.href()
+        }
+    }
     for r in 0..s.rules.len() {
         for d in 0..s.rules[r].decls.len() {
             for i in 0..s.rules[r].decls[d].value.len() {

@@ -95,7 +95,7 @@ pub fn Page.caret_at(p: Page, node: u32, x: f64, y: f64) -> u64 {
         let pen = left + f.x
         while i < f.to {
             let (c, size) = float.paint.decode(raw, i)
-            let wide = e.faces.look(float.paint.face_of(s), c).advance * s.font_size + s.letter_spacing
+            let wide = e.faces.look(e.faces.face_of(s), c).advance * s.font_size + s.letter_spacing
             if pen + wide / 2.0 > x { break }
             pen += wide
             i += size

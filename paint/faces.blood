@@ -26,6 +26,120 @@ pub struct Faces {
     priv slot: Vec<u32> = []
     priv ascii: Vec<Pick> = []
     priv other: Map<u64, Pick> = Map.new()
+    /// The fonts stylesheets bring along.
+    priv web: Vec<Web> = []
+    /// For each list of names a style can ask for, the web fonts each name stands for.
+    priv stacks: Vec<Vec<Vec<u32>>> = []
+    priv names: Vec<Vec<str>> = []
+    /// Addresses of fonts that text turned out to need.
+    pub wanted: Vec<str> = []
+}
+
+priv struct Web {
+    face: float.css.FontFace
+    /// Which of its addresses is up, and whether that has been asked for.
+    turn: u64 = 0
+    asked: bool = false
+    font: u32 = NO_FACE
+}
+
+/// Faces from here on stand for a list of names, a weight and a slant.
+priv const NAMED: u32 = 12
+
+/// Takes in the fonts of a page's stylesheets, keeping those that are here already.
+pub fn Faces.declare(mut f: Faces, list: Vec<float.css.FontFace>) {
+    let same = list.len() == f.web.len()
+    if same { for i in 0..list.len() { if f.web[i].face != list[i] { same = false } } }
+    if same { return }
+    let old = std.mem.replace(mut f.web, [])
+    for x in list {
+        let w = Web { face: x.clone() }
+        for o in old { if o.face == x { w.turn = o.turn; w.asked = o.asked; w.font = o.font } }
+        f.web.push(move w)
+    }
+    f.names = []
+    f.stacks = []
+    f.other = Map.new()
+}
+
+/// Tells which names the styles' `stack` numbers stand for.
+pub fn Faces.use_stacks(mut f: Faces, names: Vec<Vec<str>>) {
+    if f.names == names && f.stacks.len() == names.len() { return }
+    f.names = names.clone()
+    f.stacks = []
+    f.other = Map.new()
+    for list in names {
+        let stack: Vec<Vec<u32>> = []
+        for n in list {
+            let found: Vec<u32> = []
+            for i in 0..f.web.len() { if f.web[i].face.family == n { found.push(i.to_u32()) } }
+            if found.len() > 0 { stack.push(move found) }
+        }
+        f.stacks.push(move stack)
+    }
+}
+
+/// Takes in a font that was wanted, or nothing when it can't be had.
+pub fn Faces.give(mut f: Faces, url: str, file: Option<Vec<u8>>) {
+    let at = NO_FACE
+    if file is .Some(data) && f.fonts.len() > 0 {
+        if read_web(data.clone()) is .Some(font) {
+            at = f.fonts.len().to_u32()
+            f.fonts.push(font)
+        }
+    }
+    for i in 0..f.web.len() {
+        let w: view Web = f.web[i]
+        if w.font != NO_FACE || w.turn >= w.face.urls.len() || w.face.urls[w.turn] != url { continue }
+        f.web[i].font = at
+        if at == NO_FACE {
+            f.web[i].turn += 1
+            f.web[i].asked = false
+        }
+    }
+    f.other = Map.new()
+}
+
+priv fn read_web(move data: Vec<u8>) -> Option<Font> {
+    let plain = unpack(move data) catch { _ => return .None }
+    let f = Font.read(move plain) catch { _ => return .None }
+    .Some(move f)
+}
+
+/// How badly a font fits a weight, after the order CSS tries them in.
+priv fn misfit(w: float.css.FontFace, weight: f64, italic: bool) -> f64 {
+    let off: f64 = if w.italic == italic { 0.0 } else { 100000.0 }
+    if weight >= w.light && weight <= w.heavy { return off }
+    let near = if weight < w.light { w.light } else { w.heavy }
+    let gap = std.f64.abs(near - weight)
+    let wrong_way = if weight < 400.0 { near > weight } else if weight > 500.0 { near < weight } else { near < weight || near > 500.0 }
+    if weight >= 400.0 && weight <= 500.0 && near > 500.0 { gap += 10000.0 }
+    off + gap + (if wrong_way { 1000.0 } else { 0.0 })
+}
+
+/// The web fonts a face tries, in order.
+priv fn Faces.tries(f: Faces, face: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if face < NAMED { return out }
+    let stack = (face - NAMED) / 8192
+    if stack.to_u64() >= f.stacks.len() { return out }
+    let weight = ((face - NAMED) % 1024).to_f64()
+    let italic = (face - NAMED) / 1024 % 2 == 1
+    for name in f.stacks[stack] {
+        let best: f64 = 1.0e9
+        for i in name { best = std.num.min(best, misfit(f.web[i].face, weight, italic)) }
+        for i in name { if misfit(f.web[i].face, weight, italic) == best { out.push(i) } }
+    }
+    out
+}
+
+/// The built-in face behind a face.
+priv fn Faces.base(f: Faces, face: u32) -> u32 { if face < NAMED { face } else { (face - NAMED) / 2048 % 4 * 4 + (if (face - NAMED) % 1024 >= 600 { 1 } else { 0 }) + (face - NAMED) / 1024 % 2 * 2 } }
+
+priv fn covers(w: float.css.FontFace, c: u32) -> bool {
+    if w.ranges.len() == 0 { return true }
+    for r in w.ranges { if c >= r.0 && c <= r.1 { return true } }
+    false
 }
 
 priv const DIRS: [str; 3] = ["/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/liberation/", "/usr/share/fonts/truetype/liberation2/"]
@@ -77,7 +191,13 @@ priv fn Faces.fill_ascii(mut f: Faces) {
 }
 
 priv fn Faces.search(f: Faces, face: u32, c: u32) -> Pick {
-    let own = f.slot[face.to_u64()]
+    for i in f.tries(face) {
+        let w: view Web = f.web[i]
+        if w.font == NO_FACE || !covers(w.face, c) { continue }
+        let g = f.fonts[w.font.to_u64()].glyph(c)
+        if g != 0 { return Pick { face: w.font, glyph: g, advance: f.fonts[w.font.to_u64()].advance(g) } }
+    }
+    let own = f.slot[f.base(face).to_u64()]
     let g = f.fonts[own.to_u64()].glyph(c)
     if g != 0 { return Pick { face: own, glyph: g, advance: f.fonts[own.to_u64()].advance(g) } }
     for i in 0..f.fonts.len() {
@@ -87,9 +207,28 @@ priv fn Faces.search(f: Faces, face: u32, c: u32) -> Pick {
     Pick { face: own, glyph: 0, advance: f.fonts[own.to_u64()].advance(0) }
 }
 
-pub fn face_of(s: float.css.Style) -> u32 {
-    let family: u32 = match s.family { .Serif => 0, .Sans => 4, .Mono => 8 }
-    family + (if s.weight >= 600.0 { 1 } else { 0 }) + (if s.italic { 2 } else { 0 })
+pub fn Faces.face_of(f: Faces, s: float.css.Style) -> u32 {
+    let family: u32 = match s.family { .Serif => 0, .Sans => 1, .Mono => 2 }
+    let slant: u32 = if s.italic { 1 } else { 0 }
+    if s.stack == float.css.NONE || s.stack.to_u64() >= f.stacks.len() || f.stacks[s.stack].len() == 0 {
+        return family * 4 + (if s.weight >= 600.0 { 1 } else { 0 }) + slant * 2
+    }
+    NAMED + s.stack * 8192 + family * 2048 + slant * 1024 + std.num.clamp(s.weight, 1.0, 1000.0).to_u32()
+}
+
+/// Notes the web font a character waits for.
+priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
+    for i in f.tries(face) {
+        let at = i.to_u64()
+        if !covers(f.web[at].face, c) { continue }
+        if f.web[at].font != NO_FACE { if f.fonts[f.web[at].font.to_u64()].glyph(c) != 0 { return } else { continue } }
+        if f.web[at].asked { return }
+        if f.web[at].turn < f.web[at].face.urls.len() {
+            f.web[at].asked = true
+            f.wanted.push(f.web[at].face.urls[f.web[at].turn].clone())
+            return
+        }
+    }
 }
 
 /// Characters that take no room and draw nothing.
@@ -101,10 +240,11 @@ priv const NO_FACE: u32 = 0xffff_ffff
 
 pub fn Faces.pick(mut f: Faces, face: u32, c: u32) -> Pick {
     if f.fonts.len() == 0 { return Pick { face: 0, glyph: 0, advance: if is_invisible(c) { 0.0 } else { 0.5 } } }
-    if c < 128 && c >= 32 { return f.ascii[(face * 128 + c).to_u64()] }
+    if c < 128 && c >= 32 && face < NAMED { return f.ascii[(face * 128 + c).to_u64()] }
     let key = face.to_u64() * 0x200000 + c.to_u64()
     let known = f.other.get(key) catch { NotFound {} => Pick { face: NO_FACE, glyph: 0, advance: 0.0 } }
     if known.face != NO_FACE { return known }
+    if face >= NAMED { f.need(face, c) }
     let p = f.search(face, c)
     if is_invisible(c) { p.advance = 0.0 }
     f.other.insert(key, p)
@@ -114,7 +254,9 @@ pub fn Faces.pick(mut f: Faces, face: u32, c: u32) -> Pick {
 /// A face's metrics in whole pixels at a size, the way browsers round them.
 pub fn Faces.metrics(f: Faces, face: u32, size: f64) -> Metrics {
     if f.fonts.len() == 0 { return Metrics { ascent: 0.8 * size, descent: 0.2 * size, line: size } }
-    let font: view Font = f.fonts[f.slot[face.to_u64()].to_u64()]
+    let at = f.slot[f.base(face).to_u64()]
+    for i in f.tries(face) { if f.web[i].font != NO_FACE && covers(f.web[i].face, 32) { at = f.web[i].font; break } }
+    let font: view Font = f.fonts[at.to_u64()]
     let ascent = std.f64.round(font.ascent * size)
     let descent = std.f64.round(font.descent * size)
     Metrics { ascent, descent, line: ascent + descent + std.f64.round(font.gap * size) }
@@ -128,7 +270,7 @@ fn Faces.kerning(f: Faces, a: Pick, b: Pick) -> f64 {
 
 /// The width of `text[from..to]` in pixels.
 pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -> f64 {
-    let face = face_of(s)
+    let face = f.face_of(s)
     let b: [u8] = text
     let w: f64 = 0.0
     let last = Pick { face: 0, glyph: 0, advance: 0.0 }
@@ -159,7 +301,7 @@ pub fn decode(b: [u8], i: u64) -> (u32, u64) {
 /// `pick` without remembering the answer.
 pub fn Faces.look(f: Faces, face: u32, c: u32) -> Pick {
     if f.fonts.len() == 0 { return Pick { face: 0, glyph: 0, advance: 0.5 } }
-    if c < 128 && c >= 32 { return f.ascii[(face * 128 + c).to_u64()] }
+    if c < 128 && c >= 32 && face < NAMED { return f.ascii[(face * 128 + c).to_u64()] }
     f.other.get(face.to_u64() * 0x200000 + c.to_u64()) catch { NotFound {} => f.search(face, c) }
 }
 
@@ -170,7 +312,7 @@ pub fn Faces.measure(f: Faces, s: float.css.Style, text: str) -> f64 {
     let i: u64 = 0
     while i < b.len() {
         let (c, n) = decode(b, i)
-        w += f.look(face_of(s), c).advance * s.font_size
+        w += f.look(f.face_of(s), c).advance * s.font_size
         i += n
     }
     w
