@@ -14,7 +14,7 @@ const uncloned = (why) => oops("DataCloneError", why);
  * Takes a value apart: `nodes` describes its objects, `parts` holds bytes and other things that go
  * along as they are, and `cores` the ports. What is in `moved` leaves this place for good.
  */
-const packUp = (value, moved = []) => {
+const packUp = (value, moved = [], kept = false) => {
   moved = [...moved ?? []];
   const nodes = [], parts = [], cores = [], seen = new Map(), gone = new Map();
   for (const x of moved) {
@@ -45,6 +45,7 @@ const packUp = (value, moved = []) => {
     const kind = $.kind(v);
     if (Array.isArray(v)) nodes[i] = ["a", v.length, ...all(v)];
     else if (v instanceof ArrayBuffer) { if (v.detached) uncloned("The buffer has been moved away."); nodes[i] = ["b", part(v.slice(0)), v.resizable ? v.maxByteLength : -1]; }
+    else if (own.has(v) && of(v).wasm === "Module") if (kept) uncloned("A module can't be kept."); else nodes[i] = ["wasm", part($.wBytes(of(v).id)), of(v).options.sets, of(v).options.texts];
     else if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) nodes[i] = ["shared", part(v)];
     else if (ArrayBuffer.isView(v)) {
       const buffer = v.buffer; if (buffer.detached) uncloned("The buffer has been moved away."); const follows = buffer.resizable && (v instanceof DataView ? viewFollows(v, "byteLength") : viewFollows(v, "length"));
@@ -97,7 +98,7 @@ const unpack = (m) => {
     if (i in made) return made[i];
     const [k, a, b, c, d] = m.nodes[i], put = (o) => made[i] = o, l = m.nodes[i];
     switch (k) {
-      case "": return fill(put({}), l.slice(1)); case "a": return fill(put(new Array(a)), l.slice(2)); case "port": return put(ports[a]); case "stream": return put(streamFrom(ports[a])); case "shared": return put(m.parts[a]);
+      case "": return fill(put({}), l.slice(1)); case "a": return fill(put(new Array(a)), l.slice(2)); case "port": return put(ports[a]); case "stream": return put(streamFrom(ports[a])); case "shared": return put(m.parts[a]); case "wasm": return put(madeModule(m.parts[a], { sets: b, texts: c }));
       case "b": { const x = m.parts[a]; if (b < 0) return put(x); const r = new ArrayBuffer(x.byteLength, { maxByteLength: b }); new Uint8Array(r).set(new Uint8Array(x)); return put(r); }
       case "v": { const o = value(b), C = a === "DataView" ? DataView : globalThis[a]; return put(d < 0 ? new C(o, c) : new C(o, c, d)); }
       case "d": return put(new Date(value(a))); case "r": return put(new RegExp(a, b)); case "o": return put(Object(value(a)));
@@ -257,7 +258,7 @@ class FileReaderSync {
 }
 const fileBytes = (b) => { if (!(b instanceof Blob)) throw new TypeError("The argument is not a Blob"); return of(b).bytes; };
 const IN_WORKERS = ("EventTarget Event CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent CloseEvent ProgressEvent DOMException AbortController AbortSignal Blob File FileList FileReader FormData Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource MessageChannel MessagePort BroadcastChannel Worker URL URLSearchParams TextEncoder TextDecoder TextEncoderStream TextDecoderStream CompressionStream DecompressionStream " +
-  "IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList indexedDB " +
+  "WebAssembly IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList indexedDB " +
   "ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy " +
   "Crypto CryptoKey SubtleCrypto Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming DOMPoint DOMPointReadOnly DOMRect DOMRectReadOnly DOMQuad DOMMatrix DOMMatrixReadOnly ImageData ImageBitmap OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics FontFace " +
   "console crypto performance atob btoa fetch setTimeout clearTimeout setInterval clearInterval queueMicrotask structuredClone reportError isSecureContext origin crossOriginIsolated createImageBitmap").split(" ");

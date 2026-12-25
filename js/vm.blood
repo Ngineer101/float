@@ -117,6 +117,7 @@ pub struct Vm {
     free_promises: Vec<u32> = []
     free_tables: Vec<u32> = []
     free_buffers: Vec<u32> = []
+    pub wasm: Linked = Linked { store: float.wasm.Store {}, boxes: [], free_boxes: [], call: 0, error: 0, thrown: 0, tag: 0, trap: NIL, soft: false, awaits: .None, suspended: 0 }
     /// `let`, `const` and `class` at the top of scripts: cell, and whether constant.
     lex: Map<u64, (u32, bool)> = Map.new()
     /// The global object of each realm: the page's own, and those of frames of the same origin.

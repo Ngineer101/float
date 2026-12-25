@@ -190,6 +190,10 @@ pub enum Kind {
     Free
 }
 
+/// The `len` of a buffer that a memory of WebAssembly's has left behind, and of one it still uses.
+pub const BUFFER_GONE: u32 = 1
+pub const BUFFER_LENT: u32 = 2
+
 pub struct Obj {
     pub shape: u32
     pub slots: Vec<Val> = []

@@ -110,7 +110,7 @@ const addRow = (t, st, key, value, m, over) => {
   st.rows.splice(at, 0, { key, m }); t.undo.push(() => st.rows.splice(at, 1));
   for (const [x, k] of list) { const i = placeOf(x.rows, k, false, key), r = { key: k, to: key }; x.rows.splice(i, 0, r); t.undo.push(() => x.rows.splice(x.rows.indexOf(r), 1)); }
 };
-const packRow = (v) => { const m = packUp(v); if (m.cores.length) uncloned("A port can't be kept."); m.parts = m.parts.map((p) => { if (!(p instanceof Blob) && !(p instanceof ArrayBuffer)) uncloned("Shared memory can't be kept."); return p; }); return m; };
+const packRow = (v) => { const m = packUp(v, [], true); if (m.cores.length) uncloned("A port can't be kept."); m.parts = m.parts.map((p) => { if (!(p instanceof Blob) && !(p instanceof ArrayBuffer)) uncloned("Shared memory can't be kept."); return p; }); return m; };
 const rowValue = (st, r) => unpack(r.m).data;
 
 // Databases, and where they are written down

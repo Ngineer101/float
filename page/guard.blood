@@ -313,12 +313,12 @@ pub fn Page.may_have(mut p: Page, doc: u32, e: Errand, text: str) -> bool {
 }
 
 /// Whether a document may make scripts out of text.
-pub fn Page.may_eval(mut p: Page, doc: u32, text: str) -> bool {
+pub fn Page.may_eval(mut p: Page, doc: u32, text: str, wasm: bool = false) -> bool {
     let fine = true
     for x in p.guard_of(doc) {
         let .Some(words) = x.words("script-src") else { continue }
-        if heard(words, "'unsafe-eval'") { continue }
-        p.note_breach(x.breach(doc, Errand { part: "script-src" }, "eval", text))
+        if heard(words, "'unsafe-eval'") || wasm && heard(words, "'wasm-unsafe-eval'") { continue }
+        p.note_breach(x.breach(doc, Errand { part: "script-src" }, if wasm { "wasm-eval" } else { "eval" }, text))
         if !x.tells { fine = false }
     }
     fine

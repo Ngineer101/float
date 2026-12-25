@@ -1303,7 +1303,7 @@ Name(JSON, "JSON"); define(global, "JSON", JSON);
 const isBuffer = (o) => $.kind(o) === "ArrayBuffer" ? o : fail("Receiver is not an ArrayBuffer");
 const bufferInfo = new_weak();
 const infoOf = (b) => $.tableHas(bufferInfo, "WeakMap", b, 1);
-const isGone = (b) => infoOf(b)?.gone === true;
+const isGone = (b) => infoOf(b)?.gone === true || $.bufferState(b) === 1;
 const newBuffer = (n) => $.buffer($.create(ArrayBuffer.prototype), n);
 const ArrayBuffer = class ArrayBuffer {
   constructor(length) {
@@ -1317,7 +1317,7 @@ const ArrayBuffer = class ArrayBuffer {
   get maxByteLength() { isBuffer(this); return isGone(this) ? 0 : infoOf(this)?.max ?? $.bufferLen(this); }
   get resizable() { isBuffer(this); return infoOf(this)?.max !== undefined; }
   get detached() { return isGone(isBuffer(this)); }
-  resize(length) { isBuffer(this); const max = infoOf(this)?.max; if (max === undefined) fail("The buffer is not resizable"); const n = toIndex(length); if (isGone(this)) fail("Cannot perform resize on a detached ArrayBuffer"); if (n > max) throw $.range("Invalid array buffer length"); $.bufferResize(this, n); }
+  resize(length) { isBuffer(this); const max = infoOf(this)?.max; if (max === undefined) fail("The buffer is not resizable"); const n = toIndex(length); if (isGone(this)) fail("Cannot perform resize on a detached ArrayBuffer"); if ($.bufferState(this) === 2) { if (n > max || !$.wResize(this, n)) throw $.range("The memory can't take that size"); return; } if (n > max) throw $.range("Invalid array buffer length"); $.bufferResize(this, n); }
   slice(start, end) {
     isBuffer(this); if (isGone(this)) fail("Cannot perform slice on a detached ArrayBuffer");
     const n = $.bufferLen(this), from = place(start, n, 0), to = place(end, n, n), count = to > from ? to - from : 0;
@@ -1331,7 +1331,7 @@ const ArrayBuffer = class ArrayBuffer {
 };
 define(ArrayBuffer.prototype.transfer, "length", 0, 4);
 const moveBuffer = (b, length, keep) => {
-  isBuffer(b); const n = length === undefined ? $.bufferLen(b) : toIndex(length); if (isGone(b)) fail("Cannot transfer a detached ArrayBuffer");
+  isBuffer(b); const n = length === undefined ? $.bufferLen(b) : toIndex(length); if (isGone(b)) fail("Cannot transfer a detached ArrayBuffer"); if ($.bufferState(b) === 2) fail("The buffer belongs to a WebAssembly memory");
   const max = infoOf(b)?.max, to = keep && max !== undefined ? new ArrayBuffer(n, { maxByteLength: max }) : newBuffer(n);
   $.bufferCopy(to, 0, b, 0, Math_min(n, $.bufferLen(b))); detach(b); return to;
 };

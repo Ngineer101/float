@@ -1,0 +1,481 @@
+/// Reading a module's bytes.
+namespace float.wasm
+
+/// What is wrong with a module, and where.
+pub struct Bad { pub why: str, pub at: u64 }
+
+pub struct TableType {
+    pub ty: u32
+    pub min: u64
+    /// All ones when there is none.
+    pub max: u64
+    pub wide: bool
+    /// The body that makes what it is filled with.
+    init: u32 = NIL
+}
+
+pub struct MemType {
+    pub min: u64
+    pub max: u64
+    pub wide: bool
+    pub shared: bool = false
+}
+
+@derive(Copy)
+pub struct GlobalType {
+    pub ty: u32
+    pub changes: bool
+}
+
+pub const NONE_SET: u64 = 0xffff_ffff_ffff_ffff
+
+pub enum What { Func(u32), Table(TableType), Mem(MemType), Global(GlobalType), Tag(u32) }
+
+pub struct Import {
+    pub from: str
+    pub name: str
+    pub what: What
+}
+
+pub struct Export {
+    pub name: str
+    /// 0 for a function, then table, memory, global and tag.
+    pub kind: u8
+    pub at: u32
+}
+
+pub enum Mode { Passive, Active { into: u32, at: u32 }, Declared }
+
+/// A function by its number, or a body that makes the value.
+@derive(Copy)
+pub enum Item { Func(u32), Made(u32) }
+
+pub struct Elem { ty: u32, mode: Mode, items: Vec<Item> }
+pub struct Data { mode: Mode, from: u64, to: u64 }
+pub struct Custom { pub name: str, pub from: u64, pub to: u64 }
+
+/// A piece of code that can be entered: a function's, or what a constant is made with.
+@derive(Copy)
+pub struct Body { entry: u32, ty: u32 = NIL }
+
+@derive(std.Default)
+pub struct Module {
+    pub bytes: Vec<u8> = []
+    pub types: Vec<u32> = []
+    pub imports: Vec<Import> = []
+    /// The type of every function, those from elsewhere first; and so for the others.
+    pub funcs: Vec<u32> = []
+    pub tables: Vec<TableType> = []
+    pub mems: Vec<MemType> = []
+    pub globals: Vec<GlobalType> = []
+    pub tags: Vec<u32> = []
+    pub exports: Vec<Export> = []
+    pub customs: Vec<Custom> = []
+    /// How many of each come from elsewhere.
+    pub from_out: [u32; 5] = [0, 0, 0, 0, 0]
+    /// The bodies that make the module's own globals.
+    inits: Vec<u32> = []
+    start: u32 = NIL
+    elems: Vec<Elem> = []
+    datas: Vec<Data> = []
+    code: Vec<Ins> = []
+    bodies: Vec<Body> = []
+    hands: Vec<Hand> = []
+    /// Where the hands of each body begin.
+    owns: Vec<u32> = []
+}
+
+/// Where in the bytes something is being read.
+struct Reader { b: Vec<u8>, at: u64, end: u64 }
+
+fn Reader.bad(r: Reader, why: str) -> Bad { Bad { why: why.clone(), at: r.at } }
+
+@inline
+fn Reader.byte(mut r: Reader) -> u8 fails { Bad } {
+    if r.at >= r.end { fail Bad { why: "it ends too early", at: r.at } }
+    let b = r.b[r.at]
+    r.at += 1
+    b
+}
+
+/// A number written seven bits at a time, of at most `bits` bits.
+fn Reader.whole(mut r: Reader, bits: u32) -> u64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b = r.byte()?
+        let left = bits - shift
+        if left < 7 && (b & 0x7f).to_u32() >> left != 0 { fail r.bad("a number is too large") }
+        v |= (b & 0x7f).to_u64() << shift.to_u64()
+        if b & 0x80 == 0 { return v }
+        shift += 7
+        if shift >= bits { fail r.bad("a number is too long") }
+    }
+}
+
+@inline
+fn Reader.num(mut r: Reader) -> u32 fails { Bad } {
+    if r.at < r.end && r.b[r.at] < 0x80 { r.at += 1; return r.b[r.at - 1].to_u32() }
+    r.whole(32)?.to_u32()
+}
+
+fn Reader.signed(mut r: Reader, bits: u32) -> i64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b = r.byte()?
+        let left = bits - shift
+        if left < 7 {
+            // What doesn't fit has to repeat the sign.
+            let rest = (b & 0x7f).to_u32() >> (left - 1)
+            if b & 0x80 != 0 { fail r.bad("a number is too long") }
+            if rest != 0 && rest != 0x7f >> (left - 1) { fail r.bad("a number is too large") }
+        }
+        v |= (b & 0x7f).to_u64() << shift.to_u64()
+        shift += 7
+        if b & 0x80 == 0 {
+            if shift < 64 && b & 0x40 != 0 { v |= 0xffff_ffff_ffff_ffff << shift.to_u64() }
+            return v.to_i64()
+        }
+        if shift >= bits { fail r.bad("a number is too long") }
+    }
+}
+
+fn Reader.fixed(mut r: Reader, n: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0..n { v |= r.byte()?.to_u64() << (i * 8) }
+    v
+}
+
+fn Reader.name(mut r: Reader) -> str fails { Bad } {
+    let n = r.num()?.to_u64()
+    if n > r.end - r.at { fail r.bad("a name ends too early") }
+    let s = std.text.from_utf8(std.slice.to_vec(r.b[r.at..r.at + n])) catch { _ => fail r.bad("a name isn't UTF-8") }
+    r.at += n
+    s
+}
+
+// Types
+
+/// What a reference leads to, given the module's types.
+fn Maker.heap(mut m: Maker) -> u32 fails { Bad } {
+    let at = m.r.at
+    let v = m.r.signed(33)?
+    if v < 0 {
+        let k = (v & 0x7f).to_u32()
+        if v < -64 || k < EXN || k > NOEXN { fail Bad { why: "there is no such kind of reference", at } }
+        return ABS | k
+    }
+    m.type_at(v.to_u32())?
+}
+
+/// The store's number of one of the module's types.
+fn Maker.type_at(m: Maker, i: u32) -> u32 fails { Bad } {
+    if i.to_u64() < m.m.types.len() { return m.m.types[i] }
+    if m.near > 0 && i - m.m.types.len().to_u32() < m.near { return NEAR | (i - m.m.types.len().to_u32()) }
+    fail m.r.bad("there is no type ${i}")
+}
+
+fn Maker.value_type(mut m: Maker) -> u32 fails { Bad } {
+    let b = m.r.byte()?.to_u32()
+    match b {
+        0x7f => I32,
+        0x7e => I64,
+        0x7d => F32,
+        0x7c => F64,
+        0x7b => V128,
+        0x64 => REF | m.heap()?,
+        0x63 => REF | MAYBE | m.heap()?,
+        _ => { if b >= EXN && b <= NOEXN { any_ref(b) } else { fail m.r.bad("there is no such type") } },
+    }
+}
+
+fn Maker.value_types(mut m: Maker) -> Vec<u32> fails { Bad } {
+    let n = m.r.num()?
+    if n > 1000 { fail m.r.bad("a function has too many parameters or results") }
+    let l: Vec<u32> = []
+    for _ in 0..n { l.push(m.value_type()?) }
+    l
+}
+
+priv fn Maker.field(mut m: Maker) -> Field fails { Bad } {
+    let ty = if m.r.at < m.r.end && m.r.b[m.r.at] == 0x78 { m.r.at += 1; I8 } else if m.r.at < m.r.end && m.r.b[m.r.at] == 0x77 { m.r.at += 1; I16 } else { m.value_type()? }
+    Field { ty, changes: m.flag()?, at: 0 }
+}
+
+priv fn Maker.flag(mut m: Maker) -> bool fails { Bad } {
+    let b = m.r.byte()?
+    if b > 1 { fail m.r.bad("something is neither constant nor variable") }
+    b == 1
+}
+
+priv fn Maker.def(mut m: Maker, own: u32) -> Def fails { Bad } {
+    let b = m.r.byte()?
+    let sup = NIL
+    let last = true
+    if b == 0x50 || b == 0x4f {
+        last = b == 0x4f
+        let n = m.r.num()?
+        if n > 1 { fail m.r.bad("a type has more than one above it") }
+        if n == 1 {
+            let i = m.r.num()?
+            if i >= own { fail m.r.bad("a type is above itself") }
+            sup = m.type_at(i)?
+        }
+        b = m.r.byte()?
+    }
+    match b {
+        0x60 => { let params = m.value_types()?; Def { shape: .Func, params: move params, results: m.value_types()?, sup, last } },
+        0x5f => {
+            let n = m.r.num()?
+            if n > 10000 { fail m.r.bad("a struct has too many fields") }
+            let fields: Vec<Field> = []
+            for _ in 0..n { fields.push(m.field()?) }
+            Def { shape: .Struct, fields: move fields, sup, last }
+        },
+        0x5e => Def { shape: .Array, fields: [m.field()?], sup, last },
+        _ => fail m.r.bad("there is no such kind of type"),
+    }
+}
+
+priv fn Maker.types(mut m: Maker) fails { Bad } {
+    for _ in 0..m.r.num()? {
+        let n: u32 = 1
+        if m.r.at < m.r.end && m.r.b[m.r.at] == 0x4e { m.r.at += 1; n = m.r.num()? }
+        if n > 1_000_000 || m.m.types.len() + n.to_u64() > 1_000_000 { fail m.r.bad("there are too many types") }
+        let base = m.m.types.len().to_u32()
+        m.near = n
+        let group: Vec<Def> = []
+        for i in 0..n { group.push(m.def(base + i)?) }
+        m.near = 0
+        let at = m.t.add(move group)
+        for i in 0..n { m.m.types.push(at + i) }
+        for i in 0..n { let sup = m.t.defs[at + i].sup; if sup != NIL && !m.t.may_follow(at + i, sup) { fail m.r.bad("a type doesn't fit the one above it") } }
+    }
+}
+
+/// The least and the most there may be of something, and whether 64 bits count it.
+priv fn Maker.limits(mut m: Maker, most32: u64, most64: u64, share: bool) -> (u64, u64, bool, bool) fails { Bad } {
+    let b = m.r.byte()?
+    if b > 7 || !share && b & 2 != 0 { fail m.r.bad("limits are of an unknown kind") }
+    let wide = b & 4 != 0
+    let shared = b & 2 != 0
+    if shared && b & 1 == 0 { fail m.r.bad("shared memory needs a maximum") }
+    let min = m.r.whole(if wide { 64 } else { 32 })?
+    let max = if b & 1 != 0 { m.r.whole(if wide { 64 } else { 32 })? } else { NONE_SET }
+    let most = if wide { most64 } else { most32 }
+    if min > most || max != NONE_SET && (max > most || max < min) { fail m.r.bad("limits are too large, or the wrong way round") }
+    (min, max, wide, shared)
+}
+
+priv fn Maker.table_type(mut m: Maker) -> TableType fails { Bad } {
+    let ty = m.value_type()?
+    if !is_ref(ty) { fail m.r.bad("a table holds something other than references") }
+    let (min, max, wide, _) = m.limits(0xffff_ffff, NONE_SET, false)?
+    TableType { ty, min, max, wide }
+}
+
+priv fn Maker.mem_type(mut m: Maker) -> MemType fails { Bad } {
+    let (min, max, wide, shared) = m.limits(65536, 1 << 48, true)?
+    MemType { min, max, wide, shared }
+}
+
+priv fn Maker.global_type(mut m: Maker) -> GlobalType fails { Bad } { let ty = m.value_type()?; GlobalType { ty, changes: m.flag()? } }
+
+priv fn Maker.func_type(mut m: Maker) -> u32 fails { Bad } {
+    let t = m.type_at(m.r.num()?)?
+    if !(m.t.defs[t].shape is .Func) { fail m.r.bad("a function's type isn't one of functions") }
+    t
+}
+
+priv fn Maker.tag_type(mut m: Maker) -> u32 fails { Bad } {
+    if m.r.byte()? != 0 { fail m.r.bad("there is no such kind of tag") }
+    let t = m.func_type()?
+    if m.t.defs[t].results.len() > 0 { fail m.r.bad("a tag has results") }
+    t
+}
+
+// Sections
+
+priv fn Maker.imports(mut m: Maker) fails { Bad } {
+    for _ in 0..m.r.num()? {
+        let from = m.r.name()?
+        let name = m.r.name()?
+        let kind = m.r.byte()?
+        let what: What = match kind {
+            0 => { let t = m.func_type()?; m.m.funcs.push(t); .Func(t) },
+            1 => { let t = m.table_type()?; m.m.tables.push(t.clone()); .Table(move t) },
+            2 => { let t = m.mem_type()?; m.m.mems.push(t.clone()); .Mem(move t) },
+            3 => { let t = m.global_type()?; m.m.globals.push(t); .Global(t) },
+            4 => { let t = m.tag_type()?; m.m.tags.push(t); .Tag(t) },
+            _ => fail m.r.bad("there is no such kind of import"),
+        }
+        m.m.from_out[kind] += 1
+        m.m.imports.push(Import { from: move from, name: move name, what: move what })
+    }
+}
+
+priv fn Maker.exports(mut m: Maker) fails { Bad } {
+    let seen: Set<str> = Set.new()
+    for _ in 0..m.r.num()? {
+        let name = m.r.name()?
+        if seen.contains(name) { fail m.r.bad("two exports are called '${name}'") }
+        let _ = seen.insert(name.clone())
+        let kind = m.r.byte()?
+        let at = m.r.num()?
+        let n = match kind { 0 => m.m.funcs.len(), 1 => m.m.tables.len(), 2 => m.m.mems.len(), 3 => m.m.globals.len(), 4 => m.m.tags.len(), _ => fail m.r.bad("there is no such kind of export") }
+        if at.to_u64() >= n { fail m.r.bad("an export leads nowhere") }
+        if kind == 0 { m.declare(at) }
+        m.m.exports.push(Export { name: move name, kind, at })
+    }
+}
+
+/// Code may only take references to functions that were spoken of outside of it.
+fn Maker.declare(mut m: Maker, f: u32) { let _ = m.declared.insert(f) }
+
+priv fn Maker.elems(mut m: Maker) fails { Bad } {
+    for _ in 0..m.r.num()? {
+        let flags = m.r.num()?
+        if flags > 7 { fail m.r.bad("there is no such kind of element segment") }
+        let into: u32 = 0
+        let mode: Mode = .Passive
+        if flags & 1 == 0 {
+            if flags & 2 != 0 { into = m.r.num()? }
+            if into.to_u64() >= m.m.tables.len() { fail m.r.bad("there is no table ${into}") }
+            let wide = m.m.tables[into].wide
+            mode = .Active { into, at: m.constant(if wide { I64 } else { I32 })? }
+        } else if flags & 2 != 0 { mode = .Declared }
+        let ty = if flags & 4 != 0 { any_ref(FUNC) } else { REF | ABS | FUNC }
+        if flags & 3 != 0 {
+            if flags & 4 != 0 { ty = m.value_type()?; if !is_ref(ty) { fail m.r.bad("a table holds something other than references") } } else if m.r.byte()? != 0 { fail m.r.bad("there is no such kind of element") }
+        }
+        if mode is .Active { .. } && !m.t.fits(ty, m.m.tables[into].ty) { fail m.r.bad("elements don't fit their table") }
+        let n = m.r.num()?
+        if n > 10_000_000 { fail m.r.bad("there are too many elements") }
+        let items: Vec<Item> = []
+        for _ in 0..n {
+            if flags & 4 == 0 {
+                let f = m.r.num()?
+                if f.to_u64() >= m.m.funcs.len() { fail m.r.bad("there is no function ${f}") }
+                m.declare(f)
+                items.push(.Func(f))
+            } else { items.push(.Made(m.constant(ty)?)) }
+        }
+        m.m.elems.push(Elem { ty, mode: move mode, items: move items })
+    }
+}
+
+priv fn Maker.datas(mut m: Maker) fails { Bad } {
+    let n = m.r.num()?
+    if m.data_count != NIL && m.data_count != n { fail m.r.bad("the number of data segments isn't what was announced") }
+    for _ in 0..n {
+        let flags = m.r.num()?
+        if flags > 2 { fail m.r.bad("there is no such kind of data segment") }
+        let mode: Mode = .Passive
+        if flags != 1 {
+            let into: u32 = if flags == 2 { m.r.num()? } else { 0 }
+            if into.to_u64() >= m.m.mems.len() { fail m.r.bad("there is no memory ${into}") }
+            let wide = m.m.mems[into].wide
+            mode = .Active { into, at: m.constant(if wide { I64 } else { I32 })? }
+        }
+        let size = m.r.num()?.to_u64()
+        if size > m.r.end - m.r.at { fail m.r.bad("a data segment ends too early") }
+        m.m.datas.push(Data { mode: move mode, from: m.r.at, to: m.r.at + size })
+        m.r.at += size
+    }
+}
+
+priv fn Maker.code(mut m: Maker) fails { Bad } {
+    let own = m.m.funcs.len().to_u32() - m.m.from_out[0]
+    if m.r.num()? != own { fail m.r.bad("functions and their code don't match") }
+    let end = m.r.end
+    for i in 0..own {
+        let size = m.r.num()?.to_u64()
+        if size > end - m.r.at { fail m.r.bad("a function ends too early") }
+        m.r.end = m.r.at + size
+        m.function(m.m.funcs[m.m.from_out[0] + i])?
+        if m.r.at != m.r.end { fail m.r.bad("a function has something after its end") }
+        m.r.end = end
+    }
+}
+
+/// Where a section comes among the others.
+priv fn place_of(id: u8) -> u32 { match id { 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 13 => 6, 6 => 7, 7 => 8, 8 => 9, 9 => 10, 12 => 11, 10 => 12, 11 => 13, _ => 0 } }
+
+priv fn Maker.module(mut m: Maker) fails { Bad } {
+    let end = m.r.end
+    if end < 8 || m.r.fixed(4)? != 0x6d73_6100 { fail Bad { why: "these aren't the bytes of a WebAssembly module", at: 0 } }
+    if m.r.fixed(4)? != 1 { fail Bad { why: "it is of an unknown version", at: 4 } }
+    let last: u32 = 0
+    let bodies = false
+    while m.r.at < end {
+        let id = m.r.byte()?
+        let size = m.r.num()?.to_u64()
+        if size > end - m.r.at { fail m.r.bad("a section ends too early") }
+        let to = m.r.at + size
+        m.r.end = to
+        if id == 0 {
+            let name = m.r.name()?
+            m.m.customs.push(Custom { name: move name, from: m.r.at, to })
+            m.r.at = to
+            m.r.end = end
+            continue
+        }
+        let place = place_of(id)
+        if place == 0 { fail m.r.bad("there is no such section") }
+        if place <= last { fail m.r.bad("sections are out of order") }
+        last = place
+        match id {
+            1 => m.types()?,
+            2 => m.imports()?,
+            3 => { for _ in 0..m.r.num()? { let t = m.func_type()?; m.m.funcs.push(t) } },
+            4 => {
+                for _ in 0..m.r.num()? {
+                    if m.r.at + 1 < m.r.end && m.r.b[m.r.at] == 0x40 {
+                        m.r.at += 1
+                        if m.r.byte()? != 0 { fail m.r.bad("a table is of an unknown kind") }
+                        let t = m.table_type()?
+                        t.init = m.constant(t.ty)?
+                        m.m.tables.push(move t)
+                    } else {
+                        let t = m.table_type()?
+                        if !is_maybe(t.ty) { fail m.r.bad("a table whose references can't be null needs something to be filled with") }
+                        m.m.tables.push(move t)
+                    }
+                }
+            },
+            5 => { for _ in 0..m.r.num()? { let t = m.mem_type()?; m.m.mems.push(move t) } },
+            13 => { for _ in 0..m.r.num()? { let t = m.tag_type()?; m.m.tags.push(t) } },
+            6 => { for _ in 0..m.r.num()? { let t = m.global_type()?; let b = m.constant(t.ty)?; m.m.inits.push(b); m.m.globals.push(t) } },
+            7 => m.exports()?,
+            8 => {
+                let f = m.r.num()?
+                if f.to_u64() >= m.m.funcs.len() { fail m.r.bad("there is no function to start with") }
+                let t = m.m.funcs[f]
+                if m.t.defs[t].params.len() > 0 || m.t.defs[t].results.len() > 0 { fail m.r.bad("the function to start with takes or gives something") }
+                m.m.start = f
+            },
+            9 => m.elems()?,
+            12 => { m.data_count = m.r.num()? },
+            10 => { m.code()?; bodies = true },
+            _ => m.datas()?,
+        }
+        if m.r.at != to { fail m.r.bad("a section isn't as long as it says") }
+        m.r.end = end
+    }
+    if !bodies && m.m.funcs.len().to_u32() > m.m.from_out[0] { fail m.r.bad("functions have no code") }
+    if m.data_count != NIL && m.data_count != m.m.datas.len().to_u32() { fail m.r.bad("the number of data segments isn't what was announced") }
+}
+
+/// Reads and checks a module. Its types go among the store's.
+pub fn read(mut types: Types, move bytes: Vec<u8>) -> Module fails { Bad } {
+    let n = bytes.len()
+    let m = Maker { r: Reader { b: move bytes, at: 0, end: n }, t: std.mem.take(mut types) }
+    let done = try m.module()
+    types = std.mem.take(mut m.t)
+    done?
+    let out = std.mem.take(mut m.m)
+    out.owns.push(out.hands.len().to_u32())
+    out.bytes = std.mem.take(mut m.r.b)
+    out
+}

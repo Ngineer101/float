@@ -1,0 +1,194 @@
+/// Making instances of modules: finding addresses for everything they name, and filling in what
+/// they begin with.
+namespace float.wasm
+
+/// Something an instance is given or gives: 0 for a function, then table, memory, global and tag.
+@derive(Copy)
+pub struct Thing { pub kind: u8, pub at: u32 }
+
+/// Whether something can be used for an import.
+pub fn Store.suits(w: Store, m: u32, i: u64, t: Thing) -> bool {
+    match w.modules[m].imports[i].what {
+        .Func(ty) => t.kind == 0 && w.types.is_a(w.funcs[t.at].ty, ty),
+        .Table(x) => t.kind == 1 && w.tables[t.at].ty == x.ty && w.tables[t.at].wide == x.wide && w.tables[t.at].items.len() >= x.min && (x.max == NONE_SET || w.tables[t.at].max <= x.max),
+        .Mem(x) => t.kind == 2 && w.mems[t.at].wide == x.wide && !x.shared && w.mem_pages(t.at) >= x.min && (x.max == NONE_SET || w.mems[t.at].max <= x.max),
+        .Global(x) => t.kind == 3 && w.globals[t.at].changes == x.changes && (if x.changes { w.globals[t.at].ty == x.ty } else { w.types.fits(w.globals[t.at].ty, x.ty) }),
+        .Tag(ty) => t.kind == 4 && w.tags[t.at] == ty,
+    }
+}
+
+pub fn Store.mem_pages(w: Store, m: u32) -> u64 { w.mems[m].bytes.len() >> 16 }
+
+/// Makes a memory, if there is room for it.
+pub fn Store.add_mem(mut w: Store, min: u64, max: u64, wide: bool) -> Option<u32> {
+    if min > MOST_PAGES { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity(min << 16)
+    for _ in 0..min << 16 { bytes.push(0) }
+    w.mems.push(Mem { bytes: move bytes, max, wide })
+    .Some(w.mems.len().to_u32() - 1)
+}
+
+pub fn Store.add_table(mut w: Store, ty: u32, min: u64, max: u64, wide: bool, v: u64) -> Option<u32> {
+    if min > MOST_ENTRIES { return .None }
+    let items: Vec<u64> = Vec.with_capacity(min)
+    for _ in 0..min { items.push(v) }
+    w.tables.push(Table { ty, items: move items, max, wide })
+    .Some(w.tables.len().to_u32() - 1)
+}
+
+pub fn Store.add_global(mut w: Store, ty: u32, changes: bool, v: u64) -> u32 {
+    w.globals.push(Global { ty, changes, at: w.vals.len().to_u32() })
+    w.vals.push(v)
+    if ty == V128 { w.vals.push(0) }
+    w.globals.len().to_u32() - 1
+}
+
+pub fn Store.add_tag(mut w: Store, ty: u32) -> u32 { w.tags.push(ty); w.tags.len().to_u32() - 1 }
+
+/// A function of the script's, with the type it is to have.
+pub fn Store.add_host(mut w: Store, ty: u32, js: u32) -> u32 { w.funcs.push(Func { ty, js }); w.funcs.len().to_u32() - 1 }
+
+/// What went wrong while an instance was made: no room for its memory or tables, or a trap.
+@derive(Copy)
+pub enum Snag { Room, Trap(u32) }
+
+/// Runs a body that makes a constant.
+priv fn Store.worth(mut w: Store, entry: u32) -> Result<(u64, u64), Snag> {
+    let base = w.top
+    let was = w.enter_code(entry, NIL, base)
+    let out: Result<(u64, u64), Snag> = .Ok((0, 0))
+    loop {
+        match w.run() {
+            .Done => { out = .Ok((w.stack[base], w.stack[base + 1])) },
+            .Trap(n) => { out = .Err(.Trap(n)) },
+            .Full => { w.limit = w.made * 2; continue },
+            _ => {},
+        }
+        break
+    }
+    w.back(was)
+    out
+}
+
+/// Makes an instance of module `m` with what it imports. Its start function is still to be called:
+/// that is the second number, or `NIL`.
+pub fn Store.link(mut w: Store, m: u32, given: Vec<Thing>) -> Result<(u32, u32), Snag> {
+    // The module is out while its instance is made.
+    let x = std.mem.replace(mut w.modules[m], Module {})
+    let out = w.link_module(x, given)
+    w.modules[m] = move x
+    out
+}
+
+/// The addresses of everything an instance can name.
+struct Names { funcs: Vec<u32> = [], tables: Vec<u32> = [], mems: Vec<u32> = [], globals: Vec<u32> = [], tags: Vec<u32> = [], elems: u32 = 0, datas: u32 = 0 }
+
+priv fn Store.link_module(mut w: Store, x: Module, given: Vec<Thing>) -> Result<(u32, u32), Snag> {
+    let n = Names { elems: w.elems.len().to_u32(), datas: w.datas.len().to_u32() }
+    for t in given { match t.kind { 0 => n.funcs.push(t.at), 1 => n.tables.push(t.at), 2 => n.mems.push(t.at), 3 => n.globals.push(t.at), _ => n.tags.push(t.at) } }
+    for i in x.from_out[2].to_u64()..x.mems.len() {
+        let t: view MemType = x.mems[i]
+        match w.add_mem(t.min, if t.max == NONE_SET { if t.wide { 1 << 48 } else { 65536 } } else { t.max }, t.wide) { .Some(k) => n.mems.push(k), .None => return .Err(.Room) }
+    }
+    for i in x.from_out[4].to_u64()..x.tags.len() { n.tags.push(w.add_tag(x.tags[i])) }
+    if w.code.len() == 0 { w.code.push(Ins { op: .Halt }) }
+    let base = w.code.len().to_u32()
+    let own = x.from_out[0]
+    let mem = if n.mems.len() > 0 { n.mems[0] } else { NIL }
+    // The bodies of functions come in their order, among those that make constants.
+    let f = own
+    for b in x.bodies { if b.ty != NIL { n.funcs.push(w.funcs.len().to_u32()); w.funcs.push(Func { ty: b.ty, entry: base + b.entry, mem, no: n.funcs.len().to_u32() - 1 }); f += 1 } }
+    let _ = f
+    for i in x.from_out[1].to_u64()..x.tables.len() {
+        let t: view TableType = x.tables[i]
+        match w.add_table(t.ty, t.min, t.max, t.wide, 0) { .Some(k) => n.tables.push(k), .None => return .Err(.Room) }
+    }
+    // Globals get their places before the code is put down, and their values after.
+    let first = w.globals.len().to_u32()
+    for i in x.from_out[3].to_u64()..x.globals.len() { n.globals.push(w.add_global(x.globals[i].ty, x.globals[i].changes, 0)) }
+    for d in x.datas { w.datas.push(std.slice.to_vec(x.bytes[d.from..d.to])) }
+    for _ in 0..x.elems.len() { w.elems.push([]) }
+    w.place(x, n, base, mem)
+    let hands: Vec<Hand> = []
+    for h in x.hands {
+        let y = h
+        y.from += base
+        y.to += base
+        y.go += base
+        if h.tag != NIL { y.tag = n.tags[h.tag] }
+        if h.past > 0 { y.go = 0 }
+        hands.push(y)
+    }
+    let exports: Vec<u32> = []
+    for e in x.exports { exports.push(match e.kind { 0 => n.funcs[e.at], 1 => n.tables[e.at], 2 => n.mems[e.at], 3 => n.globals[e.at], _ => n.tags[e.at] }) }
+    w.insts.push(Inst { from: base, to: w.code.len().to_u32(), entries: [b.entry + base for b in x.bodies], owns: x.owns.clone(), hands: move hands, exports: move exports })
+    let inst = w.insts.len().to_u32() - 1
+    for i in 0..x.inits.len() {
+        let v = w.worth(base + x.bodies[x.inits[i]].entry)?
+        let at = w.globals[first + i.to_u32()].at
+        w.vals[at] = v.0
+        if w.globals[first + i.to_u32()].ty == V128 { w.vals[at + 1] = v.1 }
+    }
+    for i in x.from_out[1].to_u64()..x.tables.len() {
+        if x.tables[i].init == NIL { continue }
+        let v = w.worth(base + x.bodies[x.tables[i].init].entry)?.0
+        for k in 0..w.tables[n.tables[i]].items.len() { w.tables[n.tables[i]].items[k] = v }
+    }
+    for i in 0..x.elems.len() {
+        let e: view Elem = x.elems[i]
+        if e.mode is .Declared { continue }
+        let l: Vec<u64> = Vec.with_capacity(e.items.len())
+        for it in e.items { l.push(match it { .Func(k) => AT_FUNC | n.funcs[k].to_u64(), .Made(b) => w.worth(base + x.bodies[b].entry)?.0 }) }
+        w.elems[n.elems.to_u64() + i] = move l
+    }
+    for i in 0..x.elems.len() {
+        if x.elems[i].mode is .Active { into, at } {
+            let to = w.worth(base + x.bodies[at].entry)?.0
+            let l = std.mem.take(mut w.elems[n.elems.to_u64() + i])
+            let t = n.tables[into]
+            if !within(to, l.len(), w.tables[t].items.len()) { return .Err(.Trap(5)) }
+            for k in 0..l.len() { w.tables[t].items[to + k] = l[k] }
+        }
+    }
+    for i in 0..x.datas.len() {
+        if x.datas[i].mode is .Active { into, at } {
+            let to = w.worth(base + x.bodies[at].entry)?.0
+            let l = std.mem.take(mut w.datas[n.datas.to_u64() + i])
+            let t = n.mems[into]
+            if !within(to, l.len(), w.mems[t].bytes.len()) { return .Err(.Trap(1)) }
+            for k in 0..l.len() { w.mems[t].bytes[to + k] = l[k] }
+        }
+    }
+    .Ok((inst, if x.start == NIL { NIL } else { n.funcs[x.start] }))
+}
+
+/// Puts down a module's code with addresses for its names.
+priv fn Store.place(mut w: Store, x: Module, n: Names, base: u32, mem: u32) {
+    w.code.reserve(x.code.len())
+    for k in 0..x.code.len() {
+        let i = x.code[k]
+        match i.op {
+            .Br | .BrIf | .BrNot | .BrCast | .BrCastFail => { i.d += base },
+            .CallAt => {
+                let f = n.funcs[i.a]
+                if i.a >= x.from_out[0] { i.op = .Call; i.a = w.funcs[f].entry } else { i.a = f }
+            },
+            .TailAt => { i.a = n.funcs[i.a] },
+            .RefFunc => { i.op = .Const; i.a = n.funcs[i.a]; i.b = (AT_FUNC >> 32).to_u32() },
+            .GlobalGet | .GlobalGet2 => { i.a = w.globals[n.globals[i.a]].at },
+            .GlobalSet | .GlobalSet2 => { i.d = w.globals[n.globals[i.d]].at },
+            .UseMem => { i.a = if i.a == NIL { mem } else { n.mems[i.a] } },
+            .MemCopy => { i.d = n.mems[i.d]; i.b = n.mems[i.b] },
+            .MemFill => { i.b = n.mems[i.b] },
+            .MemInit => { i.d = n.mems[i.d]; i.b += n.datas },
+            .DataDrop | .ArrayData | .ArrayInitData => { i.b += n.datas },
+            .TabGet | .TabSet | .TabSize | .TabGrow | .TabFill | .Pick => { i.b = n.tables[i.b] },
+            .TabCopy => { i.d = n.tables[i.d]; i.b = n.tables[i.b] },
+            .TabInit => { i.d = n.tables[i.d]; i.b += n.elems },
+            .ElemDrop | .ArrayElem | .ArrayInitElem => { i.b += n.elems },
+            .Throw => { i.b = n.tags[i.b] },
+            _ => { if is_branch(i.op) { i.d += base } },
+        }
+        w.code.push(i)
+    }
+}

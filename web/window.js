@@ -158,7 +158,7 @@ class History {
   back() { this.go(-1); } forward() { this.go(1); }
 }
 const enter = (state, url, replacing) => {
-  state = structuredClone(state);
+  state = unpack(packUp(state, [], true)).data;
   let to = $.pageUrl();
   if (url !== null && url !== undefined) { const p = $.url(str(url), baseOf(document), document.characterSet); if (!p || p[10] !== here().origin || p[10] === "null" && p[0].replace(/[?#].*/, "") !== to.replace(/[?#].*/, "")) oops("SecurityError", `'${url}' is on another site.`); to = p[0]; }
   if (replacing) entries[place_] = { state, url: to }; else { entries.splice(place_ + 1, Infinity, { state, url: to }); place_++; }
@@ -657,6 +657,7 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
+  $.hide(window, "WebAssembly", WebAssembly, 5);
   Object.defineProperty(window, "indexedDB", { get() { return indexedDB; }, enumerable: true, configurable: true });
   for (const [k, which] of [["localStorage", "local"], ["sessionStorage", "session"]]) Object.defineProperty(window, k, { get() { return nobody ? oops("SecurityError", "This page belongs to no site, so nothing can be kept for it.") : storageOf(window, which); }, set: undefined, enumerable: true, configurable: true });
   Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: $.worker() > 0 });

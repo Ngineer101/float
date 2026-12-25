@@ -1,0 +1,990 @@
+/// The machine that runs the steps.
+namespace float.wasm
+
+/// What a reference is, in its upper sixteen bits; the rest says which. Null is 0.
+pub const AT_FUNC: u64 = 0x0001_0000_0000_0000
+pub const AT_CELL: u64 = 0x0002_0000_0000_0000
+pub const AT_I31: u64 = 0x0003_0000_0000_0000
+/// Things of the script's: an object, and any other value, by its number among the kept ones.
+pub const AT_OBJ: u64 = 0x0004_0000_0000_0000
+pub const AT_VAL: u64 = 0x0005_0000_0000_0000
+const KIND: u64 = 0xffff_0000_0000_0000
+
+/// A function that can be called.
+@derive(Copy)
+pub struct Func {
+    pub ty: u32
+    /// Where its code begins, or `NIL` for one of the script's.
+    entry: u32 = NIL
+    /// The first memory of its instance.
+    mem: u32 = NIL
+    /// The script's function behind it, or the one that stands for it there.
+    pub js: u32 = NIL
+    /// Which of its module's functions it is.
+    pub no: u32 = 0
+    /// Whether what called it waits for the promise it gives.
+    pub waits: bool = false
+}
+
+pub fn Func.is_host(f: Func) -> bool { f.entry == NIL }
+
+pub struct Mem {
+    pub bytes: Vec<u8>
+    /// The most pages it may have.
+    pub max: u64
+    pub wide: bool
+    /// Whether it was asked to grow since the script last had it.
+    pub grew: bool = false
+    /// The script's buffer that shows it, or `NIL`.
+    pub js: u32 = NIL
+    /// Whether that buffer grows along instead of being replaced.
+    pub elastic: bool = false
+}
+
+pub struct Table { pub ty: u32, pub items: Vec<u64>, pub max: u64, pub wide: bool }
+
+@derive(Copy)
+pub struct Global { pub ty: u32, pub changes: bool, pub at: u32 }
+
+/// A struct, an array or an exception.
+pub struct Cell {
+    /// Its type, or `NIL` for an exception.
+    pub ty: u32
+    pub tag: u32 = NIL
+    pub items: Vec<u64> = []
+    /// The script's object that stands for it.
+    pub js: u32 = NIL
+    pub free: bool = false
+}
+
+/// Where a function goes back to.
+@derive(Copy)
+struct Call { pc: u32, fp: u32, mem: u32 }
+
+pub struct Inst {
+    from: u32
+    to: u32
+    /// Where its bodies begin, and which hands are theirs.
+    entries: Vec<u32>
+    owns: Vec<u32>
+    hands: Vec<Hand>
+    /// The addresses of what it exports.
+    pub exports: Vec<u32>
+}
+
+/// Why the machine stopped.
+@derive(Copy)
+pub enum Stop {
+    Done
+    /// Something went wrong; which, is one of the numbers `why` knows.
+    Trap(u32)
+    /// One of the script's functions is wanted, with what lies at this place of the stack.
+    Host { func: u32, at: u64 }
+    /// An exception nothing here catches.
+    Thrown(u64)
+    /// There is too much garbage; the same step comes again.
+    Full
+}
+
+pub fn why(trap: u32) -> str {
+    match trap {
+        0 => "unreachable",
+        1 => "memory access out of bounds",
+        2 => "divide by zero",
+        3 => "integer overflow",
+        4 => "invalid conversion to integer",
+        5 => "table access out of bounds",
+        6 => "undefined element",
+        7 => "uninitialized element",
+        8 => "indirect call signature mismatch",
+        9 => "Maximum call stack size exceeded",
+        10 => "dereferencing a null reference",
+        11 => "illegal cast",
+        12 => "array access out of bounds",
+        13 => "requested new array is too large",
+        _ => "something went wrong",
+    }
+}
+
+const TOO_DEEP: u64 = 100_000
+const TOO_HIGH: u64 = 4_000_000
+
+pub struct Store {
+    pub types: Types = Types {}
+    /// The function objects of scripts that stand for functions, by their address.
+    pub shown: Map<u32, u32> = Map.new()
+    /// The memories scripts have a buffer of.
+    pub lent: Vec<u32> = []
+    pub modules: Vec<Module> = []
+    pub funcs: Vec<Func> = []
+    pub mems: Vec<Mem> = []
+    pub tables: Vec<Table> = []
+    pub globals: Vec<Global> = []
+    /// What the globals hold.
+    pub vals: Vec<u64> = []
+    /// The types of tags.
+    pub tags: Vec<u32> = []
+    pub elems: Vec<Vec<u64>> = []
+    datas: Vec<Vec<u8>> = []
+    pub insts: Vec<Inst> = []
+    pub cells: Vec<Cell> = []
+    pub free: Vec<u32> = []
+    /// Runs that wait for a promise, by number.
+    pub paused: Vec<Pause> = []
+    /// How much was made since garbage was last looked for, and how much may be.
+    pub made: u64 = 0
+    pub limit: u64 = 200_000
+    code: Vec<Ins> = []
+    pub stack: Vec<u64> = []
+    calls: Vec<Call> = []
+    /// Where the machine stands while it is stopped.
+    pc: u64 = 0
+    fp: u64 = 0
+    mem: u32 = NIL
+    /// What lies on the stack from here on is of no use to anyone.
+    pub top: u64 = 0
+}
+
+impl std.Default for Store { fn default() -> Self { Store {} } }
+
+/// Forgets the memories whose buffers were left behind.
+pub fn Store.tidy_lent(mut w: Store) {
+    let l: Vec<u32> = []
+    for m in w.lent { if w.mems[m].js != NIL { l.push(m) } }
+    w.lent = move l
+}
+
+/// Where the machine stood, to go back to after something ran in between.
+@derive(Copy)
+pub struct Place { pc: u64, fp: u64, mem: u32, depth: u64, top: u64 }
+
+fn Store.trap(mut w: Store, n: u32) -> Stop { let _ = w; .Trap(n) }
+
+pub fn Store.make(mut w: Store, ty: u32, tag: u32, move items: Vec<u64>) -> u64 {
+    w.made += 4 + items.len()
+    let c = Cell { ty, tag, items: move items }
+    if (try w.free.pop()).ok() is .Some(i) { w.cells[i] = move c; return AT_CELL | i.to_u64() }
+    w.cells.push(move c)
+    AT_CELL | (w.cells.len() - 1)
+}
+
+@inline
+pub fn index_of(v: u64) -> u32 { v.to_u32() }
+
+/// Whether a value is of a reference type.
+pub fn Store.is(w: Store, v: u64, ty: u32) -> bool {
+    if v == 0 { return is_maybe(ty) }
+    let h = heap_of(ty)
+    if h & ABS == 0 {
+        if v & KIND == AT_CELL { let t = w.cells[index_of(v)].ty; return t != NIL && w.types.is_a(t, h) }
+        return v & KIND == AT_FUNC && w.types.is_a(w.funcs[index_of(v)].ty, h)
+    }
+    match h & 0xff {
+        0x6e | 0x6f | 0x70 | 0x69 => true,
+        0x6d => v & KIND == AT_CELL || v & KIND == AT_I31,
+        0x6c => v & KIND == AT_I31,
+        0x6b => v & KIND == AT_CELL && w.types.defs[w.cells[index_of(v)].ty].shape is .Struct,
+        0x6a => v & KIND == AT_CELL && w.types.defs[w.cells[index_of(v)].ty].shape is .Array,
+        _ => false,
+    }
+}
+
+// Going in and out
+
+/// Gets ready to call a function whose arguments lie at `at` of the stack.
+pub fn Store.enter(mut w: Store, func: u32, at: u64) -> Place { let f = w.funcs[func]; w.enter_code(f.entry, f.mem, at) }
+
+fn Store.enter_code(mut w: Store, entry: u32, mem: u32, at: u64) -> Place {
+    let was = Place { pc: w.pc, fp: w.fp, mem: w.mem, depth: w.calls.len(), top: w.top }
+    if w.code.len() == 0 { w.code.push(Ins { op: .Halt }) }
+    w.calls.push(Call { pc: 0, fp: at.to_u32(), mem })
+    w.pc = entry.to_u64()
+    w.fp = at
+    w.mem = mem
+    was
+}
+
+/// A run that was taken off the stack, to go on later.
+@derive(std.Default)
+pub struct Pause {
+    pub stack: Vec<u64> = []
+    calls: Vec<Call> = []
+    pc: u64 = 0
+    fp: u64 = 0
+    mem: u32 = 0
+    /// Where on the stack it began, and where the arguments of the function lie that it waits for.
+    base: u64 = 0
+    pub args: u64 = 0
+    /// The function that began it, and the one it waits for.
+    pub first: u32 = 0
+    pub waits: u32 = 0
+}
+
+/// Takes a run off the stack that began after `was`, at `base`.
+pub fn Store.pause(mut w: Store, was: Place, base: u64, args: u64, first: u32, waits: u32) -> u32 {
+    let end = args + widths(w.types.defs[w.funcs[waits].ty].params).to_u64() + widths(w.types.defs[w.funcs[waits].ty].results).to_u64() + 2
+    w.reach(end)
+    let p = Pause { stack: std.slice.to_vec(w.stack[base..end]), pc: w.pc, fp: w.fp, mem: w.mem, base, args, first, waits }
+    for i in was.depth..w.calls.len() { p.calls.push(w.calls[i]) }
+    for i in 0..w.paused.len() { if w.paused[i].stack.len() == 0 { w.paused[i] = move p; return i.to_u32() } }
+    w.paused.push(move p)
+    w.paused.len().to_u32() - 1
+}
+
+/// Puts a run back on the stack at `at`, and tells where the machine stood before.
+pub fn Store.resume(mut w: Store, move p: Pause, at: u64) -> Place {
+    let was = Place { pc: w.pc, fp: w.fp, mem: w.mem, depth: w.calls.len(), top: w.top }
+    w.reach(at + p.stack.len())
+    for i in 0..p.stack.len() { w.stack[at + i] = p.stack[i] }
+    for i in 0..p.calls.len() { let c = p.calls[i]; w.calls.push(Call { pc: c.pc, fp: (c.fp.to_u64() - p.base + at).to_u32(), mem: c.mem }) }
+    w.pc = p.pc
+    w.fp = p.fp - p.base + at
+    w.mem = p.mem
+    w.top = p.args - p.base + at
+    was
+}
+
+/// Goes back to where the machine stood before.
+pub fn Store.back(mut w: Store, was: Place) {
+    w.calls.truncate(was.depth)
+    w.pc = was.pc
+    w.fp = was.fp
+    w.mem = was.mem
+    w.top = was.top
+}
+
+/// Makes sure that the stack reaches up to a place.
+pub fn Store.reach(mut w: Store, to: u64) { while w.stack.len() < to { w.stack.push(0) } }
+
+/// Runs until there is a reason to stop.
+pub fn Store.run(mut w: Store) -> Stop {
+    let code = std.mem.take(mut w.code)
+    let s = std.mem.take(mut w.stack)
+    let mem: Vec<u8> = if w.mem != NIL { std.mem.take(mut w.mems[w.mem].bytes) } else { [] }
+    let stop = w.steps(code, mut s, mut mem)
+    loop {
+        // An exception may have to be caught further out.
+        let .Thrown(e) = stop else { break }
+        w.swap_mem(mut mem, w.mem)
+        if !w.land(e, mut s, mut mem) { break }
+        stop = w.steps(code, mut s, mut mem)
+    }
+    if w.mem != NIL { w.mems[w.mem].bytes = move mem }
+    w.code = move code
+    w.stack = move s
+    stop
+}
+
+/// Puts back the memory that is out, and takes another.
+fn Store.swap_mem(mut w: Store, mut mem: Vec<u8>, to: u32) {
+    if to == w.mem { return }
+    if w.mem != NIL { w.mems[w.mem].bytes = std.mem.take(mut mem) }
+    mem = if to != NIL { std.mem.take(mut w.mems[to].bytes) } else { [] }
+    w.mem = to
+}
+
+/// Lets an exception out of what is being run, as if the step before threw it. Whether something
+/// here catches it.
+pub fn Store.throw(mut w: Store, e: u64) -> bool {
+    let s = std.mem.take(mut w.stack)
+    let mem: Vec<u8> = if w.mem != NIL { std.mem.take(mut w.mems[w.mem].bytes) } else { [] }
+    let caught = w.land(e, mut s, mut mem)
+    if w.mem != NIL { w.mems[w.mem].bytes = move mem }
+    w.stack = move s
+    caught
+}
+
+/// Finds what catches an exception, going back through the calls, and goes there.
+fn Store.land(mut w: Store, e: u64, mut s: Vec<u64>, mut mem: Vec<u8>) -> bool {
+    let tag = w.cells[index_of(e)].tag
+    loop {
+        let h = w.hand_for(w.pc.to_u32() - 1, tag)
+        if h.go != 0 {
+            let at = w.fp + h.at.to_u64()
+            if h.keep is .Before { s[at] = e; at += 1 }
+            if h.tag != NIL { for v in w.cells[index_of(e)].items { s[at] = v; at += 1 } }
+            if h.keep is .After { s[at] = e }
+            w.pc = h.go.to_u64()
+            return true
+        }
+        let c = w.calls.pop() catch { _ => return false }
+        if c.pc == 0 { return false }
+        w.pc = c.pc.to_u64()
+        w.fp = c.fp.to_u64()
+        w.swap_mem(mut mem, c.mem)
+    }
+}
+
+/// The innermost hand around a step that takes a tag; one with no place to go if there is none.
+priv fn Store.hand_for(w: Store, pc: u32, tag: u32) -> Hand {
+    let none = Hand { from: 0, to: 0, tag: NIL }
+    for n in 0..w.insts.len() {
+        let x: view Inst = w.insts[n]
+        if pc < x.from || pc >= x.to { continue }
+        let lo: u64 = 0
+        let hi = x.entries.len()
+        while hi - lo > 1 { let mid = (lo + hi) / 2; if x.entries[mid] <= pc { lo = mid } else { hi = mid } }
+        if x.entries.len() == 0 { return none }
+        let past = NIL
+        for i in x.owns[lo].to_u64()..x.owns[lo + 1].to_u64() {
+            let h = x.hands[i]
+            if pc < h.from || pc >= h.to || h.block >= past { continue }
+            if h.past > 0 { past = h.past; if past == 1 { return none }; continue }
+            if h.tag == NIL || h.tag == tag { return h }
+        }
+        return none
+    }
+    none
+}
+
+// Numbers
+
+/// Rounding leaves a NaN a NaN, but one that is quiet.
+@inline
+priv fn whole32(x: f32, f: |f32| -> f32) -> f32 { if x.is_nan() { x + x } else { f(x) } }
+@inline
+priv fn whole64(x: f64, f: |f64| -> f64) -> f64 { if x.is_nan() { x + x } else { f(x) } }
+
+@inline
+fn low32(a: f32, b: f32) -> f32 { if a.is_nan() || b.is_nan() { a + b } else if a < b { a } else if b < a { b } else { std.f32.from_bits(a.to_bits() | b.to_bits()) } }
+@inline
+fn high32(a: f32, b: f32) -> f32 { if a.is_nan() || b.is_nan() { a + b } else if a > b { a } else if b > a { b } else { std.f32.from_bits(a.to_bits() & b.to_bits()) } }
+@inline
+fn low64(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { a + b } else if a < b { a } else if b < a { b } else { std.f64.from_bits(a.to_bits() | b.to_bits()) } }
+@inline
+fn high64(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { a + b } else if a > b { a } else if b > a { b } else { std.f64.from_bits(a.to_bits() & b.to_bits()) } }
+
+/// Whether `n` things from `at` on lie within `len`.
+@inline
+fn within(at: u64, n: u64, len: u64) -> bool { at <= len && n <= len - at }
+
+@overflow(wrap)
+fn Store.steps(mut w: Store, code: Vec<Ins>, mut s: Vec<u64>, mut mem: Vec<u8>) -> Stop {
+    let pc = w.pc
+    let fp = w.fp
+    // What a step that calls has found: the function's address, and where its arguments lie.
+    let func = NIL
+    let args: u64 = 0
+    let far = false
+    loop {
+        let i = code[pc]
+        pc += 1
+        match i.op {
+            .Enter => {
+                let need = fp + i.d.to_u64()
+                if need > s.len() {
+                    if need > TOO_HIGH || w.calls.len() > TOO_DEEP { return .Trap(9) }
+                    let to = std.num.max(need, std.num.min(s.len() * 2, TOO_HIGH))
+                    while s.len() < to { s.push(0) }
+                }
+                for k in fp + i.a.to_u64()..fp + i.b.to_u64() { s[k] = 0 }
+            },
+            .Ret | .Ret1 => {
+                if i.op is .Ret1 { s[fp] = s[fp + i.a.to_u64()] }
+                let c = w.calls.pop() catch { _ => return .Done }
+                pc = c.pc.to_u64()
+                fp = c.fp.to_u64()
+                if c.mem != w.mem { w.swap_mem(mut mem, c.mem) }
+            },
+            .Halt => { w.pc = 0; return .Done },
+            .Trap => return .Trap(i.a),
+            .More => {},
+            .Br => { pc = i.d.to_u64() },
+            .BrIf => { if s[fp + i.a.to_u64()] != 0 { pc = i.d.to_u64() } },
+            .BrNot => { if s[fp + i.a.to_u64()] == 0 { pc = i.d.to_u64() } },
+            .BrTable => { let k = s[fp + i.a.to_u64()]; pc += if k < i.b.to_u64() { k } else { i.b.to_u64() } },
+            .BrCast => { if w.is(s[fp + i.a.to_u64()], i.b) { pc = i.d.to_u64() } },
+            .BrCastFail => { if !w.is(s[fp + i.a.to_u64()], i.b) { pc = i.d.to_u64() } },
+            .Call => {
+                if w.calls.len() > TOO_DEEP { return .Trap(9) }
+                w.calls.push(Call { pc: pc.to_u32(), fp: fp.to_u32(), mem: w.mem })
+                fp += i.d.to_u64()
+                pc = i.a.to_u64()
+            },
+            .CallAt => { func = i.a; args = fp + i.d.to_u64(); far = true },
+            .TailAt => { func = i.a; args = fp; far = true },
+            .CallRef | .TailRef => {
+                let v = s[fp + i.a.to_u64()]
+                if v == 0 { return .Trap(10) }
+                func = index_of(v)
+                args = fp + i.d.to_u64()
+                far = true
+            },
+            .Pick => {
+                let k = s[fp + i.a.to_u64()]
+                if k >= w.tables[i.b].items.len() { return .Trap(6) }
+                let v = w.tables[i.b].items[k]
+                if v == 0 { return .Trap(7) }
+                let t = code[pc].a
+                pc += 1
+                let have = w.funcs[index_of(v)].ty
+                if have != t && !w.types.is_a(have, t) { return .Trap(8) }
+                s[fp + i.d.to_u64()] = v
+            },
+            .Slide => { let from = fp + i.d.to_u64(); for k in 0..i.a.to_u64() { s[fp + k] = s[from + k] } },
+            .Throw => {
+                let at = fp + i.a.to_u64()
+                let l: Vec<u64> = []
+                for k in 0..widths(w.types.defs[w.tags[i.b]].params).to_u64() { l.push(s[at + k]) }
+                w.pc = pc
+                w.fp = fp
+                return .Thrown(w.make(NIL, i.b, move l))
+            },
+            .ThrowRef => {
+                let v = s[fp + i.a.to_u64()]
+                if v == 0 { return .Trap(10) }
+                w.pc = pc
+                w.fp = fp
+                return .Thrown(v)
+            },
+            .Const => { s[fp + i.d.to_u64()] = i.a.to_u64() | (i.b.to_u64() << 32) },
+            .Copy => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] },
+            .Copy2 => {
+                let x = s[fp + i.a.to_u64()]
+                let y = s[fp + i.a.to_u64() + 1]
+                s[fp + i.d.to_u64()] = x
+                s[fp + i.d.to_u64() + 1] = y
+            },
+            .Select => { let c = s[fp + code[pc].a.to_u64()]; pc += 1; s[fp + i.d.to_u64()] = if c != 0 { s[fp + i.a.to_u64()] } else { s[fp + i.b.to_u64()] } },
+            .Select2 => {
+                let from = fp + (if s[fp + code[pc].a.to_u64()] != 0 { i.a } else { i.b }).to_u64()
+                pc += 1
+                let x = s[from]
+                let y = s[from + 1]
+                s[fp + i.d.to_u64()] = x
+                s[fp + i.d.to_u64() + 1] = y
+            },
+            .SureRef => { if s[fp + i.a.to_u64()] == 0 { return .Trap(10) } },
+            .GlobalGet => { s[fp + i.d.to_u64()] = w.vals[i.a] },
+            .GlobalGet2 => { s[fp + i.d.to_u64()] = w.vals[i.a]; s[fp + i.d.to_u64() + 1] = w.vals[i.a + 1] },
+            .GlobalSet => { w.vals[i.d] = s[fp + i.a.to_u64()] },
+            .GlobalSet2 => { w.vals[i.d] = s[fp + i.a.to_u64()]; w.vals[i.d + 1] = s[fp + i.a.to_u64() + 1] },
+            .UseMem => { if i.a != w.mem { w.swap_mem(mut mem, i.a) } },
+            .MemSize => { s[fp + i.d.to_u64()] = mem.len() >> 16 },
+            .Simd => {
+                let m = code[pc]
+                pc += 1
+                let wide = [m.b, 0, 0, 0]
+                if m.d == 13 { wide = [code[pc].d, code[pc].a, code[pc + 1].d, code[pc + 1].a]; pc += 2 }
+                if !simd(mut s, mut mem, m.d, fp + i.d.to_u64(), fp + i.a.to_u64(), fp + i.b.to_u64(), m.a, fp, wide) { return .Trap(1) }
+            },
+            .StructGet => {
+                let v = s[fp + i.a.to_u64()]
+                if v == 0 { return .Trap(10) }
+                s[fp + i.d.to_u64()] = w.cells[index_of(v)].items[i.b]
+            },
+            .StructSet => {
+                let v = s[fp + i.a.to_u64()]
+                if v == 0 { return .Trap(10) }
+                w.cells[index_of(v)].items[i.b] = s[fp + i.d.to_u64()]
+            },
+            .ArrayGet => {
+                let v = s[fp + i.a.to_u64()]
+                if v == 0 { return .Trap(10) }
+                let k = s[fp + i.b.to_u64()]
+                if k >= w.cells[index_of(v)].items.len() { return .Trap(12) }
+                s[fp + i.d.to_u64()] = w.cells[index_of(v)].items[k]
+            },
+            .ArraySet => {
+                let v = s[fp + i.a.to_u64()]
+                if v == 0 { return .Trap(10) }
+                let k = s[fp + i.b.to_u64()]
+                if k >= w.cells[index_of(v)].items.len() { return .Trap(12) }
+                w.cells[index_of(v)].items[k] = s[fp + i.d.to_u64()]
+            },
+            .RefTest => { s[fp + i.d.to_u64()] = if w.is(s[fp + i.a.to_u64()], i.b) { 1 } else { 0 } },
+            .RefCast => { if !w.is(s[fp + i.a.to_u64()], i.b) { return .Trap(11) } },
+            .RefI31 => { s[fp + i.d.to_u64()] = AT_I31 | (s[fp + i.a.to_u64()] & 0x7fff_ffff) },
+            .I31GetS => { let v = s[fp + i.a.to_u64()]; if v == 0 { return .Trap(10) }; s[fp + i.d.to_u64()] = ((v.to_u32() << 1).to_i32() >> 1).to_u32().to_u64() },
+            .I31GetU => { let v = s[fp + i.a.to_u64()]; if v == 0 { return .Trap(10) }; s[fp + i.d.to_u64()] = v & 0x7fff_ffff },
+            .BrI32Eq => { if s[fp + i.a.to_u64()].to_u32() == s[fp + i.b.to_u64()].to_u32() { pc = i.d.to_u64() } },
+            .BrI32EqI => { if s[fp + i.a.to_u64()].to_u32() == i.b { pc = i.d.to_u64() } },
+            .I32Eq => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() == s[fp + i.b.to_u64()].to_u32() { 1 } else { 0 } },
+            .I32EqI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() == i.b { 1 } else { 0 } },
+            .BrI32Ne => { if s[fp + i.a.to_u64()].to_u32() != s[fp + i.b.to_u64()].to_u32() { pc = i.d.to_u64() } },
+            .BrI32NeI => { if s[fp + i.a.to_u64()].to_u32() != i.b { pc = i.d.to_u64() } },
+            .I32Ne => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() != s[fp + i.b.to_u64()].to_u32() { 1 } else { 0 } },
+            .I32NeI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() != i.b { 1 } else { 0 } },
+            .BrI32LtS => { if s[fp + i.a.to_u64()].to_i32() < s[fp + i.b.to_u64()].to_i32() { pc = i.d.to_u64() } },
+            .BrI32LtSI => { if s[fp + i.a.to_u64()].to_i32() < i.b.to_i32() { pc = i.d.to_u64() } },
+            .I32LtS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() < s[fp + i.b.to_u64()].to_i32() { 1 } else { 0 } },
+            .I32LtSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() < i.b.to_i32() { 1 } else { 0 } },
+            .BrI32LtU => { if s[fp + i.a.to_u64()].to_u32() < s[fp + i.b.to_u64()].to_u32() { pc = i.d.to_u64() } },
+            .BrI32LtUI => { if s[fp + i.a.to_u64()].to_u32() < i.b { pc = i.d.to_u64() } },
+            .I32LtU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() < s[fp + i.b.to_u64()].to_u32() { 1 } else { 0 } },
+            .I32LtUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() < i.b { 1 } else { 0 } },
+            .BrI32GtS => { if s[fp + i.a.to_u64()].to_i32() > s[fp + i.b.to_u64()].to_i32() { pc = i.d.to_u64() } },
+            .BrI32GtSI => { if s[fp + i.a.to_u64()].to_i32() > i.b.to_i32() { pc = i.d.to_u64() } },
+            .I32GtS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() > s[fp + i.b.to_u64()].to_i32() { 1 } else { 0 } },
+            .I32GtSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() > i.b.to_i32() { 1 } else { 0 } },
+            .BrI32GtU => { if s[fp + i.a.to_u64()].to_u32() > s[fp + i.b.to_u64()].to_u32() { pc = i.d.to_u64() } },
+            .BrI32GtUI => { if s[fp + i.a.to_u64()].to_u32() > i.b { pc = i.d.to_u64() } },
+            .I32GtU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() > s[fp + i.b.to_u64()].to_u32() { 1 } else { 0 } },
+            .I32GtUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() > i.b { 1 } else { 0 } },
+            .BrI32LeS => { if s[fp + i.a.to_u64()].to_i32() <= s[fp + i.b.to_u64()].to_i32() { pc = i.d.to_u64() } },
+            .BrI32LeSI => { if s[fp + i.a.to_u64()].to_i32() <= i.b.to_i32() { pc = i.d.to_u64() } },
+            .I32LeS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() <= s[fp + i.b.to_u64()].to_i32() { 1 } else { 0 } },
+            .I32LeSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() <= i.b.to_i32() { 1 } else { 0 } },
+            .BrI32LeU => { if s[fp + i.a.to_u64()].to_u32() <= s[fp + i.b.to_u64()].to_u32() { pc = i.d.to_u64() } },
+            .BrI32LeUI => { if s[fp + i.a.to_u64()].to_u32() <= i.b { pc = i.d.to_u64() } },
+            .I32LeU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() <= s[fp + i.b.to_u64()].to_u32() { 1 } else { 0 } },
+            .I32LeUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() <= i.b { 1 } else { 0 } },
+            .BrI32GeS => { if s[fp + i.a.to_u64()].to_i32() >= s[fp + i.b.to_u64()].to_i32() { pc = i.d.to_u64() } },
+            .BrI32GeSI => { if s[fp + i.a.to_u64()].to_i32() >= i.b.to_i32() { pc = i.d.to_u64() } },
+            .I32GeS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() >= s[fp + i.b.to_u64()].to_i32() { 1 } else { 0 } },
+            .I32GeSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i32() >= i.b.to_i32() { 1 } else { 0 } },
+            .BrI32GeU => { if s[fp + i.a.to_u64()].to_u32() >= s[fp + i.b.to_u64()].to_u32() { pc = i.d.to_u64() } },
+            .BrI32GeUI => { if s[fp + i.a.to_u64()].to_u32() >= i.b { pc = i.d.to_u64() } },
+            .I32GeU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() >= s[fp + i.b.to_u64()].to_u32() { 1 } else { 0 } },
+            .I32GeUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_u32() >= i.b { 1 } else { 0 } },
+            .I32Clz => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_u32().leading_zeros().to_u64() },
+            .I32Ctz => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_u32().trailing_zeros().to_u64() },
+            .I32Popcnt => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_u32().popcount().to_u64() },
+            .I32Add => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() + s[fp + i.b.to_u64()].to_u32()).to_u64() },
+            .I32Sub => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() - s[fp + i.b.to_u64()].to_u32()).to_u64() },
+            .I32Mul => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() * s[fp + i.b.to_u64()].to_u32()).to_u64() },
+            .I32AddI => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() + i.b).to_u64() },
+            .I32MulI => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() * i.b).to_u64() },
+            .I32Shl => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() << (s[fp + i.b.to_u64()].to_u32() & 31)).to_u64() },
+            .I32ShlI => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() << (i.b & 31)).to_u64() },
+            .I32ShrU => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() >> (s[fp + i.b.to_u64()].to_u32() & 31)).to_u64() },
+            .I32ShrUI => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() >> (i.b & 31)).to_u64() },
+            .I32ShrS => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_i32() >> (s[fp + i.b.to_u64()].to_u32() & 31).to_i32()).to_u32().to_u64() },
+            .I32ShrSI => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_i32() >> (i.b & 31).to_i32()).to_u32().to_u64() },
+            .I32Rotl => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32().rotate_left(s[fp + i.b.to_u64()].to_u32())).to_u64() },
+            .I32Rotr => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32().rotate_right(s[fp + i.b.to_u64()].to_u32())).to_u64() },
+            .I32DivS => { let x = s[fp + i.a.to_u64()].to_i32(); let y = s[fp + i.b.to_u64()].to_i32(); if y == 0 { return w.trap(2) }; if y == -1 && x == -0x8000_0000 { return w.trap(3) }; s[fp + i.d.to_u64()] = (x / y).to_u32().to_u64() },
+            .I32DivU => { let y = s[fp + i.b.to_u64()].to_u32(); if y == 0 { return w.trap(2) }; s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() / y).to_u64() },
+            .I32RemS => { let y = s[fp + i.b.to_u64()].to_i32(); if y == 0 { return w.trap(2) }; s[fp + i.d.to_u64()] = if y == -1 { 0 } else { (s[fp + i.a.to_u64()].to_i32() % y).to_u32().to_u64() } },
+            .I32RemU => { let y = s[fp + i.b.to_u64()].to_u32(); if y == 0 { return w.trap(2) }; s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_u32() % y).to_u64() },
+            .BrI64Eq => { if s[fp + i.a.to_u64()] == s[fp + i.b.to_u64()] { pc = i.d.to_u64() } },
+            .BrI64EqI => { if s[fp + i.a.to_u64()] == i.b.to_i32().to_i64().to_u64() { pc = i.d.to_u64() } },
+            .I64Eq => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] == s[fp + i.b.to_u64()] { 1 } else { 0 } },
+            .I64EqI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] == i.b.to_i32().to_i64().to_u64() { 1 } else { 0 } },
+            .BrI64Ne => { if s[fp + i.a.to_u64()] != s[fp + i.b.to_u64()] { pc = i.d.to_u64() } },
+            .BrI64NeI => { if s[fp + i.a.to_u64()] != i.b.to_i32().to_i64().to_u64() { pc = i.d.to_u64() } },
+            .I64Ne => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] != s[fp + i.b.to_u64()] { 1 } else { 0 } },
+            .I64NeI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] != i.b.to_i32().to_i64().to_u64() { 1 } else { 0 } },
+            .BrI64LtS => { if s[fp + i.a.to_u64()].to_i64() < s[fp + i.b.to_u64()].to_i64() { pc = i.d.to_u64() } },
+            .BrI64LtSI => { if s[fp + i.a.to_u64()].to_i64() < i.b.to_i32().to_i64() { pc = i.d.to_u64() } },
+            .I64LtS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() < s[fp + i.b.to_u64()].to_i64() { 1 } else { 0 } },
+            .I64LtSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() < i.b.to_i32().to_i64() { 1 } else { 0 } },
+            .BrI64LtU => { if s[fp + i.a.to_u64()] < s[fp + i.b.to_u64()] { pc = i.d.to_u64() } },
+            .BrI64LtUI => { if s[fp + i.a.to_u64()] < i.b.to_i32().to_i64().to_u64() { pc = i.d.to_u64() } },
+            .I64LtU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] < s[fp + i.b.to_u64()] { 1 } else { 0 } },
+            .I64LtUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] < i.b.to_i32().to_i64().to_u64() { 1 } else { 0 } },
+            .BrI64GtS => { if s[fp + i.a.to_u64()].to_i64() > s[fp + i.b.to_u64()].to_i64() { pc = i.d.to_u64() } },
+            .BrI64GtSI => { if s[fp + i.a.to_u64()].to_i64() > i.b.to_i32().to_i64() { pc = i.d.to_u64() } },
+            .I64GtS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() > s[fp + i.b.to_u64()].to_i64() { 1 } else { 0 } },
+            .I64GtSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() > i.b.to_i32().to_i64() { 1 } else { 0 } },
+            .BrI64GtU => { if s[fp + i.a.to_u64()] > s[fp + i.b.to_u64()] { pc = i.d.to_u64() } },
+            .BrI64GtUI => { if s[fp + i.a.to_u64()] > i.b.to_i32().to_i64().to_u64() { pc = i.d.to_u64() } },
+            .I64GtU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] > s[fp + i.b.to_u64()] { 1 } else { 0 } },
+            .I64GtUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] > i.b.to_i32().to_i64().to_u64() { 1 } else { 0 } },
+            .BrI64LeS => { if s[fp + i.a.to_u64()].to_i64() <= s[fp + i.b.to_u64()].to_i64() { pc = i.d.to_u64() } },
+            .BrI64LeSI => { if s[fp + i.a.to_u64()].to_i64() <= i.b.to_i32().to_i64() { pc = i.d.to_u64() } },
+            .I64LeS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() <= s[fp + i.b.to_u64()].to_i64() { 1 } else { 0 } },
+            .I64LeSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() <= i.b.to_i32().to_i64() { 1 } else { 0 } },
+            .BrI64LeU => { if s[fp + i.a.to_u64()] <= s[fp + i.b.to_u64()] { pc = i.d.to_u64() } },
+            .BrI64LeUI => { if s[fp + i.a.to_u64()] <= i.b.to_i32().to_i64().to_u64() { pc = i.d.to_u64() } },
+            .I64LeU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] <= s[fp + i.b.to_u64()] { 1 } else { 0 } },
+            .I64LeUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] <= i.b.to_i32().to_i64().to_u64() { 1 } else { 0 } },
+            .BrI64GeS => { if s[fp + i.a.to_u64()].to_i64() >= s[fp + i.b.to_u64()].to_i64() { pc = i.d.to_u64() } },
+            .BrI64GeSI => { if s[fp + i.a.to_u64()].to_i64() >= i.b.to_i32().to_i64() { pc = i.d.to_u64() } },
+            .I64GeS => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() >= s[fp + i.b.to_u64()].to_i64() { 1 } else { 0 } },
+            .I64GeSI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()].to_i64() >= i.b.to_i32().to_i64() { 1 } else { 0 } },
+            .BrI64GeU => { if s[fp + i.a.to_u64()] >= s[fp + i.b.to_u64()] { pc = i.d.to_u64() } },
+            .BrI64GeUI => { if s[fp + i.a.to_u64()] >= i.b.to_i32().to_i64().to_u64() { pc = i.d.to_u64() } },
+            .I64GeU => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] >= s[fp + i.b.to_u64()] { 1 } else { 0 } },
+            .I64GeUI => { s[fp + i.d.to_u64()] = if s[fp + i.a.to_u64()] >= i.b.to_i32().to_i64().to_u64() { 1 } else { 0 } },
+            .I64Clz => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].leading_zeros() },
+            .I64Ctz => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].trailing_zeros() },
+            .I64Popcnt => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].popcount() },
+            .I64Add => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] + s[fp + i.b.to_u64()] },
+            .I64Sub => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] - s[fp + i.b.to_u64()] },
+            .I64Mul => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] * s[fp + i.b.to_u64()] },
+            .I64AddI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] + i.b.to_i32().to_i64().to_u64() },
+            .I64MulI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] * i.b.to_i32().to_i64().to_u64() },
+            .I64Shl => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] << (s[fp + i.b.to_u64()] & 63) },
+            .I64ShlI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] << (i.b.to_u64() & 63) },
+            .I64ShrU => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] >> (s[fp + i.b.to_u64()] & 63) },
+            .I64ShrUI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] >> (i.b.to_u64() & 63) },
+            .I64ShrS => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_i64() >> (s[fp + i.b.to_u64()] & 63).to_i64()).to_u64() },
+            .I64ShrSI => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()].to_i64() >> (i.b & 63).to_i64()).to_u64() },
+            .I64Rotl => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].rotate_left(s[fp + i.b.to_u64()]) },
+            .I64Rotr => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].rotate_right(s[fp + i.b.to_u64()]) },
+            .I64DivS => { let x = s[fp + i.a.to_u64()].to_i64(); let y = s[fp + i.b.to_u64()].to_i64(); if y == 0 { return w.trap(2) }; if y == -1 && x == -0x8000_0000_0000_0000 { return w.trap(3) }; s[fp + i.d.to_u64()] = (x / y).to_u64() },
+            .I64DivU => { let y = s[fp + i.b.to_u64()]; if y == 0 { return w.trap(2) }; s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] / y },
+            .I64RemS => { let y = s[fp + i.b.to_u64()].to_i64(); if y == 0 { return w.trap(2) }; s[fp + i.d.to_u64()] = if y == -1 { 0 } else { (s[fp + i.a.to_u64()].to_i64() % y).to_u64() } },
+            .I64RemU => { let y = s[fp + i.b.to_u64()]; if y == 0 { return w.trap(2) }; s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] % y },
+            .And => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] & s[fp + i.b.to_u64()] },
+            .AndI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] & i.b.to_u64() },
+            .Or => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] | s[fp + i.b.to_u64()] },
+            .OrI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] | i.b.to_u64() },
+            .Xor => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] ^ s[fp + i.b.to_u64()] },
+            .XorI => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] ^ i.b.to_u64() },
+            .F32Abs => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] & 0x7fff_ffff },
+            .F32Neg => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] ^ 0x8000_0000 },
+            .F32Ceil => { s[fp + i.d.to_u64()] = (whole32(std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()), |x: f32| -> f32 { x.ceil() })).to_bits().to_u64() },
+            .F32Floor => { s[fp + i.d.to_u64()] = (whole32(std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()), |x: f32| -> f32 { x.floor() })).to_bits().to_u64() },
+            .F32Trunc => { s[fp + i.d.to_u64()] = (whole32(std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()), |x: f32| -> f32 { x.trunc() })).to_bits().to_u64() },
+            .F32Nearest => { s[fp + i.d.to_u64()] = (whole32(std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()), |x: f32| -> f32 { x.round_ties_even() })).to_bits().to_u64() },
+            .F32Sqrt => { s[fp + i.d.to_u64()] = (std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()).sqrt()).to_bits().to_u64() },
+            .F32Add => { s[fp + i.d.to_u64()] = (std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) + std.f32.from_bits(s[fp + i.b.to_u64()].to_u32())).to_bits().to_u64() },
+            .F32Sub => { s[fp + i.d.to_u64()] = (std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) - std.f32.from_bits(s[fp + i.b.to_u64()].to_u32())).to_bits().to_u64() },
+            .F32Mul => { s[fp + i.d.to_u64()] = (std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) * std.f32.from_bits(s[fp + i.b.to_u64()].to_u32())).to_bits().to_u64() },
+            .F32Div => { s[fp + i.d.to_u64()] = (std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) / std.f32.from_bits(s[fp + i.b.to_u64()].to_u32())).to_bits().to_u64() },
+            .F32Min => { s[fp + i.d.to_u64()] = (low32(std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()), std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()))).to_bits().to_u64() },
+            .F32Max => { s[fp + i.d.to_u64()] = (high32(std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()), std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()))).to_bits().to_u64() },
+            .F32Copysign => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()] & 0x7fff_ffff) | (s[fp + i.b.to_u64()] & 0x8000_0000) },
+            .F32Eq => { s[fp + i.d.to_u64()] = if std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) == std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()) { 1 } else { 0 } },
+            .F32Ne => { s[fp + i.d.to_u64()] = if std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) != std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()) { 1 } else { 0 } },
+            .F32Lt => { s[fp + i.d.to_u64()] = if std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) < std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()) { 1 } else { 0 } },
+            .F32Gt => { s[fp + i.d.to_u64()] = if std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) > std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()) { 1 } else { 0 } },
+            .F32Le => { s[fp + i.d.to_u64()] = if std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) <= std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()) { 1 } else { 0 } },
+            .F32Ge => { s[fp + i.d.to_u64()] = if std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()) >= std.f32.from_bits(s[fp + i.b.to_u64()].to_u32()) { 1 } else { 0 } },
+            .F64Abs => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] & 0x7fff_ffff_ffff_ffff },
+            .F64Neg => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] ^ 0x8000_0000_0000_0000 },
+            .F64Ceil => { s[fp + i.d.to_u64()] = (whole64(std.f64.from_bits(s[fp + i.a.to_u64()]), |x: f64| -> f64 { x.ceil() })).to_bits() },
+            .F64Floor => { s[fp + i.d.to_u64()] = (whole64(std.f64.from_bits(s[fp + i.a.to_u64()]), |x: f64| -> f64 { x.floor() })).to_bits() },
+            .F64Trunc => { s[fp + i.d.to_u64()] = (whole64(std.f64.from_bits(s[fp + i.a.to_u64()]), |x: f64| -> f64 { x.trunc() })).to_bits() },
+            .F64Nearest => { s[fp + i.d.to_u64()] = (whole64(std.f64.from_bits(s[fp + i.a.to_u64()]), |x: f64| -> f64 { x.round_ties_even() })).to_bits() },
+            .F64Sqrt => { s[fp + i.d.to_u64()] = (std.f64.from_bits(s[fp + i.a.to_u64()]).sqrt()).to_bits() },
+            .F64Add => { s[fp + i.d.to_u64()] = (std.f64.from_bits(s[fp + i.a.to_u64()]) + std.f64.from_bits(s[fp + i.b.to_u64()])).to_bits() },
+            .F64Sub => { s[fp + i.d.to_u64()] = (std.f64.from_bits(s[fp + i.a.to_u64()]) - std.f64.from_bits(s[fp + i.b.to_u64()])).to_bits() },
+            .F64Mul => { s[fp + i.d.to_u64()] = (std.f64.from_bits(s[fp + i.a.to_u64()]) * std.f64.from_bits(s[fp + i.b.to_u64()])).to_bits() },
+            .F64Div => { s[fp + i.d.to_u64()] = (std.f64.from_bits(s[fp + i.a.to_u64()]) / std.f64.from_bits(s[fp + i.b.to_u64()])).to_bits() },
+            .F64Min => { s[fp + i.d.to_u64()] = (low64(std.f64.from_bits(s[fp + i.a.to_u64()]), std.f64.from_bits(s[fp + i.b.to_u64()]))).to_bits() },
+            .F64Max => { s[fp + i.d.to_u64()] = (high64(std.f64.from_bits(s[fp + i.a.to_u64()]), std.f64.from_bits(s[fp + i.b.to_u64()]))).to_bits() },
+            .F64Copysign => { s[fp + i.d.to_u64()] = (s[fp + i.a.to_u64()] & 0x7fff_ffff_ffff_ffff) | (s[fp + i.b.to_u64()] & 0x8000_0000_0000_0000) },
+            .F64Eq => { s[fp + i.d.to_u64()] = if std.f64.from_bits(s[fp + i.a.to_u64()]) == std.f64.from_bits(s[fp + i.b.to_u64()]) { 1 } else { 0 } },
+            .F64Ne => { s[fp + i.d.to_u64()] = if std.f64.from_bits(s[fp + i.a.to_u64()]) != std.f64.from_bits(s[fp + i.b.to_u64()]) { 1 } else { 0 } },
+            .F64Lt => { s[fp + i.d.to_u64()] = if std.f64.from_bits(s[fp + i.a.to_u64()]) < std.f64.from_bits(s[fp + i.b.to_u64()]) { 1 } else { 0 } },
+            .F64Gt => { s[fp + i.d.to_u64()] = if std.f64.from_bits(s[fp + i.a.to_u64()]) > std.f64.from_bits(s[fp + i.b.to_u64()]) { 1 } else { 0 } },
+            .F64Le => { s[fp + i.d.to_u64()] = if std.f64.from_bits(s[fp + i.a.to_u64()]) <= std.f64.from_bits(s[fp + i.b.to_u64()]) { 1 } else { 0 } },
+            .F64Ge => { s[fp + i.d.to_u64()] = if std.f64.from_bits(s[fp + i.a.to_u64()]) >= std.f64.from_bits(s[fp + i.b.to_u64()]) { 1 } else { 0 } },
+            .I32Ext8 => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i8().to_i32().to_u32().to_u64() },
+            .I32Ext16 => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i16().to_i32().to_u32().to_u64() },
+            .I64Ext8 => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i8().to_i64().to_u64() },
+            .I64Ext16 => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i16().to_i64().to_u64() },
+            .I64Ext32 => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i32().to_i64().to_u64() },
+            .Low => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()] & 0xffff_ffff },
+            .I32TruncF32S => { let x = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()); let v = x.to_f64(); if v.is_nan() { return w.trap(4) }; if v <= -2147483649.0 || v >= 2147483648.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_i32().to_u32().to_u64() },
+            .I32TruncF32SSat => { s[fp + i.d.to_u64()] = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()).to_i32().to_u32().to_u64() },
+            .I32TruncF32U => { let x = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()); let v = x.to_f64(); if v.is_nan() { return w.trap(4) }; if v <= -1.0 || v >= 4294967296.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_u32().to_u64() },
+            .I32TruncF32USat => { s[fp + i.d.to_u64()] = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()).to_u32().to_u64() },
+            .I32TruncF64S => { let x = std.f64.from_bits(s[fp + i.a.to_u64()]); let v = x; if v.is_nan() { return w.trap(4) }; if v <= -2147483649.0 || v >= 2147483648.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_i32().to_u32().to_u64() },
+            .I32TruncF64SSat => { s[fp + i.d.to_u64()] = std.f64.from_bits(s[fp + i.a.to_u64()]).to_i32().to_u32().to_u64() },
+            .I32TruncF64U => { let x = std.f64.from_bits(s[fp + i.a.to_u64()]); let v = x; if v.is_nan() { return w.trap(4) }; if v <= -1.0 || v >= 4294967296.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_u32().to_u64() },
+            .I32TruncF64USat => { s[fp + i.d.to_u64()] = std.f64.from_bits(s[fp + i.a.to_u64()]).to_u32().to_u64() },
+            .I64TruncF32S => { let x = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()); let v = x.to_f64(); if v.is_nan() { return w.trap(4) }; if v < -9223372036854775808.0 || v >= 9223372036854775808.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_i64().to_u64() },
+            .I64TruncF32SSat => { s[fp + i.d.to_u64()] = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()).to_i64().to_u64() },
+            .I64TruncF32U => { let x = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()); let v = x.to_f64(); if v.is_nan() { return w.trap(4) }; if v <= -1.0 || v >= 18446744073709551616.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_u64() },
+            .I64TruncF32USat => { s[fp + i.d.to_u64()] = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()).to_u64() },
+            .I64TruncF64S => { let x = std.f64.from_bits(s[fp + i.a.to_u64()]); let v = x; if v.is_nan() { return w.trap(4) }; if v < -9223372036854775808.0 || v >= 9223372036854775808.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_i64().to_u64() },
+            .I64TruncF64SSat => { s[fp + i.d.to_u64()] = std.f64.from_bits(s[fp + i.a.to_u64()]).to_i64().to_u64() },
+            .I64TruncF64U => { let x = std.f64.from_bits(s[fp + i.a.to_u64()]); let v = x; if v.is_nan() { return w.trap(4) }; if v <= -1.0 || v >= 18446744073709551616.0 { return w.trap(3) }; s[fp + i.d.to_u64()] = x.to_u64() },
+            .I64TruncF64USat => { s[fp + i.d.to_u64()] = std.f64.from_bits(s[fp + i.a.to_u64()]).to_u64() },
+            .F32FromI32S => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i32().to_f32().to_bits().to_u64() },
+            .F32FromI32U => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_u32().to_f32().to_bits().to_u64() },
+            .F32FromI64S => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i64().to_f32().to_bits().to_u64() },
+            .F32FromI64U => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_f32().to_bits().to_u64() },
+            .F64FromI32S => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i32().to_f64().to_bits() },
+            .F64FromI32U => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_u32().to_f64().to_bits() },
+            .F64FromI64S => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_i64().to_f64().to_bits() },
+            .F64FromI64U => { s[fp + i.d.to_u64()] = s[fp + i.a.to_u64()].to_f64().to_bits() },
+            .F32FromF64 => { s[fp + i.d.to_u64()] = std.f64.from_bits(s[fp + i.a.to_u64()]).to_f32().to_bits().to_u64() },
+            .F64FromF32 => { s[fp + i.d.to_u64()] = std.f32.from_bits(s[fp + i.a.to_u64()].to_u32()).to_f64().to_bits() },
+            .Load8U => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 1 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = mem[at].to_u64() },
+            .Load8S32 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 1 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = mem[at].to_i8().to_i32().to_u32().to_u64() },
+            .Load8S64 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 1 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = mem[at].to_i8().to_i64().to_u64() },
+            .Load16U => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 2 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = std.bytes.load_u16_le(mem, at).to_u64() },
+            .Load16S32 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 2 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = std.bytes.load_u16_le(mem, at).to_i16().to_i32().to_u32().to_u64() },
+            .Load16S64 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 2 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = std.bytes.load_u16_le(mem, at).to_i16().to_i64().to_u64() },
+            .Load32U => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 4 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = std.bytes.load_u32_le(mem, at).to_u64() },
+            .Load32S => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 4 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = std.bytes.load_u32_le(mem, at).to_i32().to_i64().to_u64() },
+            .Load64 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 8 > mem.len() { return w.trap(1) }; s[fp + i.d.to_u64()] = std.bytes.load_u64_le(mem, at) },
+            .Store8 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 1 > mem.len() { return w.trap(1) }; mem[at] = s[fp + i.d.to_u64()].to_u8() },
+            .Store16 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 2 > mem.len() { return w.trap(1) }; let v = s[fp + i.d.to_u64()].to_u16(); mem[at] = v.to_u8(); mem[at + 1] = (v >> 8).to_u8() },
+            .Store32 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 4 > mem.len() { return w.trap(1) }; std.bytes.store_u32_le_slice(mut mem, at, s[fp + i.d.to_u64()].to_u32()) },
+            .Store64 => { let at = s[fp + i.a.to_u64()]; if at > mem.len() { return w.trap(1) }; at += i.b.to_u64(); if at + 8 > mem.len() { return w.trap(1) }; std.bytes.store_u64_le_slice(mut mem, at, s[fp + i.d.to_u64()]) },
+            _ => {
+                if w.made > w.limit {
+                    w.pc = pc - 1
+                    w.fp = fp
+                    // Everything the function could still use lies below this.
+                    w.top = std.num.min(s.len(), fp + 65536)
+                    return .Full
+                }
+                let bad = w.seldom(i, code[pc], fp, mut s, mut mem)
+                if bad != NIL { return .Trap(bad) }
+            },
+        }
+        if !far { continue }
+        far = false
+        let f = w.funcs[func]
+        if f.entry == NIL {
+            w.pc = pc
+            w.fp = fp
+            w.top = args
+            return .Host { func, at: args }
+        }
+        if !(i.op is .TailAt | .TailRef) {
+            if w.calls.len() > TOO_DEEP { return .Trap(9) }
+            w.calls.push(Call { pc: pc.to_u32(), fp: fp.to_u32(), mem: w.mem })
+        }
+        if f.mem != w.mem { w.swap_mem(mut mem, f.mem) }
+        fp = args
+        pc = f.entry.to_u64()
+    }
+}
+
+/// Steps that are taken so rarely, or do so much at once, that a call more doesn't matter. What went
+/// wrong, or `NIL`.
+fn Store.seldom(mut w: Store, i: Ins, more: Ins, fp: u64, mut s: Vec<u64>, mut mem: Vec<u8>) -> u32 {
+    let at = fp + i.a.to_u64()
+    let d = fp + i.d.to_u64()
+    match i.op {
+        .MemGrow => {
+            let by = s[at]
+            let was = mem.len() >> 16
+            let k: u64 = if w.mem == NIL { 0 } else { w.mems[w.mem].max }
+            if by > 65536 || was + by > k || was + by > MOST_PAGES { s[d] = if i.b == 1 { NONE_SET } else { 0xffff_ffff }; return NIL }
+            mem.reserve(by << 16)
+            for _ in 0..by << 16 { mem.push(0) }
+            w.mems[w.mem].grew = true
+            s[d] = was
+        },
+        .MemFill => {
+            let to = s[at]
+            let n = s[at + 2]
+            let v = s[at + 1].to_u8()
+            let was = w.mem
+            w.swap_mem(mut mem, i.b)
+            let fine = within(to, n, mem.len())
+            if fine { for k in to..to + n { mem[k] = v } }
+            w.swap_mem(mut mem, was)
+            if !fine { return 1 }
+        },
+        .MemCopy => {
+            let to = s[at]
+            let from = s[at + 1]
+            let n = s[at + 2]
+            let was = w.mem
+            let fine = false
+            if i.d == i.b {
+                w.swap_mem(mut mem, i.d)
+                fine = within(to, n, mem.len()) && within(from, n, mem.len())
+                if fine && n > 0 { mem.copy_within(to, from, n) }
+            } else {
+                w.swap_mem(mut mem, i.b)
+                fine = within(from, n, mem.len())
+                let part: Vec<u8> = if fine { std.slice.to_vec(mem[from..from + n]) } else { [] }
+                w.swap_mem(mut mem, i.d)
+                fine = fine && within(to, n, mem.len())
+                if fine { for k in 0..n { mem[to + k] = part[k] } }
+            }
+            w.swap_mem(mut mem, was)
+            if !fine { return 1 }
+        },
+        .MemInit => {
+            let to = s[at]
+            let from = s[at + 1]
+            let n = s[at + 2]
+            let was = w.mem
+            w.swap_mem(mut mem, i.d)
+            let fine = within(to, n, mem.len()) && within(from, n, w.datas[i.b].len())
+            if fine { for k in 0..n { mem[to + k] = w.datas[i.b][from + k] } }
+            w.swap_mem(mut mem, was)
+            if !fine { return 1 }
+        },
+        .DataDrop => { w.datas[i.b] = [] },
+        .TabGet => { let k = s[at]; if k >= w.tables[i.b].items.len() { return 5 }; s[d] = w.tables[i.b].items[k] },
+        .TabSet => { let k = s[at]; if k >= w.tables[i.b].items.len() { return 5 }; w.tables[i.b].items[k] = s[d] },
+        .TabSize => { s[d] = w.tables[i.b].items.len() },
+        .TabGrow => {
+            let v = s[at]
+            let n = s[at + 1]
+            s[d] = if w.grow_table(i.b, n, v) is .Some(was) { was } else if more.a == 1 { NONE_SET } else { 0xffff_ffff }
+        },
+        .TabFill => {
+            let to = s[at]
+            let v = s[at + 1]
+            let n = s[at + 2]
+            if !within(to, n, w.tables[i.b].items.len()) { return 5 }
+            for k in to..to + n { w.tables[i.b].items[k] = v }
+        },
+        .TabCopy => {
+            let to = s[at]
+            let from = s[at + 1]
+            let n = s[at + 2]
+            if !within(to, n, w.tables[i.d].items.len()) || !within(from, n, w.tables[i.b].items.len()) { return 5 }
+            if i.d == i.b { if n > 0 { w.tables[i.d].items.copy_within(to, from, n) } } else { for k in 0..n { w.tables[i.d].items[to + k] = w.tables[i.b].items[from + k] } }
+        },
+        .TabInit => {
+            let to = s[at]
+            let from = s[at + 1]
+            let n = s[at + 2]
+            if !within(to, n, w.tables[i.d].items.len()) || !within(from, n, w.elems[i.b].len()) { return 5 }
+            for k in 0..n { w.tables[i.d].items[to + k] = w.elems[i.b][from + k] }
+        },
+        .ElemDrop => { w.elems[i.b] = [] },
+        .StructNew => {
+            let n = w.types.defs[i.b].size().to_u64()
+            let l: Vec<u64> = Vec.with_capacity(n)
+            for k in 0..n { l.push(s[at + k]) }
+            s[d] = w.make(i.b, NIL, move l)
+        },
+        .StructPlain => {
+            let n = w.types.defs[i.b].size().to_u64()
+            let l: Vec<u64> = Vec.with_capacity(n)
+            for _ in 0..n { l.push(0) }
+            s[d] = w.make(i.b, NIL, move l)
+        },
+        .StructGet2 => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            s[d] = w.cells[index_of(v)].items[i.b]
+            s[d + 1] = w.cells[index_of(v)].items[i.b + 1]
+        },
+        .StructSet2 => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            w.cells[index_of(v)].items[i.b] = s[d]
+            w.cells[index_of(v)].items[i.b + 1] = s[d + 1]
+        },
+        .ArrayNew | .ArrayPlain => {
+            let wide = width(w.types.defs[i.b].fields[0].ty).to_u64()
+            let full = i.op is .ArrayNew
+            let n = s[if full { at + wide } else { at }]
+            if n > MOST_ITEMS { return 13 }
+            let (x, y): (u64, u64) = if full { (s[at], s[at + wide - 1]) } else { (0, 0) }
+            let l: Vec<u64> = Vec.with_capacity(n * wide)
+            for _ in 0..n { l.push(x); if wide == 2 { l.push(y) } }
+            s[d] = w.make(i.b, NIL, move l)
+        },
+        .ArrayFixed => {
+            let n = more.a.to_u64() * width(w.types.defs[i.b].fields[0].ty).to_u64()
+            let l: Vec<u64> = Vec.with_capacity(n)
+            for k in 0..n { l.push(s[at + k]) }
+            s[d] = w.make(i.b, NIL, move l)
+        },
+        .ArrayData => {
+            let ty = w.types.defs[more.a].fields[0].ty
+            let from = s[at]
+            let n = s[at + 1]
+            if !within(from, n * size_of(ty), w.datas[i.b].len()) { return 1 }
+            let l = w.from_data(i.b, from, n, ty)
+            s[d] = w.make(more.a, NIL, move l)
+        },
+        .ArrayElem => {
+            let from = s[at]
+            let n = s[at + 1]
+            if !within(from, n, w.elems[i.b].len()) { return 5 }
+            let l: Vec<u64> = Vec.with_capacity(n)
+            for k in from..from + n { l.push(w.elems[i.b][k]) }
+            s[d] = w.make(more.a, NIL, move l)
+        },
+        .ArrayLen => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            let t = w.cells[index_of(v)].ty
+            s[d] = w.cells[index_of(v)].items.len() / width(w.types.defs[t].fields[0].ty).to_u64()
+        },
+        .ArrayGet2 => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            let k = s[fp + i.b.to_u64()] * 2
+            if k >= w.cells[index_of(v)].items.len() { return 12 }
+            s[d] = w.cells[index_of(v)].items[k]
+            s[d + 1] = w.cells[index_of(v)].items[k + 1]
+        },
+        .ArraySet2 => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            let k = s[fp + i.b.to_u64()] * 2
+            if k >= w.cells[index_of(v)].items.len() { return 12 }
+            w.cells[index_of(v)].items[k] = s[d]
+            w.cells[index_of(v)].items[k + 1] = s[d + 1]
+        },
+        .ArrayFill => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            let wide = i.b.to_u64()
+            let from = s[at + 1] * wide
+            let n = s[at + 2 + wide] * wide
+            if !within(from, n, w.cells[index_of(v)].items.len()) { return 12 }
+            for k in 0..n { w.cells[index_of(v)].items[from + k] = s[at + 2 + k % wide] }
+        },
+        .ArrayCopy => {
+            let to = s[at]
+            let from = s[at + 2]
+            if to == 0 || from == 0 { return 10 }
+            let wide = i.b.to_u64()
+            let x = s[at + 1] * wide
+            let y = s[at + 3] * wide
+            let n = s[at + 4] * wide
+            if !within(x, n, w.cells[index_of(to)].items.len()) || !within(y, n, w.cells[index_of(from)].items.len()) { return 12 }
+            if to == from { if n > 0 { w.cells[index_of(to)].items.copy_within(x, y, n) } } else { for k in 0..n { w.cells[index_of(to)].items[x + k] = w.cells[index_of(from)].items[y + k] } }
+        },
+        .ArrayInitData | .ArrayInitElem => {
+            let v = s[at]
+            if v == 0 { return 10 }
+            let ty = w.types.defs[i.d].fields[0].ty
+            let wide = width(ty).to_u64()
+            let to = s[at + 1] * wide
+            let from = s[at + 2]
+            let n = s[at + 3]
+            if !within(to, n * wide, w.cells[index_of(v)].items.len()) { return 12 }
+            if i.op is .ArrayInitElem {
+                if !within(from, n, w.elems[i.b].len()) { return 5 }
+                for k in 0..n { w.cells[index_of(v)].items[to + k] = w.elems[i.b][from + k] }
+            } else {
+                if !within(from, n * size_of(ty), w.datas[i.b].len()) { return 1 }
+                let l = w.from_data(i.b, from, n, ty)
+                for k in 0..l.len() { w.cells[index_of(v)].items[to + k] = l[k] }
+            }
+        },
+        _ => return 14,
+    }
+    NIL
+}
+
+/// More pages than this can't be had, whatever a module says.
+pub const MOST_PAGES: u64 = 65536
+const MOST_ITEMS: u64 = 50_000_000
+pub const MOST_ENTRIES: u64 = 10_000_000
+
+/// How many bytes a value takes in memory.
+fn size_of(ty: u32) -> u64 { match ty { 6 => 1, 7 => 2, 1 | 3 => 4, 5 => 16, _ => 8 } }
+
+priv fn Store.from_data(w: Store, data: u32, from: u64, n: u64, ty: u32) -> Vec<u64> {
+    let l: Vec<u64> = Vec.with_capacity(n * width(ty).to_u64())
+    let size = std.num.min(size_of(ty), 8)
+    let at = from
+    for _ in 0..n * width(ty).to_u64() {
+        let v: u64 = 0
+        for k in 0..size { v |= w.datas[data][at + k].to_u64() << (k * 8) }
+        at += size
+        l.push(v)
+    }
+    l
+}
+
+/// Makes a table longer, and says how long it was, if it may be so long.
+pub fn Store.grow_table(mut w: Store, t: u32, n: u64, v: u64) -> Option<u64> {
+    let was = w.tables[t].items.len()
+    if n > MOST_ENTRIES || was + n > MOST_ENTRIES || was + n > w.tables[t].max { return .None }
+    for _ in 0..n { w.tables[t].items.push(v) }
+    .Some(was)
+}
+
+/// Makes a memory longer from outside, and says how many pages it had.
+pub fn Store.grow_mem(mut w: Store, m: u32, by: u64) -> Option<u64> {
+    let was = w.mems[m].bytes.len() >> 16
+    if by > MOST_PAGES || was + by > MOST_PAGES || was + by > w.mems[m].max { return .None }
+    w.mems[m].bytes.reserve(by << 16)
+    for _ in 0..by << 16 { w.mems[m].bytes.push(0) }
+    w.mems[m].grew = true
+    .Some(was)
+}

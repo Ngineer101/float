@@ -1,0 +1,33 @@
+/// The machine on its own, with a module written out by hand.
+namespace float.wasm
+
+/// `fac`: a recursive factorial of a 64-bit number.
+const FAC: [u8] = [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 126, 1, 126, 3, 2, 1, 0, 7, 7, 1, 3, 102, 97, 99, 0, 0, 10, 23, 1, 21, 0, 32, 0, 80, 4, 126, 66, 1, 5, 32, 0, 32, 0, 66, 1, 125, 16, 0, 126, 11, 11]
+
+test "runs a function that calls itself" {
+    let w = Store {}
+    let bytes: Vec<u8> = []
+    for b in FAC { bytes.push(b) }
+    let m = read(mut w.types, move bytes) catch { _ => { assert false; return } }
+    w.modules.push(move m)
+    let done = w.link(0, [])
+    assert done is .Ok(_)
+    w.reach(4)
+    w.stack[0] = 20
+    let was = w.enter(w.insts[0].exports[0], 0)
+    let end = w.run()
+    w.back(was)
+    assert end is .Done
+    assert w.stack[0] == 2_432_902_008_176_640_000
+}
+
+test "refuses a function that gives the wrong type" {
+    let types = Types {}
+    let bytes: Vec<u8> = []
+    for b in FAC { bytes.push(b) }
+    // `i64.const 1` becomes `i32.const 1`.
+    bytes[39] = 65
+    let bad = false
+    let _ = read(mut types, move bytes) catch { _ => { bad = true; Module {} } }
+    assert bad
+}

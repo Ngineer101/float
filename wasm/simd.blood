@@ -1,0 +1,270 @@
+/// Steps on sixteen bytes at once. They are done lane by lane, which is right if not fast.
+namespace float.wasm
+
+@derive(Copy)
+struct V { lo: u64, hi: u64 }
+
+@inline
+priv fn mask(size: u32) -> u64 { if size == 64 { NONE_SET } else { let one: u64 = 1; (one << size.to_u64()) - 1 } }
+
+/// Lane `i` of lanes of `size` bits.
+@inline
+priv fn V.lane(v: V, i: u32, size: u32) -> u64 {
+    let at = i * size
+    (if at < 64 { v.lo >> at.to_u64() } else { v.hi >> (at - 64).to_u64() }) & mask(size)
+}
+
+@inline
+priv fn V.with(v: V, i: u32, size: u32, x: u64) -> V {
+    let at = i * size
+    let m = mask(size)
+    if at < 64 { V { lo: (v.lo & ~(m << at.to_u64())) | ((x & m) << at.to_u64()), hi: v.hi } } else { V { lo: v.lo, hi: (v.hi & ~(m << (at - 64).to_u64())) | ((x & m) << (at - 64).to_u64()) } }
+}
+
+/// Carries on the sign of a lane.
+@inline
+priv fn sx(x: u64, size: u32) -> i64 { let k = 64 - size.to_u64(); (x << k).to_i64() >> k.to_i64() }
+
+@inline
+priv fn each(a: V, b: V, size: u32, f: |u64, u64| -> u64) -> V {
+    let r = V { lo: 0, hi: 0 }
+    for i in 0..128 / size { r = r.with(i, size, f(a.lane(i, size), b.lane(i, size))) }
+    r
+}
+
+priv fn yes(b: bool) -> u64 { if b { NONE_SET } else { 0 } }
+priv fn f32s(a: V, b: V, f: |f32, f32| -> f32) -> V { each(a, b, 32, |x: u64, y: u64| -> u64 { f(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())).to_bits().to_u64() }) }
+priv fn f64s(a: V, b: V, f: |f64, f64| -> f64) -> V { each(a, b, 64, |x: u64, y: u64| -> u64 { f(std.f64.from_bits(x), std.f64.from_bits(y)).to_bits() }) }
+
+/// Keeps a number within what fits.
+priv fn held(x: i64, lo: i64, hi: i64) -> u64 { (if x < lo { lo } else if x > hi { hi } else { x }).to_u64() }
+
+/// Two vectors made one of lanes half as wide.
+priv fn narrow_all(a: V, b: V, size: u32, lo: i64, hi: i64) -> V {
+    let r = V { lo: 0, hi: 0 }
+    let n = 128 / size
+    for i in 0..n { r = r.with(i, size / 2, held(sx(a.lane(i, size), size), lo, hi)); r = r.with(n + i, size / 2, held(sx(b.lane(i, size), size), lo, hi)) }
+    r
+}
+
+@inline
+priv fn wide_lane(v: V, i: u32, size: u32, signed: bool) -> u64 { let x = v.lane(i, size); if signed { sx(x, size).to_u64() } else { x } }
+
+/// One half of the lanes made twice as wide, of one vector or of the product of two.
+priv fn stretch(a: V, size: u32, high: bool, signed: bool) -> V {
+    let r = V { lo: 0, hi: 0 }
+    let n = 64 / size
+    for i in 0..n { r = r.with(i, size * 2, wide_lane(a, if high { n + i } else { i }, size, signed)) }
+    r
+}
+
+@overflow(wrap)
+priv fn stretch_mul(a: V, b: V, size: u32, high: bool, signed: bool) -> V { each(stretch(a, size, high, signed), stretch(b, size, high, signed), size * 2, |x: u64, y: u64| -> u64 { x * y }) }
+
+@overflow(wrap)
+priv fn pairs(a: V, size: u32, signed: bool) -> V {
+    let r = V { lo: 0, hi: 0 }
+    for i in 0..64 / size { r = r.with(i, size * 2, wide_lane(a, i * 2, size, signed) + wide_lane(a, i * 2 + 1, size, signed)) }
+    r
+}
+
+/// How two lanes compare: 0 equal, 1 not, 2 less, 3 more, 4 at most, 5 at least.
+priv fn compare(how: u32, x: i64, y: i64) -> bool { match how { 0 => x == y, 1 => x != y, 2 => x < y, 3 => x > y, 4 => x <= y, _ => x >= y } }
+priv fn compare_u(how: u32, x: u64, y: u64) -> bool { match how { 0 => x == y, 1 => x != y, 2 => x < y, 3 => x > y, 4 => x <= y, _ => x >= y } }
+priv fn compare_f(how: u32, x: f64, y: f64) -> bool { match how { 0 => x == y, 1 => x != y, 2 => x < y, 3 => x > y, 4 => x <= y, _ => x >= y } }
+
+/// The comparisons of whole numbers go: equal, not, less with and without signs, more, at most, at least.
+priv fn compare_all(a: V, b: V, size: u32, k: u32) -> V {
+    if k < 2 { return each(a, b, size, |x: u64, y: u64| -> u64 { yes(x == y && k == 0 || x != y && k == 1) }) }
+    let how = 2 + (k - 2) / 2
+    if k & 1 == 0 { each(a, b, size, |x: u64, y: u64| -> u64 { yes(compare(how, sx(x, size), sx(y, size))) }) } else { each(a, b, size, |x: u64, y: u64| -> u64 { yes(compare_u(how, x, y)) }) }
+}
+
+priv fn q15(x: i64, y: i64) -> u64 { held((x * y + 0x4000) >> 15, -32768, 32767) }
+
+priv fn round_all(v: V, wide: bool, how: u32) -> V {
+    if wide { f64s(v, v, |x: f64, y: f64| -> f64 { if y.is_nan() { y + y } else { match how { 0 => x.ceil(), 1 => x.floor(), 2 => x.trunc(), _ => x.round_ties_even() } } }) } else { f32s(v, v, |x: f32, y: f32| -> f32 { if y.is_nan() { y + y } else { match how { 0 => x.ceil(), 1 => x.floor(), 2 => x.trunc(), _ => x.round_ties_even() } } }) }
+}
+
+priv fn read_some(mem: Vec<u8>, at: u64, n: u64) -> u64 { let v: u64 = 0; for k in 0..n { v |= mem[at + k].to_u64() << (k * 8) }; v }
+priv fn write_some(mut mem: Vec<u8>, at: u64, n: u64, v: u64) { for k in 0..n { mem[at + k] = (v >> (k * 8)).to_u8() } }
+
+/// Takes one step. `a`, `b` and `d` are places of the stack; `c` is another, counted from `fp`, or a
+/// lane. False when it goes outside of the memory.
+@overflow(wrap)
+fn simd(mut s: Vec<u64>, mut mem: Vec<u8>, op: u32, d: u64, a: u64, b: u64, c: u32, fp: u64, more: [u32; 4]) -> bool {
+    if op <= 11 || op >= 84 && op <= 93 {
+        let at = s[a]
+        let n: u64 = match op { 0 | 11 => 16, 7 => 1, 8 => 2, 9 | 92 => 4, 1 | 2 | 3 | 4 | 5 | 6 | 10 | 93 => 8, _ => (1 << ((op - 84) & 3)).to_u64() }
+        if at > mem.len() || !within(at + more[0].to_u64(), n, mem.len()) { return false }
+        at += more[0].to_u64()
+        if op == 11 { std.bytes.store_u64_le_slice(mut mem, at, s[b]); std.bytes.store_u64_le_slice(mut mem, at + 8, s[b + 1]); return true }
+        if op >= 88 && op <= 91 { write_some(mut mem, at, n, V { lo: s[b], hi: s[b + 1] }.lane(c, n.to_u32() * 8)); return true }
+        let r = V { lo: 0, hi: 0 }
+        match op {
+            0 => { r = V { lo: std.bytes.load_u64_le(mem, at), hi: std.bytes.load_u64_le(mem, at + 8) } },
+            1 | 2 | 3 | 4 | 5 | 6 => { r = stretch(V { lo: std.bytes.load_u64_le(mem, at), hi: 0 }, match op { 1 | 2 => 8, 3 | 4 => 16, _ => 32 }, false, op & 1 != 0) },
+            7 | 8 | 9 | 10 => { let v = read_some(mem, at, n); for i in 0..(16 / n).to_u32() { r = r.with(i, n.to_u32() * 8, v) } },
+            92 | 93 => { r.lo = read_some(mem, at, n) },
+            _ => { r = V { lo: s[b], hi: s[b + 1] }.with(c, n.to_u32() * 8, read_some(mem, at, n)) },
+        }
+        s[d] = r.lo
+        s[d + 1] = r.hi
+        return true
+    }
+    if op >= 15 && op <= 20 {
+        let size: u32 = match op { 15 => 8, 16 => 16, 17 | 19 => 32, _ => 64 }
+        let r = V { lo: 0, hi: 0 }
+        for i in 0..128 / size { r = r.with(i, size, s[a]) }
+        s[d] = r.lo
+        s[d + 1] = r.hi
+        return true
+    }
+    let x = V { lo: s[a], hi: s[a + 1] }
+    let lane = more[0]
+    match op {
+        21 => { s[d] = x.lane(lane, 8).to_i8().to_i32().to_u32().to_u64(); return true },
+        22 => { s[d] = x.lane(lane, 8); return true },
+        24 => { s[d] = x.lane(lane, 16).to_i16().to_i32().to_u32().to_u64(); return true },
+        25 => { s[d] = x.lane(lane, 16); return true },
+        27 | 31 => { s[d] = x.lane(lane, 32); return true },
+        29 | 33 => { s[d] = x.lane(lane, 64); return true },
+        83 => { s[d] = if x.lo | x.hi != 0 { 1 } else { 0 }; return true },
+        99 | 131 | 163 | 195 | 100 | 132 | 164 | 196 => {
+            let size: u32 = match op { 99 | 100 => 8, 131 | 132 => 16, 163 | 164 => 32, _ => 64 }
+            let all: u64 = 1
+            let bits: u64 = 0
+            for i in 0..128 / size { let v = x.lane(i, size); if v == 0 { all = 0 }; bits |= (v >> (size - 1).to_u64()) << i.to_u64() }
+            s[d] = if op & 1 == 1 { all } else { bits }
+            return true
+        },
+        _ => {},
+    }
+    if op >= 23 && op <= 34 {
+        let r = x.with(lane, match op { 23 => 8, 26 => 16, 28 | 32 => 32, _ => 64 }, s[b])
+        s[d] = r.lo
+        s[d + 1] = r.hi
+        return true
+    }
+    let shift = op >= 107 && op <= 109 || op >= 139 && op <= 141 || op >= 171 && op <= 173 || op >= 203 && op <= 205
+    let y = if shift || b + 1 >= s.len() { V { lo: s[b], hi: 0 } } else { V { lo: s[b], hi: s[b + 1] } }
+    let k = y.lo
+    let r = match op {
+        13 => {
+            let r = V { lo: 0, hi: 0 }
+            for i in 0..16 { let from = more[i >> 2] >> ((i.to_u32() & 3) * 8) & 31; r = r.with(i.to_u32(), 8, if from < 16 { x.lane(from, 8) } else { y.lane(from - 16, 8) }) }
+            r
+        },
+        14 | 256 => { let r = V { lo: 0, hi: 0 }; for i in 0..16 { let from = y.lane(i.to_u32(), 8); r = r.with(i.to_u32(), 8, if from < 16 { x.lane(from.to_u32(), 8) } else { 0 }) }; r },
+        77 => V { lo: ~x.lo, hi: ~x.hi },
+        78 => V { lo: x.lo & y.lo, hi: x.hi & y.hi },
+        79 => V { lo: x.lo & ~y.lo, hi: x.hi & ~y.hi },
+        80 => V { lo: x.lo | y.lo, hi: x.hi | y.hi },
+        81 => V { lo: x.lo ^ y.lo, hi: x.hi ^ y.hi },
+        82 | 265 | 266 | 267 | 268 => { let z = V { lo: s[fp + c.to_u64()], hi: s[fp + c.to_u64() + 1] }; V { lo: (x.lo & z.lo) | (y.lo & ~z.lo), hi: (x.hi & z.hi) | (y.hi & ~z.hi) } },
+        94 => V { lo: std.f64.from_bits(x.lo).to_f32().to_bits().to_u64() | (std.f64.from_bits(x.hi).to_f32().to_bits().to_u64() << 32), hi: 0 },
+        95 => V { lo: std.f32.from_bits(x.lo.to_u32()).to_f64().to_bits(), hi: std.f32.from_bits((x.lo >> 32).to_u32()).to_f64().to_bits() },
+        96 | 128 | 160 | 192 => { let z: u32 = 8 << ((op - 96) / 32); each(x, x, z, |v: u64, _: u64| -> u64 { let q = sx(v, z); (if q < 0 { 0 - q } else { q }).to_u64() }) },
+        97 | 129 | 161 | 193 => { let z: u32 = 8 << ((op - 97) / 32); each(x, x, z, |v: u64, _: u64| -> u64 { 0 - v }) },
+        98 => each(x, x, 8, |v: u64, _: u64| -> u64 { v.popcount() }),
+        101 => narrow_all(x, y, 16, -128, 127),
+        102 => narrow_all(x, y, 16, 0, 255),
+        133 => narrow_all(x, y, 32, -32768, 32767),
+        134 => narrow_all(x, y, 32, 0, 65535),
+        103 | 104 | 105 | 106 => round_all(x, false, op - 103),
+        116 => round_all(x, true, 0),
+        117 => round_all(x, true, 1),
+        122 => round_all(x, true, 2),
+        148 => round_all(x, true, 3),
+        107 | 139 | 171 | 203 => { let z: u32 = 8 << ((op - 107) / 32); each(x, x, z, |v: u64, _: u64| -> u64 { v << (k & (z - 1).to_u64()) }) },
+        108 | 140 | 172 | 204 => { let z: u32 = 8 << ((op - 108) / 32); each(x, x, z, |v: u64, _: u64| -> u64 { (sx(v, z) >> (k & (z - 1).to_u64()).to_i64()).to_u64() }) },
+        109 | 141 | 173 | 205 => { let z: u32 = 8 << ((op - 109) / 32); each(x, x, z, |v: u64, _: u64| -> u64 { v >> (k & (z - 1).to_u64()) }) },
+        110 | 142 | 174 | 206 => { let z: u32 = 8 << ((op - 110) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { p + q }) },
+        113 | 145 | 177 | 209 => { let z: u32 = 8 << ((op - 113) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { p - q }) },
+        149 | 181 | 213 => { let z: u32 = 16 << ((op - 149) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { p * q }) },
+        111 => each(x, y, 8, |p: u64, q: u64| -> u64 { held(sx(p, 8) + sx(q, 8), -128, 127) }),
+        112 => each(x, y, 8, |p: u64, q: u64| -> u64 { std.num.min(p + q, 255) }),
+        114 => each(x, y, 8, |p: u64, q: u64| -> u64 { held(sx(p, 8) - sx(q, 8), -128, 127) }),
+        115 => each(x, y, 8, |p: u64, q: u64| -> u64 { if p > q { p - q } else { 0 } }),
+        143 => each(x, y, 16, |p: u64, q: u64| -> u64 { held(sx(p, 16) + sx(q, 16), -32768, 32767) }),
+        144 => each(x, y, 16, |p: u64, q: u64| -> u64 { std.num.min(p + q, 65535) }),
+        146 => each(x, y, 16, |p: u64, q: u64| -> u64 { held(sx(p, 16) - sx(q, 16), -32768, 32767) }),
+        147 => each(x, y, 16, |p: u64, q: u64| -> u64 { if p > q { p - q } else { 0 } }),
+        118 | 150 | 182 => { let z: u32 = 8 << ((op - 118) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { if sx(p, z) < sx(q, z) { p } else { q } }) },
+        119 | 151 | 183 => { let z: u32 = 8 << ((op - 119) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { std.num.min(p, q) }) },
+        120 | 152 | 184 => { let z: u32 = 8 << ((op - 120) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { if sx(p, z) > sx(q, z) { p } else { q } }) },
+        121 | 153 | 185 => { let z: u32 = 8 << ((op - 121) / 32); each(x, y, z, |p: u64, q: u64| -> u64 { std.num.max(p, q) }) },
+        123 | 155 => { let z: u32 = if op == 123 { 8 } else { 16 }; each(x, y, z, |p: u64, q: u64| -> u64 { (p + q + 1) >> 1 }) },
+        124 | 125 => pairs(x, 8, op == 124),
+        126 | 127 => pairs(x, 16, op == 126),
+        130 | 273 => each(x, y, 16, |p: u64, q: u64| -> u64 { q15(sx(p, 16), sx(q, 16)) }),
+        135 | 136 | 137 | 138 => stretch(x, 8, op & 1 == 0, op < 137),
+        167 | 168 | 169 | 170 => stretch(x, 16, op & 1 == 0, op < 169),
+        199 | 200 | 201 | 202 => stretch(x, 32, op & 1 == 0, op < 201),
+        156 | 157 | 158 | 159 => stretch_mul(x, y, 8, op & 1 == 1, op < 158),
+        188 | 189 | 190 | 191 => stretch_mul(x, y, 16, op & 1 == 1, op < 190),
+        220 | 221 | 222 | 223 => stretch_mul(x, y, 32, op & 1 == 1, op < 222),
+        186 => { let r = V { lo: 0, hi: 0 }; for i in 0..4 { let j = i.to_u32() * 2; r = r.with(i.to_u32(), 32, (sx(x.lane(j, 16), 16) * sx(y.lane(j, 16), 16) + sx(x.lane(j + 1, 16), 16) * sx(y.lane(j + 1, 16), 16)).to_u64()) }; r },
+        274 => small_dot(x, y),
+        275 => { let z = V { lo: s[fp + c.to_u64()], hi: s[fp + c.to_u64() + 1] }; each(pairs(small_dot(x, y), 16, true), z, 32, |p: u64, q: u64| -> u64 { p + q }) },
+        214 => compare_all(x, y, 64, 0),
+        215 => compare_all(x, y, 64, 1),
+        216 | 217 | 218 | 219 => compare_all(x, y, 64, 2 + (op - 216) * 2),
+        224 | 236 => { let w = op == 236; each(x, x, if w { 64 } else { 32 }, |v: u64, _: u64| -> u64 { if w { v & 0x7fff_ffff_ffff_ffff } else { v & 0x7fff_ffff } }) },
+        225 | 237 => { let w = op == 237; each(x, x, if w { 64 } else { 32 }, |v: u64, _: u64| -> u64 { if w { v ^ 0x8000_0000_0000_0000 } else { v ^ 0x8000_0000 } }) },
+        227 => f32s(x, x, |p: f32, _: f32| -> f32 { p.sqrt() }),
+        228 => f32s(x, y, |p: f32, q: f32| -> f32 { p + q }),
+        229 => f32s(x, y, |p: f32, q: f32| -> f32 { p - q }),
+        230 => f32s(x, y, |p: f32, q: f32| -> f32 { p * q }),
+        231 => f32s(x, y, |p: f32, q: f32| -> f32 { p / q }),
+        232 | 269 => f32s(x, y, |p: f32, q: f32| -> f32 { low32(p, q) }),
+        233 | 270 => f32s(x, y, |p: f32, q: f32| -> f32 { high32(p, q) }),
+        234 => f32s(x, y, |p: f32, q: f32| -> f32 { if q < p { q } else { p } }),
+        235 => f32s(x, y, |p: f32, q: f32| -> f32 { if p < q { q } else { p } }),
+        239 => f64s(x, x, |p: f64, _: f64| -> f64 { p.sqrt() }),
+        240 => f64s(x, y, |p: f64, q: f64| -> f64 { p + q }),
+        241 => f64s(x, y, |p: f64, q: f64| -> f64 { p - q }),
+        242 => f64s(x, y, |p: f64, q: f64| -> f64 { p * q }),
+        243 => f64s(x, y, |p: f64, q: f64| -> f64 { p / q }),
+        244 | 271 => f64s(x, y, |p: f64, q: f64| -> f64 { low64(p, q) }),
+        245 | 272 => f64s(x, y, |p: f64, q: f64| -> f64 { high64(p, q) }),
+        246 => f64s(x, y, |p: f64, q: f64| -> f64 { if q < p { q } else { p } }),
+        247 => f64s(x, y, |p: f64, q: f64| -> f64 { if p < q { q } else { p } }),
+        248 | 257 => each(x, x, 32, |v: u64, _: u64| -> u64 { std.f32.from_bits(v.to_u32()).to_i32().to_u32().to_u64() }),
+        249 | 258 => each(x, x, 32, |v: u64, _: u64| -> u64 { std.f32.from_bits(v.to_u32()).to_u32().to_u64() }),
+        250 => each(x, x, 32, |v: u64, _: u64| -> u64 { v.to_i32().to_f32().to_bits().to_u64() }),
+        251 => each(x, x, 32, |v: u64, _: u64| -> u64 { v.to_u32().to_f32().to_bits().to_u64() }),
+        252 | 259 => V { lo: std.f64.from_bits(x.lo).to_i32().to_u32().to_u64() | (std.f64.from_bits(x.hi).to_i32().to_u32().to_u64() << 32), hi: 0 },
+        253 | 260 => V { lo: std.f64.from_bits(x.lo).to_u32().to_u64() | (std.f64.from_bits(x.hi).to_u32().to_u64() << 32), hi: 0 },
+        254 => V { lo: x.lo.to_i32().to_f64().to_bits(), hi: (x.lo >> 32).to_i32().to_f64().to_bits() },
+        255 => V { lo: x.lo.to_u32().to_f64().to_bits(), hi: (x.lo >> 32).to_u32().to_f64().to_bits() },
+        261 | 262 => {
+            let z = V { lo: s[fp + c.to_u64()], hi: s[fp + c.to_u64() + 1] }
+            let turn: f32 = if op == 262 { -1.0 } else { 1.0 }
+            f32s(f32s(x, y, |p: f32, q: f32| -> f32 { turn * p * q }), z, |p: f32, q: f32| -> f32 { p + q })
+        },
+        263 | 264 => {
+            let z = V { lo: s[fp + c.to_u64()], hi: s[fp + c.to_u64() + 1] }
+            let turn: f64 = if op == 264 { -1.0 } else { 1.0 }
+            f64s(f64s(x, y, |p: f64, q: f64| -> f64 { turn * p * q }), z, |p: f64, q: f64| -> f64 { p + q })
+        },
+        _ => {
+            if op >= 35 && op <= 44 { compare_all(x, y, 8, op - 35) } else if op <= 54 { compare_all(x, y, 16, op - 45) } else if op <= 64 { compare_all(x, y, 32, op - 55) } else if op <= 70 {
+                let how = op - 65
+                each(x, y, 32, |p: u64, q: u64| -> u64 { yes(compare_f(how, std.f32.from_bits(p.to_u32()).to_f64(), std.f32.from_bits(q.to_u32()).to_f64())) })
+            } else {
+                let how = op - 71
+                each(x, y, 64, |p: u64, q: u64| -> u64 { yes(compare_f(how, std.f64.from_bits(p), std.f64.from_bits(q))) })
+            }
+        },
+    }
+    s[d] = r.lo
+    s[d + 1] = r.hi
+    true
+}
+
+priv fn small_dot(x: V, y: V) -> V {
+    let r = V { lo: 0, hi: 0 }
+    for i in 0..8 { let j = i.to_u32() * 2; r = r.with(i.to_u32(), 16, held(sx(x.lane(j, 8), 8) * sx(y.lane(j, 8), 8) + sx(x.lane(j + 1, 8), 8) * sx(y.lane(j + 1, 8), 8), -32768, 32767)) }
+    r
+}

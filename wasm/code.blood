@@ -1,0 +1,646 @@
+/// What functions are turned into. Every step names the places it works on, counted from the start
+/// of its function's part of the stack, so nothing is pushed or popped while it runs.
+namespace float.wasm
+
+@derive(Copy)
+pub enum Op {
+    /// Leaves the machine.
+    Halt
+    /// Stops with the reason `a`.
+    Trap
+    /// Carries further operands of the step before it.
+    More
+    /// Makes room for `d` places, and clears those from `a` to `b`.
+    Enter
+    /// Goes back to the caller; the results lie at the start, or one of them at `a`.
+    Ret
+    Ret1
+    /// These go on at `d`.
+    Br
+    BrIf
+    BrNot
+    /// One of the `b` + 1 steps that follow, by the number in `a`.
+    BrTable
+    /// Goes to `d` if `a` is of type `b`, or if it is not.
+    BrCast
+    BrCastFail
+    /// Compares `a` with `b`, or with the number `b`, and goes to `d` if it is so.
+    BrI32Eq
+    BrI32EqI
+    BrI32Ne
+    BrI32NeI
+    BrI32LtS
+    BrI32LtSI
+    BrI32LtU
+    BrI32LtUI
+    BrI32GtS
+    BrI32GtSI
+    BrI32GtU
+    BrI32GtUI
+    BrI32LeS
+    BrI32LeSI
+    BrI32LeU
+    BrI32LeUI
+    BrI32GeS
+    BrI32GeSI
+    BrI32GeU
+    BrI32GeUI
+    BrI64Eq
+    BrI64EqI
+    BrI64Ne
+    BrI64NeI
+    BrI64LtS
+    BrI64LtSI
+    BrI64LtU
+    BrI64LtUI
+    BrI64GtS
+    BrI64GtSI
+    BrI64GtU
+    BrI64GtUI
+    BrI64LeS
+    BrI64LeSI
+    BrI64LeU
+    BrI64LeUI
+    BrI64GeS
+    BrI64GeSI
+    BrI64GeU
+    BrI64GeUI
+    /// Calls the code at `a`, whose part of the stack begins at `d`.
+    Call
+    /// Calls the function with the address `a`.
+    CallAt
+    /// Calls what `a` leads to; the second leaves this function first.
+    CallRef
+    TailRef
+    TailAt
+    /// Looks up what is at `a` in table `b`, and that it is of the type that follows.
+    Pick
+    /// Moves `a` places down from `d` to the start.
+    Slide
+    /// Throws the tag `b` with what lies from `a`, or what `a` leads to.
+    Throw
+    ThrowRef
+    Const
+    Copy
+    Copy2
+    Select
+    Select2
+    /// A reference to function `a`.
+    RefFunc
+    /// Stops if `a` is null.
+    SureRef
+    GlobalGet
+    GlobalGet2
+    GlobalSet
+    GlobalSet2
+    /// What follows is about memory `a`.
+    UseMem
+    MemSize
+    MemGrow
+    MemCopy
+    MemFill
+    MemInit
+    DataDrop
+    TabGet
+    TabSet
+    TabSize
+    TabGrow
+    TabFill
+    TabCopy
+    TabInit
+    ElemDrop
+    /// Loads from `a` + `b`, and stores `d` there.
+    Load8U
+    Load8S32
+    Load8S64
+    Load16U
+    Load16S32
+    Load16S64
+    Load32U
+    Load32S
+    Load64
+    Store8
+    Store16
+    Store32
+    Store64
+    I32Clz
+    I32Ctz
+    I32Popcnt
+    I32Add
+    I32Sub
+    I32Mul
+    I32DivS
+    I32DivU
+    I32RemS
+    I32RemU
+    I32Shl
+    I32ShrS
+    I32ShrU
+    I32Rotl
+    I32Rotr
+    I32Eq
+    I32Ne
+    I32LtS
+    I32LtU
+    I32GtS
+    I32GtU
+    I32LeS
+    I32LeU
+    I32GeS
+    I32GeU
+    I32AddI
+    I32MulI
+    I32ShlI
+    I32ShrSI
+    I32ShrUI
+    I32EqI
+    I32NeI
+    I32LtSI
+    I32LtUI
+    I32GtSI
+    I32GtUI
+    I32LeSI
+    I32LeUI
+    I32GeSI
+    I32GeUI
+    I64Clz
+    I64Ctz
+    I64Popcnt
+    I64Add
+    I64Sub
+    I64Mul
+    I64DivS
+    I64DivU
+    I64RemS
+    I64RemU
+    I64Shl
+    I64ShrS
+    I64ShrU
+    I64Rotl
+    I64Rotr
+    I64Eq
+    I64Ne
+    I64LtS
+    I64LtU
+    I64GtS
+    I64GtU
+    I64LeS
+    I64LeU
+    I64GeS
+    I64GeU
+    I64AddI
+    I64MulI
+    I64ShlI
+    I64ShrSI
+    I64ShrUI
+    I64EqI
+    I64NeI
+    I64LtSI
+    I64LtUI
+    I64GtSI
+    I64GtUI
+    I64LeSI
+    I64LeUI
+    I64GeSI
+    I64GeUI
+    /// These serve both sizes of whole numbers.
+    And
+    Or
+    Xor
+    AndI
+    OrI
+    XorI
+    F32Abs
+    F32Neg
+    F32Ceil
+    F32Floor
+    F32Trunc
+    F32Nearest
+    F32Sqrt
+    F32Add
+    F32Sub
+    F32Mul
+    F32Div
+    F32Min
+    F32Max
+    F32Copysign
+    F32Eq
+    F32Ne
+    F32Lt
+    F32Gt
+    F32Le
+    F32Ge
+    F64Abs
+    F64Neg
+    F64Ceil
+    F64Floor
+    F64Trunc
+    F64Nearest
+    F64Sqrt
+    F64Add
+    F64Sub
+    F64Mul
+    F64Div
+    F64Min
+    F64Max
+    F64Copysign
+    F64Eq
+    F64Ne
+    F64Lt
+    F64Gt
+    F64Le
+    F64Ge
+    /// Signs carried on, and the lower half alone.
+    I32Ext8
+    I32Ext16
+    I64Ext8
+    I64Ext16
+    I64Ext32
+    Low
+    I32TruncF32S
+    I32TruncF32SSat
+    I32TruncF32U
+    I32TruncF32USat
+    I32TruncF64S
+    I32TruncF64SSat
+    I32TruncF64U
+    I32TruncF64USat
+    I64TruncF32S
+    I64TruncF32SSat
+    I64TruncF32U
+    I64TruncF32USat
+    I64TruncF64S
+    I64TruncF64SSat
+    I64TruncF64U
+    I64TruncF64USat
+    F32FromI32S
+    F32FromI32U
+    F32FromI64S
+    F32FromI64U
+    F64FromI32S
+    F64FromI32U
+    F64FromI64S
+    F64FromI64U
+    F32FromF64
+    F64FromF32
+    StructNew
+    StructPlain
+    StructGet
+    StructGet2
+    StructSet
+    StructSet2
+    ArrayNew
+    ArrayPlain
+    ArrayFixed
+    ArrayData
+    ArrayElem
+    ArrayGet
+    ArrayGet2
+    ArraySet
+    ArraySet2
+    ArrayLen
+    ArrayFill
+    ArrayCopy
+    ArrayInitData
+    ArrayInitElem
+    RefTest
+    RefCast
+    RefI31
+    I31GetS
+    I31GetU
+    /// One of the many steps on sixteen bytes at once; which, and more operands, follow.
+    Simd
+}
+
+@derive(Copy)
+pub struct Ins { op: Op, d: u32 = 0, a: u32 = 0, b: u32 = 0 }
+
+/// What catches exceptions between two steps.
+@derive(Copy)
+struct Hand {
+    from: u32
+    to: u32
+    /// The tag it is for, or `NIL` for all.
+    tag: u32
+    /// Where it goes on, and where what was thrown is put.
+    go: u32 = 0
+    at: u32 = 0
+    /// Whether a reference to the exception is put after what it carries, before it, or nowhere.
+    keep: Keep = .No
+    /// The block it belongs to, and for one that only hands on, the block to go on from.
+    block: u32 = 0
+    past: u32 = 0
+}
+
+@derive(Copy)
+enum Keep { No, After, Before }
+
+/// The branch that does what a comparison and a branch on it do, or `.Halt`.
+fn branch_on(op: Op) -> Op {
+    match op {
+        .I32Eq => .BrI32Eq,
+        .I32EqI => .BrI32EqI,
+        .I32Ne => .BrI32Ne,
+        .I32NeI => .BrI32NeI,
+        .I32LtS => .BrI32LtS,
+        .I32LtSI => .BrI32LtSI,
+        .I32LtU => .BrI32LtU,
+        .I32LtUI => .BrI32LtUI,
+        .I32GtS => .BrI32GtS,
+        .I32GtSI => .BrI32GtSI,
+        .I32GtU => .BrI32GtU,
+        .I32GtUI => .BrI32GtUI,
+        .I32LeS => .BrI32LeS,
+        .I32LeSI => .BrI32LeSI,
+        .I32LeU => .BrI32LeU,
+        .I32LeUI => .BrI32LeUI,
+        .I32GeS => .BrI32GeS,
+        .I32GeSI => .BrI32GeSI,
+        .I32GeU => .BrI32GeU,
+        .I32GeUI => .BrI32GeUI,
+        .I64Eq => .BrI64Eq,
+        .I64EqI => .BrI64EqI,
+        .I64Ne => .BrI64Ne,
+        .I64NeI => .BrI64NeI,
+        .I64LtS => .BrI64LtS,
+        .I64LtSI => .BrI64LtSI,
+        .I64LtU => .BrI64LtU,
+        .I64LtUI => .BrI64LtUI,
+        .I64GtS => .BrI64GtS,
+        .I64GtSI => .BrI64GtSI,
+        .I64GtU => .BrI64GtU,
+        .I64GtUI => .BrI64GtUI,
+        .I64LeS => .BrI64LeS,
+        .I64LeSI => .BrI64LeSI,
+        .I64LeU => .BrI64LeU,
+        .I64LeUI => .BrI64LeUI,
+        .I64GeS => .BrI64GeS,
+        .I64GeSI => .BrI64GeSI,
+        .I64GeU => .BrI64GeU,
+        .I64GeUI => .BrI64GeUI,
+        _ => .Halt,
+    }
+}
+
+/// The branch that is taken exactly when another isn't.
+fn turned(op: Op) -> Op {
+    match op {
+        .BrIf => .BrNot,
+        .BrNot => .BrIf,
+        .BrCast => .BrCastFail,
+        .BrCastFail => .BrCast,
+        .BrI32Eq => .BrI32Ne,
+        .BrI32EqI => .BrI32NeI,
+        .BrI32Ne => .BrI32Eq,
+        .BrI32NeI => .BrI32EqI,
+        .BrI32LtS => .BrI32GeS,
+        .BrI32LtSI => .BrI32GeSI,
+        .BrI32LtU => .BrI32GeU,
+        .BrI32LtUI => .BrI32GeUI,
+        .BrI32GtS => .BrI32LeS,
+        .BrI32GtSI => .BrI32LeSI,
+        .BrI32GtU => .BrI32LeU,
+        .BrI32GtUI => .BrI32LeUI,
+        .BrI32LeS => .BrI32GtS,
+        .BrI32LeSI => .BrI32GtSI,
+        .BrI32LeU => .BrI32GtU,
+        .BrI32LeUI => .BrI32GtUI,
+        .BrI32GeS => .BrI32LtS,
+        .BrI32GeSI => .BrI32LtSI,
+        .BrI32GeU => .BrI32LtU,
+        .BrI32GeUI => .BrI32LtUI,
+        .BrI64Eq => .BrI64Ne,
+        .BrI64EqI => .BrI64NeI,
+        .BrI64Ne => .BrI64Eq,
+        .BrI64NeI => .BrI64EqI,
+        .BrI64LtS => .BrI64GeS,
+        .BrI64LtSI => .BrI64GeSI,
+        .BrI64LtU => .BrI64GeU,
+        .BrI64LtUI => .BrI64GeUI,
+        .BrI64GtS => .BrI64LeS,
+        .BrI64GtSI => .BrI64LeSI,
+        .BrI64GtU => .BrI64LeU,
+        .BrI64GtUI => .BrI64LeUI,
+        .BrI64LeS => .BrI64GtS,
+        .BrI64LeSI => .BrI64GtSI,
+        .BrI64LeU => .BrI64GtU,
+        .BrI64LeUI => .BrI64GtUI,
+        .BrI64GeS => .BrI64LtS,
+        .BrI64GeSI => .BrI64LtSI,
+        .BrI64GeU => .BrI64LtU,
+        .BrI64GeUI => .BrI64LtUI,
+        _ => op,
+    }
+}
+
+/// The step that takes its second operand as a number.
+fn with_number(op: Op) -> Op {
+    match op {
+        .And => .AndI,
+        .Or => .OrI,
+        .Xor => .XorI,
+        .I32Sub => .I32AddI,
+        .I32Add => .I32AddI,
+        .I32Mul => .I32MulI,
+        .I32Shl => .I32ShlI,
+        .I32ShrS => .I32ShrSI,
+        .I32ShrU => .I32ShrUI,
+        .I32Eq => .I32EqI,
+        .I32Ne => .I32NeI,
+        .I32LtS => .I32LtSI,
+        .I32LtU => .I32LtUI,
+        .I32GtS => .I32GtSI,
+        .I32GtU => .I32GtUI,
+        .I32LeS => .I32LeSI,
+        .I32LeU => .I32LeUI,
+        .I32GeS => .I32GeSI,
+        .I32GeU => .I32GeUI,
+        .I64Sub => .I64AddI,
+        .I64Add => .I64AddI,
+        .I64Mul => .I64MulI,
+        .I64Shl => .I64ShlI,
+        .I64ShrS => .I64ShrSI,
+        .I64ShrU => .I64ShrUI,
+        .I64Eq => .I64EqI,
+        .I64Ne => .I64NeI,
+        .I64LtS => .I64LtSI,
+        .I64LtU => .I64LtUI,
+        .I64GtS => .I64GtSI,
+        .I64GtU => .I64GtUI,
+        .I64LeS => .I64LeSI,
+        .I64LeU => .I64LeUI,
+        .I64GeS => .I64GeSI,
+        .I64GeU => .I64GeUI,
+        _ => .Halt,
+    }
+}
+
+/// The step that does the same with its operands the other way round.
+fn swapped(op: Op) -> Op {
+    match op {
+        .And | .Or | .Xor | .I32Add | .I32Mul | .I64Add | .I64Mul => op,
+        .I32Eq => .I32Eq,
+        .I32Ne => .I32Ne,
+        .I32LtS => .I32GtS,
+        .I32LtU => .I32GtU,
+        .I32GtS => .I32LtS,
+        .I32GtU => .I32LtU,
+        .I32LeS => .I32GeS,
+        .I32LeU => .I32GeU,
+        .I32GeS => .I32LeS,
+        .I32GeU => .I32LeU,
+        .I64Eq => .I64Eq,
+        .I64Ne => .I64Ne,
+        .I64LtS => .I64GtS,
+        .I64LtU => .I64GtU,
+        .I64GtS => .I64LtS,
+        .I64GtU => .I64LtU,
+        .I64LeS => .I64GeS,
+        .I64LeU => .I64GeU,
+        .I64GeS => .I64LeS,
+        .I64GeU => .I64LeU,
+        _ => .Halt,
+    }
+}
+
+/// A step that only takes numbers and gives one: which it is, what it takes, how many of them, and
+/// what it gives.
+@derive(Copy)
+struct Plain { op: Op, of: u32, n: u8, gives: u32 }
+
+fn plain(code: u8) -> Plain {
+    match code {
+        0x45 => Plain { op: .I32EqI, of: I32, n: 1, gives: I32 },
+        0x46 => Plain { op: .I32Eq, of: I32, n: 2, gives: I32 },
+        0x47 => Plain { op: .I32Ne, of: I32, n: 2, gives: I32 },
+        0x48 => Plain { op: .I32LtS, of: I32, n: 2, gives: I32 },
+        0x49 => Plain { op: .I32LtU, of: I32, n: 2, gives: I32 },
+        0x4a => Plain { op: .I32GtS, of: I32, n: 2, gives: I32 },
+        0x4b => Plain { op: .I32GtU, of: I32, n: 2, gives: I32 },
+        0x4c => Plain { op: .I32LeS, of: I32, n: 2, gives: I32 },
+        0x4d => Plain { op: .I32LeU, of: I32, n: 2, gives: I32 },
+        0x4e => Plain { op: .I32GeS, of: I32, n: 2, gives: I32 },
+        0x4f => Plain { op: .I32GeU, of: I32, n: 2, gives: I32 },
+        0x50 => Plain { op: .I64EqI, of: I64, n: 1, gives: I32 },
+        0x51 => Plain { op: .I64Eq, of: I64, n: 2, gives: I32 },
+        0x52 => Plain { op: .I64Ne, of: I64, n: 2, gives: I32 },
+        0x53 => Plain { op: .I64LtS, of: I64, n: 2, gives: I32 },
+        0x54 => Plain { op: .I64LtU, of: I64, n: 2, gives: I32 },
+        0x55 => Plain { op: .I64GtS, of: I64, n: 2, gives: I32 },
+        0x56 => Plain { op: .I64GtU, of: I64, n: 2, gives: I32 },
+        0x57 => Plain { op: .I64LeS, of: I64, n: 2, gives: I32 },
+        0x58 => Plain { op: .I64LeU, of: I64, n: 2, gives: I32 },
+        0x59 => Plain { op: .I64GeS, of: I64, n: 2, gives: I32 },
+        0x5a => Plain { op: .I64GeU, of: I64, n: 2, gives: I32 },
+        0x5b => Plain { op: .F32Eq, of: F32, n: 2, gives: I32 },
+        0x5c => Plain { op: .F32Ne, of: F32, n: 2, gives: I32 },
+        0x5d => Plain { op: .F32Lt, of: F32, n: 2, gives: I32 },
+        0x5e => Plain { op: .F32Gt, of: F32, n: 2, gives: I32 },
+        0x5f => Plain { op: .F32Le, of: F32, n: 2, gives: I32 },
+        0x60 => Plain { op: .F32Ge, of: F32, n: 2, gives: I32 },
+        0x61 => Plain { op: .F64Eq, of: F64, n: 2, gives: I32 },
+        0x62 => Plain { op: .F64Ne, of: F64, n: 2, gives: I32 },
+        0x63 => Plain { op: .F64Lt, of: F64, n: 2, gives: I32 },
+        0x64 => Plain { op: .F64Gt, of: F64, n: 2, gives: I32 },
+        0x65 => Plain { op: .F64Le, of: F64, n: 2, gives: I32 },
+        0x66 => Plain { op: .F64Ge, of: F64, n: 2, gives: I32 },
+        0x67 => Plain { op: .I32Clz, of: I32, n: 1, gives: I32 },
+        0x68 => Plain { op: .I32Ctz, of: I32, n: 1, gives: I32 },
+        0x69 => Plain { op: .I32Popcnt, of: I32, n: 1, gives: I32 },
+        0x6a => Plain { op: .I32Add, of: I32, n: 2, gives: I32 },
+        0x6b => Plain { op: .I32Sub, of: I32, n: 2, gives: I32 },
+        0x6c => Plain { op: .I32Mul, of: I32, n: 2, gives: I32 },
+        0x6d => Plain { op: .I32DivS, of: I32, n: 2, gives: I32 },
+        0x6e => Plain { op: .I32DivU, of: I32, n: 2, gives: I32 },
+        0x6f => Plain { op: .I32RemS, of: I32, n: 2, gives: I32 },
+        0x70 => Plain { op: .I32RemU, of: I32, n: 2, gives: I32 },
+        0x71 => Plain { op: .And, of: I32, n: 2, gives: I32 },
+        0x72 => Plain { op: .Or, of: I32, n: 2, gives: I32 },
+        0x73 => Plain { op: .Xor, of: I32, n: 2, gives: I32 },
+        0x74 => Plain { op: .I32Shl, of: I32, n: 2, gives: I32 },
+        0x75 => Plain { op: .I32ShrS, of: I32, n: 2, gives: I32 },
+        0x76 => Plain { op: .I32ShrU, of: I32, n: 2, gives: I32 },
+        0x77 => Plain { op: .I32Rotl, of: I32, n: 2, gives: I32 },
+        0x78 => Plain { op: .I32Rotr, of: I32, n: 2, gives: I32 },
+        0x79 => Plain { op: .I64Clz, of: I64, n: 1, gives: I64 },
+        0x7a => Plain { op: .I64Ctz, of: I64, n: 1, gives: I64 },
+        0x7b => Plain { op: .I64Popcnt, of: I64, n: 1, gives: I64 },
+        0x7c => Plain { op: .I64Add, of: I64, n: 2, gives: I64 },
+        0x7d => Plain { op: .I64Sub, of: I64, n: 2, gives: I64 },
+        0x7e => Plain { op: .I64Mul, of: I64, n: 2, gives: I64 },
+        0x7f => Plain { op: .I64DivS, of: I64, n: 2, gives: I64 },
+        0x80 => Plain { op: .I64DivU, of: I64, n: 2, gives: I64 },
+        0x81 => Plain { op: .I64RemS, of: I64, n: 2, gives: I64 },
+        0x82 => Plain { op: .I64RemU, of: I64, n: 2, gives: I64 },
+        0x83 => Plain { op: .And, of: I64, n: 2, gives: I64 },
+        0x84 => Plain { op: .Or, of: I64, n: 2, gives: I64 },
+        0x85 => Plain { op: .Xor, of: I64, n: 2, gives: I64 },
+        0x86 => Plain { op: .I64Shl, of: I64, n: 2, gives: I64 },
+        0x87 => Plain { op: .I64ShrS, of: I64, n: 2, gives: I64 },
+        0x88 => Plain { op: .I64ShrU, of: I64, n: 2, gives: I64 },
+        0x89 => Plain { op: .I64Rotl, of: I64, n: 2, gives: I64 },
+        0x8a => Plain { op: .I64Rotr, of: I64, n: 2, gives: I64 },
+        0x8b => Plain { op: .F32Abs, of: F32, n: 1, gives: F32 },
+        0x8c => Plain { op: .F32Neg, of: F32, n: 1, gives: F32 },
+        0x8d => Plain { op: .F32Ceil, of: F32, n: 1, gives: F32 },
+        0x8e => Plain { op: .F32Floor, of: F32, n: 1, gives: F32 },
+        0x8f => Plain { op: .F32Trunc, of: F32, n: 1, gives: F32 },
+        0x90 => Plain { op: .F32Nearest, of: F32, n: 1, gives: F32 },
+        0x91 => Plain { op: .F32Sqrt, of: F32, n: 1, gives: F32 },
+        0x92 => Plain { op: .F32Add, of: F32, n: 2, gives: F32 },
+        0x93 => Plain { op: .F32Sub, of: F32, n: 2, gives: F32 },
+        0x94 => Plain { op: .F32Mul, of: F32, n: 2, gives: F32 },
+        0x95 => Plain { op: .F32Div, of: F32, n: 2, gives: F32 },
+        0x96 => Plain { op: .F32Min, of: F32, n: 2, gives: F32 },
+        0x97 => Plain { op: .F32Max, of: F32, n: 2, gives: F32 },
+        0x98 => Plain { op: .F32Copysign, of: F32, n: 2, gives: F32 },
+        0x99 => Plain { op: .F64Abs, of: F64, n: 1, gives: F64 },
+        0x9a => Plain { op: .F64Neg, of: F64, n: 1, gives: F64 },
+        0x9b => Plain { op: .F64Ceil, of: F64, n: 1, gives: F64 },
+        0x9c => Plain { op: .F64Floor, of: F64, n: 1, gives: F64 },
+        0x9d => Plain { op: .F64Trunc, of: F64, n: 1, gives: F64 },
+        0x9e => Plain { op: .F64Nearest, of: F64, n: 1, gives: F64 },
+        0x9f => Plain { op: .F64Sqrt, of: F64, n: 1, gives: F64 },
+        0xa0 => Plain { op: .F64Add, of: F64, n: 2, gives: F64 },
+        0xa1 => Plain { op: .F64Sub, of: F64, n: 2, gives: F64 },
+        0xa2 => Plain { op: .F64Mul, of: F64, n: 2, gives: F64 },
+        0xa3 => Plain { op: .F64Div, of: F64, n: 2, gives: F64 },
+        0xa4 => Plain { op: .F64Min, of: F64, n: 2, gives: F64 },
+        0xa5 => Plain { op: .F64Max, of: F64, n: 2, gives: F64 },
+        0xa6 => Plain { op: .F64Copysign, of: F64, n: 2, gives: F64 },
+        0xa7 => Plain { op: .Low, of: I64, n: 1, gives: I32 },
+        0xa8 => Plain { op: .I32TruncF32S, of: F32, n: 1, gives: I32 },
+        0xa9 => Plain { op: .I32TruncF32U, of: F32, n: 1, gives: I32 },
+        0xaa => Plain { op: .I32TruncF64S, of: F64, n: 1, gives: I32 },
+        0xab => Plain { op: .I32TruncF64U, of: F64, n: 1, gives: I32 },
+        0xac => Plain { op: .I64Ext32, of: I32, n: 1, gives: I64 },
+        0xad => Plain { op: .Copy, of: I32, n: 1, gives: I64 },
+        0xae => Plain { op: .I64TruncF32S, of: F32, n: 1, gives: I64 },
+        0xaf => Plain { op: .I64TruncF32U, of: F32, n: 1, gives: I64 },
+        0xb0 => Plain { op: .I64TruncF64S, of: F64, n: 1, gives: I64 },
+        0xb1 => Plain { op: .I64TruncF64U, of: F64, n: 1, gives: I64 },
+        0xb2 => Plain { op: .F32FromI32S, of: I32, n: 1, gives: F32 },
+        0xb3 => Plain { op: .F32FromI32U, of: I32, n: 1, gives: F32 },
+        0xb4 => Plain { op: .F32FromI64S, of: I64, n: 1, gives: F32 },
+        0xb5 => Plain { op: .F32FromI64U, of: I64, n: 1, gives: F32 },
+        0xb6 => Plain { op: .F32FromF64, of: F64, n: 1, gives: F32 },
+        0xb7 => Plain { op: .F64FromI32S, of: I32, n: 1, gives: F64 },
+        0xb8 => Plain { op: .F64FromI32U, of: I32, n: 1, gives: F64 },
+        0xb9 => Plain { op: .F64FromI64S, of: I64, n: 1, gives: F64 },
+        0xba => Plain { op: .F64FromI64U, of: I64, n: 1, gives: F64 },
+        0xbb => Plain { op: .F64FromF32, of: F32, n: 1, gives: F64 },
+        0xbc => Plain { op: .Copy, of: F32, n: 1, gives: I32 },
+        0xbd => Plain { op: .Copy, of: F64, n: 1, gives: I64 },
+        0xbe => Plain { op: .Copy, of: I32, n: 1, gives: F32 },
+        0xbf => Plain { op: .Copy, of: I64, n: 1, gives: F64 },
+        0xc0 => Plain { op: .I32Ext8, of: I32, n: 1, gives: I32 },
+        0xc1 => Plain { op: .I32Ext16, of: I32, n: 1, gives: I32 },
+        0xc2 => Plain { op: .I64Ext8, of: I64, n: 1, gives: I64 },
+        0xc3 => Plain { op: .I64Ext16, of: I64, n: 1, gives: I64 },
+        0xc4 => Plain { op: .I64Ext32, of: I64, n: 1, gives: I64 },
+        _ => Plain { op: .Halt, of: 0, n: 0, gives: 0 },
+    }
+}
+
+/// Whether a step compares and goes on elsewhere.
+fn is_branch(op: Op) -> bool { op is .BrI32Eq | .BrI32EqI | .BrI32Ne | .BrI32NeI | .BrI32LtS | .BrI32LtSI | .BrI32LtU | .BrI32LtUI | .BrI32GtS | .BrI32GtSI | .BrI32GtU | .BrI32GtUI | .BrI32LeS | .BrI32LeSI | .BrI32LeU | .BrI32LeUI | .BrI32GeS | .BrI32GeSI | .BrI32GeU | .BrI32GeUI | .BrI64Eq | .BrI64EqI | .BrI64Ne | .BrI64NeI | .BrI64LtS | .BrI64LtSI | .BrI64LtU | .BrI64LtUI | .BrI64GtS | .BrI64GtSI | .BrI64GtU | .BrI64GtUI | .BrI64LeS | .BrI64LeSI | .BrI64LeU | .BrI64LeUI | .BrI64GeS | .BrI64GeSI | .BrI64GeU | .BrI64GeUI }

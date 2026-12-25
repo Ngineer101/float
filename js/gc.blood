@@ -12,6 +12,22 @@ struct Marks {
     open: Vec<u32> = []
     /// Weak tables, whose values only live as long as their keys.
     weak: Vec<u32> = []
+    /// The structs, arrays and exceptions of WebAssembly's machine, and the values it keeps.
+    cells_in: Vec<bool>
+    boxes: Vec<bool>
+    deep: Vec<u32> = []
+    wrapped: Vec<u32> = []
+}
+
+/// Something of the machine's that may be a reference. Whatever looks like one counts as one.
+priv fn Marks.raw(mut m: Marks, v: u64) {
+    let i = float.wasm.index_of(v).to_u64()
+    match v >> 48 {
+        2 => { if i < m.cells_in.len() && !m.cells_in[i] { m.cells_in[i] = true; m.deep.push(i.to_u32()) } },
+        4 => m.obj(i.to_u32()),
+        5 => { if i < m.boxes.len() && !m.boxes[i] { m.boxes[i] = true; m.wrapped.push(i.to_u32()) } },
+        _ => {},
+    }
 }
 
 priv fn Marks.obj(mut m: Marks, o: u32) {
@@ -62,6 +78,8 @@ priv fn Vm.trace(mut vm: Vm, mut m: Marks) {
             continue
         }
         if (try m.open.pop()).ok() is .Some(c) { m.val(vm.cells[c]); continue }
+        if (try m.deep.pop()).ok() is .Some(c) { for v in vm.wasm.store.cells[c].items { m.raw(v) }; continue }
+        if (try m.wrapped.pop()).ok() is .Some(b) { m.val(vm.wasm.boxes[b]); continue }
         let .Some(o) = (try m.todo.pop()).ok() else { break }
         let x: view Obj = vm.objs[o]
         m.vals(x.slots)
@@ -96,6 +114,7 @@ priv fn Vm.trace(mut vm: Vm, mut m: Marks) {
             .Revoke(p) => m.obj(p),
             .Typed { buffer, .. } => m.obj(buffer),
             .View { buffer, .. } => m.obj(buffer),
+            .Host { what, a, .. } => { if what == CELL || what == THROWN { m.raw(float.wasm.AT_CELL | a.to_u64()) } },
             _ => {},
         }
     }
@@ -115,7 +134,8 @@ pub fn Vm.is_full(vm: Vm) -> bool { vm.made > vm.made_limit || vm.made_bytes > v
 /// Frees what can't be reached any more. Only right while no native function holds on to
 /// something that nothing else knows of.
 pub fn Vm.collect(mut vm: Vm) {
-    let m = Marks { objs: flags(vm.objs.len()), texts: flags(vm.texts.len()), cells: flags(vm.cells.len()), bigs: flags(vm.bigs.len()) }
+    let m = Marks { objs: flags(vm.objs.len()), texts: flags(vm.texts.len()), cells: flags(vm.cells.len()), bigs: flags(vm.bigs.len()), cells_in: flags(vm.wasm.store.cells.len()), boxes: flags(vm.wasm.boxes.len()) }
+    vm.mark_machine(mut m)
     for i in 0..vm.base_objs { m.obj(i.to_u32()) }
     m.vals(vm.stack)
     m.vals(vm.held)
@@ -163,6 +183,38 @@ pub fn Vm.collect(mut vm: Vm) {
     vm.sweep(m)
 }
 
+/// Everything the machine itself can still reach.
+priv fn Vm.mark_machine(vm: Vm, mut m: Marks) {
+    let w: view float.wasm.Store = vm.wasm.store
+    for v in w.stack { m.raw(v) }
+    for v in w.vals { m.raw(v) }
+    for p in w.paused { for v in p.stack { m.raw(v) } }
+    for t in w.tables { for v in t.items { m.raw(v) } }
+    for l in w.elems { for v in l { m.raw(v) } }
+    for f in w.funcs { if f.js != NIL { m.obj(f.js) } }
+    for x in w.mems { if x.js != NIL { m.obj(x.js) } }
+    for k in w.shown.keys() { if w.shown.lookup(k) is .Some(o) { m.obj(o) } }
+    if vm.wasm.trap != NIL { m.obj(vm.wasm.trap) }
+    m.obj(vm.wasm.error)
+    m.obj(vm.wasm.thrown)
+    m.obj(vm.wasm.call)
+}
+
+priv fn Vm.sweep_machine(mut vm: Vm, m: Marks) {
+    let live: u64 = 0
+    for i in 0..vm.wasm.store.cells.len() {
+        if m.cells_in[i] {
+            live += 4 + vm.wasm.store.cells[i].items.len()
+            let js = vm.wasm.store.cells[i].js
+            if js != NIL && !m.objs[js] { vm.wasm.store.cells[i].js = NIL }
+        } else if !vm.wasm.store.cells[i].free { vm.wasm.store.cells[i] = float.wasm.Cell { ty: NIL, free: true }; vm.wasm.store.free.push(i.to_u32()) }
+    }
+    vm.wasm.store.made = 0
+    vm.wasm.store.limit = std.num.max(live * 2, 1_000_000)
+    vm.wasm.free_boxes.clear()
+    for i in 0..m.boxes.len() { if !m.boxes[i] { vm.wasm.boxes[i] = .Undef; vm.wasm.free_boxes.push(i.to_u32()) } }
+}
+
 priv fn flags(n: u64) -> Vec<bool> {
     let l: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n { l.push(false) }
@@ -170,6 +222,7 @@ priv fn flags(n: u64) -> Vec<bool> {
 }
 
 priv fn Vm.sweep(mut vm: Vm, m: Marks) {
+    vm.sweep_machine(m)
     let live: u64 = 0
     let bytes: u64 = 0
     for i in 0..vm.objs.len() {

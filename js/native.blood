@@ -113,6 +113,7 @@ pub enum Native {
     Inner
     Buffer
     BufferLen
+    BufferState
     BufferCopy
     BufferResize
     Typed
@@ -138,6 +139,7 @@ pub enum Native {
     NormalForm
     Forget
     Dom(Dom)
+    Wasm(Wasm)
 }
 
 @derive(Copy)
@@ -199,7 +201,7 @@ priv fn natives() -> Vec<(str, u8, Native)> {
         ("Map.get", 1, .TableGet), ("Map.set", 2, .TableSet), ("tableHas", 3, .TableHas), ("tableDelete", 3, .TableDelete), ("tableClear", 2, .TableClear), ("tableSize", 2, .TableSize), ("tableAdd", 3, .TableAdd), ("tableIter", 3, .TableIter), ("tableNext", 2, .TableNext),
         ("Generator.next", 1, .GenNext(0)), ("Generator.return", 1, .GenNext(2)), ("Generator.throw", 1, .GenNext(1)), ("AsyncGenerator.next", 1, .AsyncGenNext(0)), ("AsyncGenerator.return", 1, .AsyncGenNext(2)), ("AsyncGenerator.throw", 1, .AsyncGenNext(1)),
         ("promise", 0, .NewPromise), ("settlers", 1, .Settlers), ("promiseThen", 4, .PromiseThen), ("promiseState", 1, .PromiseState), ("capability", 2, .Capability), ("promiseOf", 1, .PromiseOf), ("resolve", 3, .Resolve), ("inner", 1, .Inner),
-        ("buffer", 2, .Buffer), ("bufferLen", 1, .BufferLen), ("bufferCopy", 5, .BufferCopy), ("bufferResize", 2, .BufferResize), ("typed", 5, .Typed), ("typedInfo", 1, .TypedInfo), ("readElem", 4, .ReadElem), ("writeElem", 5, .WriteElem),
+        ("buffer", 2, .Buffer), ("bufferLen", 1, .BufferLen), ("bufferState", 1, .BufferState), ("bufferCopy", 5, .BufferCopy), ("bufferResize", 2, .BufferResize), ("typed", 5, .Typed), ("typedInfo", 1, .TypedInfo), ("readElem", 4, .ReadElem), ("writeElem", 5, .WriteElem),
         ("now", 0, .Now), ("date", 2, .Date),
         ("jsonParse", 1, .JsonParse), ("jsonText", 3, .JsonText), ("quote", 1, .Quote),
         ("Global.decodeURI", 1, .Uri(0)), ("Global.decodeURIComponent", 1, .Uri(1)), ("Global.encodeURI", 1, .Uri(2)), ("Global.encodeURIComponent", 1, .Uri(3)), ("Global.escape", 1, .Uri(4)), ("Global.unescape", 1, .Uri(5)), ("Global.eval", 1, .Eval),
@@ -383,6 +385,7 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
     let v = vm.arg(a, 0)
     match f {
         .Dom(d) => vm.dom(d, this, a)?,
+        .Wasm(d) => vm.wasm_native(d, this, a)?,
         .Error(kind) => { let s = vm.to_text(v)?; vm.fault(kind, s).v },
         .ToObject => .Obj(vm.to_object(v)?),
         .ToInt => .Num(vm.to_whole(v)?),
@@ -950,6 +953,7 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
             vm.objs[o].kind = vm.new_buffer(Vec.filled(n.to_u64(), 0u8))
             v
         },
+        .BufferState => .Num(if v is .Obj(o) { vm.objs[o].len.to_f64() } else { 0.0 }),
         .BufferLen => .Num(if v is .Obj(o) && vm.objs[o].kind is .Buffer(b) { vm.buffers[b].len().to_f64() } else { -1.0 }),
         .BufferCopy => {
             // to, at, from, start, count

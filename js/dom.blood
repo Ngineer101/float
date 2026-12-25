@@ -274,6 +274,13 @@ pub fn Vm.open_page(mut vm: Vm, move page: float.page.Page) {
         vm.add_slot(f, A_NAME, .Str(key), CONFIGURABLE)
         vm.add_slot(table, key, .Obj(f), PLAIN)
     }
+    for n in wasm_natives() {
+        let f = vm.make(vm.p.function, .Native(.Wasm(n.2)))
+        vm.add_slot(f, A_LENGTH, .Num(n.1.to_f64()), CONFIGURABLE)
+        let key = vm.atoms.of(n.0)
+        vm.add_slot(f, A_NAME, .Str(key), CONFIGURABLE)
+        vm.add_slot(table, key, .Obj(f), PLAIN)
+    }
 }
 
 /// The interface a node's object belongs to.
@@ -684,6 +691,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                 "style" => { if !w.page.has_rules() { return .Bool(true) }; let text = w.page.doc.text_content(n); return .Bool(w.page.may_style(n, text)) },
                 "nonce" => { if vm.arg(a, 2) is .Str(_) { w.page.nonces.insert(n, vm.str_arg(a, 2)) }; return vm.str(w.page.nonce_of(n)) },
                 "realm" => { w.page.known.push(n); if vm.arg(a, 2) is .Obj(g) { w.realms.insert(g, n) }; return .Undef },
+                "wasm" => return .Bool(!w.page.has_rules() || w.page.may_eval(n, "", true)),
                 "eval" => return .Bool(!w.page.has_rules() || w.page.may_eval(n, vm.str_arg(a, 2))),
                 _ => {},
             }
@@ -1260,7 +1268,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

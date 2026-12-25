@@ -1,0 +1,995 @@
+/// Checking a function's code and turning it into steps, in one go. The operands of WebAssembly's
+/// stack get fixed places; one that is only a copy of a local, or a constant, isn't put anywhere
+/// until it has to be.
+namespace float.wasm
+
+@derive(Copy)
+enum Lies {
+    /// In its own place on the stack.
+    Home
+    /// In a local, at this place.
+    Local(u32)
+    /// Nowhere yet: this number.
+    Number(u64)
+}
+
+/// An operand.
+@derive(Copy)
+struct Opd { ty: u32, home: u32, lies: Lies = .Home }
+
+@derive(Copy)
+enum Ctl { Func, Block, Loop, If, Else, Table, Try, Catch, CatchAll }
+
+struct Clause { tag: u32, keep: Keep, label: u32 }
+
+/// A block that is open.
+struct Open {
+    kind: Ctl
+    params: Vec<u32>
+    results: Vec<u32>
+    /// How many operands lay on the stack when it began, and the place of its first.
+    height: u64
+    base: u32
+    /// Whether the rest of it can't be reached, and whether that was so before it began.
+    dead: bool = false
+    off: bool = false
+    /// Whether anything goes to its end, and the steps that do.
+    used: bool = false
+    jumps: Vec<u32> = []
+    /// Where it began, and the step that skips to its `else`.
+    start: u32 = 0
+    skip: u32 = NIL
+    /// How many locals had been set when it began.
+    set: u64 = 0
+    id: u32 = 0
+    catches: Vec<Clause> = []
+}
+
+struct Maker {
+    r: Reader
+    t: Types
+    m: Module = Module {}
+    /// How many types the group being read has.
+    near: u32 = 0
+    data_count: u32 = NIL
+    declared: Set<u32> = Set.new()
+    /// Of the function being read.
+    locals: Vec<(u32, u32)> = []
+    is_set: Vec<bool> = []
+    set_log: Vec<u32> = []
+    opds: Vec<Opd> = []
+    opens: Vec<Open> = []
+    /// The place of the next operand, and the most there were.
+    top: u32 = 0
+    most: u32 = 0
+    /// How many operands are copies of locals.
+    copies: u64 = 0
+    /// Whether what is being read can't be reached.
+    off: bool = false
+    /// Nothing before this step may be changed any more, as something may go to it.
+    wall: u64 = 0
+    /// The step that made the last result, if it can still be changed.
+    last: u64 = NONE_SET
+    /// Whether this is a body that makes a constant.
+    fixed: bool = false
+    blocks: u32 = 0
+}
+
+// Putting down steps
+
+@inline
+fn Maker.put(mut m: Maker, op: Op, d: u32, a: u32, b: u32) { if !m.off { m.m.code.push(Ins { op, d, a, b }) } }
+
+@inline
+fn Maker.here(m: Maker) -> u32 { m.m.code.len().to_u32() }
+
+fn Maker.push(mut m: Maker, ty: u32) -> u32 {
+    let home = m.top
+    m.opds.push(Opd { ty, home })
+    m.top += width(ty)
+    if m.top > m.most { m.most = m.top }
+    home
+}
+
+fn Maker.push_all(mut m: Maker, l: Vec<u32>) { for t in l { let _ = m.push(t) } }
+
+/// Puts down a step that makes a result, which a `local.set` may still send elsewhere.
+fn Maker.give(mut m: Maker, op: Op, ty: u32, a: u32, b: u32) -> u32 {
+    let d = m.push(ty)
+    if !m.off { m.last = m.m.code.len(); m.m.code.push(Ins { op, d, a, b }) }
+    d
+}
+
+fn Maker.bad(m: Maker, why: str) -> Bad { m.r.bad(why) }
+
+fn Maker.pop_any(mut m: Maker) -> Opd fails { Bad } {
+    let n = m.opens.len() - 1
+    if m.opds.len() == m.opens[n].height {
+        if m.opens[n].dead { return Opd { ty: BOT, home: m.top } }
+        fail m.bad("there is nothing left on the stack")
+    }
+    let o = m.opds.pop() catch { _ => Opd { ty: BOT, home: 0 } }
+    if o.lies is .Local(_) { m.copies -= 1 }
+    m.top = o.home
+    o
+}
+
+fn Maker.pop(mut m: Maker, want: u32) -> Opd fails { Bad } {
+    let o = m.pop_any()?
+    if o.ty != want && !m.t.fits(o.ty, want) { fail m.bad("a value on the stack is of the wrong type") }
+    o
+}
+
+/// Where a step finds an operand, which is put into its place if it lies nowhere.
+fn Maker.src(mut m: Maker, o: Opd) -> u32 {
+    match o.lies {
+        .Home => o.home,
+        .Local(at) => at,
+        .Number(n) => { m.put(.Const, o.home, n.to_u32(), (n >> 32).to_u32()); m.last = NONE_SET; o.home },
+    }
+}
+
+fn Maker.move_to(mut m: Maker, o: Opd, to: u32) {
+    match o.lies {
+        .Number(n) => m.put(.Const, to, n.to_u32(), (n >> 32).to_u32()),
+        .Home => if o.home != to { m.put(if o.ty == V128 { .Copy2 } else { .Copy }, to, o.home, 0) },
+        .Local(at) => m.put(if o.ty == V128 { .Copy2 } else { .Copy }, to, at, 0),
+    }
+}
+
+/// Puts an operand that is on the stack into its own place.
+fn Maker.settle_at(mut m: Maker, i: u64) {
+    let o = m.opds[i]
+    if o.lies is .Home { return }
+    if o.lies is .Local(_) { m.copies -= 1 }
+    m.move_to(o, o.home)
+    m.last = NONE_SET
+    m.opds[i].lies = .Home
+}
+
+/// Puts the last `n` operands into their places.
+fn Maker.settle(mut m: Maker, n: u64) {
+    let len = m.opds.len()
+    for i in (if n > len { 0 } else { len - n })..len { m.settle_at(i) }
+}
+
+/// Puts all copies of locals into their places, as a local may change where only one way leads.
+fn Maker.settle_copies(mut m: Maker) {
+    if m.copies == 0 { return }
+    for i in 0..m.opds.len() { if m.opds[i].lies is .Local(_) { m.settle_at(i) } }
+}
+
+/// Something may go to the next step.
+fn Maker.mark(mut m: Maker) { m.wall = m.m.code.len(); m.last = NONE_SET }
+
+// Blocks
+
+fn Maker.open(mut m: Maker, kind: Ctl, move params: Vec<u32>, move results: Vec<u32>) {
+    m.blocks += 1
+    m.opens.push(Open { kind, params: params.clone(), results: move results, height: m.opds.len(), base: m.top, off: m.off, start: m.here(), set: m.set_log.len(), id: m.blocks })
+    m.push_all(params)
+}
+
+/// What a branch to a block carries.
+fn Maker.carried(m: Maker, label: u64) -> Vec<u32> { if m.opens[label].kind is .Loop { m.opens[label].params.clone() } else { m.opens[label].results.clone() } }
+
+fn Maker.label(mut m: Maker) -> u64 fails { Bad } {
+    let l = m.r.num()?.to_u64()
+    if l >= m.opens.len() { fail m.bad("there is no block ${l} to go to") }
+    m.opens.len() - 1 - l
+}
+
+/// Checks that what is wanted lies on the stack, and says how much of it really does.
+priv fn Maker.look(m: Maker, l: Vec<u32>) -> u64 fails { Bad } {
+    let n = m.opens.len() - 1
+    let have = m.opds.len() - m.opens[n].height
+    if have < l.len() && !m.opens[n].dead { fail m.bad("there is too little on the stack") }
+    let real = std.num.min(have, l.len())
+    for i in 0..real { if !m.t.fits(m.opds[m.opds.len() - 1 - i].ty, l[l.len() - 1 - i]) { fail m.bad("a value on the stack is of the wrong type") } }
+    real
+}
+
+/// The same, and leaves it there as those types.
+fn Maker.check_top(mut m: Maker, l: Vec<u32>, retype: bool) fails { Bad } {
+    let real = m.look(l)?
+    // In code that is never reached the missing ones come out of nowhere.
+    if real < l.len() || retype {
+        for _ in 0..real { let _ = m.pop_any()? }
+        m.push_all(l)
+    }
+}
+
+/// Whether the last `n` operands would have to move to lie from `base` on.
+fn Maker.must_move(m: Maker, n: u64, base: u32) -> bool {
+    let at = base
+    for i in m.opds.len() - n..m.opds.len() {
+        let o = m.opds[i]
+        if !(o.lies is .Home) || o.home != at { return true }
+        at += width(o.ty)
+    }
+    false
+}
+
+/// Moves the last `n` operands to where a block keeps its results.
+fn Maker.moves(mut m: Maker, n: u64, base: u32) {
+    let at = base
+    for i in m.opds.len() - n..m.opds.len() { let o = m.opds[i]; m.move_to(o, at); at += width(o.ty) }
+}
+
+/// Leaves the function with the last `n` operands.
+fn Maker.leave(mut m: Maker, n: u64) {
+    if n == 0 { m.put(.Ret, 0, 0, 0); return }
+    let from = m.opds.len() - n
+    if n == 1 {
+        let o = m.opds[from]
+        if o.ty == V128 || o.lies is .Number(_) { m.move_to(o, 0); m.put(.Ret, 0, 0, 0) } else { m.put(.Ret1, 0, if o.lies is .Local(at) { at } else { o.home }, 0) }
+        return
+    }
+    for i in from..m.opds.len() { let o = m.opds[i]; if o.lies is .Local(_) { m.move_to(o, o.home) } }
+    let at: u32 = 0
+    for i in from..m.opds.len() {
+        let o = m.opds[i]
+        if o.lies is .Number(_) { m.move_to(o, at) } else { m.move_to(Opd { ty: o.ty, home: o.home }, at) }
+        at += width(o.ty)
+    }
+    m.put(.Ret, 0, 0, 0)
+}
+
+/// Notes a step that goes to a block.
+fn Maker.aim(mut m: Maker, step: u64, label: u64) {
+    if m.off { return }
+    if m.opens[label].kind is .Loop { m.m.code[step].d = m.opens[label].start } else { m.opens[label].used = true; m.opens[label].jumps.push(step.to_u32()) }
+}
+
+/// Goes to a block for good, carrying what lies on top of the stack.
+fn Maker.go(mut m: Maker, label: u64, n: u64) {
+    if m.off { return }
+    if label == 0 { m.leave(n); return }
+    m.moves(n, m.opens[label].base)
+    m.put(.Br, 0, 0, 0)
+    m.aim(m.m.code.len() - 1, label)
+}
+
+/// The branch that is taken when a condition holds; where it goes is still open.
+fn Maker.test(mut m: Maker, o: Opd) -> Ins {
+    if o.lies is .Home && m.last == m.m.code.len() - 1 && m.last >= m.wall && !m.off {
+        let i = m.m.code[m.last]
+        let op = branch_on(i.op)
+        if i.d == o.home && !(op is .Halt) {
+            m.m.code.truncate(m.last)
+            m.last = NONE_SET
+            return Ins { op, a: i.a, b: i.b }
+        }
+    }
+    Ins { op: .BrIf, a: m.src(o) }
+}
+
+/// Goes to a block under a condition.
+fn Maker.go_if(mut m: Maker, given: Ins, label: u64, n: u64) {
+    if m.off { return }
+    if label > 0 && !m.must_move(n, m.opens[label].base) {
+        m.m.code.push(given)
+        m.aim(m.m.code.len() - 1, label)
+    } else {
+        let i = given
+        i.op = turned(given.op)
+        let at = m.m.code.len()
+        m.m.code.push(i)
+        m.go(label, n)
+        m.m.code[at].d = m.here()
+    }
+    m.mark()
+}
+
+/// The rest of the block can't be reached.
+fn Maker.stop(mut m: Maker) {
+    let n = m.opens.len() - 1
+    while m.opds.len() > m.opens[n].height { let o = m.opds.pop() catch { _ => break }; if o.lies is .Local(_) { m.copies -= 1 } }
+    m.top = m.opens[n].base
+    m.opens[n].dead = true
+    m.off = true
+}
+
+fn Maker.block_type(mut m: Maker) -> (Vec<u32>, Vec<u32>) fails { Bad } {
+    if m.r.at >= m.r.end { fail m.bad("it ends too early") }
+    let b = m.r.b[m.r.at]
+    if b == 0x40 { m.r.at += 1; return ([], []) }
+    if b >= 0x40 && b < 0x80 { return ([], [m.value_type()?]) }
+    let i = m.r.signed(33)?
+    if i < 0 { fail m.bad("there is no such type of block") }
+    let t = m.type_at(i.to_u32())?
+    if !(m.t.defs[t].shape is .Func) { fail m.bad("a block's type isn't one of functions") }
+    (m.t.defs[t].params.clone(), m.t.defs[t].results.clone())
+}
+
+/// Checks and takes what a block begins with, puts it into its places, and opens the block.
+fn Maker.begin(mut m: Maker, kind: Ctl, move params: Vec<u32>, move results: Vec<u32>) fails { Bad } {
+    m.check_top(params, false)?
+    m.settle_copies()
+    m.settle(params.len())
+    for _ in 0..params.len() { let _ = m.pop_any()? }
+    if kind is .Loop { m.mark() }
+    m.open(kind, move params, move results)
+}
+
+/// Checks that a block's results are there when its code ends, and moves them to their places.
+fn Maker.finish(mut m: Maker) fails { Bad } {
+    let k = m.opens.len() - 1
+    let results = m.opens[k].results.clone()
+    m.check_top(results, false)?
+    if m.opds.len() - m.opens[k].height != results.len() { fail m.bad("there is too much on the stack at the end of a block") }
+    if !m.off { m.moves(results.len(), m.opens[k].base) }
+}
+
+/// Empties the stack down to where the block began, and forgets the locals set in it.
+fn Maker.reset(mut m: Maker) {
+    let k = m.opens.len() - 1
+    while m.opds.len() > m.opens[k].height { let o = m.opds.pop() catch { _ => break }; if o.lies is .Local(_) { m.copies -= 1 } }
+    m.top = m.opens[k].base
+    while m.set_log.len() > m.opens[k].set { let x = m.set_log.pop() catch { _ => break }; m.is_set[x] = false }
+}
+
+/// The end of one of the bodies of a `try`: the next is only reached by what is thrown.
+priv fn Maker.close_body(mut m: Maker) fails { Bad } {
+    m.finish()?
+    let k = m.opens.len() - 1
+    if !m.off { m.put(.Br, 0, 0, 0); let at = m.m.code.len() - 1; m.opens[k].used = true; m.opens[k].jumps.push(at.to_u32()) }
+    m.reset()
+    m.off = m.opens[k].off
+    m.opens[k].dead = false
+    m.mark()
+}
+
+fn Maker.end(mut m: Maker) fails { Bad } {
+    let k = m.opens.len() - 1
+    if m.opens[k].kind is .Func {
+        let results = m.opens[k].results.clone()
+        m.check_top(results, false)?
+        if m.opds.len() != results.len() { fail m.bad("there is too much on the stack at the end of a function") }
+        if !m.off { m.leave(results.len()) }
+        m.opens.clear()
+        return
+    }
+    m.finish()?
+    let live = !m.off
+    if m.opens[k].kind is .If {
+        // Without an `else` what goes in comes out.
+        let same = m.opens[k].params.clone()
+        if !m.t.all_fit(same, m.opens[k].results) { fail m.bad("an `if` that changes the stack needs an `else`") }
+        live = live || !m.opens[k].off
+    }
+    if m.opens[k].kind is .Table && m.opens[k].catches.len() > 0 && !m.opens[k].off { m.catch_table(k)?; live = live || m.opens[k].used }
+    m.reset()
+    let o = m.opens.pop() catch { _ => return }
+    m.off = o.off || !(live || o.used)
+    let to = m.here()
+    if o.skip != NIL { m.m.code[o.skip].d = to }
+    for j in o.jumps { m.m.code[j].d = to }
+    if o.used || o.skip != NIL || o.kind is .Try | .Catch | .CatchAll { m.mark() } else { m.last = NONE_SET }
+    m.push_all(o.results)
+}
+
+/// Where the catches of a `try_table` lead: small pieces of code that go on to the right block.
+priv fn Maker.catch_table(mut m: Maker, k: u64) fails { Bad } {
+    let from = m.opens[k].start
+    let to = m.here()
+    if from == to { return }
+    let over: u64 = NONE_SET
+    if !m.off { m.put(.Br, 0, 0, 0); over = m.m.code.len() - 1; m.opens[k].jumps.push(over.to_u32()); m.opens[k].used = true }
+    let kept = std.mem.take(mut m.opds)
+    let was = (m.top, m.off, m.copies)
+    m.copies = 0
+    let catches = std.mem.take(mut m.opens[k].catches)
+    for c in catches {
+        m.off = false
+        m.mark()
+        m.top = m.opens[k].base
+        m.opds.clear()
+        if c.tag != NIL { let l = m.t.defs[m.m.tags[c.tag]].params.clone(); m.push_all(l) }
+        if c.keep is .After { let _ = m.push(REF | ABS | EXN) }
+        m.m.hands.push(Hand { from, to, tag: c.tag, go: m.here(), at: m.opens[k].base, keep: c.keep, block: m.opens[k].id })
+        m.go(c.label.to_u64(), m.opds.len())
+    }
+    m.opds = move kept
+    m.top = was.0
+    m.off = true
+    m.copies = was.2
+    m.mark()
+}
+
+// Functions
+
+/// Reads one body: `params` of the type `t`, or a constant of type `gives`.
+priv fn Maker.body(mut m: Maker, t: u32, gives: u32) -> u32 fails { Bad } {
+    m.locals.clear()
+    m.is_set.clear()
+    m.set_log.clear()
+    m.opds.clear()
+    m.opens.clear()
+    m.top = 0
+    m.most = 0
+    m.copies = 0
+    m.off = false
+    m.blocks = 0
+    m.mark()
+    let results: Vec<u32> = []
+    if t != NIL {
+        for p in m.t.defs[t].params { m.locals.push((p, m.top)); m.is_set.push(true); m.top += width(p) }
+        results = m.t.defs[t].results.clone()
+    } else { results.push(gives) }
+    let own = m.top
+    if t != NIL {
+        let all = m.locals.len()
+        for _ in 0..m.r.num()? {
+            let n = m.r.num()?
+            all += n.to_u64()
+            if all > 50_000 { fail m.bad("a function has too many locals") }
+            let ty = m.value_type()?
+            for _ in 0..n { m.locals.push((ty, m.top)); m.is_set.push(!is_ref(ty) || is_maybe(ty)); m.top += width(ty) }
+        }
+    }
+    let entry = m.here()
+    m.put(.Enter, 0, own, m.top)
+    m.m.bodies.push(Body { entry, ty: t })
+    let id = m.m.bodies.len().to_u32() - 1
+    m.m.owns.push(m.m.hands.len().to_u32())
+    m.most = std.num.max(m.top, widths(results))
+    m.mark()
+    m.opens.push(Open { kind: .Func, params: [], results: move results, height: 0, base: m.top, id: 0 })
+    while m.opens.len() > 0 { m.step()? }
+    m.m.code[entry].d = m.most + 2
+    id
+}
+
+fn Maker.function(mut m: Maker, t: u32) fails { Bad } { let _ = m.body(t, NIL)? }
+
+/// Reads the code that makes a constant.
+fn Maker.constant(mut m: Maker, gives: u32) -> u32 fails { Bad } {
+    m.fixed = true
+    let b = m.body(NIL, gives)?
+    m.fixed = false
+    b
+}
+
+// Steps
+
+/// Turns an operand that is a number into one that a step can carry, if it can.
+priv fn carried_by(op: Op, n: u64) -> Option<u32> {
+    match op {
+        .And | .Or | .Xor => if n >> 32 == 0 { .Some(n.to_u32()) } else { .None },
+        .I32Sub => .Some(std.u32.wrapping_neg(n.to_u32())),
+        .I64Sub => { let v = std.u64.wrapping_neg(n).to_i64(); if v >= -0x8000_0000 && v < 0x8000_0000 && n != 0x8000_0000_0000_0000 { .Some(v.to_u32()) } else { .None } },
+        .I32Add | .I32Mul | .I32Shl | .I32ShrS | .I32ShrU | .I32Eq | .I32Ne | .I32LtS | .I32LtU | .I32GtS | .I32GtU | .I32LeS | .I32LeU | .I32GeS | .I32GeU => .Some(n.to_u32()),
+        _ => { let v = n.to_i64(); if v >= -0x8000_0000 && v < 0x8000_0000 { .Some(v.to_u32()) } else { .None } },
+    }
+}
+
+fn Maker.binary(mut m: Maker, op: Op, of: u32, gives: u32) fails { Bad } {
+    let b = m.pop(of)?
+    let a = m.pop(of)?
+    if m.off { let _ = m.push(gives); return }
+    if b.lies is .Number(n) && !(with_number(op) is .Halt) && carried_by(op, n) is .Some(v) {
+        let x = m.src(a)
+        let _ = m.give(with_number(op), gives, x, v)
+        return
+    }
+    if a.lies is .Number(n) && !(swapped(op) is .Halt) && carried_by(op, n) is .Some(v) {
+        let x = m.src(b)
+        let _ = m.give(with_number(swapped(op)), gives, x, v)
+        return
+    }
+    let x = m.src(a)
+    let y = m.src(b)
+    let _ = m.give(op, gives, x, y)
+}
+
+fn Maker.unary(mut m: Maker, op: Op, of: u32, gives: u32) fails { Bad } {
+    let a = m.pop(of)?
+    if op is .Copy {
+        // The same bits as another type.
+        match a.lies {
+            .Local(at) => { m.opds.push(Opd { ty: gives, home: a.home, lies: a.lies }); m.copies += 1; m.top += 1 },
+            .Number(_) => { m.opds.push(Opd { ty: gives, home: a.home, lies: a.lies }); m.top += 1 },
+            .Home => { m.opds.push(Opd { ty: gives, home: a.home }); m.top += 1 },
+        }
+        if m.top > m.most { m.most = m.top }
+        return
+    }
+    let x = m.src(a)
+    let _ = m.give(op, gives, x, 0)
+}
+
+fn Maker.number(mut m: Maker, ty: u32, v: u64) {
+    m.opds.push(Opd { ty, home: m.top, lies: .Number(v) })
+    m.top += 1
+    if m.top > m.most { m.most = m.top }
+}
+
+priv fn Maker.local(mut m: Maker) -> u64 fails { Bad } {
+    let i = m.r.num()?.to_u64()
+    if i >= m.locals.len() { fail m.bad("there is no local ${i}") }
+    i
+}
+
+priv fn Maker.set_local(mut m: Maker, i: u64, o: Opd) {
+    if !m.is_set[i] { m.is_set[i] = true; m.set_log.push(i.to_u32()) }
+    let at = m.locals[i].1
+    if o.lies is .Local(from) && from == at { return }
+    let read = false
+    if m.copies > 0 { for k in 0..m.opds.len() { if m.opds[k].lies is .Local(x) && x == at { m.settle_at(k); read = true } } }
+    if !read && !m.off && o.lies is .Home && m.last == m.m.code.len() - 1 && m.last >= m.wall && m.m.code[m.last].d == o.home {
+        m.m.code[m.last].d = at
+        m.last = NONE_SET
+        return
+    }
+    m.move_to(o, at)
+    m.last = NONE_SET
+}
+
+/// The function type a call names, in the store.
+priv fn Maker.type_here(mut m: Maker) -> u32 fails { Bad } {
+    let t = m.type_at(m.r.num()?)?
+    if !(m.t.defs[t].shape is .Func) { fail m.bad("a function's type isn't one of functions") }
+    t
+}
+
+/// Takes a call's arguments off the stack, where they lie one after the other, and says where.
+fn Maker.args(mut m: Maker, l: Vec<u32>) -> u32 fails { Bad } {
+    m.check_top(l, false)?
+    m.settle(l.len())
+    let i = l.len()
+    while i > 0 { i -= 1; let _ = m.pop(l[i])? }
+    m.top
+}
+
+priv fn Maker.call(mut m: Maker, t: u32, tail: bool, how: Op, a: u32) fails { Bad } {
+    let params = m.t.defs[t].params.clone()
+    let at = m.args(params)?
+    let results = m.t.defs[t].results.clone()
+    if tail {
+        if !m.t.all_fit(results, m.opens[0].results) { fail m.bad("a function gives something else than the one it takes the place of") }
+        m.put(.Slide, at, widths(params), 0)
+        m.put(how, 0, a, 0)
+        m.put(.Ret, 0, 0, 0)
+        m.most = std.num.max(m.most, widths(results))
+        m.stop()
+        return
+    }
+    m.put(how, at, a, 0)
+    m.last = NONE_SET
+    m.push_all(results)
+}
+
+fn Maker.table(mut m: Maker) -> u32 fails { Bad } {
+    let i = m.r.num()?
+    if i.to_u64() >= m.m.tables.len() { fail m.bad("there is no table ${i}") }
+    i
+}
+
+fn Maker.memory(mut m: Maker) -> u32 fails { Bad } {
+    let i = m.r.num()?
+    if i.to_u64() >= m.m.mems.len() { fail m.bad("there is no memory ${i}") }
+    i
+}
+
+/// How something in memory is lined up, which memory it is in, and how far on.
+struct Spot { mem: u32, off: u64, wide: bool }
+
+fn Maker.spot(mut m: Maker, most: u32) -> Spot fails { Bad } {
+    let align = m.r.num()?
+    let mem: u32 = 0
+    if align & 64 != 0 { align &= 0xffff_ffbf; mem = m.r.num()? }
+    if align > 127 { fail m.bad("there is no such alignment") }
+    if mem.to_u64() >= m.m.mems.len() { fail m.bad("there is no memory ${mem}") }
+    let wide = m.m.mems[mem].wide
+    let off = m.r.whole(if wide { 64 } else { 32 })?
+    if align > most { fail m.bad("something is lined up better than it can be") }
+    Spot { mem, off, wide }
+}
+
+/// Goes over to another memory than the first, for one step.
+fn Maker.use_mem(mut m: Maker, i: u32) { if i != 0 { m.put(.UseMem, 0, i, 0); m.last = NONE_SET } }
+
+priv fn Maker.load(mut m: Maker, op: Op, most: u32, ty: u32) fails { Bad } {
+    let s = m.spot(most)?
+    let a = m.pop(wide_type(s.wide))?
+    let x = m.src(a)
+    if s.off >> 32 != 0 { m.put(.Trap, 0, 1, 0); let _ = m.push(ty); return }
+    m.use_mem(s.mem)
+    let _ = m.give(op, ty, x, s.off.to_u32())
+    if s.mem != 0 { m.use_mem(NIL) }
+}
+
+priv fn Maker.store(mut m: Maker, op: Op, most: u32, ty: u32) fails { Bad } {
+    let s = m.spot(most)?
+    let v = m.pop(ty)?
+    let a = m.pop(wide_type(s.wide))?
+    let x = m.src(a)
+    let y = m.src(v)
+    if s.off >> 32 != 0 { m.put(.Trap, 0, 1, 0); return }
+    m.use_mem(s.mem)
+    m.put(op, y, x, s.off.to_u32())
+    if s.mem != 0 { m.use_mem(NIL) }
+    m.last = NONE_SET
+}
+
+priv fn Maker.select(mut m: Maker, want: u32) fails { Bad } {
+    let c = m.pop(I32)?
+    let b = if want == BOT { m.pop_any()? } else { m.pop(want)? }
+    let a = if want == BOT { m.pop_any()? } else { m.pop(want)? }
+    let ty = want
+    if want == BOT {
+        if is_ref(a.ty) || is_ref(b.ty) { fail m.bad("choosing between references needs their type") }
+        if a.ty != b.ty && a.ty != BOT && b.ty != BOT { fail m.bad("both values to choose from have to be of one type") }
+        ty = if a.ty == BOT { b.ty } else { a.ty }
+    }
+    let x = m.src(a)
+    let y = m.src(b)
+    let z = m.src(c)
+    let d = m.push(ty)
+    m.put(if ty == V128 { .Select2 } else { .Select }, d, x, y)
+    m.put(.More, 0, z, 0)
+    m.last = NONE_SET
+}
+
+priv fn Maker.global(mut m: Maker) -> u32 fails { Bad } {
+    let i = m.r.num()?
+    if i.to_u64() >= m.m.globals.len() { fail m.bad("there is no global ${i}") }
+    i
+}
+
+/// Whether a step may stand in what makes a constant.
+priv fn is_fixed(op: u8) -> bool {
+    match op { 0x0b | 0x23 | 0x41 | 0x42 | 0x43 | 0x44 | 0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e | 0xd0 | 0xd2 | 0xfb | 0xfd => true, _ => false }
+}
+
+/// Reads one step of the module's code.
+fn Maker.step(mut m: Maker) fails { Bad } {
+    let op = m.r.byte()?
+    if m.fixed && !is_fixed(op) { fail m.bad("this can't be part of a constant") }
+    match op {
+        0x20 => {
+            let i = m.local()?
+            if !m.is_set[i] { fail m.bad("a local is read before it is set") }
+            let (ty, at) = m.locals[i]
+            m.opds.push(Opd { ty, home: m.top, lies: .Local(at) })
+            m.copies += 1
+            m.top += width(ty)
+            if m.top > m.most { m.most = m.top }
+        },
+        0x21 => { let i = m.local()?; let o = m.pop(m.locals[i].0)?; m.set_local(i, o) },
+        0x22 => {
+            let i = m.local()?
+            let (ty, at) = m.locals[i]
+            let o = m.pop(ty)?
+            m.set_local(i, o)
+            m.opds.push(Opd { ty, home: m.top, lies: .Local(at) })
+            m.copies += 1
+            m.top += width(ty)
+            if m.top > m.most { m.most = m.top }
+        },
+        0x41 => { let v = m.r.signed(32)?; m.number(I32, v.to_u32().to_u64()) },
+        0x42 => { let v = m.r.signed(64)?; m.number(I64, v.to_u64()) },
+        0x43 => { let v = m.r.fixed(4)?; m.number(F32, v) },
+        0x44 => { let v = m.r.fixed(8)?; m.number(F64, v) },
+        0x28 => m.load(.Load32U, 2, I32)?,
+        0x29 => m.load(.Load64, 3, I64)?,
+        0x2a => m.load(.Load32U, 2, F32)?,
+        0x2b => m.load(.Load64, 3, F64)?,
+        0x2c => m.load(.Load8S32, 0, I32)?,
+        0x2d => m.load(.Load8U, 0, I32)?,
+        0x2e => m.load(.Load16S32, 1, I32)?,
+        0x2f => m.load(.Load16U, 1, I32)?,
+        0x30 => m.load(.Load8S64, 0, I64)?,
+        0x31 => m.load(.Load8U, 0, I64)?,
+        0x32 => m.load(.Load16S64, 1, I64)?,
+        0x33 => m.load(.Load16U, 1, I64)?,
+        0x34 => m.load(.Load32S, 2, I64)?,
+        0x35 => m.load(.Load32U, 2, I64)?,
+        0x36 => m.store(.Store32, 2, I32)?,
+        0x37 => m.store(.Store64, 3, I64)?,
+        0x38 => m.store(.Store32, 2, F32)?,
+        0x39 => m.store(.Store64, 3, F64)?,
+        0x3a => m.store(.Store8, 0, I32)?,
+        0x3b => m.store(.Store16, 1, I32)?,
+        0x3c => m.store(.Store8, 0, I64)?,
+        0x3d => m.store(.Store16, 1, I64)?,
+        0x3e => m.store(.Store32, 2, I64)?,
+        0x00 => { m.put(.Trap, 0, 0, 0); m.stop() },
+        0x01 => {},
+        0x02 => { let (p, r) = m.block_type()?; m.begin(.Block, move p, move r)? },
+        0x03 => { let (p, r) = m.block_type()?; m.begin(.Loop, move p, move r)? },
+        0x04 => {
+            let (p, r) = m.block_type()?
+            let o = m.pop(I32)?
+            let t = if m.off { Ins { op: .BrIf } } else { m.test(o) }
+            m.begin(.If, move p, move r)?
+            if !m.off {
+                t.op = turned(t.op)
+                let k = m.opens.len() - 1
+                m.opens[k].skip = m.here()
+                m.m.code.push(t)
+                m.last = NONE_SET
+            }
+        },
+        0x05 => {
+            let k = m.opens.len() - 1
+            if !(m.opens[k].kind is .If) { fail m.bad("there is an `else` without its `if`") }
+            m.close_body()?
+            m.opens[k].kind = .Else
+            if m.opens[k].skip != NIL { let s = m.opens[k].skip; m.m.code[s].d = m.here(); m.opens[k].skip = NIL }
+            let l = m.opens[k].params.clone()
+            m.push_all(l)
+        },
+        0x0b => m.end()?,
+        0x0c => {
+            let l = m.label()?
+            let c = m.carried(l)
+            m.check_top(c, false)?
+            m.go(l, c.len())
+            m.stop()
+        },
+        0x0d => {
+            let o = m.pop(I32)?
+            let l = m.label()?
+            let c = m.carried(l)
+            if m.off { m.check_top(c, true)?; return }
+            let t = m.test(o)
+            m.check_top(c, false)?
+            m.go_if(t, l, c.len())
+            m.retype(c)
+        },
+        0x0e => m.branch_table()?,
+        0x0f => { let c = m.opens[0].results.clone(); m.check_top(c, false)?; m.go(0, c.len()); m.stop() },
+        0x10 | 0x12 => {
+            let f = m.r.num()?
+            if f.to_u64() >= m.m.funcs.len() { fail m.bad("there is no function ${f}") }
+            m.call(m.m.funcs[f], op == 0x12, if op == 0x12 { .TailAt } else { .CallAt }, f)?
+        },
+        0x11 | 0x13 => {
+            let t = m.type_here()?
+            let tab = m.table()?
+            if !m.t.fits(m.m.tables[tab].ty, any_ref(FUNC)) { fail m.bad("a table doesn't hold functions") }
+            let i = m.pop(wide_type(m.m.tables[tab].wide))?
+            let x = m.src(i)
+            m.put(.Pick, i.home, x, tab)
+            m.put(.More, 0, t, 0)
+            m.last = NONE_SET
+            m.call(t, op == 0x13, if op == 0x13 { .TailRef } else { .CallRef }, i.home)?
+        },
+        0x14 | 0x15 => {
+            let t = m.type_here()?
+            let f = m.pop(ref_to(t))?
+            m.move_to(f, f.home)
+            m.last = NONE_SET
+            m.call(t, op == 0x15, if op == 0x15 { .TailRef } else { .CallRef }, f.home)?
+        },
+        0x1a => { let _ = m.pop_any()? },
+        0x1b => m.select(BOT)?,
+        0x1c => { if m.r.num()? != 1 { fail m.bad("a choice is between two values") }; let t = m.value_type()?; m.select(t)? },
+        0x23 => {
+            let i = m.global()?
+            let g = m.m.globals[i]
+            if m.fixed && g.changes { fail m.bad("a constant depends on a global that changes") }
+            let _ = m.give(if g.ty == V128 { .GlobalGet2 } else { .GlobalGet }, g.ty, i, 0)
+        },
+        0x24 => {
+            let i = m.global()?
+            let g = m.m.globals[i]
+            if !g.changes { fail m.bad("a global that doesn't change is set") }
+            let o = m.pop(g.ty)?
+            let x = m.src(o)
+            m.put(if g.ty == V128 { .GlobalSet2 } else { .GlobalSet }, i, x, 0)
+            m.last = NONE_SET
+        },
+        0x25 => {
+            let t = m.table()?
+            let i = m.pop(wide_type(m.m.tables[t].wide))?
+            let x = m.src(i)
+            let _ = m.give(.TabGet, m.m.tables[t].ty, x, t)
+        },
+        0x26 => {
+            let t = m.table()?
+            let v = m.pop(m.m.tables[t].ty)?
+            let i = m.pop(wide_type(m.m.tables[t].wide))?
+            let x = m.src(i)
+            let y = m.src(v)
+            m.put(.TabSet, y, x, t)
+            m.last = NONE_SET
+        },
+        0x3f => { let i = m.memory()?; m.use_mem(i); let _ = m.give(.MemSize, wide_type(m.m.mems[i].wide), 0, 0); if i != 0 { m.use_mem(NIL) } },
+        0x40 => {
+            let i = m.memory()?
+            let wide = m.m.mems[i].wide
+            let o = m.pop(wide_type(wide))?
+            let x = m.src(o)
+            m.use_mem(i)
+            let _ = m.give(.MemGrow, wide_type(wide), x, if wide { 1 } else { 0 })
+            if i != 0 { m.use_mem(NIL) }
+        },
+        0xd0 => { let h = m.heap()?; m.number(REF | MAYBE | h, 0) },
+        0xd1 => {
+            let o = m.pop_any()?
+            if o.ty != BOT && !is_ref(o.ty) { fail m.bad("only references can be null") }
+            let x = m.src(o)
+            let _ = m.give(.I64EqI, I32, x, 0)
+        },
+        0xd2 => {
+            let f = m.r.num()?
+            if f.to_u64() >= m.m.funcs.len() { fail m.bad("there is no function ${f}") }
+            if m.fixed { m.declare(f) } else if !m.declared.contains(f) { fail m.bad("a function that was never spoken of is referred to") }
+            let _ = m.give(.RefFunc, REF | m.m.funcs[f], f, 0)
+        },
+        0xd3 => m.binary(.I64Eq, any_ref(EQ), I32)?,
+        0xd4 => {
+            let o = m.pop_any()?
+            if o.ty != BOT && !is_ref(o.ty) { fail m.bad("this isn't a reference") }
+            let x = m.src(o)
+            m.put(.SureRef, 0, x, 0)
+            m.opds.push(Opd { ty: if o.ty == BOT { REF | ABS | NOTHING } else { o.ty & ~MAYBE }, home: o.home, lies: if o.lies is .Number(_) { .Home } else { o.lies } })
+            if o.lies is .Local(_) { m.copies += 1 }
+            m.top += 1
+            m.last = NONE_SET
+        },
+        0xd5 | 0xd6 => {
+            let l = m.label()?
+            let o = m.pop_any()?
+            if o.ty != BOT && !is_ref(o.ty) { fail m.bad("this isn't a reference") }
+            let sure = if o.ty == BOT { REF | ABS | NOTHING } else { o.ty & ~MAYBE }
+            let c = m.carried(l)
+            let x = m.src(o)
+            m.last = NONE_SET
+            if op == 0xd6 {
+                // What isn't null goes along.
+                if c.len() == 0 || !is_ref(c[c.len() - 1]) { fail m.bad("a block doesn't take a reference") }
+                m.opds.push(Opd { ty: sure, home: o.home, lies: if o.lies is .Number(_) { .Home } else { o.lies } })
+                if o.lies is .Local(_) { m.copies += 1 }
+                m.top += 1
+                m.check_top(c, false)?
+                m.go_if(Ins { op: .BrI64NeI, a: x, b: 0 }, l, c.len())
+                m.retype(c)
+                let _ = m.pop_any()?
+            } else {
+                m.check_top(c, false)?
+                m.go_if(Ins { op: .BrI64EqI, a: x, b: 0 }, l, c.len())
+                m.retype(c)
+                m.opds.push(Opd { ty: sure, home: o.home, lies: if o.lies is .Number(_) { .Home } else { o.lies } })
+                if o.lies is .Local(_) { m.copies += 1 }
+                m.top += 1
+            }
+        },
+        0x06 => { let (p, r) = m.block_type()?; m.old_try(move p, move r)? },
+        0x07 | 0x19 => m.old_catch(op == 0x19)?,
+        0x08 => {
+            let t = m.r.num()?
+            if t.to_u64() >= m.m.tags.len() { fail m.bad("there is no tag ${t}") }
+            let l = m.t.defs[m.m.tags[t]].params.clone()
+            let at = m.args(l)?
+            m.put(.Throw, 0, at, t)
+            m.stop()
+        },
+        0x09 => {
+            let l = m.label()?
+            if !(m.opens[l].kind is .Catch | .CatchAll) { fail m.bad("there is nothing to throw again") }
+            m.put(.ThrowRef, 0, m.opens[l].base, 0)
+            m.stop()
+        },
+        0x18 => m.old_delegate()?,
+        0x0a => { let o = m.pop(any_ref(EXN))?; let x = m.src(o); m.put(.ThrowRef, 0, x, 0); m.stop() },
+        0x1f => m.try_table()?,
+        0xfb => m.gc_step()?,
+        0xfc => m.long_step()?,
+        0xfd => m.simd_step()?,
+        _ => {
+            let p = plain(op)
+            if p.op is .Halt { fail m.bad("there is no such step") }
+            if p.n == 2 { m.binary(p.op, p.of, p.gives)? } else { m.unary(p.op, p.of, p.gives)? }
+        },
+    }
+}
+
+/// What stays after a branch that wasn't taken has the types the block wanted.
+fn Maker.retype(mut m: Maker, l: Vec<u32>) { let from = m.opds.len() - l.len(); for i in 0..l.len() { m.opds[from + i].ty = l[i] } }
+
+priv fn Maker.branch_table(mut m: Maker) fails { Bad } {
+    let n = m.r.num()?
+    if n.to_u64() > m.r.end - m.r.at { fail m.bad("it ends too early") }
+    let i = m.pop(I32)?
+    let labels: Vec<u64> = []
+    for _ in 0..n + 1 { labels.push(m.label()?) }
+    let most = m.carried(labels[n.to_u64()]).len()
+    for l in labels {
+        let c = m.carried(l)
+        if c.len() != most { fail m.bad("the blocks to choose from take different numbers of values") }
+        let _ = m.look(c)?
+    }
+    if !m.off {
+        let x = m.src(i)
+        m.put(.BrTable, 0, x, n)
+        let at = m.m.code.len()
+        for _ in 0..n + 1 { m.put(.Br, 0, 0, 0) }
+        let made: Vec<(u64, u32)> = []
+        for j in 0..labels.len() {
+            let l = labels[j]
+            if l > 0 && !m.must_move(most, m.opens[l].base) { m.aim(at + j, l); continue }
+            let to = NIL
+            for x in made { if x.0 == l { to = x.1; break } }
+            if to == NIL { to = m.here(); made.push((l, to)); m.go(l, most) }
+            m.m.code[at + j].d = to
+        }
+    }
+    m.stop()
+}
+
+priv fn Maker.try_table(mut m: Maker) fails { Bad } {
+    let (p, r) = m.block_type()?
+    let l: Vec<Clause> = []
+    for _ in 0..m.r.num()? {
+        let how = m.r.byte()?
+        if how > 3 { fail m.bad("there is no such way to catch") }
+        let tag = NIL
+        let has: Vec<u32> = []
+        if how < 2 {
+            tag = m.r.num()?
+            if tag.to_u64() >= m.m.tags.len() { fail m.bad("there is no tag ${tag}") }
+            has = m.t.defs[m.m.tags[tag]].params.clone()
+        }
+        if how & 1 != 0 { has.push(REF | ABS | EXN) }
+        let label = m.label()?
+        if !m.t.all_fit(has, m.carried(label)) { fail m.bad("what is caught doesn't fit the block it goes to") }
+        l.push(Clause { tag, keep: if how & 1 != 0 { .After } else { .No }, label: label.to_u32() })
+        m.most = std.num.max(m.most, m.top + widths(has))
+    }
+    m.begin(.Table, move p, move r)?
+    let k = m.opens.len() - 1
+    m.opens[k].catches = move l
+}
+
+// The older way to catch exceptions
+
+/// A `try` keeps the exception it caught in the first place of its own.
+priv fn Maker.old_try(mut m: Maker, move params: Vec<u32>, move results: Vec<u32>) fails { Bad } {
+    if m.fixed { fail m.bad("this can't be part of a constant") }
+    m.check_top(params, false)?
+    m.settle_copies()
+    m.settle(params.len())
+    let n = params.len()
+    m.begin(.Try, move params, move results)?
+    // The parameters move up by one.
+    let k = m.opens.len() - 1
+    let from = m.opds.len() - n
+    let i = m.opds.len()
+    while i > from { i -= 1; let o = m.opds[i]; m.move_to(o, o.home + 1); m.opds[i].home += 1 }
+    m.top += 1
+    m.most = std.num.max(m.most, m.top)
+    m.opens[k].start = m.here()
+}
+
+priv fn Maker.old_catch(mut m: Maker, all: bool) fails { Bad } {
+    let k = m.opens.len() - 1
+    if !(m.opens[k].kind is .Try | .Catch) { fail m.bad("there is a `catch` without its `try`") }
+    let tag = NIL
+    if !all { tag = m.r.num()?; if tag.to_u64() >= m.m.tags.len() { fail m.bad("there is no tag ${tag}") } }
+    let first = m.opens[k].kind is .Try
+    let to = m.here()
+    m.close_body()?
+    // Where the body ended is kept for the catches to come.
+    if first { m.opens[k].catches = [Clause { tag: to, keep: .No, label: 0 }] }
+    let until = m.opens[k].catches[0].tag
+    m.opens[k].kind = if all { .CatchAll } else { .Catch }
+    m.top = m.opens[k].base + 1
+    let at = m.opens[k].base
+    if !m.off { m.m.hands.push(Hand { from: m.opens[k].start, to: until, tag, go: m.here(), at, keep: .Before, block: m.opens[k].id }) }
+    m.most = std.num.max(m.most, m.top)
+    if !all { let l = m.t.defs[m.m.tags[tag]].params.clone(); m.push_all(l) }
+}
+
+priv fn Maker.old_delegate(mut m: Maker) fails { Bad } {
+    let k = m.opens.len() - 1
+    if !(m.opens[k].kind is .Try) { fail m.bad("there is a `delegate` without its `try`") }
+    let l = m.r.num()?.to_u64()
+    if l >= k { fail m.bad("there is no block ${l} to hand on to") }
+    let past = m.opens[k - 1 - l].id
+    if !m.off || m.here() > m.opens[k].start { m.m.hands.push(Hand { from: m.opens[k].start, to: m.here(), tag: NIL, block: m.opens[k].id, past: past + 1 }) }
+    m.end()?
+}

@@ -1,0 +1,206 @@
+/// WebAssembly: reading modules, checking them, and running what's in them. It knows nothing of
+/// scripts; `js/wasm.blood` stands between the two.
+///
+/// A type is a number, and two types are the same exactly when their numbers are.
+namespace float.wasm
+
+pub const NIL: u32 = 0xffff_ffff
+
+/// What stands for any type at all in code that is never reached.
+pub const BOT: u32 = 0
+pub const I32: u32 = 1
+pub const I64: u32 = 2
+pub const F32: u32 = 3
+pub const F64: u32 = 4
+pub const V128: u32 = 5
+/// These two only lie in structs and arrays.
+pub const I8: u32 = 6
+pub const I16: u32 = 7
+
+/// A reference: this bit, whether it may be null, and what it leads to: a type of the store's, or,
+/// with `ABS`, one of the kinds below.
+pub const REF: u32 = 0x8000_0000
+pub const MAYBE: u32 = 0x4000_0000
+pub const ABS: u32 = 0x2000_0000
+/// Marks a type of the group that is being read.
+const NEAR: u32 = 0x1000_0000
+const HEAP: u32 = 0x3fff_ffff
+
+pub const EXN: u32 = 0x69
+pub const ARRAY: u32 = 0x6a
+pub const STRUCT: u32 = 0x6b
+pub const I31: u32 = 0x6c
+pub const EQ: u32 = 0x6d
+pub const ANY: u32 = 0x6e
+pub const EXTERN: u32 = 0x6f
+pub const FUNC: u32 = 0x70
+pub const NONE: u32 = 0x71
+pub const NOEXTERN: u32 = 0x72
+pub const NOFUNC: u32 = 0x73
+pub const NOEXN: u32 = 0x74
+/// What a null that nobody has looked at leads to.
+const NOTHING: u32 = 0x40
+
+/// `(ref null kind)`.
+pub fn any_ref(kind: u32) -> u32 { REF | MAYBE | ABS | kind }
+/// `(ref null $t)`.
+pub fn ref_to(id: u32) -> u32 { REF | MAYBE | id }
+/// `(ref $t)`.
+fn sure_ref(id: u32) -> u32 { REF | id }
+pub fn is_ref(t: u32) -> bool { t & REF != 0 }
+pub fn is_maybe(t: u32) -> bool { t & MAYBE != 0 }
+pub fn heap_of(t: u32) -> u32 { t & HEAP }
+
+/// How many places of eight bytes a value takes.
+@inline
+pub fn width(t: u32) -> u32 { if t == V128 { 2 } else { 1 } }
+
+pub fn widths(l: Vec<u32>) -> u32 {
+    let n: u32 = 0
+    for t in l { n += width(t) }
+    n
+}
+
+pub enum Shape { Func, Struct, Array }
+
+pub struct Field {
+    pub ty: u32
+    pub changes: bool
+    /// The first place it takes within a struct.
+    pub at: u32
+}
+
+pub struct Def {
+    pub shape: Shape = .Func
+    pub params: Vec<u32> = []
+    pub results: Vec<u32> = []
+    pub fields: Vec<Field> = []
+    /// All the types above it, the outermost first, and itself last.
+    pub line: Vec<u32> = []
+    sup: u32 = NIL
+    last: bool = true
+}
+
+/// How many places all the fields of a struct take.
+pub fn Def.size(d: Def) -> u32 { let n: u32 = 0; for f in d.fields { n += width(f.ty) }; n }
+
+/// All types of a page. What is declared twice, in one module or in two, is here once.
+@derive(std.Default)
+pub struct Types {
+    pub defs: Vec<Def> = []
+    seen: Map<str, u32> = Map.new()
+}
+
+/// Whether what an abstract kind stands for may be used as another.
+priv fn kind_fits(a: u32, b: u32) -> bool {
+    if a == b || a == NOTHING { return true }
+    match b {
+        0x6e => a == EQ || a == I31 || a == STRUCT || a == ARRAY || a == NONE,
+        0x6d => a == I31 || a == STRUCT || a == ARRAY || a == NONE,
+        0x6c | 0x6b | 0x6a => a == NONE,
+        0x70 => a == NOFUNC,
+        0x6f => a == NOEXTERN,
+        0x69 => a == NOEXN,
+        _ => false,
+    }
+}
+
+/// Whether type `a` is `b` or goes back to it.
+@inline
+pub fn Types.is_a(t: Types, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let line: view Vec<u32> = t.defs[a].line
+    let n = t.defs[b].line.len()
+    n > 0 && n <= line.len() && line[n - 1] == b
+}
+
+pub fn Types.kind_of(t: Types, id: u32) -> u32 { match t.defs[id].shape { .Func => FUNC, .Struct => STRUCT, .Array => ARRAY } }
+
+fn Types.heap_fits(t: Types, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a & ABS != 0 && b & ABS != 0 { return kind_fits(a & 0xff, b & 0xff) }
+    if a & ABS == 0 && b & ABS == 0 { return t.is_a(a, b) }
+    if a & ABS == 0 { return kind_fits(t.kind_of(a), b & 0xff) }
+    let bottom = if t.defs[b].shape is .Func { NOFUNC } else { NONE }
+    a & 0xff == bottom || a & 0xff == NOTHING
+}
+
+/// Whether a value of type `a` can stand where one of type `b` is wanted.
+pub fn Types.fits(t: Types, a: u32, b: u32) -> bool {
+    if a == b || a == BOT { return true }
+    if !is_ref(a) || !is_ref(b) || is_maybe(a) && !is_maybe(b) { return false }
+    t.heap_fits(heap_of(a), heap_of(b))
+}
+
+fn Types.all_fit(t: Types, a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !t.fits(a[i], b[i]) { return false } }
+    true
+}
+
+/// Whether a definition may name another as the one above it.
+fn Types.may_follow(t: Types, a: u32, b: u32) -> bool {
+    let x: view Def = t.defs[a]
+    let y: view Def = t.defs[b]
+    if y.last { return false }
+    match x.shape {
+        .Func => y.shape is .Func && t.all_fit(y.params, x.params) && t.all_fit(x.results, y.results),
+        .Struct | .Array => {
+            let same = match x.shape { .Struct => y.shape is .Struct && x.fields.len() >= y.fields.len(), _ => y.shape is .Array }
+            if !same { return false }
+            for i in 0..y.fields.len() {
+                if x.fields[i].changes != y.fields[i].changes { return false }
+                if y.fields[i].changes { if x.fields[i].ty != y.fields[i].ty { return false } } else if !t.fits(x.fields[i].ty, y.fields[i].ty) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn near(ty: u32, base: u32) -> u32 { if is_ref(ty) && ty & ABS == 0 && ty & NEAR != 0 { (ty & (REF | MAYBE)) | (base + (ty & 0x0fff_ffff)) } else { ty } }
+
+priv fn write_out(d: Def) -> str {
+    let s = match d.shape { .Func => "f", .Struct => "s", .Array => "a" }
+    if d.last { s.push(".") }
+    s.push("${d.sup};")
+    for p in d.params { s.push("${p},") }
+    s.push(";")
+    for p in d.results { s.push("${p},") }
+    s.push(";")
+    for f in d.fields { s.push("${f.ty}${if f.changes { "m" } else { "c" }},") }
+    s
+}
+
+/// Takes in a group of types that may lead to each other, and says where it lies.
+fn Types.add(mut t: Types, move group: Vec<Def>) -> u32 {
+    let key = ""
+    for d in group { key.push(write_out(d)); key.push("|") }
+    if t.seen.lookup(key) is .Some(at) { return at }
+    let base = t.defs.len().to_u32()
+    t.seen.insert(move key, base)
+    let n = group.len()
+    for g in 0..n {
+        let d = std.mem.replace(mut group[g], Def {})
+        let sup = d.sup
+        if sup != NIL && sup & NEAR != 0 { sup = base + (sup & 0x0fff_ffff) }
+        d.sup = sup
+        for i in 0..d.params.len() { d.params[i] = near(d.params[i], base) }
+        for i in 0..d.results.len() { d.results[i] = near(d.results[i], base) }
+        let at: u32 = 0
+        for i in 0..d.fields.len() { d.fields[i].ty = near(d.fields[i].ty, base); d.fields[i].at = at; at += width(d.fields[i].ty) }
+        if sup != NIL { d.line = t.defs[sup].line.clone() }
+        d.line.push(t.defs.len().to_u32())
+        t.defs.push(move d)
+    }
+    base
+}
+
+/// The type of functions with these parameters and results.
+pub fn Types.func(mut t: Types, move params: Vec<u32>, move results: Vec<u32>) -> u32 { t.add([Def { params: move params, results: move results }]) }
+
+/// Types that can cross into a script.
+pub fn Types.crosses(t: Types, ty: u32) -> bool {
+    if ty == V128 { return false }
+    if !is_ref(ty) { return true }
+    !t.fits(ty, any_ref(EXN))
+}

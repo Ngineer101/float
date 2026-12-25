@@ -1,0 +1,738 @@
+/// WebAssembly for scripts: values both ways, and calls both ways. The interfaces themselves are
+/// written in JavaScript on top of this, in `web/wasm.js`.
+namespace float.js
+
+/// The kinds of host object that stand for structs and arrays, and for exceptions.
+pub const CELL: u32 = 21
+pub const THROWN: u32 = 22
+
+@derive(Copy)
+pub enum Wasm { Read, Imports, Exports, Customs, Link, Given, Host, Func, Call, IsFunc, Suits, MemNew, MemBuffer, MemGrow, MemPages, TabNew, TabGet, TabSet, TabLen, TabGrow, GlobalNew, GlobalGet, GlobalSet, GlobalFor, TypeOf, TagNew, Raise, Thrown, Protos, Go, On, Take, Resize, Bytes, Chars, PutChars }
+
+fn wasm_natives() -> Vec<(str, u8, Wasm)> {
+    [
+        ("wRead", 1, .Read), ("wImports", 1, .Imports), ("wExports", 1, .Exports), ("wCustoms", 2, .Customs), ("wLink", 2, .Link), ("wGiven", 1, .Given), ("wHost", 3, .Host), ("wFunc", 1, .Func),
+        ("wCall", 0, .Call), ("wIsFunc", 1, .IsFunc), ("wSuits", 4, .Suits), ("wMemNew", 3, .MemNew), ("wMemBuffer", 1, .MemBuffer), ("wMemGrow", 2, .MemGrow), ("wMemPages", 1, .MemPages),
+        ("wTabNew", 5, .TabNew), ("wTabGet", 2, .TabGet), ("wTabSet", 3, .TabSet), ("wTabLen", 1, .TabLen), ("wTabGrow", 3, .TabGrow),
+        ("wGlobalNew", 3, .GlobalNew), ("wGlobalGet", 1, .GlobalGet), ("wGlobalSet", 2, .GlobalSet), ("wGlobalFor", 3, .GlobalFor), ("wType", 2, .TypeOf), ("wTagNew", 1, .TagNew), ("wRaise", 3, .Raise), ("wThrown", 1, .Thrown), ("wProtos", 2, .Protos), ("wGo", 1, .Go), ("wOn", 3, .On), ("wTake", 3, .Take), ("wResize", 2, .Resize), ("wBytes", 1, .Bytes), ("wChars", 3, .Chars), ("wPutChars", 3, .PutChars),
+    ]
+}
+
+/// What the machine shares with the engine.
+pub struct Linked {
+    pub store: float.wasm.Store
+    /// Values that lie in the machine and aren't objects.
+    boxes: Vec<Val>
+    free_boxes: Vec<u32>
+    /// The function that calls an exported one, what a `RuntimeError` inherits from, and an exception.
+    call: u32
+    error: u32
+    thrown: u32
+    /// The tag of whatever a script throws.
+    tag: u32
+    /// The last error a trap became, which nothing in the machine may catch.
+    trap: u32
+    /// Whether the next run may wait for a promise; and the promise one has just stopped for, with
+    /// the number of the run.
+    soft: bool
+    awaits: Option<(Val, u32)>
+    /// What makes the error of a run that may not wait.
+    suspended: u32
+}
+
+const NO_CAST: str = "type incompatibility when transforming from/to JS"
+
+// Values
+
+/// A type by the name scripts know it by.
+priv fn type_named(name: str) -> u32 {
+    match name {
+        "i32" => float.wasm.I32,
+        "i64" => float.wasm.I64,
+        "f32" => float.wasm.F32,
+        "f64" => float.wasm.F64,
+        "v128" => float.wasm.V128,
+        "anyfunc" | "funcref" => float.wasm.any_ref(float.wasm.FUNC),
+        "externref" => float.wasm.any_ref(float.wasm.EXTERN),
+        "anyref" => float.wasm.any_ref(float.wasm.ANY),
+        "eqref" => float.wasm.any_ref(float.wasm.EQ),
+        "i31ref" => float.wasm.any_ref(float.wasm.I31),
+        "structref" => float.wasm.any_ref(float.wasm.STRUCT),
+        "arrayref" => float.wasm.any_ref(float.wasm.ARRAY),
+        "exnref" => float.wasm.any_ref(float.wasm.EXN),
+        "nullref" => float.wasm.any_ref(float.wasm.NONE),
+        "nullfuncref" => float.wasm.any_ref(float.wasm.NOFUNC),
+        "nullexternref" => float.wasm.any_ref(float.wasm.NOEXTERN),
+        "nullexnref" => float.wasm.any_ref(float.wasm.NOEXN),
+        _ => 0,
+    }
+}
+
+priv fn Vm.name_of_type(vm: Vm, ty: u32) -> str {
+    match ty {
+        1 => "i32",
+        2 => "i64",
+        3 => "f32",
+        4 => "f64",
+        5 => "v128",
+        _ => {
+            if float.wasm.heap_of(ty) & float.wasm.ABS == 0 { return if vm.holds_chars(float.wasm.heap_of(ty)) { if float.wasm.is_maybe(ty) { "(ref null chars)" } else { "(ref chars)" } } else { "ref" } }
+            if !float.wasm.is_maybe(ty) { return if float.wasm.heap_of(ty) == float.wasm.ABS | float.wasm.EXTERN { "(ref extern)" } else { "ref" } }
+            match float.wasm.heap_of(ty) & 0xff { 0x70 => "funcref", 0x6f => "externref", 0x6e => "anyref", 0x6d => "eqref", 0x6c => "i31ref", 0x6b => "structref", 0x6a => "arrayref", 0x69 => "exnref", 0x71 => "nullref", 0x72 => "nullexternref", 0x73 => "nullfuncref", _ => "nullexnref" }
+        },
+    }
+}
+
+/// Any value as a reference.
+priv fn Vm.to_ref(mut vm: Vm, v: Val) -> u64 {
+    match v {
+        .Null => return 0,
+        .Num(n) => { if n == n.floor() && n >= -1073741824.0 && n < 1073741824.0 && !(n == 0.0 && 1.0 / n < 0.0) { return float.wasm.AT_I31 | (n.to_i32().to_u32() & 0x7fff_ffff).to_u64() } },
+        .Obj(o) => {
+            if vm.objs[o].kind is .Host { what, a, .. } && what == CELL { return float.wasm.AT_CELL | a.to_u64() }
+            return float.wasm.AT_OBJ | o.to_u64()
+        },
+        _ => {},
+    }
+    if (try vm.wasm.free_boxes.pop()).ok() is .Some(i) { vm.wasm.boxes[i] = v; return float.wasm.AT_VAL | i.to_u64() }
+    vm.wasm.boxes.push(v)
+    float.wasm.AT_VAL | (vm.wasm.boxes.len() - 1)
+}
+
+/// A script's value as one of type `ty`, the way calls and globals take it.
+fn Vm.to_wasm(mut vm: Vm, v: Val, ty: u32) -> u64 fails { Thrown } {
+    match ty {
+        1 => return to_uint32(vm.to_number(v)?).to_u64(),
+        2 => { let b = vm.to_big(v)?; return vm.bigs[b].to_u64_wrapping() },
+        3 => return vm.to_number(v)?.to_f32().to_bits().to_u64(),
+        4 => return vm.to_number(v)?.to_bits(),
+        5 => fail vm.wrong(NO_CAST),
+        _ => {},
+    }
+    if v is .Null { if !float.wasm.is_maybe(ty) { fail vm.wrong(NO_CAST) }; return 0 }
+    let any = float.wasm.any_ref(float.wasm.EXTERN)
+    if vm.wasm.store.types.fits(ty, any) { if ty == float.wasm.any_ref(float.wasm.NOEXTERN) { fail vm.wrong(NO_CAST) }; return vm.to_ref(v) }
+    if vm.wasm.store.types.fits(ty, float.wasm.any_ref(float.wasm.FUNC)) {
+        let f = vm.func_behind(v)
+        if f == NIL || !vm.wasm.store.is(float.wasm.AT_FUNC | f.to_u64(), ty) { fail vm.wrong(NO_CAST) }
+        return float.wasm.AT_FUNC | f.to_u64()
+    }
+    if !vm.wasm.store.types.fits(ty, float.wasm.any_ref(float.wasm.ANY)) { fail vm.wrong(NO_CAST) }
+    let r = vm.to_ref(v)
+    if !vm.wasm.store.is(r, ty) { fail vm.wrong(NO_CAST) }
+    r
+}
+
+/// The address of the function an exported function object stands for, or `NIL`.
+fn Vm.func_behind(vm: Vm, v: Val) -> u32 {
+    if v is .Obj(o) && vm.objs[o].kind is .Bound { f, this } && f == vm.wasm.call && f != 0 && this is .Num(n) { n.to_u32() } else { NIL }
+}
+
+fn Vm.from_wasm(mut vm: Vm, v: u64, ty: u32) -> Val fails { Thrown } {
+    match ty {
+        1 => return .Num(v.to_i32().to_f64()),
+        2 => return vm.big(std.bigint.BigInt.from_i64(v.to_i64())),
+        3 => return .Num(std.f32.from_bits(v.to_u32()).to_f64()),
+        4 => return .Num(std.f64.from_bits(v)),
+        5 => fail vm.wrong(NO_CAST),
+        _ => {},
+    }
+    if vm.wasm.store.types.fits(ty, float.wasm.any_ref(float.wasm.EXN)) { fail vm.wrong(NO_CAST) }
+    vm.from_ref(v)
+}
+
+fn Vm.from_ref(mut vm: Vm, v: u64) -> Val {
+    let i = float.wasm.index_of(v)
+    match v >> 48 {
+        0 => .Null,
+        1 => .Obj(vm.func_object(i)),
+        2 => {
+            if vm.wasm.store.cells[i].js != NIL { return .Obj(vm.wasm.store.cells[i].js) }
+            let o = vm.make(NIL, .Host { what: CELL, a: i, b: 0 })
+            vm.objs[o].fixed = true
+            vm.wasm.store.cells[i].js = o
+            .Obj(o)
+        },
+        3 => .Num(((i << 1).to_i32() >> 1).to_f64()),
+        4 => .Obj(i),
+        _ => vm.wasm.boxes[i],
+    }
+}
+
+/// The function object that stands for a function, always the same one.
+priv fn Vm.func_object(mut vm: Vm, i: u32) -> u32 {
+    let f = vm.wasm.store.funcs[i]
+    if f.js != NIL && !f.is_host() { return f.js }
+    if vm.wasm.store.shown.lookup(i) is .Some(o) { return o }
+    let o = vm.make(vm.p.function, .Bound { f: vm.wasm.call, this: .Num(i.to_f64()) })
+    vm.add_slot(o, A_LENGTH, .Num(vm.wasm.store.types.defs[f.ty].params.len().to_f64()), CONFIGURABLE)
+    let name = vm.str("${f.no}")
+    vm.add_slot(o, A_NAME, name, CONFIGURABLE)
+    vm.wasm.store.shown.insert(i, o)
+    o
+}
+
+// Running
+
+/// Hands the memories scripts have seen over to the machine, or back.
+priv fn Vm.lend(mut vm: Vm, back: bool) {
+    for k in 0..vm.wasm.store.lent.len() {
+        let m = vm.wasm.store.lent[k]
+        let o = vm.wasm.store.mems[m].js
+        if o == NIL { continue }
+        let .Buffer(b) = vm.objs[o].kind else { continue }
+        if !back { vm.wasm.store.mems[m].bytes = std.mem.take(mut vm.buffers[b]); continue }
+        // A buffer from before the memory grew stays behind empty, if it can't grow along.
+        if vm.wasm.store.mems[m].elastic { vm.wasm.store.mems[m].grew = false }
+        if vm.wasm.store.mems[m].grew { vm.wasm.store.mems[m].grew = false; vm.wasm.store.mems[m].js = NIL; vm.objs[o].len = BUFFER_GONE; continue }
+        vm.buffers[b] = std.mem.take(mut vm.wasm.store.mems[m].bytes)
+    }
+    if back { vm.wasm.store.tidy_lent() }
+}
+
+/// The error a trap is for scripts.
+fn Vm.trapped(mut vm: Vm, n: u32) -> Thrown {
+    let e = vm.fault(if n == 9 { .Range } else { .Plain }, float.wasm.why(n))
+    if e.v is .Obj(o) && n != 9 && vm.wasm.error != 0 { vm.set_proto(o, vm.wasm.error) }
+    if e.v is .Obj(o) { vm.wasm.trap = o }
+    e
+}
+
+/// Calls a function of the machine's, whose arguments lie at `at` of its stack already.
+fn Vm.wasm_run(mut vm: Vm, func: u32, at: u64) fails { Thrown } {
+    let ty = vm.wasm.store.funcs[func].ty
+    let room = std.num.max(float.wasm.widths(vm.wasm.store.types.defs[ty].params), float.wasm.widths(vm.wasm.store.types.defs[ty].results)).to_u64()
+    vm.wasm.store.reach(at + room + 2)
+    if vm.wasm.store.funcs[func].is_host() {
+        let was = vm.wasm.store.top
+        vm.wasm.store.top = at + room
+        let done = try vm.host_call(func, at)
+        vm.wasm.store.top = was
+        return done?
+    }
+    // Nothing here is in the way of the garbage collector if nothing further out is.
+    let soft = vm.wasm.soft
+    vm.wasm.soft = false
+    let safe = vm.safe
+    if vm.depth == safe { vm.safe += 1 }
+    let was = vm.wasm.store.enter(func, at)
+    let out = try vm.wasm_go(if soft { .Some((was, at, func)) } else { .None })
+    vm.wasm.store.back(was)
+    vm.safe = safe
+    out?
+}
+
+/// The error of a run that would have to wait where it can't.
+priv fn Vm.unwaited(mut vm: Vm) -> Val {
+    let e = vm.fault(.Plain, "trying to suspend without WebAssembly.promising")
+    if e.v is .Obj(o) && vm.wasm.suspended != 0 { vm.set_proto(o, vm.wasm.suspended) }
+    e.v
+}
+
+/// What a script is told of a run: what it gave, or the promise it waits for and its number.
+priv fn Vm.run_told(mut vm: Vm, at: u64, func: u32) -> Val fails { Thrown } {
+    if vm.wasm.awaits is .Some((v, n)) { vm.wasm.awaits = .None; return vm.array([.Bool(true), v, .Num(n.to_f64())]) }
+    let v = vm.wasm_given(at, vm.wasm.store.funcs[func].ty)?
+    vm.array([.Bool(false), v])
+}
+
+/// Goes on with a run now that what it waited for is there: with a value, or with something thrown.
+priv fn Vm.wasm_on(mut vm: Vm, n: u32, bad: bool, v: Val) -> Val fails { Thrown } {
+    let at = vm.wasm.store.top
+    let p = std.mem.take(mut vm.wasm.store.paused[n])
+    if p.stack.len() == 0 { return .Undef }
+    let func = p.first
+    let waits = p.waits
+    let was = vm.wasm.store.resume(move p, at)
+    let args = vm.wasm.store.top
+    let safe = vm.safe
+    if vm.depth == safe { vm.safe += 1 }
+    let thrown: Option<Val> = if bad { .Some(v) } else { .None }
+    if !bad { vm.host_gave(waits, args, v) catch { Thrown { v } => { thrown = .Some(v) } } }
+    let out: Result<(), Thrown> = .Ok(())
+    if thrown is .Some(x) { out = try vm.wasm_catch(x) }
+    if out is .Ok(_) { out = try vm.wasm_go(.Some((was, at, func))) }
+    vm.wasm.store.back(was)
+    vm.safe = safe
+    out?
+    vm.run_told(at, func)?
+}
+
+/// Throws something into the machine, or on if nothing there catches it.
+priv fn Vm.wasm_catch(mut vm: Vm, v: Val) fails { Thrown } {
+    if v is .Obj(o) && o == vm.wasm.trap { fail Thrown { v } }
+    let e = vm.exception_of(v)
+    vm.lend(false)
+    let caught = vm.wasm.store.throw(e)
+    vm.lend(true)
+    if !caught { fail Thrown { v } }
+}
+
+/// Runs the machine until it is done, or until it has to wait where `soft` says it may: it knows
+/// where the machine stood before, where the run began on the stack and with which function.
+priv fn Vm.wasm_go(mut vm: Vm, soft: Option<(float.wasm.Place, u64, u32)>) fails { Thrown } {
+    loop {
+        vm.lend(false)
+        let stop = vm.wasm.store.run()
+        vm.lend(true)
+        match stop {
+            .Done => return,
+            .Trap(n) => fail vm.trapped(n),
+            .Full => { if vm.depth < vm.safe { vm.collect() } else { vm.wasm.store.limit = vm.wasm.store.made * 2 } },
+            .Thrown(e) => fail Thrown { v: vm.thrown_object(e) },
+            .Host { func, at } => {
+                let bad: Option<Val> = .None
+                if vm.wasm.store.funcs[func].waits {
+                    if soft is .Some((was, base, first)) {
+                        let v = vm.host_said(func, at) catch { Thrown { v } => { bad = .Some(v); .Undef } }
+                        if bad is .None {
+                            vm.wasm.awaits = .Some((v, vm.wasm.store.pause(was, base, at, first, func)))
+                            return
+                        }
+                    } else { bad = .Some(vm.unwaited()) }
+                } else { vm.host_call(func, at) catch { Thrown { v } => { bad = .Some(v) } } }
+                if bad is .Some(v) { vm.wasm_catch(v)? }
+            },
+        }
+    }
+}
+
+/// What a script threw, as the machine knows it.
+priv fn Vm.exception_of(mut vm: Vm, v: Val) -> u64 {
+    if v is .Obj(o) && vm.objs[o].kind is .Host { what, a, .. } && what == THROWN { return float.wasm.AT_CELL | a.to_u64() }
+    let r = vm.to_ref(v)
+    vm.wasm.store.make(NIL, vm.script_tag(), [r])
+}
+
+/// The tag of what scripts throw.
+priv fn Vm.script_tag(mut vm: Vm) -> u32 {
+    if vm.wasm.tag == 0 {
+        let ty = vm.wasm.store.types.func([float.wasm.any_ref(float.wasm.EXTERN)], [])
+        // Tag 0 stays unused, so that 0 can stand for none.
+        if vm.wasm.store.tags.len() == 0 { let _ = vm.wasm.store.add_tag(ty) }
+        vm.wasm.tag = vm.wasm.store.add_tag(ty)
+    }
+    vm.wasm.tag
+}
+
+fn Vm.thrown_object(mut vm: Vm, e: u64) -> Val {
+    let i = float.wasm.index_of(e)
+    if vm.wasm.tag != 0 && vm.wasm.store.cells[i].tag == vm.wasm.tag { let v = vm.wasm.store.cells[i].items[0]; return vm.from_ref(v) }
+    if vm.wasm.store.cells[i].js != NIL { return .Obj(vm.wasm.store.cells[i].js) }
+    let o = vm.make(vm.wasm.thrown, .Host { what: THROWN, a: i, b: 0 })
+    vm.wasm.store.cells[i].js = o
+    .Obj(o)
+}
+
+/// Calls one of the script's functions with what lies at `at`, and puts there what it gives.
+priv fn Vm.host_call(mut vm: Vm, func: u32, at: u64) fails { Thrown } {
+    if vm.wasm.store.funcs[func].waits { fail Thrown { v: vm.unwaited() } }
+    let v = vm.host_said(func, at)?
+    vm.host_gave(func, at, v)?
+}
+
+/// What one of the script's functions gives.
+priv fn Vm.host_said(mut vm: Vm, func: u32, at: u64) -> Val fails { Thrown } {
+    let f = vm.wasm.store.funcs[func]
+    let args: Vec<Val> = []
+    let k = at
+    for i in 0..vm.wasm.store.types.defs[f.ty].params.len() {
+        let t = vm.wasm.store.types.defs[f.ty].params[i]
+        args.push(vm.from_wasm(vm.wasm.store.stack[k], t)?)
+        k += float.wasm.width(t).to_u64()
+    }
+    let n = vm.wasm.store.types.defs[f.ty].results.len()
+    for i in 0..n { if vm.wasm.store.types.defs[f.ty].results[i] == float.wasm.V128 { fail vm.wrong(NO_CAST) } }
+    vm.call(.Obj(f.js), .Undef, args)?
+}
+
+/// Puts what a function gave where the machine looks for it.
+priv fn Vm.host_gave(mut vm: Vm, func: u32, at: u64, v: Val) fails { Thrown } {
+    let f = vm.wasm.store.funcs[func]
+    let n = vm.wasm.store.types.defs[f.ty].results.len()
+    vm.wasm.store.reach(at + n + 1)
+    if n == 0 { return }
+    if n == 1 {
+        let t = vm.wasm.store.types.defs[f.ty].results[0]
+        vm.wasm.store.stack[at] = vm.to_wasm(v, t)?
+        return
+    }
+    let l = vm.list_of(v)?
+    if l.len() != n { fail vm.wrong("multi-return length mismatch") }
+    let mark = vm.stack.len()
+    for x in l { vm.stack.push(x) }
+    let bad: Option<Thrown> = .None
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let t = vm.wasm.store.types.defs[f.ty].results[i]
+        let x = vm.to_wasm(vm.stack[mark + i], t) catch { Thrown { v } => { bad = .Some(Thrown { v }); break } }
+        out.push(x)
+    }
+    vm.stack.truncate(mark)
+    if bad is .Some(b) { fail Thrown { v: b.v } }
+    for i in 0..n { vm.wasm.store.stack[at + i] = out[i] }
+}
+
+/// Calls a function from a script.
+priv fn Vm.wasm_call(mut vm: Vm, func: u32, a: Args, soft: bool) -> Val fails { Thrown } {
+    let from: u64 = if soft { 1 } else { 0 }
+    let ty = vm.wasm.store.funcs[func].ty
+    let n = vm.wasm.store.types.defs[ty].params.len()
+    let m = vm.wasm.store.types.defs[ty].results.len()
+    for i in 0..n { if vm.wasm.store.types.defs[ty].params[i] == float.wasm.V128 { fail vm.wrong(NO_CAST) } }
+    for i in 0..m { if !vm.wasm.store.types.crosses(vm.wasm.store.types.defs[ty].results[i]) { fail vm.wrong(NO_CAST) } }
+    let at = vm.wasm.store.top
+    vm.wasm.store.reach(at + std.num.max(n, m) + 2)
+    for i in 0..n {
+        let t = vm.wasm.store.types.defs[ty].params[i]
+        let v = vm.to_wasm(vm.arg(a, from + i), t) catch { Thrown { v } => { vm.wasm.store.top = at; fail Thrown { v } } }
+        vm.wasm.store.stack[at + i] = v
+        // Turning the next one into a number may call the machine again.
+        vm.wasm.store.top = at + i + 1
+        vm.wasm.store.reach(at + std.num.max(n, m) + 2)
+    }
+    vm.wasm.store.top = at
+    vm.wasm.soft = soft
+    let done = try vm.wasm_run(func, at)
+    vm.wasm.soft = false
+    done?
+    if soft { return vm.run_told(at, func)? }
+    vm.wasm_given(at, ty)?
+}
+
+/// What a function gave, for the script.
+priv fn Vm.wasm_given(mut vm: Vm, at: u64, ty: u32) -> Val fails { Thrown } {
+    let m = vm.wasm.store.types.defs[ty].results.len()
+    if m == 0 { return .Undef }
+    if m == 1 { return vm.from_wasm(vm.wasm.store.stack[at], vm.wasm.store.types.defs[ty].results[0])? }
+    let l: Vec<Val> = []
+    for i in 0..m { l.push(vm.from_wasm(vm.wasm.store.stack[at + i], vm.wasm.store.types.defs[ty].results[i])?) }
+    vm.array(move l)
+}
+
+// What scripts reach
+
+priv fn Vm.strings(mut vm: Vm, l: Vec<str>) -> Val { let out: Vec<Val> = []; for s in l { out.push(vm.str(s.clone())) }; vm.array(move out) }
+
+/// A limit as a number, or as a `BigInt` where 64 bits count.
+priv fn Vm.limit(mut vm: Vm, n: u64, wide: bool) -> Val { if n == float.wasm.NONE_SET { return .Undef }; if wide { vm.big(std.bigint.BigInt.from_u64(n)) } else { .Num(n.to_f64()) } }
+
+/// What scripts are told of the type of something: for a function its parameters and results, for
+/// tables and memories limits, for a global its type and whether it changes.
+priv fn Vm.type_of(mut vm: Vm, kind: u8, t: u32, min: u64, max: u64, wide: bool, changes: bool) -> Val {
+    match kind {
+        0 | 4 => {
+            let p: Vec<str> = []
+            for x in vm.wasm.store.types.defs[t].params { p.push(vm.name_of_type(x)) }
+            let r: Vec<str> = []
+            for x in vm.wasm.store.types.defs[t].results { r.push(vm.name_of_type(x)) }
+            let a = vm.strings(p)
+            let b = vm.strings(r)
+            vm.array([a, b])
+        },
+        3 => { let s = vm.str(vm.name_of_type(t)); vm.array([s, .Bool(changes)]) },
+        _ => { let s = vm.str(if kind == 1 { vm.name_of_type(t) } else { "" }); let a = vm.limit(min, wide); let b = vm.limit(max, wide); vm.array([a, b, .Bool(wide), s]) },
+    }
+}
+
+priv fn Vm.thing(vm: Vm, a: Args, i: u64) -> u32 { if vm.arg(a, i) is .Num(n) { n.to_u32() } else { 0 } }
+
+priv fn Vm.snagged(mut vm: Vm, s: float.wasm.Snag) -> Thrown { match s { .Room => vm.fault(.Range, "there is no room for this"), .Trap(n) => vm.trapped(n) } }
+
+fn Vm.wasm_native(mut vm: Vm, f: Wasm, this: Val, a: Args) -> Val fails { Thrown } {
+    let i = vm.thing(a, 0)
+    match f {
+        .Call => { if this is .Num(n) { return vm.wasm_call(n.to_u32(), a, false)? }; .Undef },
+        .Read => {
+            // A module's number, or what is wrong with it.
+            let bytes = vm.bytes_arg(a, 0)
+            let types = std.mem.take(mut vm.wasm.store.types)
+            let bad = ""
+            let m = float.wasm.read(mut types, move bytes) catch { float.wasm.Bad { why, at } => { bad = "${why} @+${at}"; float.wasm.Module {} } }
+            vm.wasm.store.types = move types
+            if bad != "" { return vm.str(move bad) }
+            vm.wasm.store.modules.push(move m)
+            .Num(vm.wasm.store.modules.len().to_f64() - 1.0)
+        },
+        .Imports => {
+            let out: Vec<Val> = []
+            for k in 0..vm.wasm.store.modules[i].imports.len() {
+                let from = vm.str(vm.wasm.store.modules[i].imports[k].from.clone())
+                let name = vm.str(vm.wasm.store.modules[i].imports[k].name.clone())
+                let (kind, t, min, max, wide, changes): (u8, u32, u64, u64, bool, bool) = match vm.wasm.store.modules[i].imports[k].what {
+                    .Func(t) => (0, t, 0, 0, false, false),
+                    .Table(x) => (1, x.ty, x.min, x.max, x.wide, false),
+                    .Mem(x) => (2, 0, x.min, x.max, x.wide, false),
+                    .Global(x) => (3, x.ty, 0, 0, false, x.changes),
+                    .Tag(t) => (4, t, 0, 0, false, false),
+                }
+                let ty = vm.type_of(kind, t, min, max, wide, changes)
+                out.push(vm.array([from, name, .Num(kind.to_f64()), ty]))
+            }
+            vm.array(move out)
+        },
+        .Exports => {
+            let out: Vec<Val> = []
+            for k in 0..vm.wasm.store.modules[i].exports.len() {
+                let name = vm.str(vm.wasm.store.modules[i].exports[k].name.clone())
+                let kind = vm.wasm.store.modules[i].exports[k].kind
+                let at = vm.wasm.store.modules[i].exports[k].at
+                let m: view float.wasm.Module = vm.wasm.store.modules[i]
+                let (t, min, max, wide, changes): (u32, u64, u64, bool, bool) = match kind {
+                    0 => (m.funcs[at], 0, 0, false, false),
+                    1 => (m.tables[at].ty, m.tables[at].min, m.tables[at].max, m.tables[at].wide, false),
+                    2 => (0, m.mems[at].min, m.mems[at].max, m.mems[at].wide, false),
+                    3 => (m.globals[at].ty, 0, 0, false, m.globals[at].changes),
+                    _ => (m.tags[at], 0, 0, false, false),
+                }
+                let ty = vm.type_of(kind, t, min, max, wide, changes)
+                out.push(vm.array([name, .Num(kind.to_f64()), ty]))
+            }
+            vm.array(move out)
+        },
+        .Customs => {
+            let name = vm.str_arg(a, 1)
+            let out: Vec<Val> = []
+            for k in 0..vm.wasm.store.modules[i].customs.len() {
+                if vm.wasm.store.modules[i].customs[k].name != name { continue }
+                let part = std.slice.to_vec(vm.wasm.store.modules[i].bytes[vm.wasm.store.modules[i].customs[k].from..vm.wasm.store.modules[i].customs[k].to])
+                let kind = vm.new_buffer(move part)
+                out.push(.Obj(vm.make(vm.p.buffer, move kind)))
+            }
+            vm.array(move out)
+        },
+        .Suits => .Bool(vm.wasm.store.suits(i, vm.thing(a, 1).to_u64(), float.wasm.Thing { kind: vm.thing(a, 2).to_u8(), at: vm.thing(a, 3) })),
+        .Host => {
+            // The type is that of an import of a module.
+            let .Func(t) = vm.wasm.store.modules[i].imports[vm.thing(a, 1)].what else { return .Undef }
+            let .Obj(o) = vm.arg(a, 2) else { return .Undef }
+            let f = vm.wasm.store.add_host(t, o)
+            if vm.arg(a, 3) is .Bool(b) && b { vm.wasm.store.funcs[f].waits = true }
+            .Num(f.to_f64())
+        },
+        .Link => {
+            let given: Vec<float.wasm.Thing> = []
+            if vm.arg(a, 1) is .Obj(l) { for k in 0..vm.objs[l].items.len() / 2 { if vm.objs[l].items[k * 2] is .Num(kind) && vm.objs[l].items[k * 2 + 1] is .Num(at) { given.push(float.wasm.Thing { kind: kind.to_u8(), at: at.to_u32() }) } } }
+            let _ = vm.script_tag()
+            vm.lend(false)
+            let done = vm.wasm.store.link(i, given)
+            vm.lend(true)
+            match done {
+                .Ok((inst, start)) => {
+                    if start != NIL { let at = vm.wasm.store.top; vm.wasm_run(start, at)? }
+                    .Num(inst.to_f64())
+                },
+                .Err(s) => fail vm.snagged(s),
+            }
+        },
+        .Given => {
+            let out: Vec<Val> = []
+            for x in vm.wasm.store.insts[i].exports { out.push(.Num(x.to_f64())) }
+            vm.array(move out)
+        },
+        .Func => .Obj(vm.func_object(i)),
+        .IsFunc => { let k = vm.func_behind(vm.arg(a, 0)); .Num(if k == NIL { -1.0 } else { k.to_f64() }) },
+        .MemNew => {
+            let max = vm.num_arg(a, 1)
+            let wide = vm.arg(a, 2) is .Bool(b) && b
+            match vm.wasm.store.add_mem(vm.num_arg(a, 0).to_u64(), if max < 0.0 { if wide { 1 << 48 } else { 65536 } } else { max.to_u64() }, wide) { .Some(k) => .Num(k.to_f64()), .None => fail vm.fault(.Range, "could not allocate memory") }
+        },
+        .MemBuffer => {
+            if vm.wasm.store.mems[i].js != NIL { return .Obj(vm.wasm.store.mems[i].js) }
+            let bytes = std.mem.take(mut vm.wasm.store.mems[i].bytes)
+            let kind = vm.new_buffer(move bytes)
+            let o = vm.make(vm.p.buffer, move kind)
+            vm.objs[o].len = BUFFER_LENT
+            vm.wasm.store.mems[i].js = o
+            vm.wasm.store.mems[i].grew = false
+            vm.wasm.store.lent.push(i)
+            .Obj(o)
+        },
+        .MemGrow => {
+            vm.lend(false)
+            let was = vm.wasm.store.grow_mem(i, vm.num_arg(a, 1).to_u64())
+            vm.lend(true)
+            if was is .Some(n) { .Num(n.to_f64()) } else { fail vm.fault(.Range, "Unable to grow instance memory") }
+        },
+        .MemPages => { vm.lend(false); let n = vm.wasm.store.mem_pages(i); vm.lend(true); .Num(n.to_f64()) },
+        .TabNew => {
+            let ty = type_named(vm.str_arg(a, 0))
+            let max = vm.num_arg(a, 2)
+            let wide = vm.arg(a, 3) is .Bool(b) && b
+            let v = if vm.arg(a, 4) is .Undef { if float.wasm.heap_of(ty) == float.wasm.ABS | float.wasm.EXTERN { vm.to_ref(.Undef) } else { 0 } } else { vm.to_wasm(vm.arg(a, 4), ty)? }
+            match vm.wasm.store.add_table(ty, vm.num_arg(a, 1).to_u64(), if max < 0.0 { if wide { float.wasm.NONE_SET } else { 0xffff_ffff } } else { max.to_u64() }, wide, v) { .Some(k) => .Num(k.to_f64()), .None => fail vm.fault(.Range, "could not allocate the table") }
+        },
+        .TabLen => .Num(vm.wasm.store.tables[i].items.len().to_f64()),
+        .TabGet => {
+            let k = vm.num_arg(a, 1)
+            if k >= vm.wasm.store.tables[i].items.len().to_f64() { fail vm.fault(.Range, "invalid address in table") }
+            let v = vm.wasm.store.tables[i].items[k.to_u64()]
+            vm.from_wasm(v, vm.wasm.store.tables[i].ty)?
+        },
+        .TabSet => {
+            let k = vm.num_arg(a, 1)
+            let ty = vm.wasm.store.tables[i].ty
+            let v = if vm.arg(a, 2) is .Undef && a.n < 3 { vm.nothing(ty)? } else { vm.to_wasm(vm.arg(a, 2), ty)? }
+            if k >= vm.wasm.store.tables[i].items.len().to_f64() { fail vm.fault(.Range, "invalid address in table") }
+            vm.wasm.store.tables[i].items[k.to_u64()] = v
+            .Undef
+        },
+        .TabGrow => {
+            let ty = vm.wasm.store.tables[i].ty
+            let v = if a.n < 3 { vm.nothing(ty)? } else { vm.to_wasm(vm.arg(a, 2), ty)? }
+            let n = vm.num_arg(a, 1)
+            if vm.wasm.store.grow_table(i, n.to_u64(), v) is .Some(was) { .Num(was.to_f64()) } else { fail vm.fault(.Range, "failed to grow table") }
+        },
+        .GlobalNew => {
+            let ty = type_named(vm.str_arg(a, 0))
+            let v = if a.n < 3 { vm.nothing(ty)? } else { vm.to_wasm(vm.arg(a, 2), ty)? }
+            .Num(vm.wasm.store.add_global(ty, vm.arg(a, 1) is .Bool(b) && b, v).to_f64())
+        },
+        .GlobalGet => { let g = vm.wasm.store.globals[i]; let v = vm.wasm.store.vals[g.at]; vm.from_wasm(v, g.ty)? },
+        .GlobalSet => {
+            let g = vm.wasm.store.globals[i]
+            if !g.changes { fail vm.wrong("set WebAssembly.Global.value: Can't set the value of an immutable global.") }
+            let v = vm.to_wasm(vm.arg(a, 1), g.ty)?
+            vm.wasm.store.vals[g.at] = v
+            .Undef
+        },
+        .GlobalFor => {
+            // A global that holds a value given for one a module imports, or -1.
+            let .Global(t) = vm.wasm.store.modules[i].imports[vm.thing(a, 1)].what else { return .Num(-1.0) }
+            let v = vm.to_wasm(vm.arg(a, 2), t.ty) catch { Thrown { .. } => return .Num(-1.0) }
+            .Num(vm.wasm.store.add_global(t.ty, false, v).to_f64())
+        },
+        .TypeOf => {
+            // Of a function, a table, a memory, a global or a tag that is there.
+            let kind = vm.thing(a, 1).to_u8()
+            match kind {
+                0 => { let t = vm.wasm.store.funcs[i].ty; vm.type_of(0, t, 0, 0, false, false) },
+                1 => { let t: view float.wasm.Table = vm.wasm.store.tables[i]; let (ty, n, max, wide) = (t.ty, t.items.len(), t.max, t.wide); vm.type_of(1, ty, n, if !wide && max == 0xffff_ffff { float.wasm.NONE_SET } else { max }, wide, false) },
+                2 => { vm.lend(false); let n = vm.wasm.store.mem_pages(i); vm.lend(true); let (max, wide) = (vm.wasm.store.mems[i].max, vm.wasm.store.mems[i].wide); vm.type_of(2, 0, n, max, wide, false) },
+                3 => { let g = vm.wasm.store.globals[i]; vm.type_of(3, g.ty, 0, 0, false, g.changes) },
+                _ => { let t = vm.wasm.store.tags[i]; vm.type_of(4, t, 0, 0, false, false) },
+            }
+        },
+        .TagNew => {
+            // Without types, the tag of what scripts throw.
+            let .Obj(l) = vm.arg(a, 0) else { return .Num(vm.script_tag().to_f64()) }
+            let _ = vm.script_tag()
+            let params: Vec<u32> = []
+            for k in 0..vm.objs[l].items.len() {
+                let t = type_named(if vm.objs[l].items[k] is .Str(s) { vm.own(s) } else { "" })
+                params.push(t)
+            }
+            let ty = vm.wasm.store.types.func(move params, [])
+            .Num(vm.wasm.store.add_tag(ty).to_f64())
+        },
+        .Raise => {
+            // Makes an exception with a tag, for an object that is to stand for it.
+            let ty = vm.wasm.store.tags[i]
+            let l: Vec<u64> = []
+            let .Obj(from) = vm.arg(a, 1) else { return .Undef }
+            for k in 0..vm.wasm.store.types.defs[ty].params.len() {
+                let t = vm.wasm.store.types.defs[ty].params[k]
+                let v = vm.objs[from].items[k]
+                l.push(vm.to_wasm(v, t)?)
+            }
+            let e = vm.wasm.store.make(NIL, i, move l)
+            if vm.arg(a, 2) is .Obj(o) { vm.objs[o].kind = .Host { what: THROWN, a: float.wasm.index_of(e), b: 0 }; vm.wasm.store.cells[float.wasm.index_of(e)].js = o }
+            .Undef
+        },
+        .Thrown => {
+            // The tag of an exception, and what it carries.
+            let .Obj(o) = vm.arg(a, 0) else { return .Undef }
+            let .Host { what, a: c, .. } = vm.objs[o].kind else { return .Undef }
+            if what != THROWN { return .Undef }
+            let tag = vm.wasm.store.cells[c].tag
+            let out: Vec<Val> = [.Num(tag.to_f64())]
+            let ty = vm.wasm.store.tags[tag]
+            for k in 0..vm.wasm.store.types.defs[ty].params.len() {
+                let t = vm.wasm.store.types.defs[ty].params[k]
+                if !vm.wasm.store.types.crosses(t) { out.push(.Undef); continue }
+                let v = vm.wasm.store.cells[c].items[k]
+                out.push(vm.from_wasm(v, t)?)
+            }
+            vm.array(move out)
+        },
+        .Protos => {
+            if vm.arg(a, 0) is .Obj(o) { vm.wasm.error = o }
+            if vm.arg(a, 1) is .Obj(o) { vm.wasm.thrown = o }
+            if vm.arg(a, 2) is .Obj(o) { vm.wasm.call = o }
+            if vm.arg(a, 3) is .Obj(o) { vm.wasm.suspended = o }
+            .Undef
+        },
+        .Go => vm.wasm_call(i, a, true)?,
+        .On => vm.wasm_on(i, vm.arg(a, 1) is .Bool(b) && b, vm.arg(a, 2))?,
+        .Take => {
+            // Shows a memory with another buffer from now on, one that grows along or doesn't.
+            let .Obj(o) = vm.arg(a, 1) else { return .Undef }
+            let .Buffer(b) = vm.objs[o].kind else { return .Undef }
+            let was = vm.wasm.store.mems[i].js
+            if was != NIL && vm.objs[was].kind is .Buffer(c) { vm.buffers[b] = std.mem.take(mut vm.buffers[c]); vm.objs[was].len = BUFFER_GONE }
+            else { vm.buffers[b] = std.mem.take(mut vm.wasm.store.mems[i].bytes); vm.wasm.store.lent.push(i) }
+            vm.objs[o].len = BUFFER_LENT
+            vm.wasm.store.mems[i].js = o
+            vm.wasm.store.mems[i].elastic = vm.arg(a, 2) is .Bool(e) && e
+            .Undef
+        },
+        .Resize => {
+            // A script asks for a memory to grow by asking its buffer to. Whether that went well.
+            let .Obj(o) = vm.arg(a, 0) else { return .Bool(false) }
+            let n = vm.num_arg(a, 1).to_u64()
+            for m in vm.wasm.store.lent.clone() {
+                if vm.wasm.store.mems[m].js != o { continue }
+                let .Buffer(b) = vm.objs[o].kind else { break }
+                let len = vm.buffers[b].len()
+                if n < len || n & 0xffff != 0 { break }
+                vm.lend(false)
+                let done = vm.wasm.store.grow_mem(m, (n - len) >> 16)
+                vm.lend(true)
+                return .Bool(done is .Some(_))
+            }
+            .Bool(false)
+        },
+        .Bytes => {
+            let kind = vm.new_buffer(vm.wasm.store.modules[i].bytes.clone())
+            .Obj(vm.make(vm.p.buffer, move kind))
+        },
+        .Chars => {
+            // The text an array of 16-bit numbers holds, or nothing if it doesn't reach that far.
+            let c = vm.chars_of(vm.arg(a, 0))
+            let (from, n) = (vm.num_arg(a, 1).to_u64(), vm.num_arg(a, 2).to_u64())
+            if c == NIL || from + n > vm.wasm.store.cells[c].items.len() { return .Null }
+            let out = ""
+            for k in from..from + n { push_unit(mut out, vm.wasm.store.cells[c].items[k].to_u32() & 0xffff) }
+            vm.str(join_surrogates(move out))
+        },
+        .PutChars => {
+            let c = vm.chars_of(vm.arg(a, 0))
+            let at = vm.num_arg(a, 1).to_u64()
+            let .Str(s) = vm.arg(a, 2) else { return .Null }
+            let n = vm.str_len(s)
+            if c == NIL || at + n.to_u64() > vm.wasm.store.cells[c].items.len() { return .Null }
+            for k in 0..n { let u = vm.unit(s, k); vm.wasm.store.cells[c].items[at + k.to_u64()] = u.to_u64() }
+            .Num(n.to_f64())
+        },
+    }
+}
+
+/// What stands where nothing was given.
+priv fn Vm.nothing(mut vm: Vm, ty: u32) -> u64 fails { Thrown } {
+    if !float.wasm.is_ref(ty) { return 0 }
+    if !float.wasm.is_maybe(ty) { fail vm.wrong(NO_CAST) }
+    if float.wasm.heap_of(ty) == float.wasm.ABS | float.wasm.EXTERN { vm.to_ref(.Undef) } else { 0 }
+}
+
+/// Which cell is the array of 16-bit numbers a value stands for, or `NIL`.
+priv fn Vm.chars_of(vm: Vm, v: Val) -> u32 {
+    let .Obj(o) = v else { return NIL }
+    if vm.objs[o].kind is .Host { what, a, .. } && what == CELL && vm.holds_chars(vm.wasm.store.cells[a].ty) { a } else { NIL }
+}
+
+/// Whether a type is that of the arrays texts are read from and written to.
+fn Vm.holds_chars(vm: Vm, ty: u32) -> bool {
+    if ty == NIL { return false }
+    let d: view float.wasm.Def = vm.wasm.store.types.defs[ty]
+    d.shape is .Array && d.fields[0].ty == float.wasm.I16 && d.fields[0].changes
+}
