@@ -59,9 +59,14 @@ priv fn i16_at(b: [u8], i: u64) -> i64 {
 priv fn u32_at(b: [u8], i: u64) -> u32 { (u16_at(b, i) << 16) | u16_at(b, i + 2) }
 
 /// Reads a font, taking the first one from a collection.
-pub fn Font.read(move data: Vec<u8>) -> Font fails { NotAFont } {
+pub fn Font.read(move data: Vec<u8>) -> Font fails { NotAFont } { Font.read_at(move data, 0)? }
+
+/// Reads one font of a file that may have several.
+pub fn Font.read_at(move data: Vec<u8>, index: u64) -> Font fails { NotAFont } {
     if data.len() < 12 { fail NotAFont {} }
-    let base: u64 = if u32_at(data, 0) == 0x74746366 { u32_at(data, 12).to_u64() } else { 0 }
+    let many = u32_at(data, 0) == 0x74746366
+    if many && (index >= u32_at(data, 8).to_u64() || data.len() < 16 + index * 4) { fail NotAFont {} }
+    let base: u64 = if many { u32_at(data, 12 + index * 4).to_u64() } else { 0 }
     let count = u16_at(data, base + 4).to_u64()
     let found: Map<u32, u64> = Map.new()
     for i in 0..count {

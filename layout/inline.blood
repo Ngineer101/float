@@ -322,6 +322,7 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
     let indent = s.indent.or_zero(cw)
     let cap = if s.balance { balanced(bits, cw) } else { cw }
     while i < bits.len() {
+        if e.quota == 0 { break }
         let bit = bits[i]
         let (l, r) = f.span(oy + at.y, strut, ox + edge, ox + edge + cw)
         let room = std.num.min(r - l, cap) - (if at.any { 0.0 } else { indent })
@@ -336,9 +337,13 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
                 i += 1
             },
             .Abs => {
-                e.t.boxes[bit.box].x = if e.t.style(bit.box).display is .Block { edge } else { edge + used }
-                e.t.boxes[bit.box].y = at.y
-                e.abs.push(bit.box)
+                if e.t.style(bit.box).inline_once {
+                    line.push(bit)
+                } else {
+                    e.t.boxes[bit.box].x = edge
+                    e.t.boxes[bit.box].y = if solid { at.y + strut } else { at.y }
+                    e.abs.push(bit.box)
+                }
                 i += 1
             },
             .Break => {
@@ -412,7 +417,8 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
             },
         }
     }
-    if line.len() > 0 { e.finish(mut at, mut line, f, true, false) }
+    if line.len() > 0 && e.quota != 0 { e.finish(mut at, mut line, f, true, false) }
+    if e.quota == 0 { for b in bits[i..] { if b.kind is .Abs { e.t.boxes[b.box].x = edge; e.t.boxes[b.box].y = at.y; e.abs.push(b.box) } } }
     at.y - top
 }
 
@@ -490,6 +496,20 @@ fn Engine.fit(mut e: Engine, bit: Bit, room: f64) -> u64 {
         i += n
     }
     i
+}
+
+/// Whether more follows a box inside the one that counts lines.
+priv fn Engine.has_after(e: Engine, id: u32) -> bool {
+    let at = id
+    while at != e.counter && at != 0 && at != NIL {
+        let past = false
+        for k in e.t.kids(e.t.boxes[at].parent) {
+            if past && e.t.in_flow(k) { return true }
+            if k == at { past = true }
+        }
+        at = e.t.boxes[at].parent
+    }
+    false
 }
 
 /// Places the pieces of one line and moves on to the next.
@@ -585,10 +605,17 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
     }
     let base_y = at.y + up
     let limit = x + room
-    let cut = s.ellipsis && s.overflow_hidden && used > room + 0.5
+    let dotted = false
+    if solid && e.quota > 0 {
+        e.quota -= 1
+        dotted = e.quota == 0 && (!last || forced || e.has_after(at.id))
+    }
+    let cut = s.ellipsis && s.overflow_hidden && used > room + 0.5 || dotted
     // Spans open on earlier lines carry on from the start of this one.
     let spans: Vec<u64> = []
     let raise: f64 = 0.0
+    let began = e.t.boxes[at.id].frags.len()
+    let carried = at.open.len()
     for b in at.open {
         spans.push(e.t.boxes[at.id].frags.len())
         let parent = e.t.style(e.t.boxes[b].parent)
@@ -617,7 +644,7 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
             .Text | .Space => {
                 let st = e.t.style(bit.box)
                 let dots = if cut { e.faces.width(st, "\u{2026}", 0, 3) } else { 0.0 }
-                if cut && x + bit.w > limit - dots {
+                if cut && (x + bit.w > limit - dots || dotted && i + 1 >= k) {
                     let to = e.fit(bit, limit - x - dots)
                     let text = e.t.boxes[bit.box].text.clone()
                     let w = e.faces.width(st, text, bit.from, to)
@@ -634,6 +661,11 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
                 if w > 0.0 { e.put_text(at.id, bit, st, x, w, base) }
                 x += w
             },
+            .Abs => {
+                e.t.boxes[bit.box].x = x
+                e.t.boxes[bit.box].y = at.y
+                e.abs.push(bit.box)
+            },
             .Atom => {
                 let st = e.t.style(bit.box)
                 let h = e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[0] + e.t.boxes[bit.box].margin[2]
@@ -648,6 +680,11 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
             },
             _ => {},
         }
+    }
+    if !solid && carried > 0 && e.t.boxes[at.id].frags.len() == began + carried {
+        // Nothing of what goes on from the line before is here.
+        e.t.boxes[at.id].frags.truncate(began)
+        spans.clear()
     }
     for k in spans {
         let from = e.t.boxes[at.id].frags[k].x

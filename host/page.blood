@@ -11,6 +11,7 @@ pub struct Line {
 /// The world as a page's process sees it.
 pub layer Caged(line: view std.sync.Mutex<Line>): float.page.Web needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
     fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { [float.page.failed(a.url, "this process has no network") for a in asks] }
+    fn font(address: str) -> Vec<u8> { let m = msg('F'); m.text(address); let g = line.with { mut l => l.ask(move m) }; g.bytes() }
     fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
     fn pause(ms: f64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
     fn secret() -> Vec<u8> { std.sys.Random.bytes(32) ?? [] }
@@ -71,12 +72,29 @@ priv struct Told {
     loaded: bool = false
 }
 
+/// Where the window's process leaves word of the fonts there are.
+priv fn font_notes() -> str needs { std.sys.Env } { "${std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? "/tmp"}/.cache"}/float/fonts" }
+
+/// Notes the fonts there are, for the processes to come.
+pub fn note_fonts() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = float.paint.survey()
+    let path = font_notes()
+    if text.is_empty() || (std.sys.Fs.read_text(path) ?? "") == text { return }
+    std.sys.Fs.make_dir_all(path[..path.len() - 6].clone()) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
+}
+
+pub fn told_fonts() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text(font_notes()) ?? ""
+    if text.is_empty() { float.paint.survey() } else { text }
+}
+
 /// Runs one page for the keeper listening at `path`.
-pub fn page_main(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Cage } {
+pub fn page_main(path: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Cage } {
     let fd = std.sys.Unix.connect(path) catch { _ => return }
     let poller = std.sys.Poll.open() catch { _ => { std.sys.Net.close(move fd) ?? (); return } }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
-    let faces = float.paint.Faces.load()
+    let faces = float.paint.Faces.load(told_fonts())
     let line = std.sync.Mutex.new<Line>(Line { wire: wire(move fd) })
     // From here on nothing can be opened any more.
     let why = lock()

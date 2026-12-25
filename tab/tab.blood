@@ -510,6 +510,7 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
         if t.vm.wanted.len() > 0 { busy = true; t.serve_modules() }
         let files = std.mem.take(mut t.vm.world[0].page.wanted)
         if files.len() > 0 { busy = true; t.send_for(files) }
+        for url in std.mem.take(mut t.vm.world[0].page.fonts_here) { busy = true; t.vm.world[0].page.put_here(url, float.page.Web.font(url)) }
         for w in std.mem.take(mut t.vm.world[0].page.refused) {
             busy = true
             let url = t.vm.str(w.url.clone())

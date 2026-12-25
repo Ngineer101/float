@@ -564,20 +564,6 @@ pub struct FontFace {
     pub size: f64 = 1.0
 }
 
-/// The first font this machine has under a name: serif, sans or mono, and bold and italic. Or nothing.
-pub fn local_font(url: str) -> Option<u64> {
-    let low = std.text.ascii_lower_str(url)
-    let name = low[6..].trim().clone()
-    let look: u64 = 0
-    for w in [(" regular", 0u64), (" bold italic", 3), (" bold", 1), (" italic", 2), ("-boldmt", 1), ("mt", 0), ("-bold", 1), ("-regular", 0)] { if name.ends_with(w.0) { name = name[..name.len() - w.0.len()].clone(); look = w.1; break } }
-    match name {
-        "liberation serif" | "times new roman" | "times" | "timesnewroman" | "timesnewromanps" => .Some(look),
-        "liberation sans" | "arial" | "helvetica" | "helvetica neue" => .Some(4 + look),
-        "liberation mono" | "courier new" | "courier" | "couriernew" | "couriernewps" => .Some(8 + look),
-        _ => .None,
-    }
-}
-
 /// An animation by name, its steps in order.
 pub struct Frames {
     pub name: str

@@ -39,7 +39,7 @@ priv fn Engine.rects_in(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.p
     let b: view Box = e.t.boxes[id]
     if !b.made { note(b.node, float.paint.Rect { x, y, w: b.w, h: b.h }, mut out, mut seen) }
     for f in b.frags {
-        if f.part is .Atom | .Ellipsis | .Break || e.t.boxes[f.box].made || e.t.boxes[f.box].node == b.node { continue }
+        if f.part is .Atom | .Ellipsis || e.t.boxes[f.box].made || e.t.boxes[f.box].node == b.node { continue }
         let (nx, ny) = e.t.nudge(f.box, id)
         let r = float.paint.Rect { x: x + f.x + nx, y: y + f.y + ny, w: f.w, h: f.h }
         note(e.t.boxes[f.box].node, r, mut out, mut seen)

@@ -12,7 +12,7 @@ priv fn places(sheet: str, body: str) -> str {
     let s = float.css.Sheet.empty()
     s.add(mut g, "body{margin:0;font-size:10px} $sheet")
     let css = float.css.compute(d, [move s], float.css.Scene {}, float.css.Screen { width: 200.0, height: 100.0 })
-    let e = Engine.new(build(d, css, Map.new()), float.paint.Faces.fixed(), 200.0, 100.0)
+    let e = Engine.new(build(d, css, Map.new(), Set.new()), float.paint.Faces.fixed(), 200.0, 100.0)
     let _ = e.run()
     let rects = e.rects(d.nodes.len())
     let out = ""

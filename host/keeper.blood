@@ -280,6 +280,12 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
         return
     }
     // Workers have no say in what the tab shows or where it goes, and frames little.
+    if g.kind == 'F' {
+        let m = msg('A')
+        m.bytes(float.paint.read_local(g.text(), k.saves.replace("/Downloads", "")))
+        k.rooms[r].wire.say(move m)
+        return
+    }
     if seat == 0 && !(g.kind is 'L' | 'l' | 't' | 's' | 'c' | 'd' | 'C' | 'X' | 'H' | 'V' | 'O' | 'Q' | '>') { return }
     if seat > 1 && g.kind is 'W' | 'I' | 'U' | 'J' | 'M' | 'm' | 'G' | 'y' | 'N' | 'Q' { k.framed(o, r, mut g); return }
     match g.kind {

@@ -34,7 +34,7 @@ priv const DEFAULTS: str = """
     big { font-size: larger }
     sub { vertical-align: sub; font-size: smaller }
     sup { vertical-align: super; font-size: smaller }
-    code, kbd, samp, tt, pre, listing, xmp, plaintext { font-family: monospace; font-size: 13px }
+    code, kbd, samp, tt, pre, listing, xmp, plaintext { font-family: monospace }
     pre code, pre kbd, pre samp { font-size: inherit }
     pre, listing, xmp, plaintext { white-space: pre }
     nobr { white-space: nowrap }
@@ -1069,7 +1069,9 @@ fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s:
     s.extras.begin()
     let gauged = by_font(ready)
     let above = if gauged { s.gauge(parent, u) } else { u }
-    for x in ready { let _ = st.apply_font(x.prop, x.value, parent, above, mut s.extras) }
+    let mono = st.plain_mono
+    for x in ready { let _ = if x.prop == "font-family" { st.apply(x.prop, x.value, parent, u, mut s.extras); true } else { st.apply_font(x.prop, x.value, parent, above, mut s.extras) } }
+    if st.plain_mono != mono { st.fit_mono(parent) }
     if c.known.len() > 0 && st.vars != from && st.font_size != parent.font_size {
         // Lengths in registered properties go by the element's own font.
         s.vars.truncate(marks)
@@ -1181,7 +1183,7 @@ fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f: Foun
         return decls
     }
     let from = decls.len()
-    if d.nodes[id].ns is .Html { hints(d, id, mut decls) }
+    if d.nodes[id].ns is .Html || d.nodes[id].name == "svg" && !(d.nodes[d.nodes[id].parent].ns is .Svg) { hints(d, id, mut decls) }
     if d.nodes[id].ns is .Svg {
         for a in d.nodes[id].attrs {
             if !is_drawn(a.name) { continue }
@@ -1259,7 +1261,7 @@ priv fn Stylist.stand_in(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st
     let own = c.recall(d, scene, id, part, scope, mut s)
     if own.len() == 0 { return }
     let made = c.resolve(own, st, rem, mut s, st.inherit(), scope, d, id, part)
-    if made.position is .Absolute | .Fixed || !(made.float is .None) { made.display = blockify(made.display) }
+    if made.position is .Absolute | .Fixed || !(made.float is .None) { made.inline_once = !(made.position is .Static | .Relative) && made.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable; made.display = blockify(made.display) }
     c.set_off(d, scene, id, part, mut made, st, rem, scope, own, mut s)
     if part is .Marker && made.generated != NONE {
         let words = s.extras.contents[made.generated].clone()
@@ -1288,7 +1290,10 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
     let st = c.resolve(decls, parent, rem, mut s, parent.inherit(), scope, d, id, .None)
     let is_root = d.nodes[d.nodes[id].parent].kind is .Document
     if is_root || st.position is .Absolute | .Fixed || !(st.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid {
-        if !(is_root && st.display is .None) { st.display = blockify(st.display) }
+        if !(is_root && st.display is .None) {
+            st.inline_once = st.position is .Absolute | .Fixed && st.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable
+            st.display = blockify(st.display)
+        }
     }
     if st.position is .Absolute | .Fixed { st.float = .None }
     // What is fixed in a frame stays in there.
@@ -1342,7 +1347,7 @@ pub fn Stylist.unshown(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, mut 
     let scope = c.scope_at(d, id)
     let own = c.recall(d, scene, id, .None, scope, mut s)
     let made = c.resolve(own, parent, if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, mut s, parent.inherit(), scope, d, id, .None)
-    if made.position is .Absolute | .Fixed || !(made.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.inline_once = !(made.position is .Static | .Relative) && made.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable; made.display = blockify(made.display) }
     s.of[id] = s.list.len().to_u32()
     s.list.push(made)
     s.of[id]
@@ -1353,7 +1358,7 @@ pub fn Stylist.pseudo_style(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32,
     let scope = c.scope_at(d, id)
     let own = c.recall(d, scene, id, pseudo, scope, mut s)
     let made = c.resolve(own, st, if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, mut s, st.inherit(), scope, d, id, pseudo)
-    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.inline_once = !(made.position is .Static | .Relative) && made.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable; made.display = blockify(made.display) }
     made
 }
 
@@ -1385,7 +1390,7 @@ priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, s
         return
     }
     s.count()
-    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.inline_once = !(made.position is .Static | .Relative) && made.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable; made.display = blockify(made.display) }
     c.set_off(d, scene, id, pseudo, mut made, st, rem, scope, own, mut s)
     if made.generated == NONE { return }
     let words = s.extras.contents[made.generated].clone()

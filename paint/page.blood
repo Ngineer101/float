@@ -462,6 +462,7 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
     let s = e.t.style(id)
     if b.kind is .Replaced && s.visible {
         if p.shape { return }
+        if b.look is .Torn { framed } { torn(mut c, framed, b, at); return }
         if pics.at(b.node) is .Some(shot) {
             let box = Rect { x: at.x + b.border[3] + b.pad[3], y: at.y + b.border[0] + b.pad[0], w: b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3], h: b.h - b.border[0] - b.border[2] - b.pad[0] - b.pad[2] }
             p.replaced(mut c, s, shot, box, less(radii(s, Rect { w: b.w, h: b.h }), [b.border[0] + b.pad[0], b.border[1] + b.pad[1], b.border[2] + b.pad[2], b.border[3] + b.pad[3]]), at)
@@ -513,6 +514,23 @@ priv fn line(x0: f64, y0: f64, x1: f64, y1: f64, wide: f64) -> Vec<Point> {
 priv fn grey(v: u8) -> float.css.Rgba { float.css.Rgba { r: v, g: v, b: v } }
 
 /// Paints a control the way the browser has it look.
+/// A sheet with a picture on it and its corner torn off.
+priv fn torn(mut c: Canvas, framed: bool, b: float.layout.Box, at: Place) {
+    let (x, y) = (at.x, at.y)
+    if framed {
+        let r = Rect { x, y, w: b.w, h: b.h }
+        ring(mut c, c.snap(r), [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], at.clip, fade(grey(0xc0), at.alpha))
+        if b.w < 22.0 || b.h < 22.0 { return }
+        x += 3.0
+        y += 3.0
+    }
+    c.fill_mask(c.shape(dots(x, y, [(2.0, 1.0), (10.0, 1.0), (14.0, 5.0), (14.0, 15.0), (2.0, 15.0)])), 0, 0, at.clip, .Flat(fade(grey(0x9a), at.alpha)))
+    c.fill_mask(c.shape(dots(x, y, [(3.0, 2.0), (9.5, 2.0), (9.5, 5.5), (13.0, 5.5), (13.0, 9.0), (3.0, 12.5)])), 0, 0, at.clip, .Flat(fade(float.css.Rgba { r: 0xd6, g: 0xe6, b: 0xf7 }, at.alpha)))
+    c.fill_mask(c.shape(dots(x, y, [(3.0, 14.0), (3.0, 12.5), (6.0, 7.5), (8.6, 11.0), (13.0, 9.4), (13.0, 14.0)])), 0, 0, at.clip, .Flat(fade(float.css.Rgba { r: 0x5b, g: 0xa8, b: 0x5b }, at.alpha)))
+}
+
+priv fn dots(x: f64, y: f64, list: [(f64, f64)]) -> Vec<Vec<Point>> { [[Point { x: x + p.0, y: y + p.1 } for p in list]] }
+
 priv fn look(mut c: Canvas, s: float.css.Style, b: float.layout.Box, at: Place) {
     let r = Rect { x: at.x, y: at.y, w: b.w, h: b.h }
     let off = s.color == float.css.Rgba { r: 0x6d, g: 0x6d, b: 0x6d }
@@ -522,7 +540,7 @@ priv fn look(mut c: Canvas, s: float.css.Style, b: float.layout.Box, at: Place) 
     let light = tint.r.to_f64() * 0.299 + tint.g.to_f64() * 0.587 + tint.b.to_f64() * 0.114
     let over = if light > 170.0 { grey(0x22) } else { grey(0xff) }
     match b.look {
-        .None => {},
+        .None | .Torn => {},
         .Check { on, mixed } => {
             let q = c.snap(r)
             let k = std.num.min(q.w, q.h) / 13.0

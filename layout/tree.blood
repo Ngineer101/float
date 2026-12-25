@@ -67,6 +67,8 @@ pub enum Look {
     Gauge { to: f64, how: u8 }
     /// Opens something below.
     Arrow
+    /// A picture that can't be shown: an icon, or a frame around where it would be.
+    Torn { framed: bool }
 }
 
 pub struct Box {
@@ -128,6 +130,7 @@ pub struct Box {
 
 pub struct Tree {
     pub boxes: Vec<Box> = []
+    broken: Set<u32> = Set.new()
     pub styles: Vec<float.css.Style> = []
     /// Styles made here, by the one they come from.
     derived: Vec<(u32, u32)> = []
@@ -212,10 +215,11 @@ fn Tree.is_blank(t: Tree, id: u32) -> bool {
     t.boxes[id].kind is .Text && collapses(t.style(id)) && t.boxes[id].text.trim().is_empty() && !t.boxes[id].text.contains("\u{a0}")
 }
 
-pub fn build(d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>) -> Tree {
-    let t = Tree {}
+/// Makes the boxes of a page. `sizes` has those of its pictures, and `broken` the ones there is no picture for.
+pub fn build(d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>, broken: Set<u32>) -> Tree {
+    let t = Tree { broken: broken.clone() }
     for s in css.list { t.styles.push(s) }
-    for x in css.extras.tracks { t.tracks.push(float.css.Tracks { list: x.list.clone(), repeat: x.repeat, names: [(n.0.clone(), n.1) for n in x.names] }) }
+    for x in css.extras.tracks { t.tracks.push(x.copied()) }
     t.areas = css.extras.areas.clone()
     t.names = css.extras.names.clone()
     let root = t.add(NIL, Box { kind: .Block, node: float.dom.ROOT, style: 0 })
@@ -362,6 +366,33 @@ pub fn Engine.restyle(mut e: Engine, at: u32, to: float.css.Style) {
     }
 }
 
+/// Stands in for a picture that can't be shown, with the text the page has for it.
+priv fn Tree.torn(mut t: Tree, d: float.dom.Doc, node: u32, style: u32, parent: u32) -> u32 {
+    let s = t.styles[style]
+    let told = d.attr(node, "alt") is .Some(_)
+    let alt = attr_or(d, node, "alt", "")
+    if !(s.width is .Auto) && !(s.height is .Auto) && (d.quirks is .Yes || !told) {
+        let id = t.add(parent, Box { kind: .Replaced, node, style })
+        t.boxes[id].look = .Torn { framed: true }
+        return id
+    }
+    if told && alt.trim().is_empty() { return t.add(parent, Box { kind: .Replaced, node, style }) }
+    // In a line it is as large as the text, whatever size the picture was to have.
+    let at = t.styles.len().to_u32()
+    if s.display is .Inline | .InlineBlock { s.display = .InlineBlock; s.width = .Auto; s.height = .Auto; s.ratio = 0.0 }
+    s.overflow_hidden = true
+    t.styles.push(s)
+    let id = t.add(parent, Box { kind: .Block, node, style: at })
+    let icon = s.inherit()
+    icon.display = .Block
+    icon.float = .Left
+    t.styles.push(icon)
+    let pic = t.add(id, Box { kind: .Replaced, style: at + 1, natural_w: 16.0, natural_h: 16.0 })
+    t.boxes[pic].look = .Torn { framed: false }
+    if !alt.is_empty() { t.add_text(id, alt, NIL) }
+    id
+}
+
 fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>, node: u32, style: u32, parent: u32) -> u32 {
     let name: view str = d.nodes[node].name
     // Fields and buttons are boxes even where the page says `inline`.
@@ -395,13 +426,8 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
                 _ => Extent { w: 300.0, h: 150.0 },
             },
         }
-        let alt = if name == "img" && !sizes.contains(node) { attr_or(d, node, "alt", "") } else { "" }
-        if alt.is_empty() {
-            return t.add(parent, Box { kind: .Replaced, node, style, natural_w: size.w, natural_h: size.h })
-        }
-        let id = t.add(parent, Box { kind: if s.display is .Inline { .Inline } else { .Block }, node, style })
-        t.add_text(id, alt, NIL)
-        return id
+        if name == "img" && t.broken.contains(node) { return t.torn(d, node, style, parent) }
+        return t.add(parent, Box { kind: .Replaced, node, style, natural_w: size.w, natural_h: size.h })
     }
     let kind: Kind = if s.display is .Inline { .Inline } else { .Block }
     let id = t.add(parent, Box { kind, node, style })

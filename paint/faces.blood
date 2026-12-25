@@ -33,6 +33,9 @@ pub struct Faces {
     priv names: Vec<Vec<str>> = []
     /// Addresses of fonts that text turned out to need.
     pub wanted: Vec<str> = []
+    /// The fonts of this machine, and where those that stood in for others went in `fonts`.
+    priv shelf: Shelf = Shelf {}
+    priv spare: Map<u32, u32> = Map.new()
 }
 
 priv struct Web {
@@ -40,6 +43,8 @@ priv struct Web {
     /// Which of its addresses is up, and whether that has been asked for.
     turn: u64 = 0
     asked: bool = false
+    /// Whether it is this machine's, and not one the page declares.
+    own: bool = false
     font: u32 = NO_FACE
     /// The weights and slants made from it so far, and where each went in `fonts`.
     weights: Map<u32, u32> = Map.new()
@@ -53,15 +58,21 @@ priv const NAMED: u32 = 12
 
 /// Takes in the fonts of a page's stylesheets, keeping those that are here already.
 pub fn Faces.declare(mut f: Faces, list: Vec<float.css.FontFace>) {
-    let same = list.len() == f.web.len()
-    if same { for i in 0..list.len() { if f.web[i].face != list[i] { same = false } } }
-    if same { return }
+    let same = true
+    let n: u64 = 0
+    for w in f.web {
+        if w.own { continue }
+        if n >= list.len() || w.face != list[n] { same = false }
+        n += 1
+    }
+    if same && n == list.len() { return }
     let old = std.mem.replace(mut f.web, [])
     for x in list {
         let w = Web { face: x.clone() }
-        for o in old { if o.face == x { w.turn = o.turn; w.asked = o.asked; w.font = o.font; w.weights = o.weights.clone() } }
+        for o in old { if !o.own && o.face == x { w.turn = o.turn; w.asked = o.asked; w.font = o.font; w.weights = o.weights.clone() } }
         f.web.push(move w)
     }
+    for o in move old { if o.own { f.web.push(move o) } }
     f.names = []
     f.stacks = []
     f.other = Map.new()
@@ -77,22 +88,43 @@ pub fn Faces.use_stacks(mut f: Faces, names: Vec<Vec<str>>) {
         let stack: Vec<Vec<u32>> = []
         for n in list {
             let found: Vec<u32> = []
-            for i in 0..f.web.len() { if f.web[i].face.family == n { found.push(i.to_u32()) } }
+            for i in 0..f.web.len() { if !f.web[i].own && f.web[i].face.family == n { found.push(i.to_u32()) } }
+            if found.is_empty() { found = f.installed(n) }
             if found.len() > 0 { stack.push(move found) }
         }
         f.stacks.push(move stack)
     }
 }
 
+/// This machine's fonts under a family's name.
+priv fn Faces.installed(mut f: Faces, name: str) -> Vec<u32> {
+    let family = f.shelf.family(name)
+    let out: Vec<u32> = []
+    if family.is_empty() { return out }
+    // Those that are here for the usual families are found without asking.
+    let mark = "font $family"
+    for i in 0..f.web.len() { if f.web[i].own && f.web[i].face.family == mark { out.push(i.to_u32()) } }
+    if out.len() > 0 { return out }
+    for l in f.shelf.list {
+        if l.names[0] != family && !l.names.contains(family) { continue }
+        out.push(f.web.len().to_u32())
+        f.web.push(Web { face: float.css.FontFace { family: mark.clone(), urls: [l.address()], light: l.light, heavy: l.heavy, italic: l.italic }, own: true })
+    }
+    out
+}
+
 /// Takes in a font that was wanted, or nothing when it can't be had.
 pub fn Faces.give(mut f: Faces, url: str, file: Option<Vec<u8>>) {
     let at = NO_FACE
     if file is .Some(data) && f.fonts.len() > 0 {
-        if read_web(data.clone()) is .Some(font) {
+        let place = place_of(url)
+        let made = if place is .Some(p) { read_plain(data.clone(), p.1) } else { read_web(data.clone()) }
+        if made is .Some(font) {
             at = f.fonts.len().to_u32()
             f.fonts.push(font)
         }
     }
+    for i in 0..f.shelf.list.len() { if f.spare.lookup(i.to_u32()) == .Some(NO_FACE) && f.shelf.list[i].address() == url { let _ = f.spare.insert(i.to_u32(), if at == NO_FACE { LOST } else { at }) } }
     for i in 0..f.web.len() {
         let w: view Web = f.web[i]
         if w.font != NO_FACE || w.turn >= w.face.urls.len() || w.face.urls[w.turn] != url { continue }
@@ -106,12 +138,35 @@ pub fn Faces.give(mut f: Faces, url: str, file: Option<Vec<u8>>) {
     f.other = Map.new()
 }
 
-/// Notes a font this machine has under the name a web font goes by.
+/// The font of this machine a name like that of `local(...)` means.
+priv fn Shelf.called(s: Shelf, url: str) -> Option<str> {
+    if !url.starts_with("local:") { return .None }
+    let low: str = std.text.ascii_lower_str(url[6..].trim())
+    for l in s.list { if l.own.contains(low) { return .Some(l.address()) } }
+    if s.usual[0].is_empty() { return .None }
+    // Pages name the fonts of other systems, which have the same measures here.
+    let (weight, italic, name) = if low.ends_with(" bold italic") { (700.0f64, true, low[..low.len() - 12].clone()) } else if low.ends_with(" bold") { (700.0f64, false, low[..low.len() - 5].clone()) } else if low.ends_with(" italic") { (400.0f64, true, low[..low.len() - 7].clone()) } else { (400.0f64, false, low.clone()) }
+    let family = if name == "system-ui" || name == "monospace" { "" } else { s.family(name) }
+    if family.is_empty() { return .None }
+    if s.best(family, weight, italic) is .Some(i) { .Some(s.list[i].address()) } else { .None }
+}
+
+/// Whether `local(...)` means a font that is here.
+pub fn Faces.has_local(f: Faces, url: str) -> bool { f.shelf.called(url) is .Some(_) }
+
+/// Passes over the names this machine has no font for.
 priv fn Faces.adopt(mut f: Faces, i: u64) {
     while f.web[i].font == NO_FACE && f.web[i].turn < f.web[i].face.urls.len() && f.web[i].face.urls[f.web[i].turn].starts_with("local:") {
-        if float.css.local_font(f.web[i].face.urls[f.web[i].turn]) is .Some(n) && n < f.slot.len() { f.web[i].font = f.fitted(f.slot[n], f.web[i].face.clone()); return }
+        if f.shelf.called(f.web[i].face.urls[f.web[i].turn]) is .Some(address) { f.web[i].face.urls[f.web[i].turn] = address; return }
         f.web[i].turn += 1
     }
+}
+
+priv const LOST: u32 = 0xffff_fffe
+
+priv fn read_plain(move data: Vec<u8>, index: u64) -> Option<Font> {
+    let f = Font.read_at(move data, index) catch { _ => return .None }
+    .Some(move f)
 }
 
 /// A font with the measures a stylesheet gives it.
@@ -127,16 +182,7 @@ priv fn read_web(move data: Vec<u8>) -> Option<Font> {
     .Some(move f)
 }
 
-/// How badly a font fits a weight, after the order CSS tries them in.
-priv fn misfit(w: float.css.FontFace, weight: f64, italic: bool) -> f64 {
-    let off: f64 = if w.italic == italic { 0.0 } else { 100000.0 }
-    if weight >= w.light && weight <= w.heavy { return off }
-    let near = if weight < w.light { w.light } else { w.heavy }
-    let gap = std.f64.abs(near - weight)
-    let wrong_way = if weight < 400.0 { near > weight } else if weight > 500.0 { near < weight } else { near < weight || near > 500.0 }
-    if weight >= 400.0 && weight <= 500.0 && near > 500.0 { gap += 10000.0 }
-    off + gap + (if wrong_way { 1000.0 } else { 0.0 })
-}
+priv fn misfit(w: float.css.FontFace, weight: f64, italic: bool) -> f64 { misfit_of(w.light, w.heavy, w.italic, weight, italic) }
 
 /// The web fonts a face tries, in order.
 priv fn Faces.tries(f: Faces, face: u32) -> Vec<u32> {
@@ -155,7 +201,10 @@ priv fn Faces.tries(f: Faces, face: u32) -> Vec<u32> {
 }
 
 /// The built-in face behind a face.
-priv fn Faces.base(f: Faces, face: u32) -> u32 { if face < NAMED { face } else { (face - NAMED) / 2048 % 4 * 4 + (if (face - NAMED) % 1024 >= 600 { 1 } else { 0 }) + (face - NAMED) / 1024 % 2 * 2 } }
+priv fn Faces.base(f: Faces, face: u32) -> u32 { if face < NAMED { face } else { (face - NAMED) / 2048 % 4 % 3 * 4 + (if (face - NAMED) % 1024 >= 600 { 1 } else { 0 }) + (face - NAMED) / 1024 % 2 * 2 } }
+
+/// Whether nothing but the page's own fonts was asked for, so that any other will do.
+priv fn is_open(face: u32) -> bool { face >= NAMED && (face - NAMED) / 2048 % 4 == 3 }
 
 priv fn covers(w: float.css.FontFace, c: u32) -> bool {
     if w.ranges.len() == 0 { return true }
@@ -163,43 +212,49 @@ priv fn covers(w: float.css.FontFace, c: u32) -> bool {
     false
 }
 
-priv const DIRS: [str; 3] = ["/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/liberation/", "/usr/share/fonts/truetype/liberation2/"]
-priv const NAMES: [str; 12] = [
-    "LiberationSerif-Regular", "LiberationSerif-Bold", "LiberationSerif-Italic", "LiberationSerif-BoldItalic",
-    "LiberationSans-Regular", "LiberationSans-Bold", "LiberationSans-Italic", "LiberationSans-BoldItalic",
-    "LiberationMono-Regular", "LiberationMono-Bold", "LiberationMono-Italic", "LiberationMono-BoldItalic",
-]
-priv const FALLBACKS: [str; 3] = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/freefont/FreeSerif.ttf", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]
-
-priv fn try_font(path: str) -> Option<Font> needs { std.sys.Fs } {
+priv fn try_font(path: str, index: u64) -> Option<Font> needs { std.sys.Fs } {
     let data = std.sys.Fs.read(path) catch { _ => return .None }
-    let f = Font.read(move data) catch { NotAFont {} => return .None }
+    let f = Font.read_at(move data, index) catch { NotAFont {} => return .None }
     .Some(move f)
 }
 
 /// Whether a file holds a font.
 pub fn is_font(data: Vec<u8>) -> bool { read_web(data.clone()) is .Some(_) }
 
-/// Loads the fonts this machine has.
-pub fn Faces.load() -> Faces needs { std.sys.Fs } {
-    let f = Faces {}
-    for name in NAMES {
-        let got = false
-        for dir in DIRS {
-            if try_font("$dir$name.ttf") is .Some(font) {
+/// Loads the fonts everything falls back on, with word of the others this machine has.
+pub fn Faces.load(told: str) -> Faces needs { std.sys.Fs } {
+    let f = Faces { shelf: Shelf.read(told) }
+    if f.shelf.list.is_empty() { f.shelf = plain_shelf() }
+    for family in 0..3u64 {
+        for look in 0..4u64 {
+            let at = f.shelf.best(f.shelf.usual[family], if look % 2 == 1 { 700.0 } else { 400.0 }, look >= 2)
+            let got: Option<Font> = if at is .Some(i) { try_font(f.shelf.list[i].path, f.shelf.list[i].index.to_u64()) } else { .None }
+            if got is .Some(font) {
                 f.slot.push(f.fonts.len().to_u32())
                 f.fonts.push(font)
-                got = true
-                break
-            }
+            } else { f.slot.push(if look > 0 { f.slot[family * 4] } else { 0 }) }
         }
-        if !got { f.slot.push(0) }
-    }
-    for path in FALLBACKS {
-        if try_font(path) is .Some(font) { f.fonts.push(font) }
     }
     if f.fonts.len() > 0 { f.fill_ascii() }
     f
+}
+
+/// What to go by where fontconfig isn't there to ask.
+priv fn plain_shelf() -> Shelf needs { std.sys.Fs } {
+    let text = "L\n"
+    for d in ["/usr/share/fonts/truetype/liberation/", "/usr/share/fonts/liberation/", "/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/dejavu/", "/usr/share/fonts/TTF/"] {
+        for family in ["LiberationSerif", "LiberationSans", "LiberationMono", "DejaVuSans", "DejaVuSerif", "DejaVuSansMono"] {
+            for look in 0..5u64 {
+                let end: str = ["-Regular", "-Bold", "-Italic", "-BoldItalic", ""][look]
+                if !(std.sys.Fs.exists("$d$family$end.ttf") ?? false) { continue }
+                let spaced = family.replace("Serif", " Serif").replace("Sans", " Sans").replace("Mono", " Mono")
+                text.push("$d$family$end.ttf|0|${if look == 1 || look == 3 { "200" } else { "80" }}|${if look == 2 || look == 3 { "100" } else { "0" }}|$spaced|$spaced|$family$end|20-2fff\n")
+            }
+        }
+    }
+    text.push("O\n")
+    for d in ["/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/dejavu/", "/usr/share/fonts/TTF/"] { text.push("${d}DejaVuSans.ttf|0\n") }
+    Shelf.read(text)
 }
 
 /// Faces without any fonts: every character is half an em wide, which keeps layout tests exact.
@@ -226,12 +281,14 @@ priv fn Faces.search(f: Faces, face: u32, c: u32) -> Pick {
     }
     let own = f.slot[f.base(face).to_u64()]
     let g = f.fonts[own.to_u64()].glyph(c)
-    if g != 0 { return Pick { face: own, glyph: g, advance: f.fonts[own.to_u64()].advance(g) } }
-    for i in 0..f.fonts.len() {
-        let other = f.fonts[i].glyph(c)
-        if other != 0 { return Pick { face: i.to_u32(), glyph: other, advance: f.fonts[i].advance(other) } }
+    if g != 0 && !(is_open(face) && c > 126) { return Pick { face: own, glyph: g, advance: f.fonts[own.to_u64()].advance(g) } }
+    for i in f.shelf.order {
+        let at = f.spare.lookup(i) ?? NO_FACE
+        if at >= LOST { continue }
+        let other = f.fonts[at.to_u64()].glyph(c)
+        if other != 0 { return Pick { face: at, glyph: other, advance: f.fonts[at.to_u64()].advance(other) } }
     }
-    Pick { face: own, glyph: 0, advance: f.fonts[own.to_u64()].advance(0) }
+    Pick { face: own, glyph: g, advance: f.fonts[own.to_u64()].advance(g) }
 }
 
 pub fn Faces.face_of(f: Faces, s: float.css.Style) -> u32 {
@@ -240,7 +297,8 @@ pub fn Faces.face_of(f: Faces, s: float.css.Style) -> u32 {
     if s.stack == float.css.NONE || s.stack.to_u64() >= f.stacks.len() || f.stacks[s.stack].len() == 0 {
         return family * 4 + (if s.weight >= 600.0 { 1 } else { 0 }) + slant * 2
     }
-    NAMED + s.stack * 8192 + family * 2048 + slant * 1024 + std.num.clamp(s.weight, 1.0, 1000.0).to_u32()
+    // The fourth kind is for lists that end without one.
+    NAMED + s.stack * 8192 + (if s.open_end { 3 } else { family }) * 2048 + slant * 1024 + std.num.clamp(s.weight, 1.0, 1000.0).to_u32()
 }
 
 /// Notes the web font a character waits for.
@@ -280,6 +338,16 @@ priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
             return
         }
     }
+    if c < 32 || is_invisible(c) || !(is_open(face) && c > 126) && f.fonts[f.slot[f.base(face).to_u64()].to_u64()].glyph(c) != 0 { return }
+    // None of the page's fonts has it, nor the one behind them: another of this machine's might.
+    for i in f.shelf.order {
+        let known = f.spare.lookup(i)
+        if known is .Some(at) && at < LOST && f.fonts[at.to_u64()].glyph(c) != 0 { return }
+        if known is .Some(_) || !f.shelf.list[i].shows(c) { continue }
+        let _ = f.spare.insert(i, NO_FACE)
+        f.wanted.push(f.shelf.list[i].address())
+        return
+    }
 }
 
 /// Characters that take no room and draw nothing.
@@ -295,7 +363,7 @@ pub fn Faces.pick(mut f: Faces, face: u32, c: u32) -> Pick {
     let key = face.to_u64() * 0x200000 + c.to_u64()
     let known = f.other.get(key) catch { NotFound {} => Pick { face: NO_FACE, glyph: 0, advance: 0.0 } }
     if known.face != NO_FACE { return known }
-    if face >= NAMED { f.need(face, c) }
+    f.need(face, c)
     let p = f.search(face, c)
     if is_invisible(c) { p.advance = 0.0 }
     f.other.insert(key, p)

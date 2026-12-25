@@ -45,6 +45,8 @@ pub fn Answer.has(a: Answer, name: str) -> bool { for h in a.headers { if std.te
 pub service Web {
     /// Fetches files side by side, following no redirects.
     fn fetch(asks: Vec<Ask>) -> Vec<Answer>
+    /// One of this machine's fonts, or nothing.
+    fn font(address: str) -> Vec<u8> { [] }
     /// Milliseconds since 1970.
     fn now() -> f64
     fn pause(ms: f64)
@@ -75,6 +77,7 @@ pub service Web {
 
 /// Reads local files and nothing else.
 pub layer Files: Web needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn font(address: str) -> Vec<u8> { float.paint.read_local(address, "") }
     fn fetch(asks: Vec<Ask>) -> Vec<Answer> { [read_file(a.url) for a in asks] }
     fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
     fn pause(ms: f64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
@@ -222,6 +225,8 @@ pub struct Page {
     pub looks: u64 = 0
     /// Files to fetch and hand to `give`.
     pub wanted: Vec<Want> = []
+    /// Fonts of this machine that text turned out to need.
+    pub fonts_here: Vec<str> = []
     /// Everything that couldn't be loaded.
     pub missing: Vec<str> = []
     /// Stylesheets whose rules a script has changed, by their element, and those a script made, by number.
@@ -277,6 +282,8 @@ pub struct Page {
     pub refused: Vec<Want> = []
     /// What couldn't be fetched.
     priv lost: Map<str, bool> = Map.new()
+    /// The `<img>`s there is no picture for.
+    priv broken: Set<u32> = Set.new()
     pub nonces: Map<u32, str> = Map.new()
     /// What was found about style elements and attributes, with the text it was found for.
     priv judged: Map<u32, (str, bool)> = Map.new()
@@ -520,7 +527,7 @@ priv fn Page.settle(mut p: Page) {
         p.styles = p.stylist.compute(p.doc, p.scene, std.mem.replace(mut p.styles, float.css.Styles.empty()), false, [])
         faces.use_stacks(p.styles.extras.stacks)
     }
-    let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, p.screen.width, p.screen.height)
+    let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes, p.broken), move faces, p.screen.width, p.screen.height)
     p.tall = e.run()
     let again = false
     for url in std.mem.replace(mut e.faces.wanted, []) { if p.want_font(url) { again = true } }
@@ -544,6 +551,7 @@ priv fn Page.settle(mut p: Page) {
 
 /// Sends for a font, or says that it is here already.
 fn Page.want_font(mut p: Page, url: str) -> bool {
+    if url.starts_with("font:") { p.fonts_here.push(url.clone()); return false }
     if p.font_files.get_view(url) is .Some(b) { p.fonts.push((url.clone(), b.to_owned())); return true }
     p.want(url, .Font, float.dom.ROOT)
     false
@@ -551,9 +559,16 @@ fn Page.want_font(mut p: Page, url: str) -> bool {
 
 /// What became of a font file: 0 when nobody asked, 1 on its way, 2 here, 3 lost.
 pub fn Page.font_state(p: Page, url: str) -> u8 {
-    if url.starts_with("local:") { return if float.css.local_font(url) is .Some(_) { 2 } else { 3 } }
+    if url.starts_with("local:") { return if if p.engine is .Some(e) { e.faces.has_local(url) } else { p.faces.has_local(url) } { 2 } else { 3 } }
     if p.font_files.get_view(url) is .Some(b) { return if b is .Some(_) { 2 } else { 3 } }
     if p.asked.contains("f$url") { 1 } else { 0 }
+}
+
+/// Takes in one of this machine's fonts, or word that it can't be had.
+pub fn Page.put_here(mut p: Page, url: str, move data: Vec<u8>) {
+    p.fonts.push((url.clone(), if data.is_empty() { .None } else { .Some(move data) }))
+    if p.styles.gauges.len() > 0 { p.styles.gauges = Map.new(); p.touch(STYLE) }
+    p.touch(LAYOUT)
 }
 
 /// Sends for a font that a script asks for.
@@ -629,6 +644,7 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
     }
     if !got.ok() {
         p.lost.insert(w.url.clone(), true)
+        if w.what is .Picture { p.touch(STYLE) }
         p.missing.push(if got.status == 0 { "${short(w.url)}: ${got.why}" } else { "${short(w.url)} answered ${got.status}" })
         return false
     }
@@ -646,6 +662,8 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
             let made = if p.engine is .Some(e) { picture(got, e.faces) } else { picture(got, p.faces) }
             let .Some(img) = made else {
                 p.missing.push("${short(w.url)} isn't a picture Float can read")
+                p.lost.insert(w.url.clone(), true)
+                p.touch(STYLE)
                 return false
             }
             p.pics.by_url.insert(w.url.clone(), move img)
@@ -922,6 +940,7 @@ priv fn svg_shot(data: Vec<u8>, faces: float.paint.Faces) -> Option<float.paint.
 /// Finds the pictures the page shows: `<img>`, inline SVGs and backgrounds.
 priv fn Page.find_pictures(mut p: Page) {
     p.lazy = []
+    p.broken.clear()
     let base = p.base()
     let at = p.doc.next_shown(float.dom.ROOT)
     while at != float.dom.NIL {
@@ -930,7 +949,7 @@ priv fn Page.find_pictures(mut p: Page) {
                 "img" | "input" => {
                     let c = p.choose(at)
                     if p.dozes(at) { p.lazy.push(at) }
-                    if !c.url.trim().is_empty() { p.show_picture(at, absolute(if p.doc.nodes[at].owner == float.dom.ROOT { base.clone() } else { p.base_of(p.doc.nodes[at].owner) }, c.url), c.density) }
+                    if c.url.trim().is_empty() { if !(p.doc.attr(at, "alt") is .None) || !(p.doc.attr(at, "src") is .None) { p.broken.insert(at) } } else { p.show_picture(at, absolute(if p.doc.nodes[at].owner == float.dom.ROOT { base.clone() } else { p.base_of(p.doc.nodes[at].owner) }, c.url), c.density) }
                 },
                 "svg" => { if !(p.doc.nodes[p.doc.nodes[at].parent].ns is .Svg) { p.inline_svg(at) } },
                 _ => {},
@@ -950,13 +969,14 @@ priv fn Page.find_pictures(mut p: Page) {
 }
 
 priv fn Page.show_picture(mut p: Page, id: u32, url: str, density: f64) {
-    if p.has_rules() && !p.may_want(id, url, "img-src") { let _ = p.sizes.remove(id); let _ = p.pics.of.remove(id); return }
+    if p.has_rules() && !p.may_want(id, url, "img-src") { p.broken.insert(id); let _ = p.sizes.remove(id); let _ = p.pics.of.remove(id); return }
     if p.pics.by_url.get_view(url) is .Some(img) {
         p.sizes.insert(id, float.layout.Extent { w: if img.w > 0.0 { img.w / density } else if img.h > 0.0 && img.ratio > 0.0 { img.h / density * img.ratio } else { 300.0 }, h: if img.h > 0.0 { img.h / density } else if img.ratio > 0.0 { (if img.w > 0.0 { img.w / density } else { 300.0 }) / img.ratio } else { 150.0 } })
         p.pics.of.insert(id, url.clone())
     } else {
         let _ = p.sizes.remove(id)
         let _ = p.pics.of.remove(id)
+        if p.lost.contains(url) { p.broken.insert(id) }
         if !p.dozes(id) { p.want(url, .Picture, id) }
     }
 }

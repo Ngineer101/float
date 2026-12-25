@@ -86,6 +86,13 @@ pub struct Style {
     // Text
     pub color: Rgba = BLACK
     pub font_size: f64 = 16.0
+    /// Whether that goes back to a size in units that don't depend on fonts, and else the word it goes by.
+    pub sized: bool = false
+    pub size_word: u8 = 4
+    /// Whether the font asked for is `monospace` and nothing else, which comes in a smaller size.
+    pub plain_mono: bool = false
+    /// Whether the page names no kind of font to fall back on.
+    pub open_end: bool = false
     pub weight: f64 = 400.0
     pub italic: bool = false
     pub family: Family = .Serif
@@ -119,6 +126,12 @@ pub struct Style {
     pub marker: Marker = .Disc
     pub marker_inside: bool = false
     pub ellipsis: bool = false
+    /// The most lines shown, which counts for an upright `-webkit-box` alone.
+    pub clamp: u32 = 0
+    pub old_box: bool = false
+    /// Whether it would be part of a line, had it not been taken out of the flow.
+    pub inline_once: bool = false
+    pub upright: bool = false
     // Flex and grid
     pub column: bool = false
     pub reverse: bool = false
@@ -180,14 +193,27 @@ pub enum Track {
     Fr(f64)
     /// `minmax(min, max)`, with a flexible maximum when `fr` isn't zero.
     Range { min: Size, max: Size, fr: f64 }
+    /// `fit-content(...)`: as wide as its content, up to that.
+    Cap(Size)
 }
 
 pub struct Tracks {
     pub list: Vec<Track>
-    /// The size to repeat as often as fits, for `repeat(auto-fill, ...)`.
-    pub repeat: Option<Track> = .None
-    /// Names for lines, which count from one.
+    /// The sizes to repeat as often as fits, for `repeat(auto-fill, ...)`, and how many of the others go before them.
+    pub repeat: Vec<Track> = []
+    pub before: u64 = 0
+    /// Whether repeated tracks nothing sits in go away, as `auto-fit` has it.
+    pub fit: bool = false
+    /// Whether the tracks are those of the grid around.
+    pub sub: bool = false
+    /// Names for lines, which count from one, as if nothing was repeated.
     pub names: Vec<(str, i64)> = []
+    /// Names inside what is repeated, which count from its start.
+    pub repeat_names: Vec<(str, i64)> = []
+}
+
+pub fn Tracks.copied(t: Tracks) -> Tracks {
+    Tracks { list: t.list.clone(), repeat: t.repeat.clone(), before: t.before, fit: t.fit, sub: t.sub, names: [(n.0.clone(), n.1) for n in t.names], repeat_names: [(n.0.clone(), n.1) for n in t.repeat_names] }
 }
 
 /// The style a child starts from: inherited properties kept, the rest reset.
@@ -195,6 +221,10 @@ pub fn Style.inherit(p: Style) -> Style {
     Style {
         color: p.color
         font_size: p.font_size
+        sized: p.sized
+        size_word: p.size_word
+        plain_mono: p.plain_mono
+        open_end: p.open_end
         weight: p.weight
         italic: p.italic
         family: p.family
@@ -338,7 +368,7 @@ priv fn display_of(t: Vec<Tok>) -> Option<Display> {
         "none" => .Some(.None),
         "block" | "flow-root" | "-webkit-box" => .Some(.Block),
         "inline" => .Some(.Inline),
-        "inline-block" => .Some(.InlineBlock),
+        "inline-block" | "-webkit-inline-box" => .Some(.InlineBlock),
         "flex" | "-webkit-flex" => .Some(.Flex),
         "inline-flex" => .Some(.InlineFlex),
         "grid" => .Some(.Grid),
@@ -384,15 +414,17 @@ priv fn Style.set_family(mut s: Style, t: Vec<Tok>, mut x: Extras) {
         }
         let low: str = std.text.ascii_lower_str(name.trim())
         found = match low {
-            "serif" | "times" | "times new roman" | "ui-serif" | "liberation serif" => .Some(.Serif),
-            "monospace" | "courier" | "courier new" | "ui-monospace" | "liberation mono" => .Some(.Mono),
-            "sans-serif" | "arial" | "helvetica" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "liberation sans" => .Some(.Sans),
+            "serif" | "times" | "times new roman" => .Some(.Serif),
+            "monospace" => .Some(.Mono),
+            "sans-serif" | "arial" | "helvetica" => .Some(.Sans),
             _ => .None,
         }
         if found is .Some { break }
         if !low.is_empty() { names.push(move low) }
     }
     s.family = found ?? .Serif
+    s.open_end = found is .None
+    s.plain_mono = names.len() == 0 && s.family is .Mono
     s.stack = NONE
     if names.len() == 0 { return }
     for i in 0..x.stacks.len() { if x.stacks[i] == names { s.stack = i.to_u32(); return } }
@@ -413,7 +445,7 @@ priv fn Style.set_line_height(mut s: Style, t: Vec<Tok>, u: Units) {
     }
 }
 
-priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: f64, u: Units, mut x: Extras) {
+priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: Style, u: Units, mut x: Extras) {
     let w = words(t)
     let i: u64 = 0
     let italic = false
@@ -431,7 +463,8 @@ priv fn Style.set_font(mut s: Style, t: Vec<Tok>, parent: f64, u: Units, mut x: 
         i += 1
     }
     if i >= w.len() { return }
-    let .Some(size) = font_size_of(w[i], parent, u) else { return }
+    let .Some(size) = font_size_of(w[i], parent.font_size, u) else { return }
+    s.note_size(w[i], parent)
     s.italic = italic
     s.weight = weight
     s.font_size = size
@@ -499,15 +532,17 @@ priv fn parse_track(t: Vec<Tok>, u: Units) -> Option<Track> {
         if parts[1].len() > 0 && parts[1][0] is .Dim { n, unit } && unit == "fr" { return .Some(.Range { min, max: .Auto, fr: n }) }
         return .Some(.Range { min, max: parse_size(parts[1], u)?, fr: 0.0 })
     }
-    if t[0] is .Func(f) && f == "fit-content" { return .Some(.Fixed(.Fit)) }
+    if t[0] is .Func(f) && f == "fit-content" { return .Some(.Cap(parse_size(inside(t), u)?)) }
     .Some(.Fixed(parse_size(t, u)?))
 }
 
 priv fn parse_tracks(t: Vec<Tok>, u: Units) -> Option<Tracks> {
     let out = Tracks { list: [] }
+    let line: i64 = 0
     for w in words(t) {
         if w[0] is .Open {
-            out.name(w)
+            line += 1
+            if out.sub { for x in w { if x is .Ident(n) { out.names.push((n.clone(), line)) } } } else { out.name(w) }
             continue
         }
         if w[0] is .Func(f) && f == "repeat" {
@@ -523,15 +558,21 @@ priv fn parse_tracks(t: Vec<Tok>, u: Units) -> Option<Tracks> {
                     for b in words(body) { if b[0] is .Open { out.name(b) } else { out.list.push(parse_track(b, u)?) } }
                 }
             } else {
-                let plain: Vec<Tok> = []
-                for b in words(body) { if !(b[0] is .Open) { for y in b { plain.push(y.clone()) } } }
-                out.repeat = .Some(parse_track(plain, u)?)
+                out.before = out.list.len()
+                out.fit = keyword(parts[0]) == "auto-fit"
+                for b in words(body) {
+                    if b[0] is .Open {
+                        for x in b { if x is .Ident(n) { out.repeat_names.push((n.clone(), out.repeat.len().to_i64() + 1)) } }
+                    } else if !out.sub { out.repeat.push(parse_track(b, u)?) }
+                }
             }
+        } else if keyword(w) == "subgrid" {
+            out.sub = true
         } else {
             out.list.push(parse_track(w, u)?)
         }
     }
-    if out.list.len() == 0 && out.repeat is .None { return .None }
+    if out.list.len() == 0 && out.repeat.len() == 0 && !out.sub { return .None }
     .Some(out)
 }
 
@@ -606,11 +647,14 @@ pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: 
         "font-size" => {
             if k == "inherit" || k == "unset" {
                 s.font_size = parent.font_size
+                s.sized = parent.sized
+                s.size_word = parent.size_word
             } else if font_size_of(t, parent.font_size, u) is .Some(v) {
                 s.font_size = std.num.max(v, 0.0)
+                s.note_size(t, parent)
             }
         },
-        "font" => { if k == "inherit" { s.copy_font(parent) } else { s.set_font(t, parent.font_size, u, mut x) } },
+        "font" => { if k == "inherit" { s.copy_font(parent) } else { s.set_font(t, parent, u, mut x) } },
         "color" => {
             if k == "inherit" || k == "unset" { s.color = parent.color } else if k == "initial" { s.color = BLACK } else if parse_color(t, parent.color) is .Some(c) { s.color = c }
         },
@@ -619,8 +663,33 @@ pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: 
     true
 }
 
+priv const SIZE_WORDS: [str; 8] = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+priv const MONO_SIZES: [f64; 8] = [9.0, 9.0, 10.0, 13.0, 16.0, 20.0, 26.0, 39.0]
+priv const PLAIN_SIZES: [f64; 8] = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+
+/// Notes what a font size goes back to.
+priv fn Style.note_size(mut s: Style, t: Vec<Tok>, parent: Style) {
+    let k = keyword(t)
+    s.size_word = 0
+    for i in 0..8u64 { if SIZE_WORDS[i] == k { s.size_word = i.to_u8() + 1 } }
+    if s.size_word > 0 { s.sized = false; return }
+    let relative = k == "smaller" || k == "larger"
+    for v in t { match v { .Pct => { relative = true }, .Dim { unit, .. } => { if unit == "em" || unit == "rem" || unit == "ex" || unit == "ch" || unit == "lh" || unit == "rlh" { relative = true } }, _ => {} } }
+    s.sized = parent.sized || !relative
+}
+
+/// Sizes nobody has set outright are smaller where the font is `monospace` alone.
+fn Style.fit_mono(mut s: Style, parent: Style) {
+    if s.sized || s.plain_mono == parent.plain_mono { return }
+    s.font_size = if s.size_word > 0 { if s.plain_mono { MONO_SIZES[s.size_word - 1] } else { PLAIN_SIZES[s.size_word - 1] } } else if s.plain_mono { s.font_size * 13.0 / 16.0 } else { s.font_size * 16.0 / 13.0 }
+}
+
 priv fn Style.copy_font(mut s: Style, p: Style) {
     s.font_size = p.font_size
+    s.sized = p.sized
+    s.size_word = p.size_word
+    s.plain_mono = p.plain_mono
+    s.open_end = p.open_end
     s.weight = p.weight
     s.italic = p.italic
     s.family = p.family
@@ -640,7 +709,9 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style, mut x: Extra
             s = p.inherit()
             s.display = keep.display
         },
-        "display" => { s.display = f.display },
+        "display" => { s.display = f.display; s.old_box = f.old_box },
+        "-webkit-line-clamp" => { s.clamp = f.clamp },
+        "-webkit-box-orient" => { s.upright = f.upright },
         "width" => { s.width = f.width },
         "height" => { s.height = f.height },
         "min-width" => { s.min_width = f.min_width },
@@ -702,7 +773,9 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
     if corrals(prop, t, k) { s.corral = true }
     if s.apply_motion(prop, t, mut x) { return }
     match prop {
-        "display" => { if display_of(t) is .Some(d) { s.display = d } },
+        "display" => { if display_of(t) is .Some(d) { s.display = d; s.old_box = k == "-webkit-box" || k == "-webkit-inline-box" } },
+        "-webkit-line-clamp" => { s.clamp = if t.len() > 0 && t[0] is .Num(n) { std.num.clamp(n, 0.0, 1000000.0).to_u32() } else { 0 } },
+        "-webkit-box-orient" => { s.upright = k == "vertical" || k == "block-axis" },
         "position" => match k {
             "static" => { s.position = .Static },
             "relative" => { s.position = .Relative },

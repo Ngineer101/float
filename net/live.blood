@@ -6,6 +6,7 @@ priv const LARGEST: u64 = 128 * 1024 * 1024
 
 /// Fetches from the web, and reads local files. What a page may reach is decided in `why_not`.
 pub layer Live(p: std.sync.Shared<std.sync.Mutex<Lines>>): float.page.Web needs { std.tasks.Tasks, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    fn font(address: str) -> Vec<u8> { float.paint.read_local(address, "") }
     fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { fetch_all(p, asks) }
     fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
     fn pause(ms: f64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }

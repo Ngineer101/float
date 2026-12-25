@@ -163,6 +163,7 @@ pub fn browse(b: Browsing) needs { float.page.Web, std.sys.Env, std.sys.Fs, std.
     if (try home.rfind("/")).ok() is .Some(i) { std.sys.Fs.make_dir_all(home[..i]) ?? () }
     for dir in [home.clone(), "$home/sites", "$home/run"] { std.sys.Fs.create_dir_mode(dir, 0o700) ?? () }
     tidy("$home/run")
+    float.host.note_fonts()
     forget("$home/cookies")
     let path = "$home/run/${std.sys.Process.pid()}"
     std.sys.Fs.remove(path) ?? ()
@@ -220,9 +221,9 @@ priv fn forget(path: str) needs { std.sys.Fs, float.page.Web } {
     std.sys.Fs.write(path, std.bytes.of_str(j.save(float.page.Web.now()))) ?? ()
 }
 
-priv fn own_page(text: str, screen: float.css.Screen) -> float.tab.Tab needs { float.page.Web, std.sys.Fs } {
+priv fn own_page(text: str, screen: float.css.Screen) -> float.tab.Tab needs { float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let a = float.page.Answer { url: "about:float", kind: "text/html;charset=utf-8", body: std.bytes.of_str(text) }
-    let t = float.tab.show(a, float.tab.Setting { screen, faces: float.paint.Faces.load() })
+    let t = float.tab.show(a, float.tab.Setting { screen, faces: float.paint.Faces.load(float.host.told_fonts()) })
     let _ = t.turn()
     let _ = t.turn()
     t
