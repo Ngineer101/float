@@ -59,6 +59,18 @@ expose(DOMException);
   const legacy = { INDEX_SIZE_ERR: 1, DOMSTRING_SIZE_ERR: 2, HIERARCHY_REQUEST_ERR: 3, WRONG_DOCUMENT_ERR: 4, INVALID_CHARACTER_ERR: 5, NO_DATA_ALLOWED_ERR: 6, NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8, NOT_SUPPORTED_ERR: 9, INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11, SYNTAX_ERR: 12, INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14, INVALID_ACCESS_ERR: 15, VALIDATION_ERR: 16, TYPE_MISMATCH_ERR: 17, SECURITY_ERR: 18, NETWORK_ERR: 19, ABORT_ERR: 20, URL_MISMATCH_ERR: 21, QUOTA_EXCEEDED_ERR: 22, TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24, DATA_CLONE_ERR: 25 };
   constants(DOMException, legacy);
 }
+class QuotaExceededError extends DOMException {
+  #quota = null; #asked = null;
+  constructor(message = "", options = {}) {
+    super(message, "QuotaExceededError");
+    const n = (v) => { if (v === undefined) return null; v = Number(v); if (!Number.isFinite(v)) throw new TypeError("That is not a finite number"); if (v < 0) throw new RangeError("That is less than nothing"); return v; };
+    this.#quota = n(options?.quota); this.#asked = n(options?.requested);
+    if (this.#quota !== null && this.#asked !== null && this.#asked < this.#quota) throw new RangeError("More was allowed than was asked for");
+  }
+  get quota() { return this.#quota; }
+  get requested() { return this.#asked; }
+}
+expose(QuotaExceededError);
 const oops = (name, why) => { throw new DOMException(why, name); };
 
 // Events
@@ -286,6 +298,7 @@ const globalEvents = ["abort", "auxclick", "beforeinput", "beforetoggle", "blur"
 const eventClass = (name, Base, members) => {
   const made = { [name]: class extends Base {
     constructor(type, init = undefined) {
+      need(arguments, 1, name);
       super(type, init);
       const s = of(this);
       s.more = { ...s.more };

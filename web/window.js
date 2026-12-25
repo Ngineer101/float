@@ -328,13 +328,13 @@ const frameOf = (e) => {
   const place = { get href() { if (f.away) forbid(); return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
   ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { if (f.away) forbid(); try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
-    get document() { if (f.away) forbid(); return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window.top; }, get frameElement() { if (f.away) forbid(); return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, get origin() { if (f.away) forbid(); return window.origin; }, opener: null,
+    get document() { if (f.away) forbid(); return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window.top; }, get frameElement() { if (f.away) forbid(); return e; }, get localStorage() { if (f.away) forbid(); return storageOf(w, "local"); }, get sessionStorage() { if (f.away) forbid(); return storageOf(w, "session"); }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, get origin() { if (f.away) forbid(); return window.origin; }, opener: null,
     get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, get scrollX() { return $.call($.scrolled, e)[0]; }, get scrollY() { return $.call($.scrolled, e)[1]; }, get pageXOffset() { return $.call($.scrolled, e)[0]; }, get pageYOffset() { return $.call($.scrolled, e)[1]; },
     getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); if (f.away) { postFar(f.away, v, to, moved); return; } postTo(w, v, to, moved, () => { try { return new URL(f.url).origin; } catch { return location.origin; } }); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
   }));
   for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
-  of(w).frameOf = e;
+  of(w).frameOf = e; framesHere.add(e); f.bare = new Set(Reflect.ownKeys(w));
   of(w).registry = freshRegistry(f);
   f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
   $.call($.flag, f.document, "quirks", true);
@@ -346,7 +346,11 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   const f = frameOf(e);
   if (!f) return;
   of(f.document).view = null;
-  if (f.url !== "about:blank") of(f.window).registry = freshRegistry(f);
+  if (f.url !== "about:blank") {
+    // Another page gets a window of its own: nothing the last one put there is left.
+    const s = of(f.window); s.registry = freshRegistry(f); s.handlers = undefined; s.listeners = undefined; s.kept = undefined;
+    for (const k of Reflect.ownKeys(f.window)) if (!f.bare.has(k)) delete f.window[k];
+  }
   f.url = url;
   const xml = /[\/+]xml\b/.test(kind), d = f.document = xml ? $.parseDoc(text, kind) : $.nMake(9, "", "", false, null), scripts = !e.sandbox?.length || e.sandbox.contains("allow-scripts");
   Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset, referrer: of(e).cameFrom ?? "" }); of(e).cameFrom = "";
@@ -464,14 +468,6 @@ const look = () => {
 const mediaLists = new Set();
 class MediaQueryList extends EventTarget { get media() { return of(this).media; } get matches() { return $.media(of(this).media); } addListener(f) { this.addEventListener("change", f); } removeListener(f) { this.removeEventListener("change", f); } }
 handlers(MediaQueryList.prototype, ["change"]);
-class Storage {
-  constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); }
-  get length() { return of(this).map.size; } key(i) { return [...of(this).map.keys()][i] ?? null; } getItem(k) { return of(this).map.get(str(k)) ?? null; }
-  setItem(k, v) { need(arguments, 2, "setItem"); const s = of(this); k = str(k); v = str(v); if (v.length + k.length > 5_000_000) oops("QuotaExceededError", "There is no more room."); s.map.set(k, v); s.save?.(); }
-  removeItem(k) { const s = of(this); if (s.map.delete(str(k))) s.save?.(); } clear() { of(this).map.clear(); of(this).save?.(); }
-}
-const storageTraps = { get(o, k) { if (typeof k === "string" && !(k in o)) return o.getItem(k) ?? undefined; const v = Reflect.get(o, k, o); return typeof v === "function" ? v.bind(o) : v; }, set(o, k, v) { o.setItem(k, v); return true; }, deleteProperty(o, k) { o.removeItem(k); return true; }, has(o, k) { return k in o || of(o).map.has(k); }, ownKeys(o) { return [...of(o).map.keys()]; }, getOwnPropertyDescriptor(o, k) { const v = of(o).map.get(k); return v === undefined ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; } };
-const storage = (kept, save) => { const s = new Storage(own); of(s).map = new Map(kept); of(s).save = save; const p = new Proxy(s, storageTraps); own.set(p, of(s)); return p; };
 class Navigator {
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
@@ -487,7 +483,7 @@ class Performance extends EventTarget {
 const marks = [];
 class PerformanceObserver { constructor() { } observe() { } disconnect() { } takeRecords() { return []; } static get supportedEntryTypes() { return ["mark", "measure"]; } }
 const performance = Object.create(Performance.prototype);
-class Crypto { getRandomValues(a) { if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array) oops("TypeMismatchError", "The argument is not an array of integers."); if (a.byteLength > 65536) oops("QuotaExceededError", "That is too many bytes at once."); const b = new Uint8Array(a.buffer, a.byteOffset, a.byteLength), r = new Uint8Array($.randomBytes(b.length)); b.set(r); return a; } randomUUID() { const b = new Uint8Array($.randomBytes(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(""); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; } get subtle() { return subtle; } }
+class Crypto { getRandomValues(a) { if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array) oops("TypeMismatchError", "The argument is not an array of integers."); if (a.byteLength > 65536) (() => { throw new QuotaExceededError("That is too many bytes at once."); })(); const b = new Uint8Array(a.buffer, a.byteOffset, a.byteLength), r = new Uint8Array($.randomBytes(b.length)); b.set(r); return a; } randomUUID() { const b = new Uint8Array($.randomBytes(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(""); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; } get subtle() { return subtle; } }
 const subtle = { async digest(how, data) { const n = str(isObj(how) ? how.name : how).toUpperCase(), r = $.digest(n, whole_(bytesOf(data))); if (!r) oops("NotSupportedError", `${n} is not supported.`); return r; } };
 const crypto = Object.create(Crypto.prototype);
 class Screen { get width() { return $.screen()[0]; } get height() { return $.screen()[1]; } get availWidth() { return this.width; } get availHeight() { return this.height; } get availTop() { return 0; } get availLeft() { return 0; } get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return { type: "landscape-primary", angle: 0, addEventListener() { }, removeEventListener() { } }; } }
@@ -616,9 +612,7 @@ const customElements = new CustomElementRegistry();
 of(customElements).doc = () => document;
 const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-\uffff\w-]/g, (c, i) => c === "\0" ? "\ufffd" : c.length === 2 ? `-\\${c.charCodeAt(1).toString(16)} ` : /[\x01-\x1f\x7f\d]/.test(c) ? `\\${c.charCodeAt(0).toString(16)} ` : "\\" + c); }, supports(a, b = undefined) { if (b !== undefined) return (known.has(lower(str(a))) || str(a).startsWith("--")) && $.supports(str(a), str(b)); const m = /^\(?\s*([\w-]+)\s*:\s*([^)]*(?:\([^)]*\))?[^)]*)\)?$/.exec(str(a)); return m ? CSS.supports(m[1], m[2]) : false; }, registerProperty() { }, px: (v) => ({ value: v, unit: "px", toString: () => v + "px" }) };
 {
-  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, localStorage: storage($.stored(true), () => $.store(true, [...of_(0)].flat())), sessionStorage: storage($.stored(false), () => $.store(false, [...of_(1)].flat())), indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
-  function of_(i) { return i === 0 ? own.get(kept[0]).map : own.get(kept[1]).map; }
-  const kept = [fixed.localStorage, fixed.sessionStorage].map((p) => p);
+  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
   delete fixed.indexedDB;
   fixed.clientInformation = fixed.navigator;
   fixed.visualViewport = Object.defineProperties(new EventTarget(), Object.getOwnPropertyDescriptors({ get width() { return innerWidth; }, get height() { return innerHeight; }, offsetLeft: 0, offsetTop: 0, get pageLeft() { return scrollX; }, get pageTop() { return scrollY; }, scale: 1 }));
@@ -626,7 +620,7 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
-  if (nobody) for (const k of ["localStorage", "sessionStorage"]) Object.defineProperty(window, k, { get() { return oops("SecurityError", "This page belongs to no site, so nothing can be kept for it."); }, set: undefined, enumerable: true, configurable: true });
+  for (const [k, which] of [["localStorage", "local"], ["sessionStorage", "session"]]) Object.defineProperty(window, k, { get() { return nobody ? oops("SecurityError", "This page belongs to no site, so nothing can be kept for it.") : storageOf(window, which); }, set: undefined, enumerable: true, configurable: true });
   Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: $.worker() > 0 });
 }
 
@@ -672,7 +666,7 @@ const hooks = {
   stage(s) { setStageOf(document, s); },
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
   loaded() { stage = "complete"; fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
-  leave() { fire(window, "pagehide", { persisted: false }, PageTransitionEvent); fire(window, "unload"); },
+  leave() { for (const w of windowsHere()) { fire(w, "pagehide", { persisted: false }, PageTransitionEvent); fire(w, "unload"); } areas.local.save(); areas.session.save(); },
   unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) ? v.stack || show(v, 0, []) : str(v))); },
   resized() { fire(window, "resize"); }, scrolled,
   /** Goes through the part of the history that this page made itself; answers whether that got there. */

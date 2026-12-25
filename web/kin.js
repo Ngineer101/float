@@ -123,10 +123,10 @@ const kin = (what, words, nums, parts) => {
     case "menu": if (s) { const r = rectOf(e), o = placeIn(e, 0, 0); farMenu = { id: nums[0], list: [nums[1] - o[0], nums[2] - o[1], nums[3], nums[4], nums[5], ...words] }; } return;
     case "context": if (s) { const o = placeIn(e, 0, 0); asked = [nums[1] - o[0], nums[2] - o[1], words[0], words[1]]; } return;
     case "closed": { const w = farWindows.get(words[0]); if (w) own.get(w).closed = true; return; }
-    case "storage": { const [url, ...l] = words, was = new Map(of(localStorage).map), now = new Map(); for (let i = 0; i < l.length; i += 2) now.set(l[i], l[i + 1]); of(localStorage).map = now;
-      const tell = (key, oldValue, newValue) => queueTask(() => fire(window, "storage", { key, oldValue, newValue, url, storageArea: localStorage }, StorageEvent));
-      if (was.size && !now.size) { tell(null, null, null); return; }
-      for (const [k, v] of was) if (!now.has(k)) tell(k, v, null); for (const [k, v] of now) if (was.get(k) !== v) tell(k, was.get(k) ?? null, v); return; }
+    case "storage": {
+      const [url, ...l] = words, a = areas.local, was = a.map, now = []; for (let i = 0; i < l.length; i += 2) now.push([l[i], l[i + 1]]); a.fill(now);
+      if (was.size && !a.map.size) { tellKept(a, null, null, null, url, null); return; }
+      for (const [k, v] of was) if (!a.map.has(k)) tellKept(a, k, v, null, url, null); for (const [k, v] of a.map) if (was.get(k) !== v) tellKept(a, k, was.get(k) ?? null, v, url, null); return; }
     case "channel": { const m = comeIn("", words[1], parts); for (const c of channels) if (c.name === words[0]) queueTask(() => { if (channels.has(c)) handOver(c, m, { origin: window.origin }); }); return; }
     case "blur": if (focused) setFocus(null); return;
   }
