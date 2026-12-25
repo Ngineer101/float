@@ -2,7 +2,8 @@
 /// `native/cage.c`; here is what each process gets.
 ///
 /// A page's process may compute, use memory and talk over the socket it already has. A keeper may
-/// use the network, Float's own folder and the one for downloads, and start page processes.
+/// use the network, Float's own folder and the one for downloads, and start page processes: on Linux
+/// itself, on macOS through the window's process.
 namespace float.host
 
 /// Text goes there with a zero at its end.
@@ -22,6 +23,10 @@ pub extern service Cage {
 }
 
 fn said(b: [u8]) -> str { let n = 0u64; while n < b.len() && b[n] != 0 { n += 1 }; std.text.from_utf8_lossy(b[..n].to_vec()) }
+
+/// Whether this is a Mac. There a process that is shut in can't start one that is shut in further, so
+/// that the pages of a tab are started by the window's process and not by their keeper.
+pub fn on_mac() -> bool { std.os.target() is .MacOs }
 
 /// Shuts this process in for good, with no more than a page needs. Answers what went wrong, or nothing.
 pub fn lock() -> str needs { Cage } {

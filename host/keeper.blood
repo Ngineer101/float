@@ -15,7 +15,8 @@ priv struct Stop {
 /// A page process.
 priv struct Room {
     wire: Wire
-    child: std.sys.IoChild
+    /// Its process, unless the window's has that.
+    child: Option<std.sys.IoChild>
     id: u64
     url: str
     /// Answered the last picture with "shown".
@@ -185,7 +186,7 @@ fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str
     while !k.quitting && !k.shell.broken { k.round(o) }
     k.clear(o)
     let Keeper { shell, rooms, poller: p, listener: l, .. } = move k
-    for r in move rooms { let Room { wire: w, child, .. } = move r; w.close(); child.abort() }
+    for r in move rooms { let Room { wire: w, child, .. } = move r; w.close(); if move child is .Some(c) { c.abort() } }
     std.sys.Poll.close(mut p) ?? ()
     std.sys.Net.close(move l) ?? ()
     std.sys.Fs.remove(own) ?? ()
@@ -1211,6 +1212,24 @@ fn Keeper.show(mut k: Keeper, o: float.net.Office, given: float.page.Answer, way
     k.busy()
 }
 
+/// Has the window's process start a page, and waits for that to call.
+fn Keeper.borrow_page(mut k: Keeper) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let m = msg('g')
+    m.num(k.next_room.to_f64())
+    k.shell.queue(move m)
+    let p = std.sys.Poll.open() catch { _ => return false }
+    std.sys.Poll.register_fd(mut p, k.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let out: Vec<std.sys.PollEvent> = []
+    for _ in 0..1000 {
+        k.shell.push()
+        if k.shell.broken { break }
+        let _ = std.sys.Poll.wait(mut p, mut out, .Some(20_000_000)) ?? 0
+        if !out.is_empty() { break }
+    }
+    std.sys.Poll.close(mut p) ?? ()
+    !out.is_empty()
+}
+
 fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let c = std.sys.command(k.program)
     c.args = ["--page-process", k.path.clone()]
@@ -1218,8 +1237,11 @@ fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { st
     c.env = .Some(k.told.clone())
     c.stdout = .Null
     c.stderr = .Inherit
-    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return false }
-    let fd = std.sys.Unix.accept(k.listener) catch { _ => { child.abort(); return false } }
+    let child: Option<std.sys.IoChild> = if on_mac() {
+        if !k.borrow_page() { return false }
+        .None
+    } else { .Some(std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return false }) }
+    let fd = std.sys.Unix.accept(k.listener) catch { _ => { if move child is .Some(c) { c.abort() }; return false } }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let id = k.next_room
     k.next_room += 1
@@ -1264,7 +1286,7 @@ fn Keeper.end(mut k: Keeper, o: float.net.Office, at: u64) needs { std.sys.Net, 
     o.desert(id)
     std.sys.Poll.deregister_fd(mut k.poller, w.fd.borrow()) ?? ()
     w.close()
-    child.abort()
+    match move child { .Some(c) => c.abort(), .None => { let m = msg('e'); m.num(id.to_f64()); k.shell.queue(move m) } }
 }
 
 // What is kept on the disk
