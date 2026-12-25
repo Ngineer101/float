@@ -444,6 +444,8 @@ priv fn svg_shot(data: Vec<u8>, faces: float.paint.Faces) -> Option<float.paint.
     let (w, h, ratio) = float.paint.svg_size(d, root)
     let wide = if w > 0.0 { w } else if h > 0.0 && ratio > 0.0 { h * ratio } else { 300.0 }
     let tall = if h > 0.0 { h } else if ratio > 0.0 { wide / ratio } else { 150.0 }
+    // Without a view box, the picture still grows and shrinks as a whole.
+    if !d.has_attr(root, "viewBox") && w > 0.0 && h > 0.0 { d.set_attr(root, "viewBox", "0 0 $w $h") }
     let most = std.num.max(std.num.max(wide, tall), 1.0)
     let k = if most > 4096.0 { 4096.0 / most } else { std.num.clamp(std.f64.floor(1024.0 / most), 1.0, 3.0) }
     let st = float.css.Stylist.new(inner_sheets(d), float.css.Screen {})

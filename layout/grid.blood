@@ -314,6 +314,7 @@ fn Engine.grid_widths(mut e: Engine, id: u32) -> (f64, f64) {
     let highs: Vec<Need> = []
     for c in cells {
         let (lo, hi) = e.outer_widths(c.box)
+        if e.t.style(c.box).overflow_hidden { lo = 0.0 }
         lows.push(Need { at: c.col, span: c.cols, min: lo, max: lo })
         highs.push(Need { at: c.col, span: c.cols, min: hi, max: hi })
     }

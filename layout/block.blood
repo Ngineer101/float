@@ -270,7 +270,7 @@ fn Engine.fixed(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, w: f64, h: Opt
         let again = Floats {}
         let _ = e.inner(id, std.num.max(w - e.side_w(id), 0.0), .Some(full - extra), mut again, 0.0, 0.0)
     }
-    if e.t.boxes[id].control && full > content + extra { e.lower(id, (full - content - extra) / 2.0) }
+    if e.t.boxes[id].control && std.f64.abs(full - content - extra) > 0.01 { e.lower(id, (full - content - extra) / 2.0) }
     e.t.boxes[id].h = full
     if e.t.boxes[id].control && !e.t.boxes[id].lines { e.t.boxes[id].end_baseline = .Some(full - 2.0) }
     e.settle_shift(id)
@@ -567,13 +567,13 @@ fn Engine.absolute(mut e: Engine, id: u32) {
     let mt = e.t.boxes[id].margin[0]
     let mb = e.t.boxes[id].margin[2]
     let avail = cw - (l ?? (if r is .None { sx } else { 0.0 })) - (r ?? 0.0)
-    if s.width is .Auto && !(l is .None) && !(r is .None) && !(e.t.boxes[id].kind is .Replaced) && !(s.display is .Table) {
+    if s.width is .Auto && !(l is .None) && !(r is .None) && (s.ratio == 0.0 || s.height is .Auto) && !(e.t.boxes[id].kind is .Replaced) && !(s.display is .Table) {
         let w = e.clamp_w(id, std.num.max(avail - ml - mr, 0.0), cw)
         e.fixed(id, cw, .Some(ch), w, .None)
     } else {
         e.shrink(id, cw, .Some(ch), avail)
     }
-    if s.height is .Auto && !(t is .None) && !(d is .None) && !(e.t.boxes[id].kind is .Replaced) {
+    if s.height is .Auto && !(t is .None) && !(d is .None) && s.ratio == 0.0 && !(e.t.boxes[id].kind is .Replaced) {
         let h = e.clamp_h(id, std.num.max(ch - (t ?? 0.0) - (d ?? 0.0) - mt - mb, 0.0), .Some(ch))
         e.fixed(id, cw, .Some(ch), e.t.boxes[id].w, .Some(h))
     }

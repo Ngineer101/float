@@ -320,10 +320,11 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
     let strut = e.line_height(s)
     let i: u64 = 0
     let indent = s.indent.or_zero(cw)
+    let cap = if s.balance { balanced(bits, cw) } else { cw }
     while i < bits.len() {
         let bit = bits[i]
         let (l, r) = f.span(oy + at.y, strut, ox + edge, ox + edge + cw)
-        let room = r - l - (if at.any { 0.0 } else { indent })
+        let room = std.num.min(r - l, cap) - (if at.any { 0.0 } else { indent })
         match bit.kind {
             .Float => {
                 e.shrink(bit.box, cw, ch, cw)
@@ -376,18 +377,29 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
                     at.y = f.next_edge(oy + at.y) - oy
                     continue
                 }
-                if w > room - used + 0.01 && end == i + 1 && bit.kind is .Text && e.t.style(bit.box).break_words {
-                    let cut = e.fit(bit, room - used)
-                    if cut > bit.from && cut < bit.to {
-                        let st = e.t.style(bit.box)
-                        let text = e.t.boxes[bit.box].text.clone()
-                        let head = Bit { to: cut, w: e.faces.width(st, text, bit.from, cut), ..bit }
-                        bits[i] = Bit { from: cut, w: e.faces.width(st, text, cut, bit.to), brk: true, ..bit }
-                        line.push(head)
-                        e.finish(mut at, mut line, f, false, false)
-                        used = 0.0
-                        solid = false
-                        continue
+                if w > room - used + 0.01 {
+                    // The part that reaches past the edge may break anywhere, if its style says so.
+                    let k = i
+                    let before = used
+                    while k + 1 < end && before + bits[k].w <= room + 0.01 {
+                        before += bits[k].w
+                        k += 1
+                    }
+                    let part = bits[k]
+                    let st = e.t.style(part.box)
+                    if part.kind is .Text && st.break_words && !(st.space is .Nowrap | .Pre) {
+                        let cut = if k > i && room - before < 1.0 { part.from } else { e.fit(part, room - before) }
+                        if cut < part.to && (cut > part.from || k > i) {
+                            for j in i..k { line.push(bits[j]) }
+                            let text = e.t.boxes[part.box].text.clone()
+                            if cut > part.from { line.push(Bit { to: cut, w: e.faces.width(st, text, part.from, cut), ..part }) }
+                            bits[k] = Bit { from: cut, w: e.faces.width(st, text, cut, part.to), brk: true, ..part }
+                            i = k
+                            e.finish(mut at, mut line, f, false, false)
+                            used = 0.0
+                            solid = false
+                            continue
+                        }
                     }
                 }
                 for k in i..end { line.push(bits[k]) }
@@ -399,6 +411,46 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
     }
     if line.len() > 0 { e.finish(mut at, mut line, f, true, false) }
     at.y - top
+}
+
+/// The narrowest width that takes no more lines than `cw` does.
+priv fn balanced(bits: Vec<Bit>, cw: f64) -> f64 {
+    let n = count_lines(bits, cw)
+    if n < 2 || n > 10 { return cw }
+    let low = cw / 2.0
+    let high = cw
+    while high - low > 0.5 {
+        let mid = (low + high) / 2.0
+        if count_lines(bits, mid) > n { low = mid } else { high = mid }
+    }
+    high
+}
+
+/// How many lines the content takes, or 0 when it holds more than text and boxes.
+priv fn count_lines(bits: Vec<Bit>, room: f64) -> u64 {
+    let n: u64 = 1
+    let used: f64 = 0.0
+    let i: u64 = 0
+    while i < bits.len() {
+        if bits[i].kind is .Float | .Abs | .Break { return 0 }
+        if bits[i].kind is .Space {
+            if used > 0.0 { used += bits[i].w }
+            i += 1
+            continue
+        }
+        let end = cluster_end(bits, i)
+        let w: f64 = 0.0
+        for k in i..end { w += bits[k].w }
+        if used > 0.0 && used + w > room + 0.01 && can_break(bits, i) {
+            n += 1
+            used = 0.0
+        }
+        // A word that is too long would break: no narrower than this.
+        if w > room { return 99 }
+        used += w
+        i = end
+    }
+    n
 }
 
 /// Whether the content that starts at `i` allows a break before it.

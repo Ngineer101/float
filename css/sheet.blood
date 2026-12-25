@@ -459,7 +459,12 @@ pub fn Sheet.rebase(mut s: Sheet, base: str) {
     for r in 0..s.rules.len() {
         for d in 0..s.rules[r].decls.len() {
             for i in 0..s.rules[r].decls[d].value.len() {
-                if s.rules[r].decls[d].value[i] is .Url(u) && !u.starts_with("data:") {
+                if i > 0 && s.rules[r].decls[d].value[i] is .Str(u) && s.rules[r].decls[d].value[i - 1] is .Func(f) && (f == "url" || f == "src") && !u.starts_with("data:") && !u.starts_with("#") {
+                    let full = std.url.resolve(base, u) catch { _ => continue }
+                    s.rules[r].decls[d].value[i] = .Str(full.href())
+                    continue
+                }
+                if s.rules[r].decls[d].value[i] is .Url(u) && !u.starts_with("data:") && !u.starts_with("#") {
                     let full = std.url.resolve(base, u) catch { _ => continue }
                     s.rules[r].decls[d].value[i] = .Url(full.href())
                 }

@@ -41,7 +41,7 @@ priv struct Web {
     turn: u64 = 0
     asked: bool = false
     font: u32 = NO_FACE
-    /// The weights made from it so far, and where each went in `fonts`.
+    /// The weights and slants made from it so far, and where each went in `fonts`.
     weights: Map<u32, u32> = Map.new()
 }
 
@@ -201,7 +201,7 @@ priv fn Faces.search(f: Faces, face: u32, c: u32) -> Pick {
         if w.font == NO_FACE || !covers(w.face, c) { continue }
         let g = f.fonts[w.font.to_u64()].glyph(c)
         if g != 0 {
-            let at = w.at((face - NAMED) % 1024)
+            let at = w.at((face - NAMED) % 2048)
             return Pick { face: at, glyph: g, advance: f.fonts[at.to_u64()].advance(g) }
         }
     }
@@ -230,15 +230,25 @@ priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
         let at = i.to_u64()
         if !covers(f.web[at].face, c) { continue }
         if f.web[at].font != NO_FACE {
-            let weight = (face - NAMED) % 1024
-            if !f.web[at].weights.contains(weight) {
+            let look = (face - NAMED) % 2048
+            let weight = look % 1024
+            if !f.web[at].weights.contains(look) {
                 let made = f.web[at].font
                 let want = std.num.clamp(weight.to_f64(), f.web[at].face.light, f.web[at].face.heavy)
                 if f.fonts[made.to_u64()].at_weight(want) is .Some(font) {
                     made = f.fonts.len().to_u32()
                     f.fonts.push(font)
                 }
-                let _ = f.web[at].weights.insert(weight, made)
+                // What has neither the weight nor the slant is made to look like it.
+                let heavy = weight >= 600 && f.web[at].face.heavy < 600.0
+                let lean = look >= 1024 && !f.web[at].face.italic
+                if heavy || lean {
+                    if f.fonts[made.to_u64()].faked(heavy, lean) is .Some(font) {
+                        made = f.fonts.len().to_u32()
+                        f.fonts.push(font)
+                    }
+                }
+                let _ = f.web[at].weights.insert(look, made)
             }
             if f.fonts[f.web[at].font.to_u64()].glyph(c) != 0 { return }
             continue

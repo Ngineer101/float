@@ -54,9 +54,10 @@ priv const DEFAULTS: str = """
     audio:not([controls]) { display: none }
     input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-align: left; text-shadow: none; text-indent: 0; text-transform: none; letter-spacing: 0 }
     input, textarea, select { background: white; border: 2px -float-native #767676; padding: 1px 2px }
-    select { background: #efefef; border-width: 1px; padding: 0 17px 1px 4px }
+    select { box-sizing: border-box; background: #efefef; border-width: 1px; padding: 0 17px 1px 4px }
     textarea { font-family: monospace; white-space: pre-wrap; border-width: 1px; padding: 2px }
-    button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; text-align: center }
+    button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; text-align: center; box-sizing: border-box }
+    input[type=search] { box-sizing: border-box }
     input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 1px solid #767676; box-sizing: border-box }
     input[type=radio] { border-radius: 50%; margin: 3px 3px 0 5px }
     input[type=file], input[type=range] { border: 0; padding: 0 }
@@ -562,6 +563,8 @@ priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
                         let v = dimension(a.value)
                         if !v.is_empty() { add_hint(mut out, a.name, v) }
                     },
+                    // These are written like in a stylesheet, and `auto` means nothing.
+                    "svg" => add_hint(mut out, a.name, if (std.num.parse_f64(a.value.trim()) ?? -1.0) >= 0.0 { "${a.value.trim()}px" } else { a.value.trim() }),
                     _ => {},
                 }
             },

@@ -23,6 +23,9 @@ pub struct Font {
     priv gvar: u64
     /// Where along its axes a font with many weights stands.
     priv axes: Vec<f64> = []
+    /// Drawn heavier or leaning, for want of a font that is.
+    priv heavy: bool = false
+    priv lean: bool = false
     pub units: f64
     pub ascent: f64
     pub descent: f64
@@ -169,6 +172,15 @@ pub fn Font.at_weight(f: Font, weight: f64) -> Option<Font> {
     .Some(made)
 }
 
+/// The same font made to look bold or slanted.
+pub fn Font.faked(f: Font, heavy: bool, lean: bool) -> Option<Font> {
+    let made = Font.read(f.data.clone()) catch { _ => return .None }
+    made.axes = f.axes.clone()
+    made.heavy = heavy
+    made.lean = lean
+    .Some(made)
+}
+
 /// How much a glyph's advance grows with the font's weight.
 priv fn Font.widening(f: Font, glyph: u32) -> f64 {
     let n: u64 = 0
@@ -230,8 +242,45 @@ pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
 pub fn Font.outline(f: Font, glyph: u32, scale: f64) -> Vec<Vec<Point>> {
     let out: Vec<Vec<Point>> = []
     let k = scale / f.units
-    if f.curves is .Some(c) { return c.outline(f.data, glyph, [k, 0.0, 0.0, -k, 0.0, 0.0]) }
-    f.trace(glyph, [k, 0.0, 0.0, -k, 0.0, 0.0], 0, mut out)
+    if f.curves is .Some(c) { out = c.outline(f.data, glyph, [k, 0.0, 0.0, -k, 0.0, 0.0]) } else { f.trace(glyph, [k, 0.0, 0.0, -k, 0.0, 0.0], 0, mut out) }
+    if f.heavy { out = thicker(out, scale * std.num.clamp(0.0417 - (scale - 9.0) * 0.000386, 0.03125, 0.0417) / 2.0) }
+    if f.lean { for i in 0..out.len() { for n in 0..out[i].len() { out[i][n].x -= out[i][n].y * 0.2493 } } }
+    out
+}
+
+/// Moves every edge outwards.
+priv fn thicker(shape: Vec<Vec<Point>>, by: f64) -> Vec<Vec<Point>> {
+    let area: f64 = 0.0
+    for ring in shape {
+        let last = ring[ring.len() - 1]
+        for p in ring {
+            area += last.x * p.y - p.x * last.y
+            last = p
+        }
+    }
+    let side = if area > 0.0 { by } else { 0.0 - by }
+    let out: Vec<Vec<Point>> = []
+    for ring in shape {
+        let dots: Vec<Point> = []
+        for p in ring { if dots.len() == 0 || std.f64.abs(p.x - dots[dots.len() - 1].x) + std.f64.abs(p.y - dots[dots.len() - 1].y) > 1.0e-6 { dots.push(p) } }
+        while dots.len() > 1 && std.f64.abs(dots[0].x - dots[dots.len() - 1].x) + std.f64.abs(dots[0].y - dots[dots.len() - 1].y) <= 1.0e-6 { dots.truncate(dots.len() - 1) }
+        let n = dots.len()
+        if n < 3 { continue }
+        let made: Vec<Point> = []
+        for i in 0..n {
+            let a = dots[(i + n - 1) % n]
+            let b = dots[i]
+            let c = dots[(i + 1) % n]
+            let l1 = std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y))
+            let l2 = std.f64.sqrt((c.x - b.x) * (c.x - b.x) + (c.y - b.y) * (c.y - b.y))
+            let nx = (b.y - a.y) / l1 + (c.y - b.y) / l2
+            let ny = (a.x - b.x) / l1 + (b.x - c.x) / l2
+            // Corners move farther than edges, though never by much.
+            let k = 2.0 / std.num.max(nx * nx + ny * ny, 0.8)
+            made.push(Point { x: b.x + nx * k * side, y: b.y + ny * k * side })
+        }
+        out.push(made)
+    }
     out
 }
 

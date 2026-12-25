@@ -134,12 +134,10 @@ priv fn share_columns(min: Vec<f64>, max: Vec<f64>, pct: Vec<f64>, fixed: Vec<bo
     if lows >= room { return min.clone() }
     let want: Vec<f64> = []
     let sum: f64 = 0.0
-    let any_pct = false
     for i in 0..n {
         let w = max[i]
         if pct[i] > 0.0 {
             w = std.num.max(min[i], room * pct[i] / 100.0)
-            any_pct = true
         }
         want.push(w)
         sum += w
@@ -299,6 +297,7 @@ fn Engine.lower(mut e: Engine, id: u32, dy: f64) {
         e.t.boxes[id].frags[i].baseline += dy
     }
     if e.t.boxes[id].baseline is .Some(v) { e.t.boxes[id].baseline = .Some(v + dy) }
+    if e.t.boxes[id].end_baseline is .Some(v) { e.t.boxes[id].end_baseline = .Some(v + dy) }
     e.lower_kids(id, dy)
 }
 

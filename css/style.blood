@@ -100,6 +100,8 @@ pub struct Style {
     pub letter_spacing: f64 = 0.0
     pub word_spacing: f64 = 0.0
     pub indent: Size = ZERO
+    /// Lines of about the same length.
+    pub balance: bool = false
     pub vertical: Vertical = .Baseline
     pub underline: bool = false
     pub overline: bool = false
@@ -197,6 +199,7 @@ pub fn Style.inherit(p: Style) -> Style {
         letter_spacing: p.letter_spacing
         word_spacing: p.word_spacing
         indent: p.indent
+        balance: p.balance
         visible: p.visible
         marker: p.marker
         marker_inside: p.marker_inside
@@ -786,7 +789,7 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "letter-spacing" => { if k == "normal" { s.letter_spacing = 0.0 } else if parse_length(t, u) is .Some(v) { s.letter_spacing = v.or_zero(0.0) } },
         "word-spacing" => { if k == "normal" { s.word_spacing = 0.0 } else if parse_length(t, u) is .Some(v) { s.word_spacing = v.or_zero(0.0) } },
         "white-space" => match k { "normal" => { s.space = .Normal }, "nowrap" => { s.space = .Nowrap }, "pre" => { s.space = .Pre }, "pre-wrap" | "break-spaces" => { s.space = .PreWrap }, "pre-line" => { s.space = .PreLine }, _ => {} },
-        "text-wrap" => { if k == "nowrap" { s.space = .Nowrap } },
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match k { "nowrap" => { s.space = .Nowrap }, "wrap" => { if s.space is .Nowrap { s.space = .Normal } }, "balance" => { s.balance = true }, "auto" | "pretty" | "stable" => { s.balance = false }, _ => {} },
         "overflow-wrap" | "word-wrap" => { s.break_words = k == "break-word" || k == "anywhere" },
         "word-break" => { if k == "break-all" || k == "break-word" { s.break_words = true } },
         "visibility" => { s.visible = k == "visible" },
