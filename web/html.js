@@ -372,15 +372,16 @@ const validity = (e) => {
   const s = of(e), v = e.value ?? "", type = e.localName === "input" ? e.type : e.localName, off = !e.willValidate;
   const has = (n) => e.getAttribute(n), num = (n) => parseFloat(has(n));
   const typed = v !== "" && !off;
-  const texty = /^(text|search|url|tel|email|password|textarea)$/.test(type), number = /^(number|range)$/.test(type);
+  const texty = /^(text|search|url|tel|email|password|textarea)$/.test(type), timed = type in kindsOf || type === "number" || type === "range";
+  const at = typed && timed ? readAs(e, v) : NaN, low = timed ? readAs(e, has("min") ?? "") : NaN, high = timed ? readAs(e, has("max") ?? "") : NaN, turned = type === "time" && low > high;
   const r = {
     valueMissing: !off && e.hasAttribute("required") && (type === "checkbox" ? !e.checked : type === "radio" ? !radiosOf(e).some((x) => x.checked) : type === "file" ? e.files.length === 0 : v === ""),
     typeMismatch: typed && (type === "email" ? !/^[\w.!#$%&'*+\/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i.test(v) : type === "url" ? !URL.canParse(v) : false),
     patternMismatch: typed && texty && has("pattern") !== null && (() => { try { return !new RegExp(`^(?:${has("pattern")})$`, "v").test(v); } catch { return false; } })(),
     tooLong: typed && texty && !!s.edited && num("maxlength") >= 0 && v.length > num("maxlength"), tooShort: typed && texty && !!s.edited && num("minlength") >= 0 && v.length < num("minlength"),
-    rangeUnderflow: typed && number && +v < num("min"), rangeOverflow: typed && number && +v > num("max"),
-    stepMismatch: typed && type === "number" && has("step") !== "any" && (() => { const step = num("step") > 0 ? num("step") : 1, off_ = (+v - (num("min") || 0)) / step; return Math.abs(off_ - Math.round(off_)) > 1e-7; })(),
-    badInput: false, customError: !!s.custom_,
+    rangeUnderflow: turned ? at > high && at < low : at < low, rangeOverflow: turned ? at > high && at < low : at > high,
+    stepMismatch: typed && timed && !Number.isNaN(at) && offStep(e, at),
+    badInput: !off && s.draft !== undefined, customError: !!s.custom_,
   };
   r.valid = !Object.values(r).some((x) => x);
   return Object.assign(Object.create(ValidityState.prototype), r);
@@ -401,31 +402,74 @@ const selection = {
   get selectionStart() { return caret(this)[0]; }, set selectionStart(v) { const c = caret(this); this.setSelectionRange(v, Math.max(v, c[1])); },
   get selectionEnd() { return caret(this)[1]; }, set selectionEnd(v) { this.setSelectionRange(Math.min(caret(this)[0], v), v); },
   get selectionDirection() { return of(this).direction ?? "none"; }, set selectionDirection(v) { of(this).direction = v; },
-  setSelectionRange(a, b, direction = "none") { const n = this.value.length; b = Math.min(b >>> 0, n); of(this).caret = [Math.min(a >>> 0, b), b]; of(this).direction = direction; showCaret(this); },
+  setSelectionRange(a, b, direction = "none") { const n = shownOf(this).length; b = Math.min(b >>> 0, n); of(this).caret = [Math.min(a >>> 0, b), b]; of(this).direction = direction; showCaret(this); },
   setRangeText(t, a = undefined, b = undefined, mode = "preserve") { const c = caret(this), v = this.value; a = a ?? c[0]; b = b ?? c[1]; this.value = v.slice(0, a) + t + v.slice(b); if (mode === "select") this.setSelectionRange(a, a + t.length); else if (mode === "end") this.setSelectionRange(a + t.length, a + t.length); else this.setSelectionRange(c[0], c[1]); },
   select() { this.setSelectionRange(0, this.value.length); fire(this, "select", { bubbles: true }); },
 };
-const caret = (e) => { const n = e.value.length, c = of(e).caret ?? [n, n]; return [Math.min(c[0], n), Math.min(c[1], n)]; };
+/** What a field shows, which may not be a value yet. */
+const shownOf = (e) => own.get(e)?.draft ?? e.value;
+const setShown = (e, t) => { const fine = e.localName === "textarea" || !(e.type in kindsOf) && e.type !== "number" || t === "" || cleaned(e, t).replace("T", " ") === t.replace("T", " "); $.call($.setValue, e, fine ? cleaned(e, t) : ""); of(e).draft = fine ? undefined : t; $.call($.draft, e, fine ? undefined : t); };
+const caret = (e) => { const n = shownOf(e).length, c = of(e).caret ?? [n, n]; return [Math.min(c[0], n), Math.min(c[1], n)]; };
 const showCaret = (e) => { if (focused === e) $.caret(e, ...caret(e)); };
 const inputTypes = new Set("hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button".split(" "));
-const cleaned = (e, v) => { switch (e.type) { case "text": case "search": case "tel": case "password": return v.replace(/[\r\n]/g, ""); case "url": case "email": return v.replace(/[\r\n]/g, "").trim(); case "number": return /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) ? v : ""; case "range": { let n = parseFloat(v); const lo = parseFloat(e.min) || 0, hi = e.max === "" || Number.isNaN(parseFloat(e.max)) ? 100 : parseFloat(e.max); if (Number.isNaN(n)) n = lo + (hi - lo) / 2; return str(Math.min(Math.max(n, lo), Math.max(hi, lo))); } case "color": return /^#[0-9a-f]{6}$/i.test(v) ? lower(v) : "#000000"; case "date": return /^\d{4,}-\d\d-\d\d$/.test(v) ? v : ""; case "month": return /^\d{4,}-\d\d$/.test(v) ? v : ""; case "time": return /^\d\d:\d\d(:\d\d(\.\d{1,3})?)?$/.test(v) ? v : ""; default: return v; } };
+const readNumber = (v, other = NaN) => /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) && Number.isFinite(+v) ? +v : other;
+const pad = (n, k) => str(n).padStart(k, "0");
+const dayAt = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m - 1, d); return +t; };
+const DAY = 86400000;
+/** The Monday that begins the first week of a year. */
+const firstWeek = (y) => { const t = dayAt(y, 1, 4); return t - (new Date(t).getUTCDay() + 6) % 7 * DAY; };
+/** Dates and times in fields: how to read and write them as numbers, and how large a step is. */
+const kindsOf = {
+  date: { read: (s) => { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1 || +m[2] > 12 || +m[3] < 1) return NaN; const t = dayAt(+m[1], +m[2], +m[3]); return new Date(t).getUTCMonth() + 1 === +m[2] ? t : NaN; }, write: (n) => { const d = new Date(n); return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`; }, scale: DAY, step: 1 },
+  month: { read: (s) => { const m = /^(\d{4,})-(\d\d)$/.exec(s); return m && +m[1] >= 1 && +m[2] >= 1 && +m[2] <= 12 ? (+m[1] - 1970) * 12 + +m[2] - 1 : NaN; }, write: (n) => `${pad(1970 + Math.floor(n / 12), 4)}-${pad((n % 12 + 12) % 12 + 1, 2)}`, scale: 1, step: 1 },
+  week: { read: (s) => { const m = /^(\d{4,})-W(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1) return NaN; const t = firstWeek(+m[1]) + (+m[2] - 1) * 7 * DAY; return t < firstWeek(+m[1] + 1) ? t : NaN; }, write: (n) => { const t = n - (new Date(n).getUTCDay() + 6) % 7 * DAY, y = new Date(t + 3 * DAY).getUTCFullYear(); return `${pad(y, 4)}-W${pad(Math.round((t - firstWeek(y)) / (7 * DAY)) + 1, 2)}`; }, scale: 7 * DAY, step: 1, base: -3 * DAY },
+  time: { read: (s) => { const m = /^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(s); return m && +m[1] < 24 && +m[2] < 60 && +(m[3] ?? 0) < 60 ? ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? "0").padEnd(3, "0") : NaN; }, write: (n) => { n = (n % DAY + DAY) % DAY; const s = Math.floor(n / 1000) % 60, ms = n % 1000; return `${pad(Math.floor(n / 3600000), 2)}:${pad(Math.floor(n / 60000) % 60, 2)}${s || ms ? ":" + pad(s, 2) : ""}${ms ? "." + pad(ms, 3).replace(/0+$/, "") : ""}`; }, scale: 1000, step: 60 },
+  "datetime-local": { read: (s) => { const i = s.search(/[T ]/); return i < 0 ? NaN : kindsOf.date.read(s.slice(0, i)) + kindsOf.time.read(s.slice(i + 1)); }, write: (n) => { const day = Math.floor(n / DAY) * DAY; return `${kindsOf.date.write(day)}T${kindsOf.time.write(n - day)}`; }, scale: 1000, step: 60 },
+};
+const readAs = (e, v) => kindsOf[e.type] ? kindsOf[e.type].read(v) : readNumber(v), writeAs = (e, n) => kindsOf[e.type] ? kindsOf[e.type].write(n) : str(n);
+const steps = (e) => e.type in kindsOf || e.type === "number" || e.type === "range";
+/** How far apart the values of a field are, or 0 when any will do; and what they are counted from. */
+const stepOf = (e) => { const a = e.getAttribute("step"), k = kindsOf[e.type] ?? { scale: 1, step: 1 }; if (a !== null && lower(a) === "any") return 0; const n = readNumber(a ?? ""); return (n > 0 ? n : k.step) * k.scale; };
+const stepBase = (e) => { for (const n of ["min", "value"]) { const v = readAs(e, e.getAttribute(n) ?? ""); if (!Number.isNaN(v)) return v; } return kindsOf[e.type]?.base ?? 0; };
+const offStep = (e, n) => { const s = stepOf(e); if (!s) return false; const k = (n - stepBase(e)) / s; return Math.abs(k - Math.round(k)) > 1e-7; };
+const cleaned = (e, v) => { switch (e.type) { case "text": case "search": case "tel": case "password": return v.replace(/[\r\n]/g, ""); case "url": case "email": return v.replace(/[\r\n]/g, "").trim(); case "number": return /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) ? v : ""; case "range": {
+  const lo = readNumber(e.getAttribute("min") ?? "", 0), hi = Math.max(readNumber(e.getAttribute("max") ?? "", 100), lo); let n = readNumber(v, lo + (hi - lo) / 2);
+  n = Math.min(Math.max(n, lo), hi);
+  const step = stepOf(e); if (step) { const base = stepBase(e), k = (n - base) / step, r = Math.floor(k + 0.5 + 1e-9); if (Math.abs(k - Math.round(k)) > 1e-7) { n = base + r * step; if (n > hi + 1e-9) n -= step; if (n < lo - 1e-9) n += step; n = +n.toPrecision(15); } }
+  return str(n); } case "color": return /^#[0-9a-f]{6}$/i.test(v) ? lower(v) : "#000000"; case "date": case "month": case "week": case "time": return Number.isNaN(kindsOf[e.type].read(v)) ? "" : v; case "datetime-local": { const n = kindsOf["datetime-local"].read(v); return Number.isNaN(n) ? "" : kindsOf["datetime-local"].write(n); } default: return v; } };
 const valueMode = (t) => /^(checkbox|radio)$/.test(t) ? "on" : /^(hidden|submit|image|reset|button)$/.test(t) ? "plain" : t === "file" ? "file" : "value";
 element("input", class HTMLInputElement extends HTMLElement {
   get type() { const t = lower($.call($.aGet, this, "type") ?? "text"); return inputTypes.has(t) ? t : "text"; } set type(v) { this.setAttribute("type", v); }
   get value() { switch (valueMode(this.type)) { case "on": return this.getAttribute("value") ?? "on"; case "plain": return this.getAttribute("value") ?? ""; case "file": return this.files.length ? "C:\\fakepath\\" + this.files[0].name : ""; } return cleaned(this, $.call($.value, this)); }
-  set value(v) { v = v === null ? "" : str(v); switch (valueMode(this.type)) { case "on": case "plain": this.setAttribute("value", v); return; case "file": if (v !== "") oops("InvalidStateError", "A file field can only be emptied."); of(this).files = undefined; return; } const old = this.value; v = cleaned(this, v); $.call($.setValue, this, v); if (old !== v) { of(this).caret = undefined; showCaret(this); } }
+  set value(v) { v = v === null ? "" : str(v); switch (valueMode(this.type)) { case "on": case "plain": this.setAttribute("value", v); return; case "file": if (v !== "") oops("InvalidStateError", "A file field can only be emptied."); of(this).files = undefined; return; } const old = shownOf(this); v = cleaned(this, v); $.call($.setValue, this, v); if (of(this).draft !== undefined) { of(this).draft = undefined; $.call($.draft, this, undefined); } if (old !== v) { of(this).caret = undefined; showCaret(this); } }
   get defaultValue() { return this.getAttribute("value") ?? ""; } set defaultValue(v) { this.setAttribute("value", v); }
   get checked() { return $.call($.checked, this); } set checked(v) { $.call($.setChecked, this, !!v); of(this).mixed = of(this).mixed; if (v && this.type === "radio") quietRadios(this); }
   get indeterminate() { return !!of(this).mixed; } set indeterminate(v) { of(this).mixed = !!v; $.call($.flag, this, "mixed", !!v); }
-  get valueAsNumber() { const t = this.type; return t === "number" || t === "range" ? parseFloat(this.value) : /^(date|month|time|datetime-local)$/.test(t) && this.value ? (t === "time" ? Date.parse("1970-01-01T" + this.value + "Z") : Date.parse(this.value + (t === "datetime-local" ? "Z" : ""))) : NaN; } set valueAsNumber(v) { const t = this.type; this.value = Number.isNaN(v) ? "" : t === "date" ? new Date(v).toISOString().slice(0, 10) : str(v); }
-  get valueAsDate() { return this.type === "date" && this.value ? new Date(this.value) : null; } set valueAsDate(d) { this.value = d ? d.toISOString().slice(0, 10) : ""; }
+  get valueAsNumber() { return steps(this) ? readAs(this, this.value) : NaN; }
+  set valueAsNumber(v) { v = +v; if (v === Infinity || v === -Infinity) throw new TypeError("That isn't a finite number."); if (!steps(this)) oops("InvalidStateError", "This field holds no number."); this.value = Number.isNaN(v) ? "" : writeAs(this, v); }
+  get valueAsDate() { const t = this.type; if (!(t in kindsOf) || t === "datetime-local") return null; const n = readAs(this, this.value); return Number.isNaN(n) ? null : new Date(t === "month" ? dayAt(1970 + Math.floor(n / 12), (n % 12 + 12) % 12 + 1, 1) : n); }
+  set valueAsDate(d) { const t = this.type; if (d !== null && !(d instanceof Date)) throw new TypeError("That isn't a date."); if (!(t in kindsOf) || t === "datetime-local") oops("InvalidStateError", "This field holds no date."); this.value = d === null || Number.isNaN(+d) ? "" : t === "month" ? d.toISOString().slice(0, -17) : writeAs(this, +d); }
   get files() { return this.type === "file" ? of(this).files ??= Object.assign(Object.create(FileList.prototype), { length: 0 }) : null; } set files(v) { of(this).files = v; }
   get list() { const id = this.getAttribute("list"); return id ? this.getRootNode().getElementById?.(id) ?? null : null; }
   get width() { return Math.round($.call($.rects, this)[2]); } set width(v) { this.setAttribute("width", v); } get height() { return Math.round($.call($.rects, this)[3]); } set height(v) { this.setAttribute("height", v); }
-  stepUp(n = 1) { stepBy(this, n); } stepDown(n = 1) { stepBy(this, -n); }
-  showPicker() { if (disabledNow(this) || this.readOnly) oops("InvalidStateError", "This field can't be changed."); if (this.type === "file") pickFiles(this); }
+  stepUp(n = 1) { stepBy(this, n | 0); } stepDown(n = 1) { stepBy(this, -(n | 0)); }
+  showPicker() { if (disabledNow(this) || this.readOnly) oops("InvalidStateError", "This field can't be changed."); if (this.type === "file") pickFiles(this); else openFor(this); }
 }, { text: "accept alt autocomplete dirName formEnctype formMethod formTarget max min name pattern placeholder step align useMap", link: "src formAction", flag: "defaultChecked=checked disabled multiple readOnly required formNoValidate", number: "size=size=20 maxLength=maxlength=-1 minLength=minlength=-1" });
-const stepBy = (e, n) => { const step = parseFloat(e.step) > 0 ? parseFloat(e.step) : 1; let v = (parseFloat(e.value) || 0) + n * step; if (e.min !== "" && v < +e.min) v = +e.min; if (e.max !== "" && v > +e.max) v = +e.max; e.value = str(+v.toFixed(10)); };
+/** Moves the value of a field by a number of steps, to where a step ends and inside its limits. */
+const stepBy = (e, n, typed = false) => {
+  if (!steps(e)) oops("InvalidStateError", "This field has no steps.");
+  let step = stepOf(e); if (!step) { if (!typed) oops("InvalidStateError", "This field takes any value."); step = kindsOf[e.type] ? kindsOf[e.type].step * kindsOf[e.type].scale : 1; }
+  const ranged = e.type === "range", lo = readAs(e, e.getAttribute("min") ?? ""), hi = readAs(e, e.getAttribute("max") ?? ""), low = Number.isNaN(lo) ? ranged ? 0 : -Infinity : lo, high = Number.isNaN(hi) ? ranged ? 100 : Infinity : hi, base = stepBase(e);
+  if (low > high || n === 0) return;
+  const first = base + Math.ceil((low - base) / step - 1e-9) * step, last = base + Math.floor((high - base) / step + 1e-9) * step;
+  if (first > high) return;
+  let v = readAs(e, e.value); if (Number.isNaN(v)) v = kindsOf[e.type] && typed ? Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / kindsOf[e.type].scale) * kindsOf[e.type].scale : 0;
+  const was = v, k = (v - base) / step;
+  if (Math.abs(k - Math.round(k)) > 1e-7) { v = base + (n > 0 ? Math.floor(k) + n : Math.ceil(k) + n) * step; } else v = base + (Math.round(k) + n) * step;
+  if (v < low) v = first; if (v > high) v = last;
+  if (n > 0 ? v < was : v > was) return;
+  e.value = writeAs(e, +v.toPrecision(15));
+};
 const radiosOf = (e) => e.name ? $.call($.queryAll, e.getRootNode(), "input").filter((x) => x.type === "radio" && x.name === e.name && formOf(x) === formOf(e)) : [e];
 const quietRadios = (e) => { for (const x of radiosOf(e)) if (x !== e && $.call($.checked, x)) $.call($.setChecked, x, false); };
 element("textarea", class HTMLTextAreaElement extends HTMLElement {
@@ -540,6 +584,7 @@ const activate = (e, ev, changed) => {
       const f = formOf(e);
       if (e.type === "submit" || e.type === "image") { if (f) submitForm(f, e); } else if (e.type === "reset") { if (f) resetForm(f); }
       if (e.type === "file") pickFiles(e);
+      if (e.type === "color") openFor(e);
       const pop = e.getAttribute("popovertarget");
       if (pop) document.getElementById(pop)?.togglePopover();
     }

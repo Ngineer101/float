@@ -111,6 +111,25 @@ pub fn menu_text() -> str { r##"<!doctype html>
   #files div.no { color: var(--soft) }
   #files div.on { background: var(--on); color: #fff }
   #files div.dir span { font-weight: 600 }
+  .dial form { padding: 10px }
+  .head { display: flex; align-items: center; margin-bottom: 6px }
+  .head b { flex: 1; text-align: center }
+  .head button { min-width: 30px; padding: 0; border: 0; font-size: 18px }
+  .days { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; margin-bottom: 8px }
+  .months { display: grid; grid-template-columns: repeat(3, 1fr); text-align: center; margin-bottom: 8px; line-height: 20px }
+  .days i { font-style: normal; color: var(--soft); line-height: 24px }
+  .days span, .months span { line-height: 26px; border-radius: 6px }
+  .months span { line-height: 34px }
+  .days span:hover, .months span:hover { background: var(--line) }
+  .dim, .dial .no { color: var(--soft) }
+  .today { font-weight: 700 }
+  .dial .on { background: var(--on) !important; color: #fff }
+  .dial .foot button { min-width: 60px }
+  .dial .foot input { flex: 1; min-width: 0; margin: 0 }
+  .shown { width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--line) }
+  .colors { display: grid; grid-template-columns: repeat(10, 1fr); gap: 2px; margin-bottom: 10px }
+  .colors span { height: 20px; border-radius: 3px }
+  .colors span:hover { outline: 2px solid var(--on) }
 </style>
 <body>
 <script>
@@ -178,6 +197,48 @@ pub fn menu_text() -> str { r##"<!doctype html>
       return true;
     };
     fit(); where.focus(); where.setSelectionRange(path.length, path.length);
+  }
+  const DAY = 86400000, two = (n) => String(n).padStart(2, "0"), iso = (t) => new Date(t).toISOString().slice(0, 10), dayOf = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m, d); return +t; };
+  const names = "January February March April May June July August September October November December".split(" ");
+  const weekOf = (t) => { t -= (new Date(t).getUTCDay() + 6) % 7 * DAY; const y = new Date(t + 3 * DAY).getUTCFullYear(), a = dayOf(y, 0, 4), first = a - (new Date(a).getUTCDay() + 6) % 7 * DAY; return `${y}-W${two(Math.round((t - first) / (7 * DAY)) + 1)}`; };
+  /** Days, weeks or months to pick from. */
+  function calendar(kind, value, min, max) {
+    const now = Date.now() - new Date().getTimezoneOffset() * 60000, today = Math.floor(now / DAY) * DAY;
+    let day = today, clock = "00:00";
+    if (kind === "week") { const m = /^(\d+)-W(\d+)$/.exec(value); if (m) { const a = dayOf(+m[1], 0, 4); day = a - (new Date(a).getUTCDay() + 6) % 7 * DAY + (m[2] - 1) * 7 * DAY; } }
+    else { const m = /^(\d+)-(\d\d)(?:-(\d\d))?(?:[T ](.*))?/.exec(value); if (m) { day = dayOf(+m[1], m[2] - 1, +(m[3] ?? 1)); clock = m[4] ?? clock; } }
+    const say = (t) => kind === "month" ? iso(t).slice(0, 7) : kind === "week" ? weekOf(t) : iso(t);
+    const off = (t) => { const v = say(t); return min && v < min.slice(0, v.length) || max && v > max.slice(0, v.length); };
+    const give = (t) => { if (!off(t)) tell("value", say(t) + (kind === "datetime-local" ? "T" + time.value : "")); };
+    const head = make("b"), grid = make("div", { className: kind === "month" ? "months" : "days" }), time = make("input", { type: "text", value: clock });
+    const step = (n) => { const d = new Date(day); day = kind === "month" ? dayOf(d.getUTCFullYear() + n, d.getUTCMonth(), 1) : Math.min(dayOf(d.getUTCFullYear(), d.getUTCMonth() + n, d.getUTCDate()), dayOf(d.getUTCFullYear(), d.getUTCMonth() + n + 1, 0)); draw(); };
+    const cell = (t, text, dim) => make("span", { textContent: text, className: [kind === "week" ? weekOf(t) === weekOf(day) ? "on" : "" : t === day ? "on" : "", dim ? "dim" : "", off(t) ? "no" : "", t === today ? "today" : ""].join(" "), onclick: () => give(t) });
+    const draw = () => {
+      const d = new Date(day), y = d.getUTCFullYear(), m = d.getUTCMonth();
+      head.textContent = kind === "month" ? y : `${names[m]} ${y}`;
+      if (kind === "month") { grid.replaceChildren(...names.map((n, i) => { const t = dayOf(y, i, 1); return Object.assign(cell(t, n.slice(0, 3)), i === m ? { className: "on" } : {}); })); return; }
+      const a = dayOf(y, m, 1), from = a - (new Date(a).getUTCDay() + 6) % 7 * DAY;
+      grid.replaceChildren(..."MTWTFSS".split("").map((c) => make("i", { textContent: c })), ...Array.from({ length: 42 }, (_, i) => { const t = from + i * DAY, x = new Date(t); return cell(t, x.getUTCDate(), x.getUTCMonth() !== m); }));
+    };
+    panel(make("div", { className: "head" }, make("button", { type: "button", textContent: "\u2039", onclick: () => step(-1) }), head, make("button", { type: "button", textContent: "\u203a", onclick: () => step(1) })), grid, ...(kind === "datetime-local" ? [time] : []), make("div", { className: "foot" }, make("button", { type: "button", textContent: "Clear", onclick: () => tell("value", "") }), make("button", { type: "button", textContent: "Today", onclick: () => give(kind === "month" ? dayOf(new Date(today).getUTCFullYear(), new Date(today).getUTCMonth(), 1) : today) })));
+    body.className = "dial"; draw();
+    keys = (e) => {
+      if (e.target === time && e.key !== "Enter") return false;
+      const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: kind === "month" ? -3 : -7, ArrowDown: kind === "month" ? 3 : 7 }[e.key];
+      if (by && kind === "month") { const d = new Date(day); day = dayOf(d.getUTCFullYear(), d.getUTCMonth() + by, 1); draw(); } else if (by) { day += by * DAY; draw(); }
+      else if (e.key === "PageUp" || e.key === "PageDown") step(e.key === "PageUp" ? -1 : 1); else if (e.key === "Enter") give(day); else return false;
+      return true;
+    };
+    fit();
+  }
+  function colors(value) {
+    const field = make("input", { type: "text", value }), show = make("div", { className: "shown" }), rgb = (h, s, l) => { const f = (n) => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return two(Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16)); }; return "#" + f(0) + f(8) + f(4); };
+    const fine = () => /^#[0-9a-f]{6}$/i.test(field.value), draw = () => { if (fine()) show.style.background = field.value; };
+    const cells = []; for (let i = 0; i < 10; i++) cells.push(rgb(0, 0, i / 9)); for (const l of [.9, .75, .6, .5, .4, .28, .16]) for (let h = 0; h < 10; h++) cells.push(rgb(h * 36, .9, l));
+    panel(make("div", { className: "colors" }, ...cells.map((c) => { const e = make("span", { onclick: () => tell("value", c), onmouseenter: () => { field.value = c; draw(); } }); e.style.background = c; return e; })), make("div", { className: "foot" }, show, field, make("button", { className: "main", type: "button", textContent: "OK", onclick: () => { if (fine()) tell("value", field.value.toLowerCase()); } })));
+    body.className = "dial"; field.oninput = draw; draw();
+    keys = (e) => { if (e.key !== "Enter") return false; if (fine()) tell("value", field.value.toLowerCase()); return true; };
+    fit(); field.focus(); field.select();
   }
   onkeydown = (e) => { if (keys(e)) e.preventDefault(); };
 </script>

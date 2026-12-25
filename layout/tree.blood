@@ -52,6 +52,21 @@ pub fn Margin.of(v: f64) -> Margin { Margin { up: std.num.max(v, 0.0), down: std
 pub fn Margin.join(a: Margin, b: Margin) -> Margin { Margin { up: std.num.max(a.up, b.up), down: std.num.min(a.down, b.down) } }
 pub fn Margin.sum(m: Margin) -> f64 { m.up + m.down }
 
+/// How a control looks by itself, where its style leaves that to the browser.
+@derive(Copy, Eq, Show)
+pub enum Look {
+    None
+    Check { on: bool, mixed: bool }
+    Radio { on: bool }
+    /// The line a slider runs along, filled up to a point.
+    Groove { to: f64 }
+    Thumb
+    /// How far something is, and whether that is good, 0, or less so, 1 and 2. A negative number isn't known.
+    Gauge { to: f64, how: u8 }
+    /// Opens something below.
+    Arrow
+}
+
 pub struct Box {
     pub kind: Kind
     /// The element or text node, or `NIL` for a box the engine made up.
@@ -94,6 +109,10 @@ pub struct Box {
     /// Where in the node's text this box begins, and the box with the rest of it.
     pub skip: u64 = 0
     pub more: u32 = NIL
+    pub look: Look = .None
+    /// The legend of a fieldset, how far below its top the frame begins, and the gap the legend leaves in it.
+    pub legend: u32 = NIL
+    pub cut: [f64; 3] = [0.0, 0.0, 0.0]
     /// A button or field, which centers its content and sits on its text's baseline.
     pub control: bool = false
     /// How far its contents are scrolled, and how large they are.
@@ -157,7 +176,10 @@ fn Tree.relink(mut t: Tree, parent: u32, kids: Vec<u32>) {
 }
 
 pub fn Tree.is_float(t: Tree, id: u32) -> bool { !(t.style(id).float is .None) && !(t.boxes[id].kind is .Text) }
-pub fn Tree.is_abs(t: Tree, id: u32) -> bool { t.style(id).position is .Absolute | .Fixed && !(t.boxes[id].kind is .Text) }
+pub fn Tree.is_abs(t: Tree, id: u32) -> bool { (t.style(id).position is .Absolute | .Fixed || t.is_legend(id)) && !(t.boxes[id].kind is .Text) }
+
+/// Whether a box sits in the frame of a fieldset.
+fn Tree.is_legend(t: Tree, id: u32) -> bool { let up = t.boxes[id].parent; up != NIL && t.boxes[up].legend == id }
 /// Whether a box is fixed to the window, and not to something with a transform around it.
 pub fn Tree.is_pinned(t: Tree, id: u32) -> bool { t.style(id).position is .Fixed && t.holder(id) == 0 }
 
@@ -205,11 +227,11 @@ priv fn chosen(d: float.dom.Doc, select: u32) -> str {
     while at != float.dom.NIL {
         if d.is_html(at, "option") {
             if first == NIL { first = at }
-            if d.is_checked(at) { return d.text_content(at) }
+            if d.is_checked(at) { return caption_of(d, at) }
         }
         at = d.next_in(at, select)
     }
-    if first == NIL { "" } else { d.text_content(first) }
+    if first == NIL { "" } else { caption_of(d, first) }
 }
 
 priv fn attr_or(d: float.dom.Doc, id: u32, name: str, other: str) -> str {
@@ -227,8 +249,17 @@ fn Tree.grow(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u3
     let list = d.shown_kids(node) ?? []
     let special = d.shadows.len() > 0 && d.shown_kids(node) is .Some(_)
     let next: u64 = 0
+    let shut = d.is_html(node, "details") && !d.has_attr(node, "open")
+    let summed = false
     if special { kid = if list.len() > 0 { list[0] } else { float.dom.NIL } }
     while kid != float.dom.NIL {
+        let is_summary = shut && !summed && d.is_html(kid, "summary")
+        if shut && !is_summary {
+            next += 1
+            kid = if !special { d.nodes[kid].next } else if next < list.len() { list[next] } else { float.dom.NIL }
+            continue
+        }
+        summed = summed || is_summary
         if d.nodes[kid].kind is .Text {
             // Nothing but space between the items of a row or grid is no item, whatever keeps spaces.
             let loose = t.style(parent).display is .Flex | .InlineFlex | .Grid | .InlineGrid && !(t.boxes[parent].kind is .Inline)
@@ -330,7 +361,7 @@ pub fn Engine.restyle(mut e: Engine, at: u32, to: float.css.Style) {
 fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>, node: u32, style: u32, parent: u32) -> u32 {
     let name: view str = d.nodes[node].name
     // Fields and buttons are boxes even where the page says `inline`.
-    if t.styles[style].display is .Inline && d.nodes[node].ns is .Html && (match name { "input" | "button" | "select" | "textarea" => true, _ => false }) { t.styles[style].display = .InlineBlock }
+    if t.styles[style].display is .Inline && d.nodes[node].ns is .Html && (match name { "input" | "button" | "select" | "textarea" | "progress" | "meter" => true, _ => false }) { t.styles[style].display = .InlineBlock }
     let s = t.style_at(style)
     // Text decoration reaches descendants that are not inline-blocks or out of flow.
     let up = t.style(parent)
@@ -346,6 +377,7 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
         t.grow(d, css, sizes, inner, id)
         return id
     }
+    if name == "input" && sizes.contains(node) && same_kind(d, node, "image") { replaced = true }
     if replaced {
         let size = sizes.get(node) catch {
             NotFound {} => match name {
@@ -374,9 +406,16 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
             let value = d.value_of(node)
             if value.is_empty() { t.hint(d, css, node, id) } else { t.add_text(id, value, node) }
         },
-        "select" => {
-            t.add_text(id, chosen(d, node).trim(), node)
-            t.boxes[id].marker = "\u{25be}"
+        "select" => t.select(d, css, sizes, node, id),
+        "progress" | "meter" => t.gauge(d, css, node, id),
+        "fieldset" => {
+            t.grow(d, css, sizes, node, id)
+            for k in t.kids(id) {
+                if t.boxes[k].node == NIL || !d.is_html(t.boxes[k].node, "legend") || !t.in_flow(k) { continue }
+                t.boxes[id].legend = k
+                if t.style(k).position is .Static { t.styles[t.boxes[k].style].position = .Relative }
+                break
+            }
         },
         _ => {
             t.grow(d, css, sizes, node, id)
@@ -386,9 +425,125 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
     id
 }
 
+/// Adds to the room around what is in a box.
+priv fn Tree.widen(mut t: Tree, style: u32, side: u64, by: f64) {
+    if t.styles[style].padding[side] is .Len { px, pct } { t.styles[style].padding[side] = .Len { px: px + by, pct } }
+}
+
+/// The choices of a `<select>`: one of them, or a list of all.
+priv fn Tree.select(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>, node: u32, id: u32) {
+    let style = t.boxes[id].style
+    let rows = whole(attr_or(d, node, "size", "0"), 0)
+    if d.has_attr(node, "multiple") || rows > 1 {
+        t.boxes[id].control = false
+        if t.styles[style].height is .Auto { t.styles[style].height = float.css.px(std.f64.round(t.styles[style].font_size * 1.275) * (if rows > 0 { rows } else { 4 }).to_f64() + (if t.styles[style].border_box { t.styles[style].edge(0) + t.styles[style].edge(2) } else { 0.0 })) }
+        t.grow(d, css, sizes, node, id)
+        return
+    }
+    if !t.styles[style].plain {
+        t.boxes[id].look = .Arrow
+        t.widen(style, 3, 4.0)
+        t.widen(style, 1, 17.0)
+        t.widen(style, 2, 1.0)
+    }
+    // As wide as the widest choice: a line without height holds them all.
+    let own = t.anonymous_style(style)
+    t.styles[own].display = .Block
+    let shown = t.add(id, Box { kind: .Block, style: own })
+    t.add_text(shown, chosen(d, node).trim(), node)
+    t.styles[t.boxes[t.boxes[shown].last].style].space = .Pre
+    t.settle(shown)
+    if !(t.styles[style].width is .Auto | .Min | .Max | .Fit) { return }
+    let all = ""
+    let at = d.next_in(node, node)
+    while at != float.dom.NIL {
+        if d.is_html(at, "option") { all.push(caption_of(d, at)); all.push("\n") }
+        at = d.next_in(at, node)
+    }
+    if all.is_empty() { return }
+    let flat = t.anonymous_style(style)
+    t.styles[flat].display = .Block
+    t.styles[flat].height = float.css.ZERO
+    t.styles[flat].visible = false
+    t.styles[flat].overflow_hidden = true
+    let hidden = t.add(id, Box { kind: .Block, style: flat })
+    t.add_text(hidden, all, NIL)
+    let inner = t.boxes[t.boxes[hidden].last].style
+    t.styles[inner].space = .Pre
+    t.styles[inner].visible = false
+    t.settle(hidden)
+}
+
+/// A slider: the line it runs along, and its handle.
+priv fn Tree.slider(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, id: u32) {
+    let (.Some(along), .Some(own)) = (css.part(node, .Track), css.part(node, .Thumb)) else { return }
+    let at = share(d, node, 0.0, 100.0)
+    let style = t.boxes[id].style
+    t.boxes[id].control = false
+    if !t.styles[style].plain {
+        t.boxes[id].look = .Groove { to: at }
+        t.styles[style].background = float.css.CLEAR
+        t.styles[style].back = float.css.NONE
+    }
+    let track = t.add(id, Box { kind: .Block, node, style: along, made: true })
+    let moved = t.anonymous_style(own)
+    t.styles[moved] = t.styles[own]
+    t.styles[moved].position = .Relative
+    t.styles[moved].inset[3] = .Len { px: 0.0, pct: at * 100.0 }
+    t.styles[moved].slide_x = .Len { px: 0.0, pct: 0.0 - at * 100.0 }
+    let thumb = t.add(track, Box { kind: .Block, node, style: moved, made: true })
+    if !t.styles[moved].plain { t.boxes[thumb].look = .Thumb }
+}
+
+/// How far a number has come between two others.
+priv fn share(d: float.dom.Doc, node: u32, least: f64, most: f64) -> f64 {
+    let lo = number_or(d, node, "min", least)
+    let hi = std.num.max(number_or(d, node, "max", most), lo)
+    let v = std.num.parse_f64(d.value_of(node).trim()) ?? ((lo + hi) / 2.0)
+    if hi > lo { std.num.clamp((v - lo) / (hi - lo), 0.0, 1.0) } else { 0.0 }
+}
+
+priv fn number_or(d: float.dom.Doc, node: u32, name: str, other: f64) -> f64 { std.num.parse_f64(attr_or(d, node, name, "").trim()) ?? other }
+
+/// A `<progress>` or `<meter>`.
+priv fn Tree.gauge(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, id: u32) {
+    let style = t.boxes[id].style
+    let meter = d.nodes[node].name == "meter"
+    let lo = if meter { number_or(d, node, "min", 0.0) } else { 0.0 }
+    let hi = number_or(d, node, "max", 1.0)
+    if hi <= lo { hi = lo + 1.0 }
+    let v = std.num.clamp(number_or(d, node, "value", lo), lo, hi)
+    let to = (v - lo) / (hi - lo)
+    if !meter && !d.has_attr(node, "value") { to = -1.0 }
+    let how: u8 = 0
+    if meter {
+        let low = std.num.clamp(number_or(d, node, "low", lo), lo, hi)
+        let high = std.num.clamp(number_or(d, node, "high", hi), low, hi)
+        let best = std.num.clamp(number_or(d, node, "optimum", (lo + hi) / 2.0), lo, hi)
+        let zone: u64 = if v < low { 0 } else if v > high { 2 } else { 1 }
+        let good: u64 = if best < low { 0 } else if best > high { 2 } else { 1 }
+        let off: u64 = if zone > good { zone - good } else { good - zone }
+        how = std.num.min(off, 2).to_u8()
+    }
+    if !t.styles[style].plain { t.boxes[id].look = .Gauge { to, how }; return }
+    let (.Some(bar), .Some(own)) = (css.part(node, .Bar), css.part(node, .Filled)) else { return }
+    let around = t.add(id, Box { kind: .Block, node, style: bar, made: true })
+    let inside = t.anonymous_style(own)
+    t.styles[inside] = t.styles[own]
+    t.styles[inside].width = .Len { px: 0.0, pct: std.num.max(to, 0.0) * 100.0 }
+    let _ = t.add(around, Box { kind: .Block, node, style: inside, made: true })
+}
+
+/// What an option is called.
+priv fn caption_of(d: float.dom.Doc, id: u32) -> str {
+    if d.attr(id, "label") is .Some(l) && !l.is_empty() { return l.to_owned() }
+    std.text.join([w.clone() for w in d.text_content(id).split_whitespace()], " ")
+}
+
 /// The text a field shows while there is nothing in it.
 priv fn Tree.hint(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, id: u32) {
     let text = attr_or(d, node, "placeholder", "")
+    match std.text.ascii_lower_str(attr_or(d, node, "type", "")) { "date" => { text = "yyyy-mm-dd" }, "time" => { text = "hh:mm" }, "month" => { text = "yyyy-mm" }, "week" => { text = "yyyy-Www" }, "datetime-local" => { text = "yyyy-mm-dd hh:mm" }, _ => {} }
     // A space keeps an empty field one line tall.
     if text.is_empty() { t.add_text(id, "\u{a0}", node); return }
     let style = t.anonymous_style(css.part(node, .Placeholder) ?? t.boxes[id].style)
@@ -452,7 +607,25 @@ fn Tree.input(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, i
     let kind = std.text.ascii_lower_str(attr_or(d, node, "type", "text"))
     let style = t.boxes[id].style
     match kind {
-        "checkbox" | "radio" => { t.boxes[id].lines = false; if d.is_checked(node) { t.boxes[id].marker = if kind == "radio" { "\u{2022}" } else { "\u{2713}" } } },
+        "checkbox" | "radio" => {
+            t.boxes[id].lines = false
+            let on = d.is_checked(node)
+            t.boxes[id].look = if t.styles[style].plain { .None } else if kind == "radio" { .Radio { on } } else { .Check { on, mixed: d.mixed.contains(node) } }
+            if !t.styles[style].plain { t.styles[style].background = float.css.CLEAR; t.styles[style].back = float.css.NONE }
+            t.pseudo(d, css, node, css.before, id)
+            t.pseudo(d, css, node, css.after, id)
+        },
+        "range" => t.slider(d, css, node, id),
+        "color" => {
+            let (.Some(around), .Some(own)) = (css.part(node, .SwatchBox), css.part(node, .Swatch)) else { return }
+            let box = t.add(id, Box { kind: .Block, node, style: around, made: true })
+            let ink = t.anonymous_style(own)
+            t.styles[ink] = t.styles[own]
+            let value = d.value_of(node)
+            t.styles[ink].background = float.css.parse_color(float.css.tokenize(if value.is_empty() { "#000" } else { value }), float.css.BLACK) ?? float.css.BLACK
+            let _ = t.add(box, Box { kind: .Block, node, style: ink, made: true })
+        },
+        "image" => t.add_text(id, attr_or(d, node, "alt", "Submit"), node),
         "submit" | "reset" | "button" => {
             let label = match kind { "submit" => "Submit", "reset" => "Reset", _ => "" }
             t.add_text(id, attr_or(d, node, "value", label), node)
@@ -467,11 +640,19 @@ fn Tree.input(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, node: u32, i
             t.add_text(id, if value.is_empty() { "No file chosen" } else { value }, node)
         },
         _ => {
+            let timed = match kind { "date" | "time" | "month" | "week" | "datetime-local" => true, _ => false }
             if t.styles[style].width is .Auto {
-                t.styles[style].width = float.css.px(whole(attr_or(d, node, "size", "20"), 20).to_f64() * 8.0 + 17.0 + (if t.styles[style].border_box { 8.0 } else { 0.0 }))
+                let size = if timed { if kind == "datetime-local" { 17 } else { 11 } } else { whole(attr_or(d, node, "size", "20"), 20) }
+                t.styles[style].width = float.css.px(size.to_f64() * 8.0 + 17.0 + (if t.styles[style].border_box { 8.0 } else { 0.0 }))
+            }
+            if timed && !t.styles[style].plain {
+                t.boxes[id].look = .Arrow
+                t.widen(style, 1, 16.0)
             }
             let value = d.value_of(node)
+            if kind == "datetime-local" { value = value.replace("T", " ") }
             if kind == "password" { value = "\u{2022}".repeat(units(value)) }
+            if d.drafts.lookup(node) is .Some(typed) { value = typed.clone() }
             if value.is_empty() { t.hint(d, css, node, id) } else { t.add_text(id, value, node) }
             let text = t.boxes[t.boxes[id].last].style
             t.styles[text].space = .Pre
@@ -511,6 +692,8 @@ pub fn marker_text(m: float.css.Marker, n: i64) -> str {
         .Disc => "\u{2022}",
         .Circle => "\u{25e6}",
         .Square => "\u{25aa}",
+        .Open => "\u{25be}",
+        .Shut => "\u{25b8}",
         .Decimal => "$n.",
         .LowerAlpha => if small { "${letters(n)}." } else { "$n." },
         .UpperAlpha => if small { "${std.text.ascii_upper_str(letters(n))}." } else { "$n." },
@@ -734,3 +917,5 @@ test "lists count" {
     assert marker_text(.UpperAlpha, 28) == "AB."
     assert marker_text(.Decimal, 7) == "7."
 }
+
+priv fn same_kind(d: float.dom.Doc, node: u32, kind: str) -> bool { std.text.ascii_lower_str(attr_or(d, node, "type", "")) == kind }

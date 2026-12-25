@@ -3692,15 +3692,16 @@ const validity = (e) => {
   const s = of(e), v = e.value ?? "", type = e.localName === "input" ? e.type : e.localName, off = !e.willValidate;
   const has = (n) => e.getAttribute(n), num = (n) => parseFloat(has(n));
   const typed = v !== "" && !off;
-  const texty = /^(text|search|url|tel|email|password|textarea)$/.test(type), number = /^(number|range)$/.test(type);
+  const texty = /^(text|search|url|tel|email|password|textarea)$/.test(type), timed = type in kindsOf || type === "number" || type === "range";
+  const at = typed && timed ? readAs(e, v) : NaN, low = timed ? readAs(e, has("min") ?? "") : NaN, high = timed ? readAs(e, has("max") ?? "") : NaN, turned = type === "time" && low > high;
   const r = {
     valueMissing: !off && e.hasAttribute("required") && (type === "checkbox" ? !e.checked : type === "radio" ? !radiosOf(e).some((x) => x.checked) : type === "file" ? e.files.length === 0 : v === ""),
     typeMismatch: typed && (type === "email" ? !/^[\w.!#$%&'*+\/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i.test(v) : type === "url" ? !URL.canParse(v) : false),
     patternMismatch: typed && texty && has("pattern") !== null && (() => { try { return !new RegExp(`^(?:${has("pattern")})$`, "v").test(v); } catch { return false; } })(),
     tooLong: typed && texty && !!s.edited && num("maxlength") >= 0 && v.length > num("maxlength"), tooShort: typed && texty && !!s.edited && num("minlength") >= 0 && v.length < num("minlength"),
-    rangeUnderflow: typed && number && +v < num("min"), rangeOverflow: typed && number && +v > num("max"),
-    stepMismatch: typed && type === "number" && has("step") !== "any" && (() => { const step = num("step") > 0 ? num("step") : 1, off_ = (+v - (num("min") || 0)) / step; return Math.abs(off_ - Math.round(off_)) > 1e-7; })(),
-    badInput: false, customError: !!s.custom_,
+    rangeUnderflow: turned ? at > high && at < low : at < low, rangeOverflow: turned ? at > high && at < low : at > high,
+    stepMismatch: typed && timed && !Number.isNaN(at) && offStep(e, at),
+    badInput: !off && s.draft !== undefined, customError: !!s.custom_,
   };
   r.valid = !Object.values(r).some((x) => x);
   return Object.assign(Object.create(ValidityState.prototype), r);
@@ -3721,31 +3722,74 @@ const selection = {
   get selectionStart() { return caret(this)[0]; }, set selectionStart(v) { const c = caret(this); this.setSelectionRange(v, Math.max(v, c[1])); },
   get selectionEnd() { return caret(this)[1]; }, set selectionEnd(v) { this.setSelectionRange(Math.min(caret(this)[0], v), v); },
   get selectionDirection() { return of(this).direction ?? "none"; }, set selectionDirection(v) { of(this).direction = v; },
-  setSelectionRange(a, b, direction = "none") { const n = this.value.length; b = Math.min(b >>> 0, n); of(this).caret = [Math.min(a >>> 0, b), b]; of(this).direction = direction; showCaret(this); },
+  setSelectionRange(a, b, direction = "none") { const n = shownOf(this).length; b = Math.min(b >>> 0, n); of(this).caret = [Math.min(a >>> 0, b), b]; of(this).direction = direction; showCaret(this); },
   setRangeText(t, a = undefined, b = undefined, mode = "preserve") { const c = caret(this), v = this.value; a = a ?? c[0]; b = b ?? c[1]; this.value = v.slice(0, a) + t + v.slice(b); if (mode === "select") this.setSelectionRange(a, a + t.length); else if (mode === "end") this.setSelectionRange(a + t.length, a + t.length); else this.setSelectionRange(c[0], c[1]); },
   select() { this.setSelectionRange(0, this.value.length); fire(this, "select", { bubbles: true }); },
 };
-const caret = (e) => { const n = e.value.length, c = of(e).caret ?? [n, n]; return [Math.min(c[0], n), Math.min(c[1], n)]; };
+/** What a field shows, which may not be a value yet. */
+const shownOf = (e) => own.get(e)?.draft ?? e.value;
+const setShown = (e, t) => { const fine = e.localName === "textarea" || !(e.type in kindsOf) && e.type !== "number" || t === "" || cleaned(e, t).replace("T", " ") === t.replace("T", " "); $.call($.setValue, e, fine ? cleaned(e, t) : ""); of(e).draft = fine ? undefined : t; $.call($.draft, e, fine ? undefined : t); };
+const caret = (e) => { const n = shownOf(e).length, c = of(e).caret ?? [n, n]; return [Math.min(c[0], n), Math.min(c[1], n)]; };
 const showCaret = (e) => { if (focused === e) $.caret(e, ...caret(e)); };
 const inputTypes = new Set("hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button".split(" "));
-const cleaned = (e, v) => { switch (e.type) { case "text": case "search": case "tel": case "password": return v.replace(/[\r\n]/g, ""); case "url": case "email": return v.replace(/[\r\n]/g, "").trim(); case "number": return /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) ? v : ""; case "range": { let n = parseFloat(v); const lo = parseFloat(e.min) || 0, hi = e.max === "" || Number.isNaN(parseFloat(e.max)) ? 100 : parseFloat(e.max); if (Number.isNaN(n)) n = lo + (hi - lo) / 2; return str(Math.min(Math.max(n, lo), Math.max(hi, lo))); } case "color": return /^#[0-9a-f]{6}$/i.test(v) ? lower(v) : "#000000"; case "date": return /^\d{4,}-\d\d-\d\d$/.test(v) ? v : ""; case "month": return /^\d{4,}-\d\d$/.test(v) ? v : ""; case "time": return /^\d\d:\d\d(:\d\d(\.\d{1,3})?)?$/.test(v) ? v : ""; default: return v; } };
+const readNumber = (v, other = NaN) => /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) && Number.isFinite(+v) ? +v : other;
+const pad = (n, k) => str(n).padStart(k, "0");
+const dayAt = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m - 1, d); return +t; };
+const DAY = 86400000;
+/** The Monday that begins the first week of a year. */
+const firstWeek = (y) => { const t = dayAt(y, 1, 4); return t - (new Date(t).getUTCDay() + 6) % 7 * DAY; };
+/** Dates and times in fields: how to read and write them as numbers, and how large a step is. */
+const kindsOf = {
+  date: { read: (s) => { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1 || +m[2] > 12 || +m[3] < 1) return NaN; const t = dayAt(+m[1], +m[2], +m[3]); return new Date(t).getUTCMonth() + 1 === +m[2] ? t : NaN; }, write: (n) => { const d = new Date(n); return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`; }, scale: DAY, step: 1 },
+  month: { read: (s) => { const m = /^(\d{4,})-(\d\d)$/.exec(s); return m && +m[1] >= 1 && +m[2] >= 1 && +m[2] <= 12 ? (+m[1] - 1970) * 12 + +m[2] - 1 : NaN; }, write: (n) => `${pad(1970 + Math.floor(n / 12), 4)}-${pad((n % 12 + 12) % 12 + 1, 2)}`, scale: 1, step: 1 },
+  week: { read: (s) => { const m = /^(\d{4,})-W(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1) return NaN; const t = firstWeek(+m[1]) + (+m[2] - 1) * 7 * DAY; return t < firstWeek(+m[1] + 1) ? t : NaN; }, write: (n) => { const t = n - (new Date(n).getUTCDay() + 6) % 7 * DAY, y = new Date(t + 3 * DAY).getUTCFullYear(); return `${pad(y, 4)}-W${pad(Math.round((t - firstWeek(y)) / (7 * DAY)) + 1, 2)}`; }, scale: 7 * DAY, step: 1, base: -3 * DAY },
+  time: { read: (s) => { const m = /^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(s); return m && +m[1] < 24 && +m[2] < 60 && +(m[3] ?? 0) < 60 ? ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? "0").padEnd(3, "0") : NaN; }, write: (n) => { n = (n % DAY + DAY) % DAY; const s = Math.floor(n / 1000) % 60, ms = n % 1000; return `${pad(Math.floor(n / 3600000), 2)}:${pad(Math.floor(n / 60000) % 60, 2)}${s || ms ? ":" + pad(s, 2) : ""}${ms ? "." + pad(ms, 3).replace(/0+$/, "") : ""}`; }, scale: 1000, step: 60 },
+  "datetime-local": { read: (s) => { const i = s.search(/[T ]/); return i < 0 ? NaN : kindsOf.date.read(s.slice(0, i)) + kindsOf.time.read(s.slice(i + 1)); }, write: (n) => { const day = Math.floor(n / DAY) * DAY; return `${kindsOf.date.write(day)}T${kindsOf.time.write(n - day)}`; }, scale: 1000, step: 60 },
+};
+const readAs = (e, v) => kindsOf[e.type] ? kindsOf[e.type].read(v) : readNumber(v), writeAs = (e, n) => kindsOf[e.type] ? kindsOf[e.type].write(n) : str(n);
+const steps = (e) => e.type in kindsOf || e.type === "number" || e.type === "range";
+/** How far apart the values of a field are, or 0 when any will do; and what they are counted from. */
+const stepOf = (e) => { const a = e.getAttribute("step"), k = kindsOf[e.type] ?? { scale: 1, step: 1 }; if (a !== null && lower(a) === "any") return 0; const n = readNumber(a ?? ""); return (n > 0 ? n : k.step) * k.scale; };
+const stepBase = (e) => { for (const n of ["min", "value"]) { const v = readAs(e, e.getAttribute(n) ?? ""); if (!Number.isNaN(v)) return v; } return kindsOf[e.type]?.base ?? 0; };
+const offStep = (e, n) => { const s = stepOf(e); if (!s) return false; const k = (n - stepBase(e)) / s; return Math.abs(k - Math.round(k)) > 1e-7; };
+const cleaned = (e, v) => { switch (e.type) { case "text": case "search": case "tel": case "password": return v.replace(/[\r\n]/g, ""); case "url": case "email": return v.replace(/[\r\n]/g, "").trim(); case "number": return /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) ? v : ""; case "range": {
+  const lo = readNumber(e.getAttribute("min") ?? "", 0), hi = Math.max(readNumber(e.getAttribute("max") ?? "", 100), lo); let n = readNumber(v, lo + (hi - lo) / 2);
+  n = Math.min(Math.max(n, lo), hi);
+  const step = stepOf(e); if (step) { const base = stepBase(e), k = (n - base) / step, r = Math.floor(k + 0.5 + 1e-9); if (Math.abs(k - Math.round(k)) > 1e-7) { n = base + r * step; if (n > hi + 1e-9) n -= step; if (n < lo - 1e-9) n += step; n = +n.toPrecision(15); } }
+  return str(n); } case "color": return /^#[0-9a-f]{6}$/i.test(v) ? lower(v) : "#000000"; case "date": case "month": case "week": case "time": return Number.isNaN(kindsOf[e.type].read(v)) ? "" : v; case "datetime-local": { const n = kindsOf["datetime-local"].read(v); return Number.isNaN(n) ? "" : kindsOf["datetime-local"].write(n); } default: return v; } };
 const valueMode = (t) => /^(checkbox|radio)$/.test(t) ? "on" : /^(hidden|submit|image|reset|button)$/.test(t) ? "plain" : t === "file" ? "file" : "value";
 element("input", class HTMLInputElement extends HTMLElement {
   get type() { const t = lower($.call($.aGet, this, "type") ?? "text"); return inputTypes.has(t) ? t : "text"; } set type(v) { this.setAttribute("type", v); }
   get value() { switch (valueMode(this.type)) { case "on": return this.getAttribute("value") ?? "on"; case "plain": return this.getAttribute("value") ?? ""; case "file": return this.files.length ? "C:\\fakepath\\" + this.files[0].name : ""; } return cleaned(this, $.call($.value, this)); }
-  set value(v) { v = v === null ? "" : str(v); switch (valueMode(this.type)) { case "on": case "plain": this.setAttribute("value", v); return; case "file": if (v !== "") oops("InvalidStateError", "A file field can only be emptied."); of(this).files = undefined; return; } const old = this.value; v = cleaned(this, v); $.call($.setValue, this, v); if (old !== v) { of(this).caret = undefined; showCaret(this); } }
+  set value(v) { v = v === null ? "" : str(v); switch (valueMode(this.type)) { case "on": case "plain": this.setAttribute("value", v); return; case "file": if (v !== "") oops("InvalidStateError", "A file field can only be emptied."); of(this).files = undefined; return; } const old = shownOf(this); v = cleaned(this, v); $.call($.setValue, this, v); if (of(this).draft !== undefined) { of(this).draft = undefined; $.call($.draft, this, undefined); } if (old !== v) { of(this).caret = undefined; showCaret(this); } }
   get defaultValue() { return this.getAttribute("value") ?? ""; } set defaultValue(v) { this.setAttribute("value", v); }
   get checked() { return $.call($.checked, this); } set checked(v) { $.call($.setChecked, this, !!v); of(this).mixed = of(this).mixed; if (v && this.type === "radio") quietRadios(this); }
   get indeterminate() { return !!of(this).mixed; } set indeterminate(v) { of(this).mixed = !!v; $.call($.flag, this, "mixed", !!v); }
-  get valueAsNumber() { const t = this.type; return t === "number" || t === "range" ? parseFloat(this.value) : /^(date|month|time|datetime-local)$/.test(t) && this.value ? (t === "time" ? Date.parse("1970-01-01T" + this.value + "Z") : Date.parse(this.value + (t === "datetime-local" ? "Z" : ""))) : NaN; } set valueAsNumber(v) { const t = this.type; this.value = Number.isNaN(v) ? "" : t === "date" ? new Date(v).toISOString().slice(0, 10) : str(v); }
-  get valueAsDate() { return this.type === "date" && this.value ? new Date(this.value) : null; } set valueAsDate(d) { this.value = d ? d.toISOString().slice(0, 10) : ""; }
+  get valueAsNumber() { return steps(this) ? readAs(this, this.value) : NaN; }
+  set valueAsNumber(v) { v = +v; if (v === Infinity || v === -Infinity) throw new TypeError("That isn't a finite number."); if (!steps(this)) oops("InvalidStateError", "This field holds no number."); this.value = Number.isNaN(v) ? "" : writeAs(this, v); }
+  get valueAsDate() { const t = this.type; if (!(t in kindsOf) || t === "datetime-local") return null; const n = readAs(this, this.value); return Number.isNaN(n) ? null : new Date(t === "month" ? dayAt(1970 + Math.floor(n / 12), (n % 12 + 12) % 12 + 1, 1) : n); }
+  set valueAsDate(d) { const t = this.type; if (d !== null && !(d instanceof Date)) throw new TypeError("That isn't a date."); if (!(t in kindsOf) || t === "datetime-local") oops("InvalidStateError", "This field holds no date."); this.value = d === null || Number.isNaN(+d) ? "" : t === "month" ? d.toISOString().slice(0, -17) : writeAs(this, +d); }
   get files() { return this.type === "file" ? of(this).files ??= Object.assign(Object.create(FileList.prototype), { length: 0 }) : null; } set files(v) { of(this).files = v; }
   get list() { const id = this.getAttribute("list"); return id ? this.getRootNode().getElementById?.(id) ?? null : null; }
   get width() { return Math.round($.call($.rects, this)[2]); } set width(v) { this.setAttribute("width", v); } get height() { return Math.round($.call($.rects, this)[3]); } set height(v) { this.setAttribute("height", v); }
-  stepUp(n = 1) { stepBy(this, n); } stepDown(n = 1) { stepBy(this, -n); }
-  showPicker() { if (disabledNow(this) || this.readOnly) oops("InvalidStateError", "This field can't be changed."); if (this.type === "file") pickFiles(this); }
+  stepUp(n = 1) { stepBy(this, n | 0); } stepDown(n = 1) { stepBy(this, -(n | 0)); }
+  showPicker() { if (disabledNow(this) || this.readOnly) oops("InvalidStateError", "This field can't be changed."); if (this.type === "file") pickFiles(this); else openFor(this); }
 }, { text: "accept alt autocomplete dirName formEnctype formMethod formTarget max min name pattern placeholder step align useMap", link: "src formAction", flag: "defaultChecked=checked disabled multiple readOnly required formNoValidate", number: "size=size=20 maxLength=maxlength=-1 minLength=minlength=-1" });
-const stepBy = (e, n) => { const step = parseFloat(e.step) > 0 ? parseFloat(e.step) : 1; let v = (parseFloat(e.value) || 0) + n * step; if (e.min !== "" && v < +e.min) v = +e.min; if (e.max !== "" && v > +e.max) v = +e.max; e.value = str(+v.toFixed(10)); };
+/** Moves the value of a field by a number of steps, to where a step ends and inside its limits. */
+const stepBy = (e, n, typed = false) => {
+  if (!steps(e)) oops("InvalidStateError", "This field has no steps.");
+  let step = stepOf(e); if (!step) { if (!typed) oops("InvalidStateError", "This field takes any value."); step = kindsOf[e.type] ? kindsOf[e.type].step * kindsOf[e.type].scale : 1; }
+  const ranged = e.type === "range", lo = readAs(e, e.getAttribute("min") ?? ""), hi = readAs(e, e.getAttribute("max") ?? ""), low = Number.isNaN(lo) ? ranged ? 0 : -Infinity : lo, high = Number.isNaN(hi) ? ranged ? 100 : Infinity : hi, base = stepBase(e);
+  if (low > high || n === 0) return;
+  const first = base + Math.ceil((low - base) / step - 1e-9) * step, last = base + Math.floor((high - base) / step + 1e-9) * step;
+  if (first > high) return;
+  let v = readAs(e, e.value); if (Number.isNaN(v)) v = kindsOf[e.type] && typed ? Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / kindsOf[e.type].scale) * kindsOf[e.type].scale : 0;
+  const was = v, k = (v - base) / step;
+  if (Math.abs(k - Math.round(k)) > 1e-7) { v = base + (n > 0 ? Math.floor(k) + n : Math.ceil(k) + n) * step; } else v = base + (Math.round(k) + n) * step;
+  if (v < low) v = first; if (v > high) v = last;
+  if (n > 0 ? v < was : v > was) return;
+  e.value = writeAs(e, +v.toPrecision(15));
+};
 const radiosOf = (e) => e.name ? $.call($.queryAll, e.getRootNode(), "input").filter((x) => x.type === "radio" && x.name === e.name && formOf(x) === formOf(e)) : [e];
 const quietRadios = (e) => { for (const x of radiosOf(e)) if (x !== e && $.call($.checked, x)) $.call($.setChecked, x, false); };
 element("textarea", class HTMLTextAreaElement extends HTMLElement {
@@ -3860,6 +3904,7 @@ const activate = (e, ev, changed) => {
       const f = formOf(e);
       if (e.type === "submit" || e.type === "image") { if (f) submitForm(f, e); } else if (e.type === "reset") { if (f) resetForm(f); }
       if (e.type === "file") pickFiles(e);
+      if (e.type === "color") openFor(e);
       const pop = e.getAttribute("popovertarget");
       if (pop) document.getElementById(pop)?.togglePopover();
     }
@@ -7911,22 +7956,48 @@ const typing = (e) => e && (e.localName === "textarea" || e.localName === "input
 /** Puts text in place of what is selected in a field, as typing does. */
 const type = (e, text, how) => {
   let [a, b] = caret(e);
-  if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(e.value[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(e.value.length, b + 1); else if (how === "deleteWordBackward" && a === b) a = e.value.slice(0, a).replace(/\S*\s*$/, "").length;
-  const v = e.value, max = parseInt(e.getAttribute("maxlength"));
+  if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(shownOf(e)[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(shownOf(e).length, b + 1); else if (how === "deleteWordBackward" && a === b) a = shownOf(e).slice(0, a).replace(/\S*\s*$/, "").length;
+  const v = shownOf(e), max = parseInt(e.getAttribute("maxlength"));
   if (text && max >= 0) text = text.slice(0, Math.max(0, max - (v.length - (b - a))));
   if (!fire(e, "beforeinput", { bubbles: true, cancelable: true, composed: true, data: text || null, inputType: how }, InputEvent)) return;
   if (!text && a === b) return;
-  $.call($.setValue, e, v.slice(0, a) + text + v.slice(b));
+  setShown(e, v.slice(0, a) + text + v.slice(b));
   of(e).typed = of(e).edited = true;
   e.setSelectionRange(a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
+/** The slider or list that the mouse is moving, and what has been opened to choose from. */
+let sliding = null, choices = [];
+const isList = (e) => e.multiple || e.size > 1;
+const shutOption = (o) => o.disabled || o.parentElement?.localName === "optgroup" && o.parentElement.disabled;
+/** Whether something can be opened to fill in a field with. */
+const opens = (e) => e.localName === "select" ? !isList(e) : e.localName === "input" && (e.type === "color" || e.type in kindsOf && e.type !== "time" || !!e.list);
+const openFor = (e) => { if (opens(e) && !disabledNow(e)) opened = chooser = e; };
+const choicesOf = (e) => {
+  if (e.localName !== "select") { const w = lower(shownOf(e)); return optionsOf(e.list).filter((o) => !o.disabled && (lower(o.value).includes(w) || lower(o.label).includes(w))).map((o) => [o.label && o.label !== o.value ? `${o.value}\t\t${o.label}` : o.value, o]); }
+  const out = [], walk = (p, deep) => { for (const k of p.children) if (k.localName === "option") { if (!k.hasAttribute("hidden")) out.push([(deep ? "\u2003" : "") + k.label, k]); } else if (k.localName === "optgroup") { out.push([k.label, null]); walk(k, true); } else if (k.localName === "hr") out.push(["\u2014", null]); else walk(k, deep); };
+  walk(e, false); return out;
+};
+/** Chooses an option of a list; with shift all from the one before, with ctrl besides the others. */
+const choose_ = (e, o, held) => {
+  const l = optionsOf(e), s = of(e);
+  if (!e.multiple) e.selectedIndex = l.indexOf(o);
+  else if (held.shiftKey && s.first) { const a = l.indexOf(s.first), b = l.indexOf(o); l.forEach((x, i) => { x.selected = i >= Math.min(a, b) && i <= Math.max(a, b) && !shutOption(x); }); }
+  else { if (held.ctrlKey || held.metaKey) o.selected = !o.selected; else for (const x of l) x.selected = x === o; s.first = o; }
+  s.last = o;
+  if (isList(e)) { const r = rectOf(o), q = rectOf(e); if (r.top < q.top) e.scrollTop -= q.top - r.top; else if (r.bottom > q.bottom) e.scrollTop += r.bottom - q.bottom; }
+};
+const tellChosen = (e) => { fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true }); };
+const slideTo = (e, part) => { const was = e.value, lo = readNumber(e.min, 0), hi = Math.max(readNumber(e.max, 100), lo); e.value = str(lo + (hi - lo) * Math.min(Math.max(part, 0), 1)); if (e.value !== was) fire(e, "input", { bubbles: true, composed: true }); };
+const slideAt = (e, x) => { const r = rectOf(e); slideTo(e, (x - r.left - 8) / Math.max(r.width - 16, 1)); };
+/** Steps as an arrow key does. */
+const stepUser = (e, n) => { const was = e.value; stepBy(e, n, true); if (e.value !== was) tellChosen(e); };
 /** What the mouse is selecting: from where, and in characters, words or blocks. */
 let picking = null;
 const unitAt = (p, count) => { if (count === 1 || p[0].nodeType !== 3) return [p[0], p[1], p[0], p[1]]; if (count === 2) { const [a, b] = wordAt(p[0].data, p[1]); return [p[0], a, p[0], b]; } return blockEnds(p[0]); };
 const pickFrom = (t, field, x, y, held) => {
   picking = null;
-  if (field) { const sel = selectionOf(document); if (!sel.isCollapsed) sel.removeAllRanges(); const at = $.caretAt(field, x, y), v = field.value, [a, b] = mouse.count === 1 ? [at, at] : mouse.count === 2 ? wordAt(v, at) : [v.lastIndexOf("\n", at - 1) + 1, (v.indexOf("\n", at) + v.length + 1) % (v.length + 1)]; const from = held.shiftKey ? caret(field)[0] : a; field.setSelectionRange(Math.min(from, a), Math.max(from, b)); picking = { field, a: from, b: held.shiftKey ? from : b }; return; }
+  if (field) { const sel = selectionOf(document); if (!sel.isCollapsed) sel.removeAllRanges(); const at = $.caretAt(field, x, y), v = shownOf(field), [a, b] = mouse.count === 1 ? [at, at] : mouse.count === 2 ? wordAt(v, at) : [v.lastIndexOf("\n", at - 1) + 1, (v.indexOf("\n", at) + v.length + 1) % (v.length + 1)]; const from = held.shiftKey ? caret(field)[0] : a; field.setSelectionRange(Math.min(from, a), Math.max(from, b)); picking = { field, a: from, b: held.shiftKey ? from : b }; return; }
   const sel = selectionOf(document);
   if (t.closest?.("a[href], img, button, select, input, [draggable=true]")) return;
   const p = $.textAt(x, y, 2);
@@ -7999,7 +8070,8 @@ const hooks = {
       point("pointerover", t, x, y, { relatedTarget: old }); point("mouseover", t, x, y, { relatedTarget: old });
       for (const e of b.reverse()) if (!a.includes(e)) { point("pointerenter", e, x, y, { bubbles: false, relatedTarget: old }); point("mouseenter", e, x, y, { bubbles: false, relatedTarget: old }); }
     }
-    if (picking && buttons & 1) pickOn(x, y); else picking = null;
+    if (sliding && buttons & 1) { if (sliding.localName === "input") slideAt(sliding, x); else { const o = t.closest?.("option"); if (o && sliding.contains(o) && !shutOption(o)) choose_(sliding, o, { shiftKey: sliding.multiple }); } }
+    else if (picking && buttons & 1) pickOn(x, y); else picking = null;
     point("pointermove", t, x, y, { buttons, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held }); point("mousemove", t, x, y, { buttons, ...held });
     mouse.at = [x, y];
   },
@@ -8013,13 +8085,21 @@ const hooks = {
     let f = t; while (f && !canFocus(f) && !(own.get(f)?.shadow && of(own.get(f).shadow).delegates && (holds(own.get(f).shadow, focused) || delegateOf(f)))) f = slotFor(f) ?? above(f);
     const l = t.closest?.("label")?.control;
     if (f || !l) setFocus(f ?? null, { preventScroll: true });
-    if (button === 0 && t.closest) { const l = t.closest("select"); if (l && !l.multiple && !(l.size > 1) && !disabledNow(l)) opened = chooser = l; }
+    if (button === 0 && t.closest) {
+      const l = t.closest("select, input");
+      if (l && !disabledNow(l)) {
+        if (l.localName === "select") { if (!isList(l)) openFor(l); else { const o = t.closest("option"); sliding = l; of(l).was = optionsOf(l).map((x) => x.selected).join(); if (o && !shutOption(o)) choose_(l, o, held); } }
+        else if (l.type === "range") { sliding = l; of(l).was = l.value; slideAt(l, x); }
+        else if (opens(l) && !l.readOnly && l.type !== "color" && (l.type in kindsOf ? x > rectOf(l).right - 24 : !shownOf(l) || mouse.count === 2)) openFor(l);
+      }
+    }
     if (button === 0) pickFrom(t, f && typing(f) ? f : null, x, y, held);
   },
   up(x, y, button, held) {
     const t = $.at(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
-    $.press(null); picking = null;
+    $.press(null); picking = null; const slid = sliding; sliding = null;
     point("pointerup", t, x, y, init); point("mouseup", t, x, y, init);
+    if (slid) { const now = slid.localName === "select" ? optionsOf(slid).map((o) => o.selected).join() : slid.value; if (now !== of(slid).was) { if (slid.localName === "select") fire(slid, "input", { bubbles: true, composed: true }); fire(slid, "change", { bubbles: true }); } }
     let c = mouse.down; const over = []; for (let e = t; e; e = above(e)) over.push(e); while (c && !over.includes(c)) c = above(c);
     mouse.down = null;
     if (!c) return;
@@ -8074,11 +8154,11 @@ const hooks = {
     const e = focused;
     if (key === "Tab") { const l = focusables(); if (l.length) { const i = l.indexOf(e); setFocus(l[(i + (held.shiftKey ? (i < 0 ? 0 : -1) : 1) + l.length) % l.length]); } return true; }
     if (typing(e)) {
-      const [a, b] = caret(e), to = (p) => e.setSelectionRange(held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = e.value;
+      const [a, b] = caret(e), to = (p) => e.setSelectionRange(held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = shownOf(e);
       switch (key) {
         case "Backspace": type(e, "", held.ctrlKey || held.altKey ? "deleteWordBackward" : "deleteContentBackward"); return true; case "Delete": type(e, "", "deleteContentForward"); return true;
         case "ArrowLeft": to(a !== b && !held.shiftKey ? a : Math.max(0, a - 1)); return true; case "ArrowRight": to(a !== b && !held.shiftKey ? b : Math.min(v.length, b + 1)); return true; case "Home": to(v.lastIndexOf("\n", a - 1) + 1); return true; case "End": { const i = v.indexOf("\n", b); to(i < 0 ? v.length : i); return true; }
-        case "ArrowUp": case "ArrowDown": if (e.type === "number") { stepBy(e, key === "ArrowUp" ? 1 : -1); fire(e, "input", { bubbles: true }); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
+        case "ArrowUp": case "ArrowDown": if (held.altKey && opens(e)) { openFor(e); return true; } if (steps(e)) { stepUser(e, key === "ArrowUp" ? 1 : -1); return true; } if (key === "ArrowDown" && e.list) { openFor(e); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
         case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { if (of(e).typed) { of(e).typed = false; fire(e, "change", { bubbles: true }); } const f = formOf(e); if (f) { const by = controlsOf(f).find((c) => c.type === "submit" || c.type === "image"); if (by) by.click(); else submitForm(f, null); } return true; }
       }
       if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
@@ -8091,7 +8171,24 @@ const hooks = {
       if (lower(key) === "c" || lower(key) === "x") { const text = sel.toString(), got = clipboard(lower(key) === "x" ? "cut" : "copy", e ?? (sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement) ?? t, ""); if (got !== null) $.copy(got); else if (text) $.copy(text); return got !== null || !!text; }
     }
     if (held.shiftKey && !sel.isCollapsed && /^(Arrow|Home|End)/.test(key)) { const w = held.ctrlKey || held.altKey, u = { ArrowLeft: ["backward", w ? "word" : "character"], ArrowRight: ["forward", w ? "word" : "character"], ArrowUp: ["backward", "line"], ArrowDown: ["forward", "line"], Home: ["backward", w ? "documentboundary" : "lineboundary"], End: ["forward", w ? "documentboundary" : "lineboundary"] }[key]; sel.modify("extend", ...u); return true; }
-    if (e?.localName === "select" && (key === "ArrowUp" || key === "ArrowDown")) { const l = optionsOf(e); let i = e.selectedIndex; do i += key === "ArrowUp" ? -1 : 1; while (l[i]?.disabled); if (l[i]) { e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); } return true; }
+    if (e?.localName === "input" && e.type === "range" && !disabledNow(e)) {
+      const by = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 10, PageDown: -10 }[key];
+      if (by) { stepUser(e, by); return true; }
+      if (key === "Home" || key === "End") { slideTo(e, key === "Home" ? 0 : 1); fire(e, "change", { bubbles: true }); return true; }
+    }
+    if (e?.localName === "select" && !disabledNow(e) && !held.ctrlKey && !held.metaKey) {
+      const l = optionsOf(e), open = !isList(e), from = e.multiple && of(e).last ? l.indexOf(of(e).last) : e.selectedIndex;
+      let i = from;
+      if (open && (key === " " || key === "Enter" || held.altKey && key === "ArrowDown")) { openFor(e); return true; }
+      if (key === "ArrowUp" || key === "ArrowDown") do i += key === "ArrowUp" ? -1 : 1; while (l[i] && shutOption(l[i]));
+      else if (key === "Home") i = l.findIndex((o) => !shutOption(o)); else if (key === "End") i = l.findLastIndex((o) => !shutOption(o));
+      else if (text && text !== " ") {
+        const now = $.clock(), s = of(e); s.word_ = now - (s.wordAt ?? 0) < 1000 ? s.word_ + lower(text) : lower(text); s.wordAt = now;
+        const same = [...s.word_].every((c) => c === s.word_[0]), w = same ? s.word_[0] : s.word_, n = l.length, first = from + (same ? 1 : 0);
+        for (let k = 0; k < n; k++) { const o = l[(first + k + n) % n]; if (!shutOption(o) && lower(o.label).startsWith(w)) { i = l.indexOf(o); break; } }
+      } else i = -2;
+      if (i !== -2) { if (l[i] && (i !== from || e.multiple)) { choose_(e, l[i], {}); tellChosen(e); } return true; }
+    }
     if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
     const page = innerHeight * 0.875, by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": held.shiftKey ? -page : page, Home: -1e9, End: 1e9 }[key];
@@ -8104,8 +8201,19 @@ const hooks = {
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */
-  menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
-  choose(i) { if (farChoice) { $.kin("choose", [], [farChoice, i], []); farChoice = 0; return; } const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
+  menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e), at = [r.x, r.y, r.width, r.height];
+    if (e.localName !== "select" && !e.list) return [...at, e.type === "color" ? -3 : -2, e.type, shownOf(e), e.min, e.max];
+    choices = choicesOf(e);
+    if (!choices.length) return null;
+    return [...at, e.localName === "select" ? choices.findIndex((c) => c[1] === optionsOf(e)[e.selectedIndex]) : -1, ...choices.map(([name, o]) => (!o || shutOption(o) ? "\u0001" : "") + name)]; },
+  choose(i, text = "") {
+    if (farChoice) { $.kin("choose", [text], [farChoice, i], []); farChoice = 0; return; }
+    const e = chooser, o = choices[i]?.[1]; chooser = null; choices = [];
+    if (!e) return;
+    if (e.localName === "select") { if (o && !shutOption(o) && optionsOf(e)[e.selectedIndex] !== o) { choose_(e, o, {}); tellChosen(e); } return; }
+    const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
+    e.value = v; tellChosen(e);
+  },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, link() { const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },

@@ -191,7 +191,7 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 14]>) -> 
         "word-spacing" => show_px(st.word_spacing),
         "text-indent" => show_size(st.indent, "0px"),
         "vertical-align" => match st.vertical { .Baseline => "baseline", .Sub => "sub", .Super => "super", .Top => "top", .Middle => "middle", .Bottom => "bottom", .Shift(n) => show_px(n) },
-        "list-style-type" => match st.marker { .None => "none", .Disc => "disc", .Circle => "circle", .Square => "square", .Decimal => "decimal", .LowerAlpha => "lower-alpha", .UpperAlpha => "upper-alpha", .LowerRoman => "lower-roman", .UpperRoman => "upper-roman" },
+        "list-style-type" => match st.marker { .None => "none", .Disc => "disc", .Circle => "circle", .Square => "square", .Open => "disclosure-open", .Shut => "disclosure-closed", .Decimal => "decimal", .LowerAlpha => "lower-alpha", .UpperAlpha => "upper-alpha", .LowerRoman => "lower-roman", .UpperRoman => "upper-roman" },
         "list-style-position" => if st.marker_inside { "inside" } else { "outside" },
         "flex-direction" => "${if st.column { "column" } else { "row" }}${if st.reverse { "-reverse" } else { "" }}",
         "flex-wrap" => if st.wrap_back { "wrap-reverse" } else if st.wrap { "wrap" } else { "nowrap" },

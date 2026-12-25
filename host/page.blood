@@ -176,7 +176,7 @@ fn handle(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told, mu
         'w' => tab.halt(),
         'x' => { let way = g.whole().to_u32(); let key = g.text(); let text = g.text(); tab.heard(way, key, text, g.parts()) },
         'v' => tab.lost(g.whole().to_u32()),
-        'D' => tab.choose(g.num()),
+        'D' => { let i = g.num(); tab.choose(i, g.text()) },
         'F' => {
             let word = g.text()
             let m = msg('N')

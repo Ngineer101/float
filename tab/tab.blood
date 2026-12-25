@@ -676,7 +676,7 @@ pub fn Tab.menu(mut t: Tab) -> Option<Menu> needs { float.page.Web } {
 }
 
 /// Picks one of the shown choices.
-pub fn Tab.choose(mut t: Tab, i: f64) needs { float.page.Web } { let _ = t.call("choose", [.Num(i)]) }
+pub fn Tab.choose(mut t: Tab, i: f64, move text: str) needs { float.page.Web } { let args: Vec<float.js.Val> = [.Num(i), t.vm.str(move text)]; let _ = t.call("choose", args) }
 
 pub fn Tab.scroll(mut t: Tab, y: f64) needs { float.page.Web } { t.run("scrollTo(0, $y)") }
 

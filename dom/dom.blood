@@ -137,6 +137,8 @@ pub struct Doc {
     pub xmls: Set<u32> = Set.new()
     /// Checkboxes that are neither on nor off.
     pub mixed: Set<u32> = Set.new()
+    /// What stands in fields whose value it can't be yet.
+    pub drafts: Map<u32, str> = Map.new()
     /// Open dialogs and popovers, which lie over everything else.
     pub on_top: Set<u32> = Set.new()
     /// Custom elements whose class is known.

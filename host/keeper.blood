@@ -534,7 +534,7 @@ fn Keeper.kindred(mut k: Keeper, o: float.net.Office, r: u64, what: str, words: 
             let s = k.seated(k.seats[i].id)
             if s == k.rooms.len() { return }
             if what == "shown" { k.rooms[s].wire.queue(msg('R')); return }
-            if what == "choose" { let m = msg('D'); m.num(if nums.len() > 1 { nums[1] } else { -1.0 }); k.rooms[s].wire.queue(move m); return }
+            if what == "choose" { let m = msg('D'); m.num(if nums.len() > 1 { nums[1] } else { -1.0 }); m.text(if words.is_empty() { "" } else { words[0].clone() }); k.rooms[s].wire.queue(move m); return }
             if words.is_empty() { return }
             let m = msg('E')
             m.text(words[0]); m.nums(nums[1..].to_vec()); m.texts(words[1..].to_vec())

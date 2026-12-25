@@ -97,6 +97,7 @@ pub enum Dom {
     ScrollTo
     Value
     SetValue
+    Draft
     Checked
     SetChecked
     Focus
@@ -271,7 +272,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("table", 0, .Table), ("block", 1, .Block), ("one", 2, .One), ("gather", 2, .Gather), ("queries", 1, .Queries), ("selector", 3, .SelectorText), ("outline", 2, .Outlines), ("keyText", 1, .KeyText), ("pageText", 1, .PageText), ("told", 2, .Told), ("holds", 1, .Holds), ("register", 4, .Register), ("varNames", 0, .VarNames), ("sheetOrigin", 1, .SheetOrigin),
         ("sheetSet", 5, .SheetSet), ("enable", 0, .Enable), ("sheetPut", 3, .SheetPut), ("sheetDrop", 2, .SheetDrop), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
-        ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
+        ("value", 0, .Value), ("setValue", 1, .SetValue), ("draft", 1, .Draft), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
         ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 7, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 2, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
@@ -1325,6 +1326,12 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             .Undef
         },
         .Value => vm.str(w.page.doc.value_of(id)),
+        .Draft => {
+            let v = vm.arg(a, 0)
+            if v is .Str(_) { let text = vm.str_arg(a, 0); w.page.doc.drafts.insert(id, text) } else { let _ = w.page.doc.drafts.remove(id) }
+            w.page.touch(float.page.STYLE)
+            .Undef
+        },
         .SetValue => {
             if v is .Str(_) { let s = vm.str_arg(a, 0); w.page.doc.values.insert(id, s) } else { let _ = w.page.doc.values.remove(id) }
             w.page.touch(float.page.STYLE)

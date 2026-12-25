@@ -20,7 +20,7 @@ pub enum Vertical { Baseline, Sub, Super, Top, Middle, Bottom, Shift(f64) }
 @derive(Copy, Eq, Show)
 pub enum Case { None, Upper, Lower, Capital }
 @derive(Copy, Eq, Show)
-pub enum Marker { None, Disc, Circle, Square, Decimal, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
+pub enum Marker { None, Disc, Circle, Square, Open, Shut, Decimal, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
 
 /// Indexes `Style`'s four-sided arrays.
 pub const TOP: u64 = 0
@@ -111,6 +111,10 @@ pub struct Style {
     /// Lets the mouse through.
     pub no_pointer: bool = false
     pub no_select: bool = false
+    /// `appearance: none`: a control that looks only as its style says.
+    pub plain: bool = false
+    /// What controls are tinted with, when that is said.
+    pub accent: Option<Rgba> = .None
     pub hand: bool = false
     pub marker: Marker = .Disc
     pub marker_inside: bool = false
@@ -215,6 +219,7 @@ pub fn Style.inherit(p: Style) -> Style {
         vars: p.vars
         no_pointer: p.no_pointer
         no_select: p.no_select
+        accent: p.accent
         hand: p.hand
         vector: p.vector
     }
@@ -798,6 +803,8 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         },
         "pointer-events" => { s.no_pointer = k == "none" },
         "user-select" => { if k != "auto" { s.no_select = k == "none" } },
+        "appearance" => { s.plain = k == "none" },
+        "accent-color" => { s.accent = if k == "auto" { .None } else { parse_color(t, s.color) } },
         "cursor" => { s.hand = k == "pointer" },
         "opacity" => { if parse_number(t, u) is .Some(n) { s.opacity = std.num.clamp(n, 0.0, 1.0) } },
         "z-index" => { s.z = if t.len() > 0 && t[0] is .Num(n) { .Some(n.to_i64()) } else { .None } },
@@ -849,6 +856,8 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
                     "disc" => { s.marker = .Disc },
                     "circle" => { s.marker = .Circle },
                     "square" => { s.marker = .Square },
+                    "disclosure-open" => { s.marker = .Open },
+                    "disclosure-closed" => { s.marker = .Shut },
                     "decimal" | "decimal-leading-zero" => { s.marker = .Decimal },
                     "lower-alpha" | "lower-latin" => { s.marker = .LowerAlpha },
                     "upper-alpha" | "upper-latin" => { s.marker = .UpperAlpha },

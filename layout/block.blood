@@ -61,6 +61,15 @@ fn Engine.edges(mut e: Engine, id: u32, cw: f64) {
         e.t.boxes[id].border[i] = s.edge(i)
         e.t.boxes[id].pad[i] = if joined { 0.0 } else { std.num.max(s.padding[i].or_zero(cw), 0.0) }
     }
+    if e.t.boxes[id].legend != NIL {
+        // The frame runs behind the middle of the legend, and what is inside begins below it.
+        let l = e.t.boxes[id].legend
+        let room = std.num.max(cw - e.side_w(id) - e.t.boxes[id].margin[1] - e.t.boxes[id].margin[3], 0.0)
+        e.shrink(l, room, .None, room)
+        let more = std.num.max(e.t.boxes[l].h - e.t.boxes[id].border[0], 0.0)
+        e.t.boxes[id].pad[0] += more
+        e.t.boxes[id].cut = [more / 2.0, 0.0, 0.0]
+    }
     e.t.boxes[id].dx = s.shift_x.or_zero(0.0) + s.slide_x.or_zero(0.0)
     e.t.boxes[id].dy = s.shift_y.or_zero(0.0) + s.slide_y.or_zero(0.0)
     if s.position is .Relative {
@@ -191,6 +200,14 @@ fn Engine.outer_widths(mut e: Engine, id: u32) -> (f64, f64) {
 }
 
 fn Engine.content_widths(mut e: Engine, id: u32) -> (f64, f64) {
+    if e.t.boxes[id].legend != NIL {
+        let l = e.t.boxes[id].legend
+        let (a, b) = e.outer_widths(l)
+        e.t.boxes[id].legend = NIL
+        let (lo, hi) = e.content_widths(id)
+        e.t.boxes[id].legend = l
+        return (std.num.max(lo, a), std.num.max(hi, b))
+    }
     if e.t.boxes[id].lines { return e.line_widths(id) }
     let s = e.t.style(id)
     let min: f64 = 0.0
@@ -591,6 +608,21 @@ pub fn Engine.insets(e: Engine, id: u32) -> [f64; 4] {
 /// Lays out an absolutely positioned box against its containing block.
 fn Engine.absolute(mut e: Engine, id: u32) {
     let s = e.t.style(id)
+    if e.t.is_legend(id) {
+        let home = e.t.boxes[id].parent
+        let from = e.t.boxes[home].border[3] + e.t.boxes[home].pad[3]
+        let room = e.t.boxes[home].w - e.side_w(home)
+        e.shrink(id, room, .None, room)
+        let w = e.t.boxes[id].w
+        let spare = std.num.max(room - w - e.t.boxes[id].margin[1] - e.t.boxes[id].margin[3], 0.0)
+        let x = from + e.t.boxes[id].margin[3]
+        if s.margin[3] is .Auto { x += if s.margin[1] is .Auto { spare / 2.0 } else { spare } }
+        e.t.boxes[id].x = x
+        e.t.boxes[id].y = std.num.max(e.t.boxes[home].border[0] - e.t.boxes[id].h, 0.0) / 2.0
+        e.t.boxes[home].cut[1] = x
+        e.t.boxes[home].cut[2] = x + w
+        return
+    }
     let up = e.t.holder(id)
     let b: view Box = e.t.boxes[up]
     let bx = b.border[3]

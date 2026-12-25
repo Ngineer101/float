@@ -54,7 +54,15 @@ priv const DEFAULTS: str = """
     audio:not([controls]) { display: none }
     input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-align: left; text-shadow: none; text-indent: 0; text-transform: none; letter-spacing: 0 }
     input, textarea, select { background: white; border: 2px -float-native #767676; padding: 1px 2px }
-    select { box-sizing: border-box; background: #efefef; border-width: 1px; padding: 0 17px 1px 4px }
+    select { box-sizing: border-box; background: #efefef; border-width: 1px; padding: 0 }
+    select:is([multiple], [size]:not([size="0"], [size="1"])) { background: white; overflow: hidden auto; vertical-align: text-bottom }
+    select:is([multiple], [size]:not([size="0"], [size="1"])) option { padding: 0 2px 1px; min-height: 1.2em }
+    select:is([multiple], [size]:not([size="0"], [size="1"])) option:checked { background: #cecece; color: #101010 }
+    select:is([multiple], [size]:not([size="0"], [size="1"])):focus option:checked { background: #1e6fd9; color: white }
+    select:is([multiple], [size]:not([size="0"], [size="1"])) option:disabled { color: #6d6d6d }
+    optgroup { font-weight: bold }
+    optgroup::before { display: block; content: attr(label); padding: 0 2px 1px }
+    optgroup > option { font-weight: normal; padding-left: 20px !important }
     ::placeholder { color: #757575 }
     ::file-selector-button { display: inline-block; font: 13.333px sans-serif; color: black; background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; margin-right: 4px; text-align: center; box-sizing: border-box }
     ::backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 2147483000 }
@@ -62,14 +70,27 @@ priv const DEFAULTS: str = """
     textarea { font-family: monospace; white-space: pre-wrap; border-width: 1px; padding: 2px }
     button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; text-align: center; box-sizing: border-box }
     input[type=search] { box-sizing: border-box }
-    input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 1px solid #767676; box-sizing: border-box }
-    input[type=radio] { border-radius: 50%; margin: 3px 3px 0 5px }
-    input[type=file], input[type=range] { border: 0; padding: 0 }
+    input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; box-sizing: border-box }
+    input[type=radio] { margin: 3px 3px 0 5px }
+    input:is([type=file], [type=range]) { border: 0; padding: 0; background: none }
+    input[type=range] { display: inline-flex; align-items: center; width: 129px; height: 16px; margin: 2px; box-sizing: border-box; color: #101010 }
+    ::-webkit-slider-runnable-track { display: block; flex: 1; min-width: 0; box-sizing: border-box }
+    ::-webkit-slider-thumb { display: block; width: 16px; height: 16px; box-sizing: border-box; position: relative }
+    input[type=color] { width: 50px; height: 27px; padding: 1px 2px; box-sizing: border-box; border-width: 1px; background: #efefef }
+    ::-webkit-color-swatch-wrapper { display: block; height: 100%; padding: 4px 2px; box-sizing: border-box }
+    ::-webkit-color-swatch { display: block; height: 100%; border: 1px solid #777; box-sizing: border-box }
+    input[type=image] { display: inline-block; border: 0; padding: 0; background: none; cursor: pointer }
+    progress, meter { display: inline-block; box-sizing: border-box; height: 1em; width: 10em; vertical-align: -.2em; color: #1e6fd9 }
+    meter { width: 5em }
+    ::-webkit-progress-bar { display: block; height: 100%; background: gray; box-sizing: border-box }
+    ::-webkit-meter-bar { display: block; height: 100%; background: #efefef; box-sizing: border-box }
+    ::-webkit-progress-value, ::-webkit-meter-optimum-value { display: block; height: 100%; background: green; box-sizing: border-box }
     :is(input, button, select, textarea):disabled { color: #6d6d6d }
     fieldset { border: 2px solid #c0c0c0; margin: 0 2px; padding: .35em .75em .625em }
     legend { padding: 0 2px }
-    details:not([open]) > :not(summary) { display: none }
-    summary { list-style: disc inside }
+    summary { list-style: disclosure-closed inside }
+    details > summary:first-of-type { display: list-item; counter-increment: list-item 0 }
+    details[open] > summary:first-of-type { list-style-type: disclosure-open }
     ruby { display: inline }
     rt { font-size: 50% }
     iframe { border: 2px solid #c0c0c0 }
@@ -1071,7 +1092,7 @@ priv fn numbered(style: str, n: i64) -> str {
     let m: Marker = match style {
         "none" => .None, "disc" => .Disc, "circle" => .Circle, "square" => .Square,
         "lower-alpha" | "lower-latin" => .LowerAlpha, "upper-alpha" | "upper-latin" => .UpperAlpha,
-        "lower-roman" => .LowerRoman, "upper-roman" => .UpperRoman, _ => .Decimal,
+        "lower-roman" => .LowerRoman, "upper-roman" => .UpperRoman, "disclosure-open" => .Open, "disclosure-closed" => .Shut, _ => .Decimal,
     }
     let text = float.layout.marker_text(m, n)
     if style == "decimal-leading-zero" && n >= 0 && n < 10 { return "0$n" }
@@ -1174,8 +1195,13 @@ priv fn Stylist.stand_ins(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, s
     if st.display is .ListItem { c.stand_in(d, scene, id, st, rem, .Marker, mut s, scope) }
     if d.nodes[id].ns is .Html && (d.nodes[id].name == "input" || d.nodes[id].name == "textarea") {
         if d.has_attr(id, "placeholder") { c.stand_in(d, scene, id, st, rem, .Placeholder, mut s, scope) }
-        if d.attr(id, "type") is .Some(k) && same_word(k, "file") { c.stand_in(d, scene, id, st, rem, .FileButton, mut s, scope) }
+        if d.attr(id, "type") is .Some(k) {
+            if same_word(k, "file") { c.stand_in(d, scene, id, st, rem, .FileButton, mut s, scope) }
+            if same_word(k, "range") { c.stand_in(d, scene, id, st, rem, .Track, mut s, scope); c.stand_in(d, scene, id, st, rem, .Thumb, mut s, scope) }
+            if same_word(k, "color") { c.stand_in(d, scene, id, st, rem, .SwatchBox, mut s, scope); c.stand_in(d, scene, id, st, rem, .Swatch, mut s, scope) }
+        }
     }
+    if d.nodes[id].ns is .Html && (d.nodes[id].name == "progress" || d.nodes[id].name == "meter") { c.stand_in(d, scene, id, st, rem, .Bar, mut s, scope); c.stand_in(d, scene, id, st, rem, .Filled, mut s, scope) }
     if d.on_top.len() > 0 && d.on_top.contains(id) { c.stand_in(d, scene, id, st, rem, .Backdrop, mut s, scope) }
     if st.display is .Block | .ListItem | .InlineBlock | .TableCell { c.stand_in(d, scene, id, st, rem, .FirstLetter, mut s, scope) }
 }

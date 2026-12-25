@@ -22,6 +22,12 @@ pub enum Pseudo {
     FirstLine
     Backdrop
     FileButton
+    Track
+    Thumb
+    Bar
+    Filled
+    SwatchBox
+    Swatch
     /// Parsed, but nothing draws it, so its rules never apply.
     Other
 }
@@ -38,13 +44,19 @@ pub fn pseudo_of(name: str) -> Pseudo {
         "first-line" => .FirstLine,
         "backdrop" => .Backdrop,
         "file-selector-button" | "-webkit-file-upload-button" => .FileButton,
+        "-webkit-slider-runnable-track" => .Track,
+        "-webkit-slider-thumb" => .Thumb,
+        "-webkit-progress-bar" | "-webkit-meter-bar" => .Bar,
+        "-webkit-progress-value" | "-webkit-meter-optimum-value" => .Filled,
+        "-webkit-color-swatch-wrapper" => .SwatchBox,
+        "-webkit-color-swatch" => .Swatch,
         _ => .Other,
     }
 }
 
 /// A place among a set of pseudo-elements.
 fn Pseudo.bit(p: Pseudo) -> u32 {
-    match p { .None => 0, .Before => 1, .After => 2, .Marker => 4, .Placeholder => 8, .Selection => 16, .FirstLetter => 32, .FirstLine => 64, .Backdrop => 128, .FileButton => 256, .Other => 512 }
+    match p { .None => 0, .Before => 1, .After => 2, .Marker => 4, .Placeholder => 8, .Selection => 16, .FirstLetter => 32, .FirstLine => 64, .Backdrop => 128, .FileButton => 256, .Other => 512, .Track => 1024, .Thumb => 2048, .Bar => 4096, .Filled => 8192, .SwatchBox => 16384, .Swatch => 32768 }
 }
 
 @derive(Copy, Eq, Show)

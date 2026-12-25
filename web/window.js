@@ -692,22 +692,48 @@ const typing = (e) => e && (e.localName === "textarea" || e.localName === "input
 /** Puts text in place of what is selected in a field, as typing does. */
 const type = (e, text, how) => {
   let [a, b] = caret(e);
-  if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(e.value[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(e.value.length, b + 1); else if (how === "deleteWordBackward" && a === b) a = e.value.slice(0, a).replace(/\S*\s*$/, "").length;
-  const v = e.value, max = parseInt(e.getAttribute("maxlength"));
+  if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(shownOf(e)[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(shownOf(e).length, b + 1); else if (how === "deleteWordBackward" && a === b) a = shownOf(e).slice(0, a).replace(/\S*\s*$/, "").length;
+  const v = shownOf(e), max = parseInt(e.getAttribute("maxlength"));
   if (text && max >= 0) text = text.slice(0, Math.max(0, max - (v.length - (b - a))));
   if (!fire(e, "beforeinput", { bubbles: true, cancelable: true, composed: true, data: text || null, inputType: how }, InputEvent)) return;
   if (!text && a === b) return;
-  $.call($.setValue, e, v.slice(0, a) + text + v.slice(b));
+  setShown(e, v.slice(0, a) + text + v.slice(b));
   of(e).typed = of(e).edited = true;
   e.setSelectionRange(a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
+/** The slider or list that the mouse is moving, and what has been opened to choose from. */
+let sliding = null, choices = [];
+const isList = (e) => e.multiple || e.size > 1;
+const shutOption = (o) => o.disabled || o.parentElement?.localName === "optgroup" && o.parentElement.disabled;
+/** Whether something can be opened to fill in a field with. */
+const opens = (e) => e.localName === "select" ? !isList(e) : e.localName === "input" && (e.type === "color" || e.type in kindsOf && e.type !== "time" || !!e.list);
+const openFor = (e) => { if (opens(e) && !disabledNow(e)) opened = chooser = e; };
+const choicesOf = (e) => {
+  if (e.localName !== "select") { const w = lower(shownOf(e)); return optionsOf(e.list).filter((o) => !o.disabled && (lower(o.value).includes(w) || lower(o.label).includes(w))).map((o) => [o.label && o.label !== o.value ? `${o.value}\t\t${o.label}` : o.value, o]); }
+  const out = [], walk = (p, deep) => { for (const k of p.children) if (k.localName === "option") { if (!k.hasAttribute("hidden")) out.push([(deep ? "\u2003" : "") + k.label, k]); } else if (k.localName === "optgroup") { out.push([k.label, null]); walk(k, true); } else if (k.localName === "hr") out.push(["\u2014", null]); else walk(k, deep); };
+  walk(e, false); return out;
+};
+/** Chooses an option of a list; with shift all from the one before, with ctrl besides the others. */
+const choose_ = (e, o, held) => {
+  const l = optionsOf(e), s = of(e);
+  if (!e.multiple) e.selectedIndex = l.indexOf(o);
+  else if (held.shiftKey && s.first) { const a = l.indexOf(s.first), b = l.indexOf(o); l.forEach((x, i) => { x.selected = i >= Math.min(a, b) && i <= Math.max(a, b) && !shutOption(x); }); }
+  else { if (held.ctrlKey || held.metaKey) o.selected = !o.selected; else for (const x of l) x.selected = x === o; s.first = o; }
+  s.last = o;
+  if (isList(e)) { const r = rectOf(o), q = rectOf(e); if (r.top < q.top) e.scrollTop -= q.top - r.top; else if (r.bottom > q.bottom) e.scrollTop += r.bottom - q.bottom; }
+};
+const tellChosen = (e) => { fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true }); };
+const slideTo = (e, part) => { const was = e.value, lo = readNumber(e.min, 0), hi = Math.max(readNumber(e.max, 100), lo); e.value = str(lo + (hi - lo) * Math.min(Math.max(part, 0), 1)); if (e.value !== was) fire(e, "input", { bubbles: true, composed: true }); };
+const slideAt = (e, x) => { const r = rectOf(e); slideTo(e, (x - r.left - 8) / Math.max(r.width - 16, 1)); };
+/** Steps as an arrow key does. */
+const stepUser = (e, n) => { const was = e.value; stepBy(e, n, true); if (e.value !== was) tellChosen(e); };
 /** What the mouse is selecting: from where, and in characters, words or blocks. */
 let picking = null;
 const unitAt = (p, count) => { if (count === 1 || p[0].nodeType !== 3) return [p[0], p[1], p[0], p[1]]; if (count === 2) { const [a, b] = wordAt(p[0].data, p[1]); return [p[0], a, p[0], b]; } return blockEnds(p[0]); };
 const pickFrom = (t, field, x, y, held) => {
   picking = null;
-  if (field) { const sel = selectionOf(document); if (!sel.isCollapsed) sel.removeAllRanges(); const at = $.caretAt(field, x, y), v = field.value, [a, b] = mouse.count === 1 ? [at, at] : mouse.count === 2 ? wordAt(v, at) : [v.lastIndexOf("\n", at - 1) + 1, (v.indexOf("\n", at) + v.length + 1) % (v.length + 1)]; const from = held.shiftKey ? caret(field)[0] : a; field.setSelectionRange(Math.min(from, a), Math.max(from, b)); picking = { field, a: from, b: held.shiftKey ? from : b }; return; }
+  if (field) { const sel = selectionOf(document); if (!sel.isCollapsed) sel.removeAllRanges(); const at = $.caretAt(field, x, y), v = shownOf(field), [a, b] = mouse.count === 1 ? [at, at] : mouse.count === 2 ? wordAt(v, at) : [v.lastIndexOf("\n", at - 1) + 1, (v.indexOf("\n", at) + v.length + 1) % (v.length + 1)]; const from = held.shiftKey ? caret(field)[0] : a; field.setSelectionRange(Math.min(from, a), Math.max(from, b)); picking = { field, a: from, b: held.shiftKey ? from : b }; return; }
   const sel = selectionOf(document);
   if (t.closest?.("a[href], img, button, select, input, [draggable=true]")) return;
   const p = $.textAt(x, y, 2);
@@ -780,7 +806,8 @@ const hooks = {
       point("pointerover", t, x, y, { relatedTarget: old }); point("mouseover", t, x, y, { relatedTarget: old });
       for (const e of b.reverse()) if (!a.includes(e)) { point("pointerenter", e, x, y, { bubbles: false, relatedTarget: old }); point("mouseenter", e, x, y, { bubbles: false, relatedTarget: old }); }
     }
-    if (picking && buttons & 1) pickOn(x, y); else picking = null;
+    if (sliding && buttons & 1) { if (sliding.localName === "input") slideAt(sliding, x); else { const o = t.closest?.("option"); if (o && sliding.contains(o) && !shutOption(o)) choose_(sliding, o, { shiftKey: sliding.multiple }); } }
+    else if (picking && buttons & 1) pickOn(x, y); else picking = null;
     point("pointermove", t, x, y, { buttons, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held }); point("mousemove", t, x, y, { buttons, ...held });
     mouse.at = [x, y];
   },
@@ -794,13 +821,21 @@ const hooks = {
     let f = t; while (f && !canFocus(f) && !(own.get(f)?.shadow && of(own.get(f).shadow).delegates && (holds(own.get(f).shadow, focused) || delegateOf(f)))) f = slotFor(f) ?? above(f);
     const l = t.closest?.("label")?.control;
     if (f || !l) setFocus(f ?? null, { preventScroll: true });
-    if (button === 0 && t.closest) { const l = t.closest("select"); if (l && !l.multiple && !(l.size > 1) && !disabledNow(l)) opened = chooser = l; }
+    if (button === 0 && t.closest) {
+      const l = t.closest("select, input");
+      if (l && !disabledNow(l)) {
+        if (l.localName === "select") { if (!isList(l)) openFor(l); else { const o = t.closest("option"); sliding = l; of(l).was = optionsOf(l).map((x) => x.selected).join(); if (o && !shutOption(o)) choose_(l, o, held); } }
+        else if (l.type === "range") { sliding = l; of(l).was = l.value; slideAt(l, x); }
+        else if (opens(l) && !l.readOnly && l.type !== "color" && (l.type in kindsOf ? x > rectOf(l).right - 24 : !shownOf(l) || mouse.count === 2)) openFor(l);
+      }
+    }
     if (button === 0) pickFrom(t, f && typing(f) ? f : null, x, y, held);
   },
   up(x, y, button, held) {
     const t = $.at(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
-    $.press(null); picking = null;
+    $.press(null); picking = null; const slid = sliding; sliding = null;
     point("pointerup", t, x, y, init); point("mouseup", t, x, y, init);
+    if (slid) { const now = slid.localName === "select" ? optionsOf(slid).map((o) => o.selected).join() : slid.value; if (now !== of(slid).was) { if (slid.localName === "select") fire(slid, "input", { bubbles: true, composed: true }); fire(slid, "change", { bubbles: true }); } }
     let c = mouse.down; const over = []; for (let e = t; e; e = above(e)) over.push(e); while (c && !over.includes(c)) c = above(c);
     mouse.down = null;
     if (!c) return;
@@ -855,11 +890,11 @@ const hooks = {
     const e = focused;
     if (key === "Tab") { const l = focusables(); if (l.length) { const i = l.indexOf(e); setFocus(l[(i + (held.shiftKey ? (i < 0 ? 0 : -1) : 1) + l.length) % l.length]); } return true; }
     if (typing(e)) {
-      const [a, b] = caret(e), to = (p) => e.setSelectionRange(held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = e.value;
+      const [a, b] = caret(e), to = (p) => e.setSelectionRange(held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = shownOf(e);
       switch (key) {
         case "Backspace": type(e, "", held.ctrlKey || held.altKey ? "deleteWordBackward" : "deleteContentBackward"); return true; case "Delete": type(e, "", "deleteContentForward"); return true;
         case "ArrowLeft": to(a !== b && !held.shiftKey ? a : Math.max(0, a - 1)); return true; case "ArrowRight": to(a !== b && !held.shiftKey ? b : Math.min(v.length, b + 1)); return true; case "Home": to(v.lastIndexOf("\n", a - 1) + 1); return true; case "End": { const i = v.indexOf("\n", b); to(i < 0 ? v.length : i); return true; }
-        case "ArrowUp": case "ArrowDown": if (e.type === "number") { stepBy(e, key === "ArrowUp" ? 1 : -1); fire(e, "input", { bubbles: true }); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
+        case "ArrowUp": case "ArrowDown": if (held.altKey && opens(e)) { openFor(e); return true; } if (steps(e)) { stepUser(e, key === "ArrowUp" ? 1 : -1); return true; } if (key === "ArrowDown" && e.list) { openFor(e); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
         case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { if (of(e).typed) { of(e).typed = false; fire(e, "change", { bubbles: true }); } const f = formOf(e); if (f) { const by = controlsOf(f).find((c) => c.type === "submit" || c.type === "image"); if (by) by.click(); else submitForm(f, null); } return true; }
       }
       if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
@@ -872,7 +907,24 @@ const hooks = {
       if (lower(key) === "c" || lower(key) === "x") { const text = sel.toString(), got = clipboard(lower(key) === "x" ? "cut" : "copy", e ?? (sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement) ?? t, ""); if (got !== null) $.copy(got); else if (text) $.copy(text); return got !== null || !!text; }
     }
     if (held.shiftKey && !sel.isCollapsed && /^(Arrow|Home|End)/.test(key)) { const w = held.ctrlKey || held.altKey, u = { ArrowLeft: ["backward", w ? "word" : "character"], ArrowRight: ["forward", w ? "word" : "character"], ArrowUp: ["backward", "line"], ArrowDown: ["forward", "line"], Home: ["backward", w ? "documentboundary" : "lineboundary"], End: ["forward", w ? "documentboundary" : "lineboundary"] }[key]; sel.modify("extend", ...u); return true; }
-    if (e?.localName === "select" && (key === "ArrowUp" || key === "ArrowDown")) { const l = optionsOf(e); let i = e.selectedIndex; do i += key === "ArrowUp" ? -1 : 1; while (l[i]?.disabled); if (l[i]) { e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); } return true; }
+    if (e?.localName === "input" && e.type === "range" && !disabledNow(e)) {
+      const by = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 10, PageDown: -10 }[key];
+      if (by) { stepUser(e, by); return true; }
+      if (key === "Home" || key === "End") { slideTo(e, key === "Home" ? 0 : 1); fire(e, "change", { bubbles: true }); return true; }
+    }
+    if (e?.localName === "select" && !disabledNow(e) && !held.ctrlKey && !held.metaKey) {
+      const l = optionsOf(e), open = !isList(e), from = e.multiple && of(e).last ? l.indexOf(of(e).last) : e.selectedIndex;
+      let i = from;
+      if (open && (key === " " || key === "Enter" || held.altKey && key === "ArrowDown")) { openFor(e); return true; }
+      if (key === "ArrowUp" || key === "ArrowDown") do i += key === "ArrowUp" ? -1 : 1; while (l[i] && shutOption(l[i]));
+      else if (key === "Home") i = l.findIndex((o) => !shutOption(o)); else if (key === "End") i = l.findLastIndex((o) => !shutOption(o));
+      else if (text && text !== " ") {
+        const now = $.clock(), s = of(e); s.word_ = now - (s.wordAt ?? 0) < 1000 ? s.word_ + lower(text) : lower(text); s.wordAt = now;
+        const same = [...s.word_].every((c) => c === s.word_[0]), w = same ? s.word_[0] : s.word_, n = l.length, first = from + (same ? 1 : 0);
+        for (let k = 0; k < n; k++) { const o = l[(first + k + n) % n]; if (!shutOption(o) && lower(o.label).startsWith(w)) { i = l.indexOf(o); break; } }
+      } else i = -2;
+      if (i !== -2) { if (l[i] && (i !== from || e.multiple)) { choose_(e, l[i], {}); tellChosen(e); } return true; }
+    }
     if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
     const page = innerHeight * 0.875, by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": held.shiftKey ? -page : page, Home: -1e9, End: 1e9 }[key];
@@ -885,8 +937,19 @@ const hooks = {
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */
-  menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
-  choose(i) { if (farChoice) { $.kin("choose", [], [farChoice, i], []); farChoice = 0; return; } const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
+  menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e), at = [r.x, r.y, r.width, r.height];
+    if (e.localName !== "select" && !e.list) return [...at, e.type === "color" ? -3 : -2, e.type, shownOf(e), e.min, e.max];
+    choices = choicesOf(e);
+    if (!choices.length) return null;
+    return [...at, e.localName === "select" ? choices.findIndex((c) => c[1] === optionsOf(e)[e.selectedIndex]) : -1, ...choices.map(([name, o]) => (!o || shutOption(o) ? "\u0001" : "") + name)]; },
+  choose(i, text = "") {
+    if (farChoice) { $.kin("choose", [text], [farChoice, i], []); farChoice = 0; return; }
+    const e = chooser, o = choices[i]?.[1]; chooser = null; choices = [];
+    if (!e) return;
+    if (e.localName === "select") { if (o && !shutOption(o) && optionsOf(e)[e.selectedIndex] !== o) { choose_(e, o, {}); tellChosen(e); } return; }
+    const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
+    e.value = v; tellChosen(e);
+  },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, link() { const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
