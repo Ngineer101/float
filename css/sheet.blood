@@ -82,6 +82,8 @@ struct Source {
     t: Vec<Tok>
     at: Vec<u32>
     src: str
+    /// Prefixes and their addresses.
+    spaces: Vec<(str, str)> = []
 }
 
 fn Source.text(s: Source, from: u64, to: u64) -> str {
@@ -111,7 +113,35 @@ pub fn Sheet.add(mut s: Sheet, mut g: Grammar, src: str) {
     let t = tokenize_at(src, mut at)
     let end = t.len()
     let r = Source { t: move t, at: move at, src: src.clone() }
+    r.spaces = declared_spaces(r)
     s.block(mut g, r, 0, end, Around { parent: [], inner: false })
+}
+
+/// The prefixes that a stylesheet declares with `@namespace`, before any other rule.
+pub fn declared_spaces(r: Source) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < r.t.len() {
+        if r.t[i] is .Space { i += 1; continue }
+        let .At(name) = r.t[i] else { break }
+        let end = prelude_end(r.t, i)
+        if end < r.t.len() && r.t[end] is .Open { break }
+        let low = std.text.ascii_lower_str(name)
+        if low == "namespace" && space_rule(trimmed(r.t.view_of()[i + 1..end])) is .Some(s) { out.insert(0, s.clone()) catch { _ => {} } }
+        if low != "namespace" && low != "import" && low != "charset" && low != "layer" { break }
+        i = end + 1
+    }
+    out
+}
+
+/// The prefix and the address in an `@namespace`.
+pub fn space_rule(p: Vec<Tok>) -> Option<(str, str)> {
+    let l = words(p)
+    if l.len() == 0 { return .None }
+    let prefix = if l.len() == 2 && l[0][0] is .Ident(n) { n.clone() } else if l.len() == 1 { "" } else { return .None }
+    let w = l[l.len() - 1].clone()
+    let url = match w[0] { .Str(u) | .Url(u) => u.clone(), .Func(f) => { let a = inside(w); if f == "url" && a.len() > 0 && a[0] is .Str(u) { u.clone() } else { return .None } }, _ => return .None }
+    .Some((prefix, url))
 }
 
 /// Finds where the prelude at `i` stops: at a `{`, or at a `;` outside brackets.
@@ -270,7 +300,7 @@ priv fn Sheet.block(mut s: Sheet, mut g: Grammar, r: Source, from: u64, to: u64,
             s.at_rule(mut g, r, name, prelude, has_block, body, last, early, a)
         } else if has_block {
             early = false
-            if parse_selectors(trimmed(t[i..end]), a.parent, false, false) is .Some(list) {
+            if parse_selectors(resolve_spaces(trimmed(t[i..end]), r.spaces), a.parent, false, false) is .Some(list) {
                 if decls.len() > 0 { s.flush(a, std.mem.replace(mut decls, [])) }
                 let n = a.again()
                 n.parent = list.clone()

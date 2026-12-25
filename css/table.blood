@@ -401,7 +401,7 @@ const TABLE: str = """
     opacity ; - ; 1 ; <opacity-value>
     order ; - ; 0 ; <integer>
     orphans ; i ; 2 ; <integer [1,]>
-    outline ; =each outline-color outline-style outline-width ; - ; <'outline-color'> || <'outline-style'> || <'outline-width'>
+    outline ; =each outline-width outline-style outline-color ; - ; <'outline-width'> || <'outline-style'> || <'outline-color'>
     outline-color ; - ; auto ; auto | <color>
     outline-offset ; - ; 0 ; <length>
     outline-style ; - ; none ; auto | none | dotted | dashed | solid | double | groove | ridge | inset | outset

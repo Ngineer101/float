@@ -54,6 +54,22 @@ pub struct Attr {
     pub prefix: str = ""
 }
 
+/// The address of an attribute's namespace.
+pub fn AttrNs.url(n: AttrNs, d: Doc) -> str {
+    match n { .None => "", .Xlink => "http://www.w3.org/1999/xlink", .Xml => "http://www.w3.org/XML/1998/namespace", .Xmlns => "http://www.w3.org/2000/xmlns/", .Other(k) => d.spaces[k].clone() }
+}
+
+/// The address of an element's namespace, empty when it has none.
+pub fn Doc.space_of(d: Doc, id: u32) -> str {
+    match d.nodes[id].ns {
+        .Html => "http://www.w3.org/1999/xhtml",
+        .Svg => "http://www.w3.org/2000/svg",
+        .Math => "http://www.w3.org/1998/Math/MathML",
+        .Other(k) => d.spaces[k].clone(),
+        .Null => "",
+    }
+}
+
 /// The name with its prefix, as markup writes it.
 pub fn Attr.full(a: Attr) -> str {
     if !a.prefix.is_empty() { return "${a.prefix}:${a.name}" }
@@ -278,6 +294,13 @@ pub fn Doc.assign(mut d: Doc) {
 }
 
 /// Does so for one shadow tree.
+/// The first element right inside a node.
+pub fn Doc.next_element(d: Doc, id: u32) -> u32 {
+    let at = d.nodes[id].first
+    while at != NIL && !(d.nodes[at].kind is .Element) { at = d.nodes[at].next }
+    at
+}
+
 pub fn Doc.assign_in(mut d: Doc, root: u32) {
     let host = d.hosts.lookup(root) ?? NIL
     if host == NIL { return }

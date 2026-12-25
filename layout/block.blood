@@ -43,7 +43,7 @@ fn Engine.extent(e: Engine, id: u32, top: f64) -> f64 {
     let out = top + e.t.boxes[id].h
     if e.t.style(id).overflow_hidden { return out }
     for kid in e.t.kids(id) {
-        if e.t.boxes[kid].kind is .Text | .Break || e.t.style(kid).position is .Fixed { continue }
+        if e.t.boxes[kid].kind is .Text | .Break || e.t.is_pinned(kid) { continue }
         out = std.num.max(out, e.extent(kid, top + e.t.boxes[kid].y + e.t.boxes[kid].dy))
     }
     out
@@ -62,11 +62,25 @@ fn Engine.edges(mut e: Engine, id: u32, cw: f64) {
     e.t.boxes[id].dy = s.shift_y.or_zero(0.0) + s.slide_y.or_zero(0.0)
     if s.position is .Relative {
         let x = if s.inset[3].of(cw) is .Some(v) { v } else { -(s.inset[1].of(cw) ?? 0.0) }
-        let y = if s.inset[0].of(0.0) is .Some(v) { v } else { -(s.inset[2].of(0.0) ?? 0.0) }
+        let ch = e.known_height(id)
+        let y = if part_of(s.inset[0], ch) is .Some(v) { v } else { -(part_of(s.inset[2], ch) ?? 0.0) }
         e.t.boxes[id].dx += x
         e.t.boxes[id].dy += y
     }
 }
+
+/// The height around a box where its style alone tells it.
+priv fn Engine.known_height(e: Engine, id: u32) -> Option<f64> {
+    let up = e.t.boxes[id].parent
+    while up != NIL && up != 0 && e.t.boxes[up].kind is .Inline { up = e.t.boxes[up].parent }
+    if up == NIL || up == 0 { return .Some(e.vh) }
+    let s = e.t.style(up)
+    if s.height.has_pct() { return .None }
+    let h = s.height.of(0.0)?
+    .Some(std.num.max(if s.border_box { h - e.side_h(up) } else { h }, 0.0))
+}
+
+priv fn part_of(v: float.css.Size, all: Option<f64>) -> Option<f64> { if v.has_pct() && all is .None { .None } else { v.of(all ?? 0.0) } }
 
 /// Finishes a percentage translation, which is relative to the box itself.
 fn Engine.settle_shift(mut e: Engine, id: u32) {
@@ -542,15 +556,39 @@ fn Engine.offset(e: Engine, id: u32, up: u32) -> (f64, f64) {
     (x, y)
 }
 
+/// How far the edges of a positioned box are from those of what it goes by. What isn't a number has no such place.
+pub fn Engine.insets(e: Engine, id: u32) -> [f64; 4] {
+    let nan: f64 = 0.0 / 0.0
+    let s = e.t.style(id)
+    let b: view Box = e.t.boxes[id]
+    if s.position is .Static { return [nan, nan, nan, nan] }
+    if e.t.is_abs(id) {
+        let up = e.t.holder(id)
+        let c: view Box = e.t.boxes[up]
+        let cw = c.w - c.border[1] - c.border[3]
+        let ch = if up == 0 { e.vh } else { c.h - c.border[0] - c.border[2] }
+        let (px, py) = e.offset(b.parent, up)
+        let x = px + b.x - c.border[3] - b.margin[3]
+        let y = py + b.y - c.border[0] - b.margin[0]
+        return [s.inset[0].of(ch) ?? y, s.inset[1].of(cw) ?? cw - x - b.w - b.margin[1] - b.margin[3], s.inset[2].of(ch) ?? ch - y - b.h - b.margin[0] - b.margin[2], s.inset[3].of(cw) ?? x]
+    }
+    let up = b.parent
+    while up != 0 && up != NIL && e.t.boxes[up].kind is .Inline { up = e.t.boxes[up].parent }
+    if up == NIL { return [nan, nan, nan, nan] }
+    let cw = e.t.boxes[up].w - e.side_w(up)
+    let ch = if e.t.style(up).height is .Auto { Option<f64>.None } else { Option<f64>.Some(e.t.boxes[up].h - e.side_h(up)) }
+    let t = part_of(s.inset[0], ch)
+    let r = s.inset[1].of(cw)
+    let d = part_of(s.inset[2], ch)
+    let l = s.inset[3].of(cw)
+    if s.position is .Sticky { return [t ?? nan, r ?? nan, d ?? nan, l ?? nan] }
+    [t ?? 0.0 - (d ?? 0.0), r ?? 0.0 - (l ?? 0.0), d ?? 0.0 - (t ?? 0.0), l ?? 0.0 - (r ?? 0.0)]
+}
+
 /// Lays out an absolutely positioned box against its containing block.
 fn Engine.absolute(mut e: Engine, id: u32) {
     let s = e.t.style(id)
-    let up = e.t.boxes[id].parent
-    if !(s.position is .Fixed) {
-        while up != 0 && (e.t.style(up).position is .Static || e.t.boxes[up].kind is .Inline) { up = e.t.boxes[up].parent }
-    } else {
-        up = 0
-    }
+    let up = e.t.holder(id)
     let b: view Box = e.t.boxes[up]
     let bx = b.border[3]
     let by = b.border[0]

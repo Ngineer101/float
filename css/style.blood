@@ -154,6 +154,8 @@ pub struct Style {
     pub vars: u32 = NONE
     /// Whether rules can ask how wide it is, 1, or how high too, 2, and its names for that, in `Extras.texts`.
     pub holds: u8 = 0
+    /// Whether even what is fixed goes by this box, as one with a transform has it.
+    pub corral: bool = false
     pub called: u32 = NONE
 }
 
@@ -671,6 +673,17 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style, mut x: Extra
 }
 
 /// Applies one declaration. Values it can't read leave the style as it was.
+/// Whether a declaration makes an element hold all that is positioned in it.
+priv fn corrals(prop: str, t: Vec<Tok>, k: str) -> bool {
+    match prop {
+        "transform" | "translate" | "rotate" | "scale" | "perspective" | "filter" | "backdrop-filter" => k != "none",
+        "will-change" => { for w in ["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"] { if keyword_in(t, w) { return true } }; false },
+        "contain" => keyword_in(t, "layout") || keyword_in(t, "paint") || k == "strict" || k == "content",
+        "transform-style" => k == "preserve-3d",
+        _ => false,
+    }
+}
+
 pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: Units, mut x: Extras) {
     let u = Units { em: s.font_size, ..units }
     let k = keyword(t)
@@ -679,6 +692,7 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         s.apply_wide(prop, k, parent, mut x)
         return
     }
+    if corrals(prop, t, k) { s.corral = true }
     if s.apply_motion(prop, t, mut x) { return }
     match prop {
         "display" => { if display_of(t) is .Some(d) { s.display = d } },

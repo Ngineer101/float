@@ -56,11 +56,17 @@ pub fn Grammar.condition(mut g: Grammar, src: str) -> bool {
 /// Media queries one by one, in their canonical form.
 pub fn query_texts(src: str) -> Vec<str> { [q.text() for q in read_queries(tokenize(src))] }
 
-/// Writes a selector list, or answers `.None` when it isn't one. `nested` ones can leave their `&` out.
-pub fn selector_text(t: [Tok], nested: bool) -> Option<str> {
-    let parent = if nested { scoped_parent() } else { [] }
-    if parse_selectors(t, parent, false, false) is .None { return .None }
-    .Some(written_list(t, nested, false))
+/// Writes a selector list, or answers `.None` when it isn't one, going by what it stands in as `outline` has it.
+pub fn selector_text(t: [Tok], around: str, spaces: Vec<(str, str)>) -> Option<str> {
+    let nested = around == "&"
+    let parent = if nested || around == "^" { scoped_parent() } else { [] }
+    if parse_selectors(resolve_spaces(copy_toks(t), spaces), parent, false, false) is .None { return .None }
+    let told = false
+    for s in spaces { if s.0.is_empty() { told = true } }
+    // `*|x` is only worth saying where `x` alone means something else.
+    let own = copy_toks(t)
+    if told { for i in 1..own.len() { if own[i] is .Delim('|') && own[i - 1] is .Delim('*') { own[i - 1] = .Ident("*") } } }
+    .Some(written_list(own, nested, false))
 }
 
 priv fn written_list(t: [Tok], nested: bool, relative: bool) -> str { std.text.join([written_one(x, nested, relative) for x in split_commas(t)], ", ") }
@@ -105,7 +111,7 @@ priv fn written_one(t: Vec<Tok>, nested: bool, relative: bool) -> str {
                     i += 1
                 }
             },
-            .Ident(n) => { out.push(escaped(n)); i += 1 },
+            .Ident(n) => { out.push(if n == "*" { "*" } else { escaped(n) }); i += 1 },
             .Hash(n) => { out.push("#"); out.push(escaped(n)); i += 1 },
             .Open => { let end = skip_value(t, i); out.push(written_attr(inside(t.view_of()[i..end]))); i = end },
             .Colon => {
@@ -158,6 +164,7 @@ priv fn written_args(name: str, t: Vec<Tok>) -> str {
 
 priv fn written_attr(t: Vec<Tok>) -> str {
     let w = [x.clone() for x in t if !(x is .Space)]
+    if w.len() > 1 && w[0] is .Delim('|') && w[1] is .Ident { w = w[1..].to_vec() }
     let out = "["
     let seen = false
     for i in 0..w.len() {
@@ -173,12 +180,13 @@ priv fn written_attr(t: Vec<Tok>) -> str {
 }
 
 /// The rules in a text. `around` is what they stand in: nothing, `&` for a style rule, `@` for another rule,
-/// `%` for an animation.
+/// `%` for an animation, `^` for an `@scope`.
 pub fn Grammar.outline(mut g: Grammar, src: str, around: str) -> Vec<Outline> {
     let at: Vec<u32> = []
     let t = tokenize_at(src, mut at)
     let end = t.len()
     let r = Source { t: move t, at: move at, src: src.clone() }
+    r.spaces = declared_spaces(r)
     g.outline_in(r, 0, end, around)
 }
 
@@ -186,7 +194,7 @@ priv fn Grammar.outline_in(mut g: Grammar, r: Source, from: u64, to: u64, around
     let t: [Tok] = r.t.view_of()[..to]
     let out: Vec<Outline> = []
     let decls: Vec<Decl> = []
-    let nested = around == "&"
+    let nested = around == "&" || around == "^"
     let i = from
     while i < to {
         if t[i] is .Space || (nested && t[i] is .Semi | .Close) { i += 1; continue }
@@ -203,7 +211,7 @@ priv fn Grammar.outline_in(mut g: Grammar, r: Source, from: u64, to: u64, around
             let prelude = trimmed(t[i..end])
             if around == "%" {
                 if key_text(prelude) is .Some(k) { let d = read_decls(mut g, r, body, last, false); let l = [x.clone() for x in d if !x.important]; made = .Some(Outline { kind: "key", parts: [k.clone()], decls: g.spelled(l) }) }
-            } else if selector_text(prelude, nested) is .Some(s) {
+            } else if selector_text(prelude, around, r.spaces) is .Some(s) {
                 let kids = g.outline_in(r, body, last, "&")
                 let own: Vec<str> = []
                 if kids.len() > 0 && kids[0].kind == "nested" { own = kids[0].decls.clone(); kids = kids.view_of()[1..].to_vec() }
@@ -213,7 +221,7 @@ priv fn Grammar.outline_in(mut g: Grammar, r: Source, from: u64, to: u64, around
         if made is .Some(o) {
             if decls.len() > 0 { out.push(Outline { kind: "nested", decls: g.spelled(decls) }); decls = [] }
             out.push(o.clone())
-        }
+        } else { out.push(Outline { kind: "?" }) }
         i = stop
     }
     if decls.len() > 0 { out.push(Outline { kind: "nested", decls: g.spelled(decls) }) }
@@ -230,6 +238,9 @@ pub fn key_text(t: [Tok]) -> Option<str> {
     .Some(std.text.join(l, ", "))
 }
 
+/// Whether a selector goes for something other than elements.
+fn has_pseudo(t: Vec<Tok>) -> bool { for s in parse_selectors(t, scoped_parent(), false, false) ?? [] { if !(s.pseudo is .None) { return true } }; false }
+
 priv fn show_name(t: Tok) -> str {
     if t is .Str(s) { let l = std.text.ascii_lower_str(s); if s.is_empty() || wide(l) || l == "none" || l == "default" { quoted(s) } else { escaped(s) } } else { show_toks([t.clone()]) }
 }
@@ -241,8 +252,8 @@ priv fn as_told(l: Vec<Decl>) -> Vec<str> {
 }
 
 priv fn Grammar.outline_at(mut g: Grammar, r: Source, name: str, p: Vec<Tok>, has_block: bool, body: u64, last: u64, around: str, from: u64, end: u64) -> Option<Outline> {
-    let inner = if around == "&" { "&" } else { "@" }
     let nested = around == "&"
+    let inner = if nested || around == "^" { around.clone() } else { "@" }
     if has_block {
         match name {
             "media" => return .Some(Outline { kind: "media", parts: [std.text.join([q.text() for q in read_queries(p)], ", ")], kids: g.outline_in(r, body, last, inner) }),
@@ -269,13 +280,14 @@ priv fn Grammar.outline_at(mut g: Grammar, r: Source, name: str, p: Vec<Tok>, ha
                 let start = UNSAID
                 let stop = UNSAID
                 let k: u64 = 0
-                if l.len() > 0 && l[0][0] is .Open { start = written_list(inside(l[0]), false, false); if parse_selectors(inside(l[0]), if nested { scoped_parent() } else { [] }, false, false) is .None { return .None }; k = 1 }
+                if l.len() > 0 && !(l[0][0] is .Open) && keyword(l[0]) != "to" { return .None }
+                if l.len() > 0 && l[0][0] is .Open { if has_pseudo(inside(l[0])) { return .None }; start = written_list(inside(l[0]), false, false); if parse_selectors(inside(l[0]), if nested { scoped_parent() } else { [] }, false, false) is .None { return .None }; k = 1 }
                 if l.len() > k {
-                    if l.len() != k + 2 || keyword(l[k]) != "to" { return .None }
+                    if l.len() != k + 2 || keyword(l[k]) != "to" || !(l[k + 1][0] is .Open) || has_pseudo(inside(l[k + 1])) { return .None }
                     if parse_selectors(inside(l[k + 1]), scoped_parent(), false, false) is .None { return .None }
                     stop = written_list(inside(l[k + 1]), false, true)
                 }
-                return .Some(Outline { kind: "scope", parts: [start, stop], kids: g.outline_in(r, body, last, "&") })
+                return .Some(Outline { kind: "scope", parts: [start, stop], kids: g.outline_in(r, body, last, "^") })
             },
             "starting-style" => return if p.len() > 0 { .None } else { .Some(Outline { kind: "starting-style", kids: g.outline_in(r, body, last, inner) }) },
             _ => {},
@@ -363,11 +375,8 @@ priv fn Grammar.outline_at(mut g: Grammar, r: Source, name: str, p: Vec<Tok>, ha
         },
         "namespace" => {
             if !around.is_empty() || p.len() == 0 { return .None }
-            let l = words(p)
-            let prefix = if l.len() == 2 && l[0][0] is .Ident(n) { n.clone() } else if l.len() == 1 { "" } else { return .None }
-            let w = l[l.len() - 1].clone()
-            let url = match w[0] { .Str(u) | .Url(u) => u.clone(), .Func(f) => { let a = inside(w); if f == "url" && a.len() > 0 && a[0] is .Str(u) { u.clone() } else { return .None } }, _ => return .None }
-            .Some(Outline { kind: "namespace", parts: [url, prefix] })
+            let s = space_rule(p)?
+            .Some(Outline { kind: "namespace", parts: [s.1.clone(), s.0.clone()] })
         },
         _ => .None,
     }
@@ -423,5 +432,5 @@ test "outlines" {
     assert l[4].parts[2] == "q" && l[4].parts[1] == "print"
     assert g.block("border:var(--x) solid;--y: a  b ").len() == 17 * 3 + 3
     assert g.one("margin", "1px 2px").len() == 12 && g.one("margin", "red").len() == 0
-    for x in [(":nth-child( 1n + 5 )", ":nth-child(n+5)"), (":not( .a ,#b)", ":not(.a, #b)"), ("[a=b i]", "[a=\"b\" i]"), ("*|div", "div"), ("a   b", "a b"), (":is(::x, .y)", ":is(.y)")] { assert (selector_text(tokenize(x.0), false) ?? "bad") == x.1 }
+    for x in [(":nth-child( 1n + 5 )", ":nth-child(n+5)"), (":not( .a ,#b)", ":not(.a, #b)"), ("[a=b i]", "[a=\"b\" i]"), ("*|div", "div"), ("a   b", "a b"), (":is(::x, .y)", ":is(.y)")] { assert (selector_text(tokenize(x.0), "", []) ?? "bad") == x.1 }
 }

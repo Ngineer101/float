@@ -1179,6 +1179,30 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
     s.depth -= 1
 }
 
+/// Styles an element that is in nothing that shows, and all around it that has no style yet.
+pub fn Stylist.unshown(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, mut s: Styles) -> u32 {
+    if s.of[id] != 0 { return s.of[id] }
+    let up = box_around(d, id)
+    let around = if up == float.dom.NIL { 0 } else { c.unshown(d, scene, up, mut s) }
+    let parent = s.list[around]
+    let scope = c.scope_at(d, id)
+    let own = c.recall(d, scene, id, .None, scope, mut s)
+    let made = c.resolve(own, parent, if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, mut s, parent.inherit(), scope, d, id, .None)
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    s.of[id] = s.list.len().to_u32()
+    s.list.push(made)
+    s.of[id]
+}
+
+/// The style of a pseudo-element, whether or not there is one to see.
+pub fn Stylist.pseudo_style(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, pseudo: Pseudo, mut s: Styles) -> Style {
+    let scope = c.scope_at(d, id)
+    let own = c.recall(d, scene, id, pseudo, scope, mut s)
+    let made = c.resolve(own, st, if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, mut s, st.inherit(), scope, d, id, pseudo)
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    made
+}
+
 /// Styles what an element generates before or after its contents.
 priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, rem: f64, pseudo: Pseudo, mut s: Styles, scope: u64) {
     let own = c.recall(d, scene, id, pseudo, scope, mut s)

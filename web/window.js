@@ -282,7 +282,7 @@ const loadImage = (e) => {
 const settlePicture = (url, ok) => { for (const [e, u] of [...pictures]) if (u === url) { pictures.delete(e); if (ok) of(e).broken = false; fire(e, ok ? "load" : "error"); } };
 const loadLink = (e) => {
   const href = e.href, rel = lower(e.rel);
-  if (!href || of(e).got === href) return;
+  if (!href || of(e).got === href || e.hasAttribute("disabled") && /(^|\s)stylesheet(\s|$)/.test(rel)) return;
   if (/(^|\s)(stylesheet)(\s|$)/.test(rel)) { of(e).got = href; if (rules()) { const ok = $.guard("want", docOf(e), "style-src-elem", href, e, !!of(e).was); of(e).was = true; breached(); of(e).refused = !ok; if (!ok) { queueTask(() => fire(e, "error")); return; } } const done = (ok) => fire(e, ok ? "load" : "error"); if ($.sheetText(href) !== null) queueTask(() => done(true)); else (sheets.get(href) ?? sheets.set(href, []).get(href)).push(done); $.wantSheet(href, e); }
   else if (/(^|\s)(preload|modulepreload|prefetch)(\s|$)/.test(rel)) {
     of(e).got = href; const as = lower(e.getAttribute("as") ?? ""), part = rel.includes("modulepreload") || as === "script" ? "script-src-elem" : { font: "font-src", image: "img-src", style: "style-src-elem", fetch: "connect-src", track: "media-src", video: "media-src", audio: "media-src", worker: "worker-src" }[as], ok = !part || mayLoad(docOf(e), part, href, e);
@@ -609,7 +609,13 @@ const functions = {
   queueMicrotask(f) { if (typeof f !== "function") throw new TypeError("The callback is not a function"); Promise.resolve().then(() => { guard(f, undefined); }); }, reportError(e) { report(e); }, fetch, structuredClone,
   atob(s) { s = str(s).replace(/[\t\n\f\r ]/g, ""); if (s.length % 4 === 0) s = s.replace(/==?$/, ""); if (s.length % 4 === 1 || /[^A-Za-z\d+\/]/.test(s)) oops("InvalidCharacterError", "The string is not correctly encoded."); let out = ""; for (const c of base64Bytes(s)) out += String.fromCharCode(c); return out; },
   btoa(s) { s = str(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) oops("InvalidCharacterError", "The string holds characters outside Latin-1."); b[i] = c; } return $.base64(b.buffer); },
-  getComputedStyle(e, part = undefined) { if (!(e instanceof Element)) throw new TypeError("The argument is not an Element"); part = part ? str(part) : ""; if (part && !/^::?(before|after)$/.test(part)) return styleFor({ e, fixed: true, part: "none" }); return part ? styleFor({ e, fixed: true, part }) : of(e).computed ??= styleFor({ e, fixed: true, part }); }, getSelection() { return theSelection; },
+  getComputedStyle(e, part = undefined) {
+    if (!(e instanceof Element)) throw new TypeError("The argument is not an Element");
+    part = part === undefined || part === null ? "" : str(part);
+    if (part[0] !== ":") return styleFor({ e, fixed: true, part: "" });
+    const p = pseudoIn(part);
+    return styleFor({ e, fixed: true, part: p ?? "", gone: p === null });
+  }, getSelection() { return theSelection; },
   matchMedia(q) { const m = Object.create(MediaQueryList.prototype); of(m).media = $.queries(str(q)).join(", "); of(m).was = m.matches; mediaLists.add(m); return m; },
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
   alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
@@ -645,6 +651,13 @@ const findNamed = (k) => { if (k === "" || /^\d+$/.test(k)) return null; const e
 Object.setPrototypeOf(Window.prototype, named);
 Object.setPrototypeOf(window, Window.prototype);
 handlers(window, [...globalEvents, ...windowEvents]);
+/** The pseudo-element a text names, or null when it names none. */
+const pseudoIn = (t) => {
+  if (/^::?(before|after|first-line|first-letter)$/i.test(t)) return lower(t.replace(/^:+/, ""));
+  if (/^::(marker|placeholder|selection|backdrop|file-selector-button|target-text|spelling-error|grammar-error|details-content|view-transition|checkmark|picker-icon|search-text|scroll-marker|scroll-marker-group|-webkit-scrollbar(-\w+)?)$/i.test(t)) return lower(t.slice(2));
+  const m = /^::(highlight|picker|view-transition-(?:group|image-pair|old|new))\(\s*((?:[-\w\x80-\uffff]|\\[\da-f]{1,6}\s?|\\[^\da-f\n])+)\s*\)?$/i.exec(t);
+  return m && !/^-?\d/.test(m[2]) && (lower(m[1]) !== "picker" || lower(m[2]) === "select") ? `${lower(m[1])}(${m[2]})` : null;
+};
 const customElements = new CustomElementRegistry();
 of(customElements).doc = () => document;
 {

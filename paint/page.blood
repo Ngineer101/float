@@ -412,7 +412,7 @@ priv fn Painter.gather(p: Painter, e: float.layout.Engine, id: u32, at: Place, m
         }
         let place = Place { x: at.x + b.x + b.dx, y: at.y + b.y + b.dy, ..at }
         if lifted(s) {
-            let clip = if s.position is .Fixed { Rect { w: 1.0e9, h: 1.0e9 } } else { at.clip }
+            let clip = if e.t.is_pinned(k) { Rect { w: 1.0e9, h: 1.0e9 } } else { at.clip }
             out.push(Layer { z: s.z ?? 0, seq: out.len(), box: k, x: place.x, y: place.y, clip })
         } else {
             p.gather(e, k, Place { clip: p.inside(e, k, place), ..place }, mut out)

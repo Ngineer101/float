@@ -30,6 +30,8 @@ pub fn show_size(s: Size, other: str) -> str {
     match s {
         .Len { px, pct } => if pct == 0.0 { show_px(px) } else if px == 0.0 { "${show_number(pct)}%" } else { "calc(${show_number(pct)}% ${if px < 0.0 { "-" } else { "+" }} ${show_px(std.f64.abs(px))})" },
         .Bent { low, low_pct, mid, mid_pct, high, high_pct } => {
+            if std.f64.abs(low.to_f64()) > 1.0e20 { return "min(${bent_end(mid, mid_pct)}, ${bent_end(high, high_pct)})" }
+            if std.f64.abs(high.to_f64()) > 1.0e20 { return "max(${bent_end(low, low_pct)}, ${bent_end(mid, mid_pct)})" }
             "clamp(${bent_end(low, low_pct)}, ${bent_end(mid, mid_pct)}, ${bent_end(high, high_pct)})"
         },
         .Auto => other.clone(),
@@ -127,7 +129,7 @@ priv fn side_number(name: str) -> u64 { match name { "top" => TOP, "right" => RI
 
 /// The computed value of a property. `used` holds the laid-out width, height, margins and paddings
 /// of an element that has a box.
-pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> str {
+pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 14]>) -> str {
     for side in ["top", "right", "bottom", "left"] {
         let k = side_number(side)
         if prop == "margin-$side" { return if used is .Some(u) { show_px(u[2 + k]) } else { show_size(st.margin[k], "auto") } }
@@ -136,7 +138,7 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         if prop == "border-$side-style" { return line_name(st.border_line[k]) }
         if prop == "border-$side-color" { return show_color(st.border_color[k] ?? st.color) }
         if prop == "border-$side" { return "${show_px(st.edge(k))} ${line_name(st.border_line[k])} ${show_color(st.border_color[k] ?? st.color)}" }
-        if prop == side { return show_size(st.inset[k], "auto") }
+        if prop == side { return if used is .Some(u) && u[10 + k] == u[10 + k] { show_px(u[10 + k]) } else { show_size(st.inset[k], "auto") } }
     }
     if prop.starts_with("transition") || prop.starts_with("animation-") { return s.extras.show_wish(st.motion, prop) }
     match prop {

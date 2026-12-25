@@ -877,8 +877,23 @@ pub fn Grammar.read(mut g: Grammar, prop: str, t: [Tok], at: Option<Place>) -> O
     let k = g.find(prop)?
     g.ready(k)
     let Option.Some(form) = g.list[k].form else { return .None }
-    for f in g.fit(form, t, 0, at) { if skip_space(t, f.end) >= t.len() { return .Some(f.out.clone()) } }
+    for f in g.fit(form, t, 0, at) { if skip_space(t, f.end) >= t.len() { return .Some(if prop == "font-family" { unquoted(f.out) } else { f.out.clone() }) } }
     .None
+}
+
+/// Names of fonts without their quotes where they do as well without.
+priv fn unquoted(t: Vec<Tok>) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    for x in t {
+        let .Str(s) = x else { out.push(x.clone()); continue }
+        let parts = s.split(" ")
+        let fine = true
+        for w in parts { if w.is_empty() || escaped(w) != w { fine = false } }
+        if parts.len() == 1 && (wide(std.text.ascii_lower_str(s)) || (match std.text.ascii_lower_str(s) { "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "math" | "default" | "emoji" | "fangsong" | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" => true, _ => false })) { fine = false }
+        if !fine { out.push(x.clone()); continue }
+        for i in 0..parts.len() { if i > 0 { out.push(.Space) }; out.push(.Ident(parts[i].clone())) }
+    }
+    out
 }
 
 /// The same for a syntax that is not in the table.
@@ -913,7 +928,7 @@ test "grammar" {
     for x in ["left=left center", "bottom right 10px=bad", "right 10px bottom 5%"] { check_said(mut g, mut bad, "object-position", x) }
     for x in ["repeat(2, 1fr)", "[a] 10px [b c] auto", "repeat(auto-fill, minmax(100px, 1fr))", "10px repeat(auto-fit, 1fr)=bad"] { check_said(mut g, mut bad, "grid-template-columns", x) }
     for x in ["rotate(0)=rotate(0deg)", "translate(1px,2%) scale(50%)=translate(1px, 2%) scale(0.5)", "skew(1px)=bad"] { check_said(mut g, mut bad, "transform", x) }
-    for x in ["Arial Black, 'x y', SERIF=Arial Black, \"x y\", serif", "1x=bad"] { check_said(mut g, mut bad, "font-family", x) }
+    for x in ["Arial Black, 'x y', '1 y', 'serif', SERIF=Arial Black, x y, \"1 y\", \"serif\", serif", "1x=bad"] { check_said(mut g, mut bad, "font-family", x) }
     for x in ["block flow=block", "inline flow-root=inline-block", "flex", "grid block=grid", "list-item flow=list-item", "wat=bad"] { check_said(mut g, mut bad, "display", x) }
     for x in ["1=1 / 1", "auto 2/3=auto 2 / 3", "16 / 9 auto=auto 16 / 9"] { check_said(mut g, mut bad, "aspect-ratio", x) }
     assert bad == ""

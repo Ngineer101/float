@@ -94,7 +94,7 @@ priv fn Extras.show_line(x: Extras, at: i64, name: u32, span: u64, end: bool) ->
 priv fn pair(a: str, b: str) -> str { if a == b { a.clone() } else { "$a $b" } }
 
 /// The value of what the style does know about but `show` doesn't, or `""`.
-fn Styles.show_more(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> str {
+fn Styles.show_more(s: Styles, st: Style, prop: str, used: Option<[f64; 14]>) -> str {
     let x: view Extras = s.extras
     let plain = Vector {}
     let v = if st.vector == NONE { plain } else { x.vectors[st.vector].clone() }
@@ -160,14 +160,14 @@ priv fn worked_out(prop: str) -> bool {
 }
 
 /// The computed value of any property, or `""` for one that Float has never heard of.
-pub fn Stylist.computed(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 10]>) -> str {
+pub fn Stylist.computed(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 14]>) -> str {
     let top = d.top_of(id)
     while d.hosts.lookup(top) is .Some(h) { top = d.top_of(h) }
     if top != float.dom.ROOT { for f in c.frames { if f.0 == top { return f.1.computed_here(d, scene, mut s, id, part, st, name, used) } } }
     c.computed_here(d, scene, mut s, id, part, st, name, used)
 }
 
-priv fn Stylist.computed_here(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 10]>) -> str {
+priv fn Stylist.computed_here(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 14]>) -> str {
     if name.starts_with("--") { return s.var_text(st.vars, name) }
     let .Some(k) = s.grammar.find(name) else { return "" }
     let longs = s.grammar.list[k].longs.clone()
@@ -189,7 +189,7 @@ priv fn Styles.moving(s: Styles, id: u32, part: Pseudo, prop: str) -> bool {
     false
 }
 
-priv fn Stylist.longhand(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, prop: str, used: Option<[f64; 10]>) -> str {
+priv fn Stylist.longhand(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, prop: str, used: Option<[f64; 14]>) -> str {
     let quick = worked_out(prop) || s.moving(id, part, prop)
     if quick && prop != "color" {
         let v = s.show(st, prop, used)

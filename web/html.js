@@ -204,9 +204,9 @@ element("html", class HTMLHtmlElement extends HTMLElement { }, { text: "version"
 element("head", class HTMLHeadElement extends HTMLElement { });
 element("title", class HTMLTitleElement extends HTMLElement { get text() { let s = ""; for (const k of this.childNodes) if (k.nodeType === 3) s += k.data; return s; } set text(v) { this.textContent = v; } });
 element("base", class HTMLBaseElement extends HTMLElement { }, { link: "href", text: "target" });
-element("link", class HTMLLinkElement extends HTMLElement { get sheet() { return sheetOf(this); } }, { link: "href", text: "rel media hreflang type as crossOrigin integrity referrerPolicy charset", flag: "disabled", tokens: "relList=rel sizes" });
+element("link", class HTMLLinkElement extends HTMLElement { get sheet() { return sheetOf(this); } get disabled() { return this.hasAttribute("disabled"); } set disabled(v) { if (v) { this.setAttribute("disabled", ""); return; } const had = this.hasAttribute("disabled"); $.call($.enable, this); this.removeAttribute("disabled"); if (had && this.isConnected) { of(this).got = undefined; loadLink(this); } } }, { link: "href", text: "rel media hreflang type as crossOrigin integrity referrerPolicy charset", tokens: "relList=rel sizes" });
 element("meta", class HTMLMetaElement extends HTMLElement { }, { text: "name content httpEquiv=http-equiv media scheme" });
-element("style", class HTMLStyleElement extends HTMLElement { get sheet() { return sheetOf(this); } get disabled() { return !!of(this).sheet && of(of(this).sheet).off; } set disabled(v) { const s = this.sheet; if (s) s.disabled = v; } }, { text: "media type" });
+element("style", class HTMLStyleElement extends HTMLElement { get sheet() { return sheetOf(this); } get disabled() { return !!this.sheet?.disabled; } set disabled(v) { const s = this.sheet; if (s) s.disabled = v; } }, { text: "media type" });
 element("body", class HTMLBodyElement extends HTMLElement { }, { text: "text link vLink aLink bgColor background" });
 for (const type of windowEvents) Object.defineProperty(HTMLBodyElement.prototype, "on" + type, { get() { return handlerOf(window, type); }, set(f) { window["on" + type] = f; }, enumerable: true, configurable: true });
 element("h1 h2 h3 h4 h5 h6", class HTMLHeadingElement extends HTMLElement { }, { text: "align" });

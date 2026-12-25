@@ -29,7 +29,7 @@ const gathered = (b, k, longs) => {
 };
 const written = (b) => {
   const out = [], done = new Set(), refused = new Set();
-  const say = (k, v, hard) => out.push(`${k}:${v ? " " : ""}${v}${hard ? " !important" : ""};`);
+  const say = (k, v, hard) => out.push(`${k.startsWith("--") ? CSS.escape(k) : k}:${v ? " " : ""}${v}${hard ? " !important" : ""};`);
   for (const [k, [v, hard]] of b) {
     if (done.has(k)) continue;
     let made = false;
@@ -53,7 +53,7 @@ class CSSStyleDeclaration {
   getPropertyValue(k) {
     need(arguments, 1, "getPropertyValue"); k = nameOf(k);
     const s = of(this);
-    if (s.fixed) return s.gone ? "" : s.part ? $.call($.pseudo, s.e, k, s.part) : $.call($.style, s.e, k);
+    if (s.fixed) return s.gone || !hasStyle(s.e) ? "" : s.part ? $.call($.pseudo, s.e, k, s.part) : $.call($.style, s.e, k);
     const b = blockOf(this), v = b.get(k);
     if (v) return pending(v[0]) ? "" : v[0];
     const longs = longsOf.get(k);
@@ -63,24 +63,27 @@ class CSSStyleDeclaration {
   setProperty(k, v, priority = "") {
     need(arguments, 2, "setProperty"); k = nameOf(k); settled(this);
     v = v === null ? "" : str(v); priority = priority === null ? "" : str(priority);
-    if (!k.startsWith("--") && !realName.has(k) && !of(this).told) return;
+    if (!k.startsWith("--") && !realName.has(k) && !of(this).told && !of(this).also?.has(k)) return;
     if (v.trim() === "" && !(k.startsWith("--") && v !== "")) { this.removeProperty(k); return; }
     if (priority !== "" && lower(priority) !== "important") return;
     const s = of(this);
-    if (s.told) { if (!s.told.has(k)) return; const t = $.told(k, v); if (t === null) return; const m = new Map(blockOf(this)); m.set(k, [t, false]); setBlock(this, m); return; }
+    if (s.hardly && priority !== "") return;
+    if (s.told || s.also?.has(k)) { if (s.told && !s.told.has(k)) return; const t = $.told(k, v); if (t === null) return; const m = new Map(blockOf(this)); m.set(k, [t, false]); setBlock(this, m); return; }
     const l = $.one(k, v), hard = priority !== "";
     if (l.length === 0) return;
+    if (s.may) for (let i = 0; i < l.length; i += 3) if (!s.may(l[i])) return;
     const old = blockOf(this), b = new Map(old);
     let any = false;
     for (let i = 0; i < l.length; i += 3) {
       const was = b.get(l[i]);
-      if (was && was[0] === l[i + 1] && was[1] === hard) continue;
+      const later = was && twins(b, l[i]);
+      if (was && was[0] === l[i + 1] && was[1] === hard && !later) continue;
       any = true;
       // What a property and its flow-relative twin say has to stay in the order it was said in.
-      if (was && twins(b, l[i])) b.delete(l[i]);
+      if (later) b.delete(l[i]);
       b.set(l[i], [l[i + 1], hard]);
     }
-    if (any) setBlock(this, b); else if (s.e) setBlock(this, b);
+    if (any) setBlock(this, b);
   }
   removeProperty(k) {
     need(arguments, 1, "removeProperty"); k = nameOf(k); settled(this);
@@ -94,7 +97,13 @@ class CSSStyleDeclaration {
 }
 $.hide(CSSStyleDeclaration.prototype, Symbol.iterator, Array.prototype.values, 5);
 const settled = (d) => { if (of(d).fixed) oops("NoModificationAllowedError", "These styles are computed, and can't be changed."); };
-const shownNames = (d) => { const s = of(d); if (s.gone) return []; const c = $.call($.varNames, s.e); return c.length ? [...plainNames, ...c.sort()] : plainNames; };
+const shownNames = (d) => { const s = of(d); if (s.gone || !hasStyle(s.e)) return []; const c = $.call($.varNames, s.e); return c.length ? [...plainNames, ...c.sort()] : plainNames; };
+/** Only what is in a page, and has its place there, has a style. */
+const hasStyle = (e) => {
+  if (!e.isConnected) return false;
+  for (let x = e; x; ) { const p = x.parentNode; if (p && own.get(p)?.shadow && !$.call($.slotOf, x)) return false; x = p?.nodeType === 11 ? of(p).host : p; }
+  return true;
+};
 const flowed = /inline|block|-start|-end/, sided = /-?(top|right|bottom|left|width|height|inline|block)(-start|-end)?|start-start|start-end|end-start|end-end/g;
 /** Whether a later declaration is about the same thing in the other way of naming sides. */
 const twins = (b, k) => {
@@ -125,7 +134,7 @@ const faceNames = "font-family src font-style font-weight font-stretch font-widt
 nameStyles(CSSFontFaceDescriptors.prototype, faceNames);
 nameStyles(CSSPageDescriptors.prototype, ["margin", "margin-top", "margin-right", "margin-bottom", "margin-left", "size", "page-orientation", "marks", "bleed"]);
 
-const allowed = (d, l) => { const s = of(d); return s.told ? new Map() : blockFrom(l); };
+const allowed = (d, l) => { const s = of(d); if (s.told) return new Map(); const m = blockFrom(l); if (s.may) for (const [k, v] of [...m]) if (!s.may(k) || s.hardly && v[1]) m.delete(k); return m; };
 const blockOf = (d) => {
   const s = of(d);
   if (s.fixed) return new Map();
@@ -175,8 +184,9 @@ const mediaFor = (init) => { const m = Object.create(MediaList.prototype), s = O
 class CSSRuleList { constructor() { illegal(); } get length() { return itemsOf(this).length; } item(i) { need(arguments, 1, "item"); return itemsOf(this)[i >>> 0] ?? null; } }
 $.hide(CSSRuleList.prototype, Symbol.iterator, Array.prototype.values, 5);
 const always = (l) => { of(l).always = true; return l; };
+const readable_ = (r) => r[0] !== "?";
 /** The rules of a sheet or a rule that groups others, made into objects when somebody looks. */
-const kidsOf = (o) => { const s = of(o); return s.kids ??= (s.raw ?? []).map((r) => ruleFrom(r, s.sheet ?? null, s.isSheet ? null : o)); };
+const kidsOf = (o) => { const s = of(o); return s.kids ??= (s.raw ?? []).filter(readable_).map((r) => ruleFrom(r, s.sheet ?? null, s.isSheet ? null : s.self ?? o)); };
 const listOf = (o) => of(o).view ??= always(live(CSSRuleList.prototype, () => kidsOf(o), false));
 class CSSRule {
   constructor() { illegal(); }
@@ -188,26 +198,36 @@ class CSSRule {
 }
 const spot = (i, l) => { i >>>= 0; if (i > l.length) oops("IndexSizeError", "The index is past the end."); return i; };
 /** The one rule that a text is. */
-const oneRule = (text, around) => { const l = $.outline(str(text), around); if (l.length !== 1) oops("SyntaxError", "The text is not one rule."); return l[0]; };
-const aroundOf = (o) => { for (let x = o; x; x = of(x).up) { const k = of(x).kind; if (k === "style" || k === "scope") return "&"; } return "@"; };
+const oneRule = (text, around) => { const l = $.outline(str(text), around); if (l.length !== 1 || !readable_(l[0])) oops("SyntaxError", "The text is not one rule."); return l[0]; };
+const aroundOf = (o) => { for (let x = o; x; x = of(x).up) { const k = of(x).kind; if (k === "style") return "&"; if (k === "scope") return "^"; } return "@"; };
 const putRule = (o, text, i) => {
   const l = kidsOf(o), around = aroundOf(o), r = $.outline(str(text), around);
   i = spot(i, l);
-  if (r.length !== 1 || r[0][0] === "import" || r[0][0] === "namespace") { if (r.length === 0 && /^\s*@(import|namespace)\b/i.test(text)) oops("HierarchyRequestError", "Such a rule can't be in here."); oops("SyntaxError", "The text is not one rule."); }
+  if (r.length !== 1 || !readable_(r[0]) || r[0][0] === "import" || r[0][0] === "namespace") { if (/^\s*@(import|namespace)\b/i.test(text)) oops("HierarchyRequestError", "Such a rule can't be in here."); oops("SyntaxError", "The text is not one rule."); }
   l.splice(i, 0, ruleFrom(r[0], of(o).sheet, o)); changed(o); return i;
 };
-const loosen = (r) => { const s = of(r); s.up = null; s.sheet = null; };
+const loosen = (r) => { const s = of(r); s.up = null; s.sheet = null; for (const k of s.kids ?? []) if (of(k).up) unsheet(k); };
+const unsheet = (r) => { const s = of(r); s.sheet = null; for (const k of s.kids ?? []) unsheet(k); };
 const dropRule = (o, i) => { const l = kidsOf(o); i >>>= 0; if (i >= l.length) oops("IndexSizeError", "The index is past the end."); loosen(l.splice(i, 1)[0]); changed(o); };
+const spacesOf = (sheet) => sheet ? kidsOf(sheet).filter((r) => of(r).kind === "namespace").reverse().flatMap((r) => [r.prefix, r.namespaceURI]) : [];
 class CSSGroupingRule extends CSSRule {
   get cssRules() { return listOf(this); }
   insertRule(text, i = 0) { need(arguments, 1, "insertRule"); return putRule(this, text, i); }
   deleteRule(i) { need(arguments, 1, "deleteRule"); dropRule(this, i); }
 }
-const ruleStyle = (C) => ({ get style() { const s = of(this); return s.style ??= styleFor({ rule: this, map: blockFrom(s.decls), told: s.kind === "font-face" ? new Set(faceNames) : undefined }, C); }, set style(v) { this.style.cssText = v; } });
+/** The properties that count in some kinds of rules. */
+const mayIn = {
+  "position-try": (k) => /^(top|right|bottom|left|inset(-.*)?|margin(-.*)?|(min-|max-)?(width|height|inline-size|block-size)|(align|justify|place)-self|position-anchor|position-area)$/.test(k),
+  key: (k) => !/^(-webkit-)?animation(-(?!timing-function|composition).*)?$/.test(k),
+  page: (k) => /^(--.*|size|page-orientation|marks|bleed|margin(-.*)?|padding(-.*)?|border(-.*)?|background(-.*)?|color|font(-.*)?|line-height|letter-spacing|word-spacing|text-.*|white-space|width|height|(min|max)-(width|height)|outline(-.*)?|counter-.*|quotes|direction|visibility|vertical-align|z-index)$/.test(k),
+};
+mayIn.margin = (k) => mayIn.page(k) || /^(content|overflow|unicode-bidi)$/.test(k);
+const ownMap = (s) => { const m = blockFrom(s.decls), may = mayIn[s.kind]; if (may) for (const [k, v] of [...m]) if (!may(k) || s.kind === "position-try" && v[1]) m.delete(k); return m; };
+const ruleStyle = (C) => ({ get style() { const s = of(this); return s.style ??= styleFor({ rule: this, map: ownMap(s), may: mayIn[s.kind], hardly: s.kind === "key" || s.kind === "position-try", told: s.kind === "font-face" ? new Set(faceNames) : undefined, also: s.kind === "page" ? new Set(["size", "page-orientation"]) : undefined }, C); }, set style(v) { this.style.cssText = v; } });
 const withStyle = (c, C = CSSStyleProperties) => mix(c, ruleStyle(C));
 class CSSStyleRule extends CSSGroupingRule {
   get selectorText() { return of(this).parts[0]; }
-  set selectorText(v) { const t = $.selector(str(v), of(this).up ? aroundOf(of(this).up) === "&" : false); if (t === null) return; of(this).parts[0] = t; changed(this); }
+  set selectorText(v) { const t = $.selector(str(v), of(this).up ? aroundOf(of(this).up) : "", spacesOf(of(this).sheet)); if (t === null) return; of(this).parts[0] = t; changed(this); }
 }
 withStyle(CSSStyleRule);
 class CSSNestedDeclarations extends CSSRule { }
@@ -261,7 +281,7 @@ class CSSKeyframesRule extends CSSRule {
   set name(v) { v = str(v); const p = of(this).parts; p[0] = v; p[1] = v === "" || /^(none|default|initial|inherit|unset|revert|revert-layer|revert-rule)$/i.test(v) ? JSON.stringify(v) : CSS.escape(v); changed(this); }
   get cssRules() { return listOf(this); }
   get length() { return kidsOf(this).length; }
-  appendRule(text) { need(arguments, 1, "appendRule"); const l = $.outline(str(text), "%"); if (l.length !== 1) return; kidsOf(this).push(ruleFrom(l[0], of(this).sheet, this)); changed(this); }
+  appendRule(text) { need(arguments, 1, "appendRule"); const l = $.outline(str(text), "%"); if (l.length !== 1 || !readable_(l[0])) return; kidsOf(this).push(ruleFrom(l[0], of(this).sheet, this)); changed(this); }
   deleteRule(key) { need(arguments, 1, "deleteRule"); const l = kidsOf(this), i = l.lastIndexOf(this.findRule(key)); if (i >= 0) { loosen(l.splice(i, 1)[0]); changed(this); } }
   findRule(key) { need(arguments, 1, "findRule"); const t = $.keyText(str(key)); return t === null ? null : kidsOf(this).findLast((r) => r.keyText === t) ?? null; }
 }
@@ -283,12 +303,12 @@ const ruleKinds = { style: CSSStyleRule, nested: CSSNestedDeclarations, media: C
 const ruleFrom = ([kind, parts, decls, raw], sheet, up) => {
   let r = Object.create(ruleKinds[kind].prototype);
   const s = Object.assign(of(r), { kind, parts, decls, raw, sheet, up });
-  if (kind === "keyframes") { r = new Proxy(r, { get(o, k) { const i = indexOf(k); return i >= 0 ? kidsOf(r)[i] : Reflect.get(o, k, o); }, set(o, k, v) { return Reflect.set(o, k, v, o); } }); own.set(r, s); }
+  if (kind === "keyframes") { r = new Proxy(r, { get(o, k) { const i = indexOf(k); return i >= 0 ? kidsOf(r)[i] : Reflect.get(o, k, o); }, set(o, k, v) { return Reflect.set(o, k, v, o); } }); own.set(r, s); s.self = r; }
   return r;
 };
-const kidTexts = (r) => kidsOf(r).map((k) => "\n  " + textOf(k)).join("");
-const declsText = (s) => written(s.style ? of(s.style).map : blockFrom(s.decls));
-const toldText = (s) => { const out = []; for (const [k, [v]] of s.style ? of(s.style).map : blockFrom(s.decls)) out.push(`${k}: ${v};`); return out.join(" "); };
+const kidTexts = (r) => kidsOf(r).map((k) => { const t = textOf(k); return t && "\n  " + t; }).join("");
+const declsText = (s) => written(s.style ? of(s.style).map : ownMap(s));
+const toldText = (s) => { const out = []; for (const [k, [v]] of s.style ? of(s.style).map : ownMap(s)) out.push(`${k}: ${v};`); return out.join(" "); };
 const textOf = (r) => {
   const s = of(r), p = s.parts, group = (head) => `${head} {${kidTexts(r)}\n}`;
   switch (s.kind) {
@@ -298,7 +318,7 @@ const textOf = (r) => {
     }
     case "nested": return declsText(s);
     case "margin": case "key": case "position-try": { const d = declsText(s); return `${s.kind === "key" ? "" : s.kind === "margin" ? "@" : "@position-try "}${p[0]} { ${d}${d ? " " : ""}}`; }
-    case "media": return group(p[0] ? `@media ${p[0]}` : "@media");
+    case "media": return group(`@media ${p[0]}`);
     case "supports": return group(`@supports ${p[0]}`);
     case "container": return group(`@container ${p[0]}`);
     case "layer": return group(p[0] ? `@layer ${p[0]}` : "@layer");
@@ -322,7 +342,7 @@ class StyleSheet {
   constructor() { if (!new.target || new.target === StyleSheet) illegal(); }
   get type() { return "text/css"; }
   get href() { return of(this).href ?? null; }
-  get ownerNode() { return of(this).e ?? null; }
+  get ownerNode() { const s = of(this); return s.e && sheetOf(s.e) === this ? s.e : null; }
   get parentStyleSheet() { return of(this).above ?? null; }
   get title() { const s = of(this); return s.e && !isRoot(s.e.getRootNode?.() ?? null) ? s.e.getAttribute("title") || null : s.e?.getAttribute("title") || null; }
   get media() { const s = of(this); return s.ownerRule ? s.ownerRule.media : s.media ??= mediaFor(s.e ? { e: s.e } : { list: [], changed: () => hand(this) }); }
@@ -374,7 +394,7 @@ class CSSStyleSheet extends StyleSheet {
   }
 }
 const locked = (s) => { if (s.busy) oops("NotAllowedError", "The sheet is being replaced."); };
-const replaceAll_ = (sheet, text) => { const s = of(sheet); for (const r of s.kids ?? []) loosen(r); s.raw = $.outline(text, "").filter((r) => r[0] !== "import"); s.kids = null; hand(sheet); };
+const replaceAll_ = (sheet, text) => { const s = of(sheet); for (const r of s.kids ?? []) loosen(r); s.raw = $.outline(text, "").filter((r) => readable_(r) && r[0] !== "import"); s.kids = null; hand(sheet); };
 const keyOf = (sheet) => of(sheet).e ?? of(sheet).key;
 const readable = (sheet) => { const s = of(sheet); if (s.shut === undefined) s.shut = !!s.href && !!s.e && $.sheetText(s.href) !== null && ruledOut(s); if (s.shut) oops("SecurityError", "The stylesheet can't be read."); };
 const ruledOut = (s) => { try { const from = $.sheetOrigin(s.href); return from !== null && from !== location.origin && !s.e.hasAttribute("crossorigin") && !/^(data|blob):/.test(s.href); } catch { return false; } };

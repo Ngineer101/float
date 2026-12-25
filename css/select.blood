@@ -55,9 +55,11 @@ pub enum Simple {
     Tag { low: str, name: str }
     /// In no namespace at all.
     NoSpace
+    /// In the namespace with this address.
+    Space(str)
     Id(str)
     Class(str)
-    Attr { low: str, name: str, any: bool, op: u8, value: str, fold: bool }
+    Attr { low: str, name: str, any: bool, space: str = "", op: u8, value: str, fold: bool }
     Lang(Vec<str>)
     Dir(bool)
     Is(Vec<Selector>)
@@ -108,10 +110,15 @@ pub fn Scene.about(s: Scene, id: u32) -> Scene { Scene { hover: s.hover, focus: 
 struct Bad {}
 
 /// Parses a selector list. One bad selector spoils the list unless `forgiving`.
-pub fn parse_selectors(t: [Tok], parent: Vec<Selector>, forgiving: bool, relative: bool) -> Option<Vec<Selector>> {
+pub fn parse_selectors(t: [Tok], parent: Vec<Selector>, forgiving: bool, relative: bool) -> Option<Vec<Selector>> { parse_list(t, parent, forgiving, relative, true) }
+
+/// Those inside of a pseudo-class know their parent, but only go by it where they name it.
+priv fn parse_inner(t: [Tok], parent: Vec<Selector>, forgiving: bool, relative: bool) -> Option<Vec<Selector>> { parse_list(t, parent, forgiving, relative, false) }
+
+priv fn parse_list(t: [Tok], parent: Vec<Selector>, forgiving: bool, relative: bool, implied: bool) -> Option<Vec<Selector>> {
     let out: Vec<Selector> = []
     for part in split_commas(t) {
-        try { out.push(parse_one(part, parent, relative)?) } catch {
+        try { out.push(parse_one(part, parent, relative, implied)?) } catch {
             Bad {} => { if !forgiving { return .None } },
         }
     }
@@ -127,7 +134,7 @@ priv fn join_of(c: u8) -> Option<Join> {
     }
 }
 
-priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector fails { Bad } {
+priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool, implied: bool) -> Selector fails { Bad } {
     let steps: Vec<Step> = []
     let pseudo: Pseudo = .None
     let join: Join = if relative { .Descendant } else { .Same }
@@ -135,11 +142,11 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
     let i = skip_space(t, 0)
     // A leading combinator, as in `:has(> a)` or a nested rule.
     let scoped = is_scoped(parent)
-    if (relative || parent.len() > 0) && i < t.len() && t[i] is .Delim(c) && join_of(c) is .Some(first) {
+    if (relative || (implied && parent.len() > 0)) && i < t.len() && t[i] is .Delim(c) && join_of(c) is .Some(first) {
         i = skip_space(t, i + 1)
         join = first
         if !relative {
-            steps.push(Step { join: .Same, parts: [.Is(parent.clone())] })
+            steps.push(Step { join: .Same, parts: if scoped { parent[0].steps[0].parts.clone() } else { [.Is(parent.clone())] } })
             nested = true
         }
     }
@@ -159,7 +166,7 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
                         i += 2
                     } else if c == '&' {
                         nested = true
-                        parts.push(if parent.len() > 0 { .Is(parent.clone()) } else { .State(.Scope) })
+                        parts.push(if parent.len() > 0 { .Is(parent.clone()) } else { scoped_parent()[0].steps[0].parts[0].clone() })
                         i += 1
                     } else { break }
                 },
@@ -226,12 +233,22 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
             i = skip_space(t, i + 1)
         } else if i == gap { fail Bad {} }
     }
-    if parent.len() > 0 && !nested && !relative && !scoped {
+    if !nested && parent.len() > 0 { nested = names_parent(t, scoped) }
+    if implied && parent.len() > 0 && !nested && !relative {
         steps[0].join = .Descendant
         steps.insert(0, Step { join: .Same, parts: [.Is(parent.clone())] }) catch { NotFound {} => fail Bad {} }
     }
     let weight = weigh(steps) + (if pseudo is .None { 0 } else { 1 })
     Selector { steps: move steps, pseudo, weight }
+}
+
+/// Whether a selector has a `&` somewhere, or `:scope` where that is as good.
+priv fn names_parent(t: [Tok], scoped: bool) -> bool {
+    for i in 0..t.len() {
+        if t[i] is .Delim(c) && c == '&' { return true }
+        if scoped && i > 0 && t[i - 1] is .Colon && t[i] is .Ident(w) && same_word(w, "scope") { return true }
+    }
+    false
 }
 
 /// What `&` stands for right inside of `@scope`.
@@ -246,11 +263,35 @@ priv fn known_part(name: str) -> bool {
     }
 }
 
+/// Puts addresses in place of the prefixes that a stylesheet declared, those for `""` before every name without one.
+pub fn resolve_spaces(t: Vec<Tok>, spaces: Vec<(str, str)>) -> Vec<Tok> {
+    if spaces.len() == 0 { return t.clone() }
+    let out: Vec<Tok> = []
+    let square: i64 = 0
+    for i in 0..t.len() {
+        if t[i] is .Open(c) && c == '[' { square += 1 }
+        if t[i] is .Close(c) && c == ']' { square -= 1 }
+        let bar = i + 1 < t.len() && t[i + 1] is .Delim('|') && !(i + 2 < t.len() && t[i + 2] is .Delim('='))
+        let begins = i == 0 || (match t[i - 1] { .Space | .Comma | .Func => true, .Delim(c) => c == '>' || c == '+' || c == '~', _ => false })
+        let named = t[i] is .Ident | .Delim('*')
+        if bar && t[i] is .Ident(p) {
+            let found = false
+            for s in spaces { if s.0 == p { out.push(.Ident("\0${s.1}")); found = true; break } }
+            if found { continue }
+        } else if !bar && begins && named && square == 0 {
+            for s in spaces { if s.0.is_empty() { out.push(.Ident("\0${s.1}")); out.push(.Delim('|')); break } }
+        }
+        out.push(t[i].clone())
+    }
+    out
+}
+
 /// Reads a tag name or `*`, with the namespace before it if there is one.
 priv fn parse_type(t: [Tok], from: u64, mut parts: Vec<Simple>) -> u64 fails { Bad } {
     let i = from
     let none = false
-    if i + 1 < t.len() && t[i + 1] is .Delim('|') && t[i] is .Delim('*') { i += 2 } else if i < t.len() && t[i] is .Delim('|') { i += 1; none = true }
+    let space = ""
+    if i + 1 < t.len() && t[i + 1] is .Delim('|') && t[i] is .Ident(p) && p.starts_with("\0") { space = p[1..].clone(); i += 2 } else if i + 1 < t.len() && t[i + 1] is .Delim('|') && t[i] is .Delim('*') { i += 2 } else if i < t.len() && t[i] is .Delim('|') { i += 1; none = true }
     if i >= t.len() { if i != from { fail Bad {} }; return i }
     if t[i] is .Ident(name) {
         parts.push(.Tag { low: std.text.ascii_lower_str(name), name: name.clone() })
@@ -260,7 +301,8 @@ priv fn parse_type(t: [Tok], from: u64, mut parts: Vec<Simple>) -> u64 fails { B
         i += 1
     } else if i != from { fail Bad {} }
     if none { parts.push(.NoSpace) }
-    // No prefix can have been declared.
+    if !space.is_empty() { parts.push(.Space(space)) }
+    // What had been declared isn't a prefix any more here.
     if i < t.len() && t[i] is .Delim('|') { fail Bad {} }
     i
 }
@@ -268,11 +310,12 @@ priv fn parse_type(t: [Tok], from: u64, mut parts: Vec<Simple>) -> u64 fails { B
 priv fn parse_attr(t: Vec<Tok>) -> Simple fails { Bad } {
     let w = [x.clone() for x in t if !(x is .Space)]
     let any = false
-    if w.len() > 1 && w[0] is .Delim('*') && w[1] is .Delim('|') { any = true; w = w[2..].to_vec() } else if w.len() > 0 && w[0] is .Delim('|') { w = w[1..].to_vec() }
+    let space = ""
+    if w.len() > 1 && w[0] is .Ident(p) && w[1] is .Delim('|') && p.starts_with("\0") { space = p[1..].clone(); w = w[2..].to_vec() } else if w.len() > 1 && w[0] is .Delim('*') && w[1] is .Delim('|') { any = true; w = w[2..].to_vec() } else if w.len() > 0 && w[0] is .Delim('|') { w = w[1..].to_vec() }
     if w.len() == 0 { fail Bad {} }
     let .Ident(name) = w[0] else { fail Bad {} }
     let low = std.text.ascii_lower_str(name)
-    if w.len() == 1 { return .Attr { low, name: name.clone(), any, op: 0, value: "", fold: false } }
+    if w.len() == 1 { return .Attr { low, name: name.clone(), any, space, op: 0, value: "", fold: false } }
     let .Delim(op) = w[1] else { fail Bad {} }
     let at: u64 = 2
     if op != '=' {
@@ -291,7 +334,7 @@ priv fn parse_attr(t: Vec<Tok>) -> Simple fails { Bad } {
         if f == "i" || f == "I" { fold = true } else if f == "s" || f == "S" { fold = false } else { fail Bad {} }
         if at + 2 < w.len() { fail Bad {} }
     }
-    .Attr { low, name: name.clone(), any, op, value: move value, fold }
+    .Attr { low, name: name.clone(), any, space, op, value: move value, fold }
 }
 
 /// Attributes of HTML whose values match whatever their case.
@@ -342,16 +385,15 @@ priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
 }
 
 priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple fails { Bad } {
-    let none: Vec<Selector> = []
     match name {
-        "is" | "matches" | "-webkit-any" => .Is(parse_selectors(args, none, true, false) ?? []),
-        "where" => .Where(parse_selectors(args, none, true, false) ?? []),
+        "is" | "matches" | "-webkit-any" => .Is(parse_inner(args, parent, true, false) ?? []),
+        "where" => .Where(parse_inner(args, parent, true, false) ?? []),
         "not" => {
-            let .Some(list) = parse_selectors(args, none, false, false) else { fail Bad {} }
+            let .Some(list) = parse_inner(args, parent, false, false) else { fail Bad {} }
             .Not(move list)
         },
         "has" => {
-            let .Some(list) = parse_selectors(args, none, false, true) else { fail Bad {} }
+            let .Some(list) = parse_inner(args, parent, false, true) else { fail Bad {} }
             .Has(move list)
         },
         "nth-child" | "nth-last-child" => {
@@ -359,7 +401,7 @@ priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple 
             let k: u64 = 1
             while k < args.len() && !(args[k - 1] is .Space && args[k] is .Ident(w) && same_word(w, "of")) { k += 1 }
             if k >= args.len() { return parse_nth(args, last, false)? }
-            let .Some(of) = parse_selectors(args.view_of()[k + 1..], none, false, false) else { fail Bad {} }
+            let .Some(of) = parse_inner(args.view_of()[k + 1..], parent, false, false) else { fail Bad {} }
             let .Nth { a, b, .. } = parse_nth(trimmed(args.view_of()[..k]), last, false)? else { fail Bad {} }
             .NthOf { a, b, last, of: move of }
         },
@@ -378,7 +420,7 @@ priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple 
             fail Bad {}
         },
         "host" | "host-context" => {
-            let .Some(list) = parse_selectors(args, none, false, false) else { fail Bad {} }
+            let .Some(list) = parse_inner(args, parent, false, false) else { fail Bad {} }
             .Host { list: move list, plain: false, around: name == "host-context" }
         },
         "state" => { if args.len() == 1 && args[0] is .Ident(n) { .InState(n.clone()) } else { fail Bad {} } },
@@ -425,7 +467,7 @@ priv fn weigh(steps: Vec<Step>) -> u64 {
     for s in steps {
         for p in s.parts {
             w += match p {
-                .Any | .NoSpace | .Where => 0,
+                .Any | .NoSpace | .Space | .Where => 0,
                 .Tag => 1,
                 .Id => 0x10000,
                 .Class | .Attr | .Nth | .Lang | .Dir | .State => 0x100,
@@ -554,6 +596,7 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
         .Any => true,
         .Tag { low, name } => if d.folds(id) { d.nodes[id].name == low } else { d.nodes[id].name == name },
         .NoSpace => d.nodes[id].ns is .Null,
+        .Space(url) => d.space_of(id) == url,
         .Id(v) => if d.attr(id, "id") is .Some(have) { if d.quirks is .Yes { same_folded(have, v) } else { have == v } } else { false },
         .Class(v) => if d.attr(id, "class") is .Some(have) { if d.quirks is .Yes { let l: str = have.to_owned(); has_word(std.text.ascii_lower_str(l), std.text.ascii_lower_str(v)) } else { has_word(have, v) } } else { false },
         .Lang(l) => {
@@ -580,13 +623,13 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
             }
             !rtl
         },
-        .Attr { low, name, any, op, value, fold } => {
+        .Attr { low, name, any, space, op, value, fold } => {
             let html = d.folds(id)
             let want: view str = if html { low } else { name }
             let found: Option<view str> = .None
             for a in d.nodes[id].attrs {
                 if a.name != want { if !(any && a.name == name) { continue } }
-                if !any && !(a.ns is .None) { continue }
+                if !space.is_empty() { if a.ns.url(d) != space { continue } } else if !any && !(a.ns is .None) { continue }
                 found = .Some(a.value)
                 break
             }
@@ -654,10 +697,23 @@ pub fn about_host(s: Step) -> bool {
     false
 }
 
+/// Whether a compound says `:scope` and nothing else, which can be a host.
+priv fn is_plain_scope(s: Step) -> bool {
+    for p in s.parts {
+        match p {
+            .State(.Scope) => {},
+            .Is(l) | .Where(l) => { for x in l { if x.steps.len() != 1 || !is_plain_scope(x.steps[0]) { return false } } },
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Matches the start of a selector with the element that the shadow tree of `id` belongs to.
 priv fn from_host(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
-    if k != 1 || d.hosts.len() == 0 || !about_host(s.steps[0]) { return false }
+    if k != 1 || d.hosts.len() == 0 { return false }
     let .Some(host) = d.hosts.lookup(d.top_of(id)) else { return false }
+    if !about_host(s.steps[0]) && !(scene.scope == host && is_plain_scope(s.steps[0])) { return false }
     matches_from(s, 0, d, scene, host, float.dom.NIL)
 }
 

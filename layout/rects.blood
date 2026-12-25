@@ -72,7 +72,7 @@ pub fn Engine.index(mut e: Engine, nodes: u64) {
 priv fn Engine.find_held(mut e: Engine, id: u32) {
     for k in e.t.kids(id) {
         if e.t.boxes[k].kind is .Text | .Break { continue }
-        if e.t.style(k).position is .Fixed | .Sticky && !(e.t.boxes[k].kind is .Inline) { e.held.push(k) }
+        if (e.t.is_pinned(k) || e.t.style(k).position is .Sticky) && !(e.t.boxes[k].kind is .Inline) { e.held.push(k) }
         e.find_held(k)
     }
 }
@@ -84,7 +84,7 @@ pub fn Engine.hold(mut e: Engine, sx: f64, sy: f64) -> bool {
     for i in 0..e.held.len() {
         let k = e.held[i]
         let old = e.t.boxes[k].held
-        let now = if e.t.style(k).position is .Fixed { e.pinned(k, sx, sy) } else { e.stuck(k, sx, sy) }
+        let now = if e.t.is_pinned(k) { e.pinned(k, sx, sy) } else { e.stuck(k, sx, sy) }
         if std.f64.abs(now.w - old.w) < 0.01 && std.f64.abs(now.h - old.h) < 0.01 { continue }
         e.t.boxes[k].dx += now.w - old.w
         e.t.boxes[k].dy += now.h - old.h
@@ -165,7 +165,7 @@ priv fn Engine.reach_right(e: Engine, id: u32, left: f64) -> f64 {
     if s.overflow_hidden && b.parent != 0 { return out }
     for f in b.frags { out = std.num.max(out, left + f.x + f.w) }
     for k in e.t.kids(id) {
-        if e.t.boxes[k].kind is .Text | .Break | .Inline || e.t.style(k).position is .Fixed { continue }
+        if e.t.boxes[k].kind is .Text | .Break | .Inline || e.t.is_pinned(k) { continue }
         out = std.num.max(out, e.reach_right(k, left + e.t.boxes[k].x + e.t.boxes[k].dx))
     }
     out
@@ -208,7 +208,7 @@ pub fn Engine.content_size(e: Engine, id: u32) -> (f64, f64) {
     for k in e.t.kids(id) {
         let c: view Box = e.t.boxes[k]
         let s = e.t.style(k)
-        if c.kind is .Text | .Break | .Inline || s.position is .Fixed { continue }
+        if c.kind is .Text | .Break | .Inline || e.t.is_pinned(k) { continue }
         let (cw, ch) = if s.overflow_hidden { (c.w, c.h) } else { let (a, z) = e.content_size(k); (std.num.max(c.w, a + c.border[3]), std.num.max(c.h, z + c.border[0])) }
         let left = c.x + c.dx - c.held.w + b.scrolled.w
         let top = c.y + c.dy - c.held.h + b.scrolled.h

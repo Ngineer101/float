@@ -218,6 +218,8 @@ pub struct Page {
     /// Stylesheets whose rules a script has changed, by their element, and those a script made, by number.
     pub rewritten: Map<u32, Kept> = Map.new()
     pub made: Map<u32, Kept> = Map.new()
+    /// Links that a script has switched on, whatever set of styles they belong to.
+    pub enabled: Set<u32> = Set.new()
     /// The sheets made by scripts that a tree goes by.
     pub adopted: Map<u32, Vec<u32>> = Map.new()
     /// Custom properties that scripts have registered.
@@ -380,7 +382,7 @@ priv fn is_sheet(d: float.dom.Doc, id: u32) -> bool {
     let .Some(rel) = d.attr(id, "rel") else { return false }
     let words: str = rel.to_owned()
     let low = std.text.ascii_lower_str(words)
-    float.css.has_word(low, "stylesheet") && !float.css.has_word(low, "alternate") && !d.has_attr(id, "disabled")
+    float.css.has_word(low, "stylesheet") && !d.has_attr(id, "disabled")
 }
 
 /// Reads the stylesheets anew if they have changed, adding to `wanted` what isn't here yet.
@@ -702,14 +704,22 @@ priv fn Page.stylist_for(mut p: Page, doc: u32, screen: float.css.Screen) -> flo
 priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Screen, mut key: str) -> Vec<float.css.Sheet> {
     let sheets: Vec<float.css.Sheet> = []
     let ruled = p.has_rules()
+    // The first titled sheet names the set that counts.
+    let set = ""
     let at = p.doc.next_in(top, top)
     while at != float.dom.NIL {
         let style = p.doc.is_html(at, "style") || (p.doc.nodes[at].name == "style" && p.doc.nodes[at].ns is .Svg)
         if style || is_sheet(p.doc, at) {
             let wanted = true
+            let title: str = if p.doc.attr(at, "title") is .Some(t) { t.to_owned() } else { "" }
+            let other = !style && (if p.doc.attr(at, "rel") is .Some(r) { let r: str = r.to_owned(); float.css.has_word(std.text.ascii_lower_str(r), "alternate") } else { false })
+            if !(p.doc.nodes[top].kind is .Document) { title = "" }
+            if !p.enabled.contains(at) {
+                if other && title.is_empty() { wanted = false } else if !title.is_empty() { if set.is_empty() && !other { set = title } else if title != set { wanted = false } }
+            }
             if p.doc.attr(at, "media") is .Some(m) {
                 let text: str = m.to_owned()
-                wanted = float.css.media_matches(float.css.tokenize(text), screen)
+                wanted = wanted && float.css.media_matches(float.css.tokenize(text), screen)
             }
             let changed: Option<Kept> = if p.rewritten.get_view(at) is .Some(t) { .Some(t.to_owned()) } else { .None }
             if !wanted {
@@ -790,7 +800,7 @@ priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, screen: floa
 
 /// The element that `@scope` starts at in a stylesheet that is in `node`.
 priv fn Page.home_of(p: Page, node: u32) -> u32 {
-    if !(p.doc.nodes[node].kind is .Element) { return p.doc.hosts.lookup(node) ?? float.dom.NIL }
+    if !(p.doc.nodes[node].kind is .Element) { return p.doc.hosts.lookup(node) ?? (if p.doc.nodes[node].kind is .Document { p.doc.next_element(node) } else { float.dom.NIL }) }
     if p.doc.nodes[node].name == "link" && p.doc.nodes[p.doc.nodes[node].parent].name == "head" { return float.dom.NIL }
     let up = p.doc.nodes[node].parent
     if p.doc.nodes[up].kind is .Element { up } else { p.doc.hosts.lookup(up) ?? float.dom.NIL }

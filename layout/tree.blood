@@ -151,6 +151,21 @@ fn Tree.relink(mut t: Tree, parent: u32, kids: Vec<u32>) {
 
 pub fn Tree.is_float(t: Tree, id: u32) -> bool { !(t.style(id).float is .None) && !(t.boxes[id].kind is .Text) }
 pub fn Tree.is_abs(t: Tree, id: u32) -> bool { t.style(id).position is .Absolute | .Fixed && !(t.boxes[id].kind is .Text) }
+/// Whether a box is fixed to the window, and not to something with a transform around it.
+pub fn Tree.is_pinned(t: Tree, id: u32) -> bool { t.style(id).position is .Fixed && t.holder(id) == 0 }
+
+/// The box that an absolutely positioned one goes by.
+pub fn Tree.holder(t: Tree, id: u32) -> u32 {
+    let fixed = t.style(id).position is .Fixed
+    let up = t.boxes[id].parent
+    while up != 0 {
+        let s = t.style(up)
+        if !(t.boxes[up].kind is .Inline | .Text) && (s.corral || (!fixed && !(s.position is .Static))) { break }
+        up = t.boxes[up].parent
+    }
+    up
+}
+
 fn Tree.in_flow(t: Tree, id: u32) -> bool { !t.is_float(id) && !t.is_abs(id) }
 
 fn Tree.is_inline_level(t: Tree, id: u32) -> bool {
