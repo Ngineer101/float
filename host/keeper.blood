@@ -283,7 +283,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
     if g.kind == 'F' {
         let m = msg('A')
         m.bytes(float.paint.read_local(g.text(), k.saves.replace("/Downloads", "")))
-        k.rooms[r].wire.say(move m)
+        k.rooms[r].wire.queue(move m)
         return
     }
     if seat == 0 && !(g.kind is 'L' | 'l' | 't' | 's' | 'c' | 'd' | 'C' | 'X' | 'H' | 'V' | 'O' | 'Q' | '>') { return }
