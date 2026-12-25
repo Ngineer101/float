@@ -1,0 +1,82 @@
+/// `.ico` files: several sizes of the same small picture, each a PNG or a bitmap without its file header.
+namespace float.page
+
+fn is_ico(b: [u8]) -> bool { b.len() > 22 && b[0] == 0 && b[1] == 0 && b[2] is 1 | 2 && b[3] == 0 && b[5] == 0 && b[4] > 0 }
+
+priv fn le16(b: [u8], i: u64) -> u64 { if i + 2 > b.len() { 0 } else { b[i].to_u64() | b[i + 1].to_u64() << 8 } }
+priv fn le32(b: [u8], i: u64) -> u64 { le16(b, i) | le16(b, i + 2) << 16 }
+
+/// The largest picture in the file, and of those as large the one with the most colors.
+fn read_ico(b: [u8]) -> Option<image.Image> {
+    let best: (u64, u64, u64) = (0, 0, 0)
+    for i in 0..le16(b, 4) {
+        let e = 6 + 16 * i
+        if e + 16 > b.len() { break }
+        let wide = if b[e] == 0 { 256u64 } else { b[e].to_u64() }
+        let worth = wide * 256 + std.num.min(le16(b, e + 6), 64)
+        let (size, at) = (le32(b, e + 8), le32(b, e + 12))
+        if worth > best.0 && at < b.len() && size <= b.len() - at { best = (worth, at, size) }
+    }
+    if best.2 < 40 { return .None }
+    let d = b[best.1..best.1 + best.2]
+    if d[0] == 0x89 && d[1] == 0x50 { let img = image.decode(d.to_vec(), image.Caps.default()) catch { _ => return .None }; return .Some(move img) }
+    let head = le32(d, 0)
+    let (w, h, deep) = (le32(d, 4), le32(d, 8) / 2, le16(d, 14))
+    if head < 40 || head > 200 || w == 0 || h == 0 || w > 512 || h > 512 || le32(d, 16) != 0 || !(deep is 1 | 4 | 8 | 24 | 32) { return .None }
+    let colors = if deep > 8 { 0u64 } else if le32(d, 32) == 0 { 1u64 << deep } else { std.num.min(le32(d, 32), 256) }
+    let at = head + 4 * colors
+    let row = (w * deep + 31) / 32 * 4
+    let mask = at + row * h
+    let thin = (w + 31) / 32 * 4
+    if mask > d.len() { return .None }
+    let px = Vec.filled<u8>(w * h * 4, 0)
+    let clear = true
+    for y in 0..h {
+        let from = at + row * (h - 1 - y)
+        for x in 0..w {
+            let to = (y * w + x) * 4
+            let c = if deep > 8 { from + x * deep / 8 } else {
+                let v = d[from + x * deep / 8].to_u64() >> (8 - deep - x * deep % 8) & ((1u64 << deep) - 1)
+                head + 4 * std.num.min(v, colors - 1)
+            }
+            px[to] = d[c + 2]
+            px[to + 1] = d[c + 1]
+            px[to + 2] = d[c]
+            px[to + 3] = if deep == 32 { d[c + 3] } else { 255 }
+            if deep == 32 && d[c + 3] != 0 { clear = false }
+        }
+    }
+    // The mask tells what to leave out, unless the picture does so itself.
+    if deep != 32 || clear {
+        for y in 0..h { for x in 0..w {
+            let m = mask + thin * (h - 1 - y) + x / 8
+            px[(y * w + x) * 4 + 3] = if m < d.len() && d[m] >> (7 - x % 8).to_u8() & 1 == 1 { 0 } else { 255 }
+        } }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px })
+}
+
+/// A picture that is here, 32 pixels wide and high, for the window to show beside a page's name.
+pub fn Page.small(p: Page, key: str) -> Vec<u8> {
+    let .Some(s) = p.pics.by_url.get_view(key) else { return [] }
+    let c = float.paint.blank(32, 32)
+    c.px = Vec.filled<u8>(4096, 0)
+    let shape = if s.w > 0.0 && s.h > 0.0 { s.w / s.h } else if s.ratio > 0.0 { s.ratio } else { 1.0 }
+    let (w, h) = (32.0 * std.num.min(shape, 1.0), 32.0 / std.num.max(shape, 1.0))
+    let all = float.paint.Rect { x: 0.0, y: 0.0, w: 32.0, h: 32.0 }
+    c.picture(s.img, float.paint.Rect { x: (32.0 - w) / 2.0, y: (32.0 - h) / 2.0, w, h }, all, 1.0)
+    std.mem.replace(mut c.px, [])
+}
+
+test "icons" {
+    // Two pixels of four colors, the second left out by the mask.
+    let b: Vec<u8> = [0, 0, 1, 0, 1, 0, 2, 1, 0, 0, 1, 0, 4, 0, 112, 0, 0, 0, 22, 0, 0, 0]
+    let head: Vec<u8> = [40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 4, 0]
+    for x in head { b.push(x) }
+    for _ in 0..24 { b.push(0) }
+    for i in 0..16u32 { for v in [i, 2 * i, 3 * i, 0] { b.push(v.to_u8()) } }
+    for x in [0x12u8, 0, 0, 0, 0x40, 0, 0, 0] { b.push(x) }
+    let .Some(img) = read_ico(b) else { assert false; return }
+    assert img.w == 2 && img.h == 1
+    assert img.pixels == [3u8, 2, 1, 255, 6, 4, 2, 0]
+}

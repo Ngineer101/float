@@ -60,6 +60,7 @@ fn Line.ask(mut l: Line, move m: Msg) -> Got needs { std.sys.Net, std.sys.Proces
 
 /// What the page's process has already told about its page.
 priv struct Told {
+    wary: bool = false
     title: str = ""
     cursor: str = ""
     icon: str = ""
@@ -193,6 +194,8 @@ fn handle(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told, mu
         'c' => { let id = g.whole().to_u32(); let code = g.num(); let reason = g.text(); tab.hung_up(id, code, reason, g.flag()) },
         'w' => tab.halt(),
         'x' => { let way = g.whole().to_u32(); let key = g.text(); let text = g.text(); tab.heard(way, key, text, g.parts()) },
+        'i' => { let _ = tab.ask("badge") },
+        'b' => { let holds = tab.ask("holds") != ""; let m = msg('b'); m.flag(false); m.flag(holds); line.with { mut l => l.wire.say(move m) } },
         'v' => tab.lost(g.whole().to_u32()),
         'D' => { let i = g.num(); tab.choose(i, g.text()) },
         'F' => {
@@ -244,6 +247,9 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
     let cursor = tab.ask("cursor")
     let icon = tab.ask("icon")
     let link = tab.ask("link")
+    if tab.take_badge() is .Some(b) { let x = msg('i'); x.bytes(b); list.push(move x) }
+    let wary = tab.ask("wary") != ""
+    if wary != told.wary { told.wary = wary; let x = msg('b'); x.flag(true); x.flag(wary); list.push(move x) }
     if title != told.title || cursor != told.cursor || icon != told.icon || link != told.link {
         let x = msg('I')
         x.text(title); x.text(cursor); x.text(icon); x.text(link)

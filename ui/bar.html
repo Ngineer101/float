@@ -11,6 +11,7 @@
   .tab { flex: 0 1 200px; min-width: 40px; display: flex; align-items: center; padding: 0 4px 0 10px; border-radius: 7px 7px 0 0; color: var(--soft) }
   .tab.on { background: var(--row); color: var(--ink) }
   .tab span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .tab img { flex: none; width: 16px; height: 16px; margin-right: 6px }
   .tab b { flex: none; width: 18px; height: 18px; line-height: 17px; text-align: center; font-weight: 400; border-radius: 9px }
   .tab b:hover, #row button:hover { background: var(--over) }
   #row { display: flex; align-items: center; height: 40px; padding: 0 6px; gap: 2px; background: var(--row); border-bottom: 1px solid var(--line) }
@@ -56,13 +57,13 @@
   $("word").oninput = () => tell("find", $("word").value);
   $("word").onkeydown = (e) => { if (e.key === "Enter") tell(e.shiftKey ? "before" : "after", $("word").value); if (e.key === "Escape") tell("found"); };
   /** Shows what the browser is doing: its tabs, and the page in front. */
-  function show(tabs, at, url, back, on, busy, finding, count, note, kept, zoom) {
+  function show(tabs, icons, at, url, back, on, busy, finding, count, note, kept, zoom) {
     const box = $("tabs");
     box.hidden = tabs.length < 2;
     box.replaceChildren(...tabs.map((title, i) => {
       const t = document.createElement("div"), name = document.createElement("span"), x = document.createElement("b");
       t.className = i === at ? "tab on" : "tab"; name.textContent = title || "New tab"; x.textContent = "\u00d7"; t.title = title;
-      t.append(name, x); t.onmousedown = (e) => tell(e.button === 1 ? "close" : "show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
+      if (icons[i]) { const im = new Image(); im.src = icons[i]; t.append(im); } t.append(name, x); t.onmousedown = (e) => tell(e.button === 1 ? "close" : "show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
       return t;
     }));
     if (url !== shown) { shown = url; if (!typed) where.value = url; }

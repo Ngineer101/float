@@ -270,33 +270,45 @@ pub fn Page.text_at(p: Page, x: f64, y: f64, chosen: u64, within: u32) -> Option
     .Some((node, units_to(raw, e.back_to(got.0, raw, got.1))))
 }
 
-/// Notes on every text box how much of it is selected.
+/// Notes on every text box how much of it is selected or looked for.
 priv fn Page.mark_chosen(mut p: Page) {
     let .Some(got) = std.mem.take(mut p.engine) else { return }
     let e = move got
     e.marks.clear()
-    if p.chosen is .Some(c) && c.from.to_u64() < p.doc.nodes.len() && c.to.to_u64() < p.doc.nodes.len() {
-        // A place among children is the child there, or whatever follows the last one.
-        let at = p.doc.at_place(c.from, c.start)
-        let stop = if p.doc.nodes[c.to].kind is .Text { c.to } else { p.doc.at_place(c.to, c.end) }
-        let looks: Map<u32, (Option<float.css.Rgba>, float.css.Rgba)> = Map.new()
-        let last = c.to
-        while at != float.dom.NIL {
-            if at == stop && !(at == last && p.doc.nodes[at].kind is .Text) { break }
-            if p.doc.nodes[at].kind is .Text {
-                let raw = p.doc.nodes[at].data.clone()
-                let a = if at == c.from { byte_place(raw, c.start) } else { 0 }
-                let z = if at == c.to { byte_place(raw, c.end) } else { raw.len() }
-                let up = p.doc.nodes[at].parent
-                for (box, i, j) in e.parts_of(at, raw, a, z) {
-                    if i >= j || e.t.style(box).no_select { continue }
-                    if !looks.contains(up) { looks.insert(up, p.stylist.selected(p.doc, p.scene, up, mut p.styles) ?? (.None, float.css.Rgba { r: 178, g: 212, b: 255 })) }
-                    if looks.lookup(up) is .Some(l) { e.marks.insert(box, float.layout.Mark { from: i, to: j, ink: l.0, back: l.1 }) }
-                }
-            }
-            if at == stop { break }
-            at = p.doc.next_in(at, float.dom.NIL)
-        }
+    let ink = float.css.Rgba { r: 0, g: 0, b: 0 }
+    for i in 0..p.found.len() {
+        if i != p.found_at { let c = p.found[i]; p.mark_range(mut e, c, .Some((.Some(ink), float.css.Rgba { r: 255, g: 240, b: 110 }))) }
     }
+    if p.chosen is .Some(c) { p.mark_range(mut e, c, .None) }
+    if p.found_at < p.found.len() { let c = p.found[p.found_at]; p.mark_range(mut e, c, .Some((.Some(ink), float.css.Rgba { r: 255, g: 150, b: 50 }))) }
     p.engine = .Some(move e)
+}
+
+/// Marks what is between two places, the way the page wants what is selected to look unless there is a `look`.
+priv fn Page.mark_range(mut p: Page, mut e: float.layout.Engine, c: Chosen, look: Option<(Option<float.css.Rgba>, float.css.Rgba)>) {
+    if c.from.to_u64() >= p.doc.nodes.len() || c.to.to_u64() >= p.doc.nodes.len() { return }
+    // A place among children is the child there, or whatever follows the last one.
+    let at = p.doc.at_place(c.from, c.start)
+    let stop = if p.doc.nodes[c.to].kind is .Text { c.to } else { p.doc.at_place(c.to, c.end) }
+    let looks: Map<u32, (Option<float.css.Rgba>, float.css.Rgba)> = Map.new()
+    let last = c.to
+    while at != float.dom.NIL {
+        if at == stop && !(at == last && p.doc.nodes[at].kind is .Text) { break }
+        if p.doc.nodes[at].kind is .Text {
+            let raw = p.doc.nodes[at].data.clone()
+            let a = if at == c.from { byte_place(raw, c.start) } else { 0 }
+            let z = if at == c.to { byte_place(raw, c.end) } else { raw.len() }
+            let up = p.doc.nodes[at].parent
+            for (box, i, j) in e.parts_of(at, raw, a, z) {
+                if i >= j || look is .None && e.t.style(box).no_select { continue }
+                if look is .None && !looks.contains(up) { looks.insert(up, p.stylist.selected(p.doc, p.scene, up, mut p.styles) ?? (.None, float.css.Rgba { r: 178, g: 212, b: 255 })) }
+                let how = look ?? (looks.lookup(up) ?? (Option<float.css.Rgba>.None, float.css.Rgba { r: 178, g: 212, b: 255 }))
+                let list = e.marks.remove(box) ?? []
+                list.push(float.layout.Mark { from: i, to: j, ink: how.0, back: how.1 })
+                e.marks.insert(box, move list)
+            }
+        }
+        if at == stop { break }
+        at = p.doc.next_in(at, float.dom.NIL)
+    }
 }

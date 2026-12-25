@@ -80,6 +80,9 @@ pub struct Keeper {
     picking: u64 = 0
     /// The address that wants a password, and how it was to come into the history.
     login: Option<(str, Way)> = .None
+    /// Whether the page may want to hold on to what was typed into it, and what to do once it lets go.
+    wary: bool = false
+    parting: Option<Parting> = .None
     /// `sessionStorage` by site.
     sessions: Map<str, Vec<str>> = Map.new()
     quitting: bool = false
@@ -250,6 +253,8 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
         },
         '>' => { let what = g.text(); let words = g.texts(); let _ = g.nums(); k.called(o, what, words, g.parts()) },
         'B' => k.travel(o, g.num().to_i64()),
+        'i' => { if k.rooms.len() > 0 { k.rooms[0].wire.queue(msg('i')) } },
+        'b' => { if k.waits(.Close) { return }; k.quitting = true },
         'f' => k.picked(g.texts()),
         'q' => { let id = g.whole(); let yes = g.flag(); let text = g.text(); k.answered(o, id, yes, text, g.text()) },
         'X' => { k.quitting = true },
@@ -287,7 +292,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
         return
     }
     if seat == 0 && !(g.kind is 'L' | 'l' | 't' | 's' | 'c' | 'd' | 'C' | 'X' | 'H' | 'V' | 'O' | 'Q' | '>') { return }
-    if seat > 1 && g.kind is 'W' | 'I' | 'U' | 'J' | 'M' | 'm' | 'G' | 'y' | 'N' | 'Q' { k.framed(o, r, mut g); return }
+    if seat > 1 && g.kind is 'i' | 'b' | 'W' | 'I' | 'U' | 'J' | 'M' | 'm' | 'G' | 'y' | 'N' | 'Q' { k.framed(o, r, mut g); return }
     match g.kind {
         'L' => {
             let asks: Vec<float.page.Ask> = []
@@ -322,6 +327,11 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
             k.rooms[to].wire.queue(move m)
         },
         'y' => { k.rooms[r].busy = g.flag(); k.busy() },
+        'b' if seat == 1 => {
+            if g.flag() { k.wary = g.flag(); let m = msg('b'); m.flag(k.wary); k.shell.queue(move m); return }
+            if k.parting is .None { return }
+            if g.flag() { k.wonder(LEAVE, "leave", host_of(page), "", "") } else { k.part(o) }
+        },
         'C' => {
             let from = float.url.parse(page, .None) ?? float.url.Url {}
             let m = msg('A')
@@ -388,7 +398,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
             k.shell.queue(pass(g))
         },
         'X' => std.sys.Stdio.eprintln(clean(g.text())),
-        'I' | 'U' | 'N' | 'Y' | 'J' => k.shell.queue(pass(g)),
+        'I' | 'U' | 'N' | 'Y' | 'J' | 'i' => k.shell.queue(pass(g)),
         _ => {},
     }
 }
@@ -682,6 +692,7 @@ fn Keeper.wonder(mut k: Keeper, id: u64, what: str, host: str, text: str, given:
 
 /// Passes on what the user said.
 fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text: str, other: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if id == LEAVE { if yes { k.part(o) } else { k.parting = .None; k.busy() }; return }
     if id == 0 {
         let .Some((url, way)) = std.mem.take(mut k.login) else { return }
         if !yes { return }
@@ -829,9 +840,38 @@ fn Keeper.travel(mut k: Keeper, o: float.net.Office, steps: i64) needs { float.p
     k.go(o, float.page.Ask { url: k.past[i].url.clone() }, .Back { to: i })
 }
 
+/// What was to happen before the page asked not to.
+priv enum Parting { Go(float.page.Ask, Way), Close }
+
+/// The number of the question whether to leave a page.
+priv const LEAVE: u64 = 0xffff_ffff_ffff
+
+/// Asks the page whether something may be lost by leaving it. What was to happen has to wait then,
+/// unless it was already waiting: who insists needn't.
+fn Keeper.waits(mut k: Keeper, move what: Parting) -> bool needs { std.sys.Net } {
+    if !k.wary || k.rooms.is_empty() || k.parting is .Some(_) { k.wary = false; k.parting = .None; return false }
+    k.parting = .Some(move what)
+    k.rooms[0].wire.queue(msg('b'))
+    true
+}
+
+/// Does what had to wait.
+fn Keeper.part(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = std.mem.take(mut k.parting) else { return }
+    k.wary = false
+    let m = msg('b')
+    m.flag(false)
+    k.shell.queue(move m)
+    match move p {
+        .Go(ask, way) => k.go(o, ask, way),
+        .Close => { k.quitting = true },
+    }
+}
+
 /// Goes to an address, in place of any other it was about to go to. The page stays until the
 /// next one is here.
 fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if k.waits(.Go(ask.clone(), way.clone())) { return }
     k.give_up(o)
     k.login = .None
     // The browser's own pages are for the user, and not for others to lead to.
@@ -938,6 +978,8 @@ fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs {
                     k.going = 0
                     // A page cut short is better than none, as long as there is anything of it.
                     if !why.is_empty() && got.body.is_empty() { got = float.page.failed(got.url, why) }
+                    // The name and password a site took are remembered elsewhere; nobody is to read them in the address.
+                    got.url = bare(got.url)
                     if source && got.status != 0 {
                         got.kind = "text/plain;charset=${float.page.charset_of(got.body, got.kind, "windows-1252")}"
                         got.url = "view-source:${got.url}"
@@ -949,7 +991,7 @@ fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs {
                     }
                     k.show(o, got, way)
                 },
-                .Frame { seat, got } => { let i = k.seat_of(seat); if i < k.seats.len() { k.seats[i].going = 0 }; k.seat_page(o, seat, got, false) },
+                .Frame { seat, got } => { got.url = bare(got.url); let i = k.seat_of(seat); if i < k.seats.len() { k.seats[i].going = 0 }; k.seat_page(o, seat, got, false) },
                 .Save { path, .. } => k.note(if why.is_empty() { "Saved ${last_of(path)} in ${last_of(k.saves)}" } else { "Saved only part of ${last_of(path)}" }),
             }
             k.busy()
@@ -982,6 +1024,8 @@ priv fn shows(kind: str) -> bool {
 fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     k.dismiss(o)
     k.clear(o)
+    if k.wary { k.wary = false; let m = msg('b'); m.flag(false); k.shell.queue(move m) }
+    k.parting = .None
     let y: f64 = 0.0
     let state = ""
     let id = k.next_room

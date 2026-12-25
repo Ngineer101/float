@@ -342,7 +342,12 @@ const events = [CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, Keyb
   eventClass("PromiseRejectionEvent", Event, { promise: null, reason: undefined }), eventClass("StorageEvent", Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null }), eventClass("SubmitEvent", Event, { submitter: null }), eventClass("FormDataEvent", Event, { formData: null }), eventClass("ToggleEvent", Event, { oldState: "", newState: "" }),
   eventClass("AnimationEvent", Event, { animationName: "", elapsedTime: 0, pseudoElement: "" }), eventClass("TransitionEvent", Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" }), eventClass("CloseEvent", Event, { wasClean: false, code: 0, reason: "" }), eventClass("MediaQueryListEvent", Event, { media: "", matches: false })];
 const [, , , , , , , FocusEvent, InputEvent, , , , , MessageEvent, ProgressEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, PromiseRejectionEvent, , SubmitEvent, FormDataEvent, ToggleEvent, , , , MediaQueryListEvent] = events;
-expose(Event, EventTarget, ...events);
+/** What a page is told before it is left; whatever it puts in `returnValue` asks for the user to be asked. */
+class BeforeUnloadEvent extends Event {
+  constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); super("beforeunload", { cancelable: true }); of(this).text = ""; }
+  get returnValue() { return of(this).text; } set returnValue(v) { of(this).text = str(v); }
+}
+expose(Event, EventTarget, BeforeUnloadEvent, ...events);
 
 class AbortSignal extends EventTarget {
   constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); super(); }

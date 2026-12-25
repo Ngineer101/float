@@ -13,7 +13,7 @@ pub struct Engine {
     boxes_of: Vec<u32> = []
     texts_of: Vec<u32> = []
     /// What is selected, by text box.
-    pub marks: Map<u32, Mark> = Map.new()
+    pub marks: Map<u32, Vec<Mark>> = Map.new()
     /// Boxes that keep their place while something scrolls around them, outer ones first.
     held: Vec<u32> = []
     /// The tracks a grid takes from the one around it, by box, columns before rows.

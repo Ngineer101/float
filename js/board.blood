@@ -155,6 +155,7 @@ fn Vm.board(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown 
             w.page.put_pixels(key, px, vm.num_arg(a, 3).to_u64(), vm.num_arg(a, 4).to_i64(), vm.num_arg(a, 5).to_i64(), [n[0].to_i64(), n[1].to_i64(), n[2].to_i64(), n[3].to_i64()])
             .Undef
         },
+        "small" => { w.page.badge = .Some(w.page.small(key)); .Undef },
         "png" => { let b = w.page.png(key); if b.len() == 0 { .Null } else { vm.bytes_value(b) } },
         "unpack" => {
             let kind = vm.str_arg(a, 2)

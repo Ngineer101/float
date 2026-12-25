@@ -493,8 +493,9 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
             },
             .Text => {
                 if st.visible && fy < at.clip.y + at.clip.h && fy + f.h > at.clip.y {
-                    let mark = if p.shape || e.marks.len() == 0 { Option<float.layout.Mark>.None } else { e.marks.lookup(f.box) }
-                    if mark is .Some(m) && m.from < f.to && m.to > f.from { p.marked(mut c, e, x, st, f, m, fx, fy, at) } else {
+                    let marks: Vec<float.layout.Mark> = []
+                    if !p.shape && e.marks.len() > 0 && e.marks.get_view(f.box) is .Some(list) { for k in 0..list.len() { let m = list[k]; if m.from < f.to && m.to > f.from { marks.push(m) } } }
+                    if marks.len() > 0 { p.marked(mut c, e, x, st, f, marks, fx, fy, at) } else {
                         p.words(mut c, e.faces, x, st, e.t.boxes[f.box].text, f.from, f.to, fx, fy + f.baseline - f.y, f.w, Place { rtl: f.rtl, ..at })
                     }
                 }
@@ -644,23 +645,30 @@ priv fn Painter.replaced(p: Painter, mut c: Canvas, s: float.css.Style, shot: Sh
     c.join(move g, area.x, area.y, area, at.alpha)
 }
 
-/// Text of which some is selected.
-priv fn Painter.marked(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, st: float.css.Style, f: float.layout.Frag, m: float.layout.Mark, fx: f64, fy: f64, at: Place) {
+/// Text of which some is selected or found, a later mark going over an earlier one.
+priv fn Painter.marked(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, st: float.css.Style, f: float.layout.Frag, marks: Vec<float.layout.Mark>, fx: f64, fy: f64, at: Place) {
     let text: view str = e.t.boxes[f.box].text
-    let (off, wide) = e.within(f, std.num.max(m.from, f.from), std.num.min(m.to, f.to))
-    let left = fx + off
-    let right = left + wide
     let base = fy + f.baseline - f.y
     let all = at.clip
-    let before = Place { clip: all.meet(Rect { x: all.x, y: all.y, w: left - all.x, h: all.h }), rtl: f.rtl, ..at }
-    let after = Place { clip: all.meet(Rect { x: right, y: all.y, w: all.x + all.w - right, h: all.h }), rtl: f.rtl, ..at }
-    if left > fx + 0.01 { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, before) }
-    if right < fx + f.w - 0.01 { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, after) }
-    let over = Rect { x: left, y: fy, w: right - left, h: f.h }
-    c.fill(over, all, m.back)
-    let look = st
-    if m.ink is .Some(ink) { look.ink = .Some(ink); look.text_shadow = float.css.NONE }
-    p.words(mut c, e.faces, x, look, text, f.from, f.to, fx, base, f.w, Place { clip: all.meet(Rect { x: left, y: all.y, w: right - left, h: all.h }), rtl: f.rtl, ..at })
+    let cuts: Vec<u64> = [f.from, f.to]
+    for m in marks { for n in [m.from, m.to] { if n > f.from && n < f.to && !cuts.contains(n) { cuts.push(n) } } }
+    cuts.sort()
+    for i in 1..cuts.len() {
+        let (from, to) = (cuts[i - 1], cuts[i])
+        let (off, wide) = e.within(f, from, to)
+        let left = fx + off
+        let look = st
+        // What sticks out at the ends of the text is drawn with those.
+        let (l, r) = (if off <= 0.01 { all.x } else { left }, if off + wide >= f.w - 0.01 { all.x + all.w } else { left + wide })
+        for k in 0..marks.len() {
+            let m = marks[marks.len() - 1 - k]
+            if m.from > from || m.to < to { continue }
+            c.fill(Rect { x: left, y: fy, w: wide, h: f.h }, all, m.back)
+            if m.ink is .Some(ink) { look.ink = .Some(ink); look.text_shadow = float.css.NONE }
+            break
+        }
+        p.words(mut c, e.faces, x, look, text, f.from, f.to, fx, base, f.w, Place { clip: all.meet(Rect { x: l, y: all.y, w: r - l, h: all.h }), rtl: f.rtl, ..at })
+    }
 }
 
 /// Text with its shadows.

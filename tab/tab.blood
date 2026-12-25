@@ -653,6 +653,9 @@ pub fn Tab.take_copy(mut t: Tab) -> Option<str> { std.mem.take(mut t.vm.world[0]
 /// Where the page wants to go, taken from it so that the browser can decide.
 pub fn Tab.take_going(mut t: Tab) -> Option<float.page.Ask> { std.mem.take(mut t.vm.world[0].going) }
 
+/// The page's icon, once it is here.
+pub fn Tab.take_badge(mut t: Tab) -> Option<Vec<u8>> { std.mem.take(mut t.vm.world[0].page.badge) }
+
 /// Looks for a word in the page and scrolls to it, telling how many there are.
 pub fn Tab.find(mut t: Tab, word: str, step: f64) -> str needs { float.page.Web } {
     let args: Vec<float.js.Val> = [t.vm.str(word.clone()), .Num(step)]

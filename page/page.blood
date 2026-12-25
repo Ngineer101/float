@@ -253,6 +253,11 @@ pub struct Page {
     pub follow: bool = false
     /// What is selected of the page's own text.
     pub chosen: Option<Chosen> = .None
+    /// The page's icon, for the window to take.
+    pub badge: Option<Vec<u8>> = .None
+    /// Where the words are that the user looks for, and which of those is up.
+    pub found: Vec<Chosen> = []
+    pub found_at: u64 = 0
     /// Fonts that came in and wait for the layout to be over.
     priv fonts: Vec<(str, Option<Vec<u8>>)> = []
     /// The font files that have come, or didn't. Those on their way aren't here but in `asked`.
@@ -901,6 +906,7 @@ priv fn Page.home_of(p: Page, node: u32) -> u32 {
 pub fn picture(a: Answer, faces: float.paint.Faces) -> Option<float.paint.Shot> {
     let head = std.text.from_utf8_lossy(a.body[0..std.num.min(a.body.len(), 512)])
     if a.kind.contains("svg") || head.contains("<svg") { return svg_shot(a.body, faces) }
+    if is_ico(a.body) { return if read_ico(a.body) is .Some(img) { .Some(float.paint.shot(img)) } else { .None } }
     let img = image.decode(a.body, image.Caps.default()) catch { _ => return .None }
     .Some(float.paint.shot(upright(img, way_up(a.body))))
 }

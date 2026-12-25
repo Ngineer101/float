@@ -181,7 +181,7 @@ pub enum Dom {
     TextAt
     TextShown
     Pieces
-    Choose
+    Choose, Found
     SetShadow
     Reslot
     Flag
@@ -287,7 +287,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("chosen", 0, .Chosen), ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
-        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("spot", 3, .Spot), ("setSpot", 3, .SetSpot), ("more", 1, .More), ("textRects", 3, .TextRects), ("textAt", 4, .TextAt), ("textShown", 3, .TextShown), ("pieces", 1, .Pieces), ("choose", 4, .Choose), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
+        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("spot", 3, .Spot), ("setSpot", 3, .SetSpot), ("more", 1, .More), ("textRects", 3, .TextRects), ("textAt", 4, .TextAt), ("textShown", 3, .TextShown), ("pieces", 1, .Pieces), ("choose", 4, .Choose), ("found", 2, .Found), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
         ("ease", 1, .Ease), ("place", 4, .Place), ("advance", 1, .Advance), ("motionWait", 0, .MotionWait), ("motions", 2, .Motions), ("motion", 1, .Motion), ("motionKeys", 1, .MotionKeys), ("motionPut", 5, .MotionPut), ("motionTime", 4, .MotionTime), ("motionDrop", 1, .MotionDrop),
     ]
 }
@@ -1051,6 +1051,18 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         .TextShown => {
             w.page.refresh()
             return vm.str(w.page.text_shown(vm.node_of(v), vm.num_arg(a, 1).to_u64(), vm.num_arg(a, 2).to_u64()))
+        },
+        // Nodes and places in them, four for each piece of the page that was looked for, and which one is up.
+        .Found => {
+            let l = vm.list_of(v)?
+            w.page.found = []
+            for i in 0..l.len() / 4 {
+                let (a, z) = (if l[4 * i + 1] is .Num(n) { n } else { 0.0 }, if l[4 * i + 3] is .Num(n) { n } else { 0.0 })
+                w.page.found.push(float.page.Chosen { from: vm.node_of(l[4 * i]), start: a.to_u64(), to: vm.node_of(l[4 * i + 2]), end: z.to_u64() })
+            }
+            w.page.found_at = vm.num_arg(a, 1).to_u64()
+            w.page.looks += 1
+            return .Undef
         },
         .Choose => {
             w.page.chosen = if v is .Null { .None } else { .Some(float.page.Chosen { from: vm.node_of(v), start: vm.num_arg(a, 1).to_u64(), to: vm.node_of(vm.arg(a, 2)), end: vm.num_arg(a, 3).to_u64() }) }

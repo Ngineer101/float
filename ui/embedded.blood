@@ -14,6 +14,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
   .tab { flex: 0 1 200px; min-width: 40px; display: flex; align-items: center; padding: 0 4px 0 10px; border-radius: 7px 7px 0 0; color: var(--soft) }
   .tab.on { background: var(--row); color: var(--ink) }
   .tab span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .tab img { flex: none; width: 16px; height: 16px; margin-right: 6px }
   .tab b { flex: none; width: 18px; height: 18px; line-height: 17px; text-align: center; font-weight: 400; border-radius: 9px }
   .tab b:hover, #row button:hover { background: var(--over) }
   #row { display: flex; align-items: center; height: 40px; padding: 0 6px; gap: 2px; background: var(--row); border-bottom: 1px solid var(--line) }
@@ -59,13 +60,13 @@ pub fn bar_text() -> str { r##"<!doctype html>
   $("word").oninput = () => tell("find", $("word").value);
   $("word").onkeydown = (e) => { if (e.key === "Enter") tell(e.shiftKey ? "before" : "after", $("word").value); if (e.key === "Escape") tell("found"); };
   /** Shows what the browser is doing: its tabs, and the page in front. */
-  function show(tabs, at, url, back, on, busy, finding, count, note, kept, zoom) {
+  function show(tabs, icons, at, url, back, on, busy, finding, count, note, kept, zoom) {
     const box = $("tabs");
     box.hidden = tabs.length < 2;
     box.replaceChildren(...tabs.map((title, i) => {
       const t = document.createElement("div"), name = document.createElement("span"), x = document.createElement("b");
       t.className = i === at ? "tab on" : "tab"; name.textContent = title || "New tab"; x.textContent = "\u00d7"; t.title = title;
-      t.append(name, x); t.onmousedown = (e) => tell(e.button === 1 ? "close" : "show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
+      if (icons[i]) { const im = new Image(); im.src = icons[i]; t.append(im); } t.append(name, x); t.onmousedown = (e) => tell(e.button === 1 ? "close" : "show", i); x.onmousedown = (e) => { e.stopPropagation(); tell("close", i); };
       return t;
     }));
     if (url !== shown) { shown = url; if (!typed) where.value = url; }
@@ -133,7 +134,7 @@ pub fn menu_text() -> str { r##"<!doctype html>
 </style>
 <body>
 <script>
-  let at = -1, keys = () => false;
+  let at = -1, typed = "", typedAt = 0, keys = () => false;
   const body = document.body, tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
   const make = (name, props = {}, ...kids) => { const e = Object.assign(document.createElement(name), props); e.append(...kids); return e; };
   const mark = (i) => { document.querySelector(".at")?.classList.remove("at"); at = i; const e = body.children[i]; if (e) { e.classList.add("at"); e.scrollIntoView({ block: "nearest" }); } };
@@ -146,10 +147,16 @@ pub fn menu_text() -> str { r##"<!doctype html>
       const d = make("div", { className: off ? "no" : "", onmouseup: () => pick(i) }, ...(key ? [make("b", { textContent: key })] : []), name || "\u00a0", ...(more ? [make("i", { textContent: more })] : []));
       return d;
     }));
-    mark(first);
+    mark(first < 0 ? -1 : first); document.title = first < 0 ? "" : "at";
     keys = (e) => {
       const n = body.children.length;
-      if (e.key === "ArrowDown") mark(Math.min(n - 1, at + 1)); else if (e.key === "ArrowUp") mark(Math.max(0, at - 1)); else if (e.key === "Enter" || e.key === " ") pick(at); else return false;
+      const step = (i, by) => { while (body.children[i]?.classList.contains("no")) i += by; if (body.children[i]) mark(i); document.title = at < 0 ? "" : "at"; };
+      if (e.key === "ArrowDown") step(at + 1, 1); else if (e.key === "ArrowUp") step(at < 0 ? n - 1 : at - 1, -1); else if (e.key === "Home") step(0, 1); else if (e.key === "End") step(n - 1, -1);
+      else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const now = Date.now(); typed = now - typedAt > 1000 ? e.key : typed + e.key; typedAt = now;
+        const w = typed.toLowerCase(), same = [...w].every((c) => c === w[0]), from = same ? at + 1 : Math.max(at, 0);
+        for (let k = 0; k < n; k++) { const i = (from + k) % n, d = body.children[i]; if (!d.classList.contains("no") && d.textContent.trim().toLowerCase().startsWith(same ? w[0] : w)) { mark(i); break; } }
+      } else if (e.key === "Enter" || e.key === " ") pick(at); else return false;
       return true;
     };
   }
@@ -158,12 +165,13 @@ pub fn menu_text() -> str { r##"<!doctype html>
   const panel = (...kids) => { body.className = ""; const f = make("form", {}, ...kids); body.replaceChildren(f); return f; };
   /** Something a page says or wants to know. */
   function ask(kind, host, text, given, again) {
+    if (kind === "leave") text = "What you changed on it may be lost.";
     const field = kind === "prompt" ? make("input", { type: "text", value: given }) : kind === "login" ? make("input", { type: "text", placeholder: "Name" }) : null, other = kind === "login" ? make("input", { type: "password", placeholder: "Password" }) : null;
     const hush = again ? make("input", { type: "checkbox" }) : null;
     const answer = (yes) => tell("answer", [yes ? 1 : 0, hush?.checked ? 1 : 0, field?.value ?? "", other?.value ?? ""].join("\n"));
-    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : "OK", onclick: () => answer(true) });
-    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: "Cancel", onclick: () => answer(false) })]), main);
-    panel(make("h1", { textContent: kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
+    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : "OK", onclick: () => answer(true) });
+    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : "Cancel", onclick: () => answer(false) })]), main);
+    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
     keys = (e) => { if (e.key === "Escape") answer(kind === "alert"); else if (e.key === "Enter" && e.target.localName !== "button") answer(true); else return false; return true; };
     fit(); (field ?? main).focus(); field?.select?.();
   }

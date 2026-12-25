@@ -725,6 +725,7 @@ const type = (e, text, how, ask = true) => {
   if (!of(e).typed) { of(e).typed = true; of(e).before = v; } of(e).edited = true; fault = null;
   putCaret(e, a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
+  if (e.localName === "input" && e.list && e === focused) opened = chooser = e;
 };
 /** The slider or list that the mouse is moving, and what has been opened to choose from. */
 let sliding = null, choices = [];
@@ -781,7 +782,25 @@ const focusables = () => tabScope([...$.call($.nKids, document, false)], focused
 /** The button that the space bar holds down. */
 let keyed = null;
 let asked = null, opened = null, chooser = null;
-let finding = { word: "", at: 0 };
+/** Where the picture is that stands for the page. */
+const iconUrl = () => {
+  let best = null, most = -1;
+  for (const e of document.querySelectorAll("link[rel~=icon i][href]")) {
+    if (e.media && !matchMedia(e.media).matches) continue;
+    // The closest to what is shown, or a drawing.
+    const size = e.type === "image/svg+xml" ? 32 : Math.max(0, ...(e.getAttribute("sizes") ?? "").split(" ").map((x) => parseInt(x, 10) || 0)), worth = size === 0 ? 0 : size < 32 ? size : 1000 - Math.min(size, 900);
+    if (worth >= most) { best = e; most = worth; }
+  }
+  return best ? best.href : /^https?:/.test($.pageUrl()) ? new URL("/favicon.ico", $.pageUrl()).href : "";
+};
+const fetchIcon = () => { const e = document.createElement("img"); e.onload = () => { const { url } = picOf(e); if ($.board("source", url)) $.board("small", url); e.removeAttribute("src"); }; e.src = iconUrl(); };
+let finding = { word: "", at: 0, last: null };
+/** Brings what was found into view, also in the boxes around it that scroll. */
+const bringUp = ([n, a, m, b, top, bottom]) => {
+  const p = n.parentElement;
+  for (let e = p; e && e !== document.documentElement && e !== document.body; e = e.parentElement) if (e.scrollHeight > e.clientHeight && $.call($.style, e, "overflow-y") !== "visible") { p.scrollIntoView({ block: "center" }); const r = document.createRange(); r.setStart(n, a); r.setEnd(m, b); const c = r.getClientRects()[0]; if (c) { top = c.top; bottom = c.bottom; } break; }
+  if (top < 0 || bottom > innerHeight) window.scrollTo({ left: pageXOffset, top: pageYOffset + top - innerHeight / 3, behavior: "instant" });
+};
 const hooks = {
   tick(...a) { if (farOf.size) sweepFar(); return tick(...a); }, jobs() { $.jobs(); },
   answer(id, ok, status, text, url, headers) { const x = asks.get(id); if (!ok) asks.delete(id); x?.head({ ok, status, text, url, headers }); },
@@ -899,14 +918,36 @@ const hooks = {
     if (c && c !== "auto") return c;
     return e.closest("a[href], area[href], label, summary, button, select") ? (e.closest("a[href], area[href]") ? "pointer" : "default") : typing(e) || canEdit(e) ? "text" : "default";
   },
-  /** Scrolls to the next place where the page says `word`, and tells how many there are. */
+  /** Marks where the page says `word`, scrolls to the next of those places, and tells how many there are. */
   find(word, step) {
-    const w = lower(word), all = [];
-    if (w) { const walk = document.createTreeWalker(document.body ?? document, 4); for (let n = walk.nextNode(); n; n = walk.nextNode()) if (lower(n.data).includes(w) && $.call($.rects, n.parentNode)?.length && !/^(script|style|title|textarea)$/.test(n.parentNode.localName)) all.push(n.parentNode); }
-    if (word !== finding.word) finding = { word, at: 0 }; else finding.at = all.length ? (finding.at + step + all.length) % all.length : 0;
+    const all = [], root = document.body ?? document.documentElement;
+    if (word.trim() && root) {
+      // All of the text in one, with something no word has between blocks.
+      const nodes = [], starts = []; let text = "", last = null;
+      const blocks = new Map(), blockOf = (e) => { if (blocks.has(e)) return blocks.get(e); const b = e.parentElement && /^(inline|contents)$/.test($.call($.style, e, "display")) ? blockOf(e.parentElement) : e; blocks.set(e, b); return b; };
+      const walk = document.createTreeWalker(root, 5, (n) => n.nodeType === 3 || !/^(script|style|noscript|template|textarea|select|br)$/.test(n.localName) ? 1 : n.localName === "br" ? 1 : 2);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        if (n.nodeType !== 3) { if (n.localName === "br") text += "\n"; continue; }
+        const b = blockOf(n.parentElement ?? root); if (b !== last) { text += "\uffff"; last = b; }
+        nodes.push(n); starts.push(text.length); text += n.data;
+      }
+      const say = new RegExp(word.trim().replace(/[\\^$.*+?()[\]{}|\/-]/g, "\\$&").replace(/\s+/g, "\\s+"), "giu"), r = document.createRange(); let i = 0;
+      for (let m; all.length < 1000 && (m = say.exec(text));) {
+        if (!m[0]) { say.lastIndex++; continue; }
+        const from = m.index, to = from + m[0].length;
+        while (i + 1 < nodes.length && starts[i + 1] <= from) i++;
+        let j = i; while (j + 1 < nodes.length && starts[j + 1] < to) j++;
+        r.setStart(nodes[i], Math.min(from - starts[i], nodes[i].data.length)); r.setEnd(nodes[j], to - starts[j]);
+        const at = r.getClientRects(); if (at.length && $.call($.style, nodes[i].parentElement ?? root, "visibility") === "visible") all.push([nodes[i], r.startOffset, nodes[j], r.endOffset, at[0].top, at[0].bottom, at[0].left]);
+      }
+    }
+    const old = finding;
+    if (word !== old.word) finding = { word, at: Math.max(0, all.findIndex((x) => x[5] > 0)), last: null }; else finding.at = all.length ? (finding.at + step + all.length) % all.length : 0;
     const e = all[finding.at];
-    if (e) { const r = rectOf(e); if (r.top < 0 || r.bottom > innerHeight) window.scrollTo(pageXOffset, pageYOffset + r.top - innerHeight / 3); }
-    return w ? `${all.length ? finding.at + 1 : 0} of ${all.length}` : "";
+    if (e) { const p = e[0].parentElement; if (p) bringUp(e); } else if (!word && old.last) { try { selectionOf(document).setBaseAndExtent(...old.last); } catch { } }
+    finding.last = e ? e.slice(0, 4) : null;
+    $.found(all.flatMap((x) => x.slice(0, 4)), finding.at);
+    return word.trim() ? `${all.length ? finding.at + 1 : 0} of ${all.length}` : "";
   },
   /** A key going down; `text` is what it types. Answers whether the page made use of it. */
   key(key, code, text, held, again) {
@@ -974,8 +1015,8 @@ const hooks = {
   menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e), at = [r.x, r.y, r.width, r.height];
     if (e.localName !== "select" && !e.list) return [...at, e.type === "color" ? -3 : -2, e.type, shownOf(e), e.min, e.max];
     choices = choicesOf(e);
-    if (!choices.length) return null;
-    return [...at, e.localName === "select" ? choices.findIndex((c) => c[1] === optionsOf(e)[e.selectedIndex]) : -1, ...choices.map(([name, o]) => (!o || shutOption(o) ? "\u0001" : "") + name)]; },
+    if (!choices.length && e.localName === "select") return null;
+    return [...at, e.localName === "select" ? choices.findIndex((c) => c[1] === optionsOf(e)[e.selectedIndex]) : -1.25, ...choices.map(([name, o]) => (!o || shutOption(o) ? "\u0001" : "") + name)]; },
   choose(i, text = "") {
     if (farChoice) { $.kin("choose", [text], [farChoice, i], []); farChoice = 0; return; }
     const e = chooser, o = choices[i]?.[1]; chooser = null; choices = [];
@@ -984,10 +1025,14 @@ const hooks = {
     const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
     e.value = v; tellChosen(e);
   },
-  judge() { judgeFields(); },
+  judge() { judgeFields(); }, badge() { fetchIcon(); },
+  /** Whether the page has something to say about being left, once the user has touched it. */
+  wary() { return touchedAt > 0 && windowsHere().some((w) => handlerOf(w, "beforeunload") || own.get(w)?.listeners?.get("beforeunload")?.length) ? "1" : ""; },
+  /** Lets the page say whether anything would be lost if it were left now. */
+  holds() { let held = ""; for (const w of windowsHere()) { const e = new BeforeUnloadEvent(own); of(e).trusted = true; if (!dispatch(w, e) || e.returnValue) held = "1"; } return held; },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
-  title() { return document.title; }, link() { if (fault && fault.e === focused) { const r = rectOf(focused), [x, y] = originOf(docOf(focused)); return `!${Math.round(r.left + x)} ${Math.round(r.bottom + y)} ${fault.text}`; } const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
+  title() { return document.title; }, link() { if (fault && fault.e === focused) { const r = rectOf(focused), [x, y] = originOf(docOf(focused)); return `!${Math.round(r.left + x)} ${Math.round(r.bottom + y)} ${fault.text}`; } const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return stage === "complete" ? iconUrl() : ""; },
 };
 dressAll();
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));

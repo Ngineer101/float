@@ -429,7 +429,7 @@ const sendForm = (form, by) => {
   const type = by?.hasAttribute("formenctype") ? by.formEnctype : form.enctype, target = pick("target", form.getAttribute("target")) ?? $.call($.query, doc, "base[target]")?.getAttribute("target") ?? "";
   const text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&");
   let url = action[0], body, kind;
-  if (/^(javascript|data):$/.test(action[1]) && method === "post") { /* these take nothing along */ } else if (method !== "post") { if (/^https?:|^file:|^data:/.test(url)) { const i = url.indexOf("#"), head = i < 0 ? url : url.slice(0, i), q = head.indexOf("?"); url = `${q < 0 ? head : head.slice(0, q)}?${text}${i < 0 ? "" : url.slice(i)}`; } }
+  if (/^(javascript|data):$/.test(action[1]) && method === "post") { /* these take nothing along */ } else if (method !== "post") { if (/^(https?|file|data|about):/.test(url)) { const i = url.indexOf("#"), head = i < 0 ? url : url.slice(0, i), q = head.indexOf("?"); url = `${q < 0 ? head : head.slice(0, q)}?${text}${i < 0 ? "" : url.slice(i)}`; } }
   else if (type === "multipart/form-data") { const [b, mark] = multipart(data, charset); body = b; kind = `multipart/form-data; boundary=${mark}`; }
   else if (type === "text/plain") { body = encodedAs(charset, list.map(([k, v]) => `${k}=${v}\r\n`).join("")); kind = type; } else { body = text; kind = type; }
   // Sending twice before the first has gone out sends only the last.
