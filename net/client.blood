@@ -10,7 +10,7 @@ priv const LONGEST_LINE: u64 = 256 * 1024
 priv const MOST_HEADERS: u64 = 1000
 
 /// A connection nobody uses just now.
-priv struct Idle { site: str, sock: http.Socket, since: u64 }
+priv struct Idle { site: str, sock: Pipe, since: u64 }
 
 /// Every connection there is, and what is needed to make more.
 pub struct Lines {
@@ -19,17 +19,17 @@ pub struct Lines {
     priv busy: Map<str, u64> = Map.new()
     /// Where hosts were found to be, and until when that holds.
     priv found: Map<str, (Vec<str>, u64)> = Map.new()
-    priv roots: Option<std.sync.Shared<tls.TrustStore>> = .None
+    priv roots: Trusting = Trusting {}
 }
 
 
 pub fn lines() -> std.sync.Shared<std.sync.Mutex<Lines>> { std.sync.Shared.new_mutex<Lines>(Lines {}) }
 
-pub fn hang_up(move p: std.sync.Shared<std.sync.Mutex<Lines>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn hang_up(move p: std.sync.Shared<std.sync.Mutex<Lines>>) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     std.sync.Shared.release_mutex_with<Lines>(move p, |move l: Lines| {
         let Lines { idle, roots, .. } = move l
-        for x in move idle { let Idle { sock, .. } = move x; sock.close_before(0) }
-        if move roots is .Some(r) { std.sync.Shared.release<tls.TrustStore>(move r) }
+        for x in move idle { let Idle { sock, .. } = move x; sock.close(0) }
+        roots.drop_all()
     })
 }
 
@@ -38,6 +38,8 @@ pub struct Trouble {
     pub why: str
     /// Whether that may only be because a connection had gone stale.
     stale: bool = false
+    /// Whether there was just nothing yet.
+    late: bool = false
 }
 
 /// How the end of a body is told.
@@ -64,7 +66,7 @@ pub struct Reply {
     pub status: u64
     pub text: str
     pub headers: Vec<(str, str)>
-    priv sock: http.Socket
+    priv sock: Pipe
     priv site: str
     priv rest: Rest
     priv coder: Coder
@@ -74,28 +76,17 @@ pub struct Reply {
 
 priv fn tell(why: str) -> Trouble { Trouble { why: why.clone() } }
 
-/// What is wrong with a certificate, in words for whoever waits for the page.
-priv fn cert_words(e: tls.CertError) -> str {
-    match e {
-        .Expired => "The site's certificate has expired",
-        .NotYetValid => "The site's certificate isn't valid yet",
-        .UnknownIssuer => "Nobody trusted vouches for the site's certificate",
-        .NameMismatch => "The certificate belongs to another site",
-        _ => "The site's certificate is no good",
-    }
-}
-
 /// The site a connection leads to.
 priv fn place_of(u: float.url.Url) -> str { "${u.scheme}://${u.host}:${if u.port.is_empty() { float.url.usual_port(u.scheme) } else { u.port.clone() }}" }
 
 /// Takes a connection that is left over, or room for a new one; neither when the site has enough.
-priv fn Lines.take(mut l: Lines, site: str, now: u64, anew: bool) -> (Option<http.Socket>, Vec<http.Socket>, bool) {
-    let old: Vec<http.Socket> = []
-    let found: Option<http.Socket> = .None
+priv fn Lines.take(mut l: Lines, site: str, now: u64, anew: bool) -> (Option<Pipe>, Vec<Pipe>, bool) {
+    let old: Vec<Pipe> = []
+    let found: Option<Pipe> = .None
     let all = std.mem.take(mut l.idle)
     for x in move all {
         let Idle { site: s, sock, since } = move x
-        if since + IDLE_NS < now || (anew && s == site) { old.push(move sock) } else if s == site && found is .None { let _none = std.mem.replace<Option<http.Socket>>(mut found, .Some(move sock)); if move _none is .Some(z) { old.push(move z) } } else { l.idle.push(Idle { site: s, sock: move sock, since }) }
+        if since + IDLE_NS < now || (anew && s == site) { old.push(move sock) } else if s == site && found is .None { let _none = std.mem.replace<Option<Pipe>>(mut found, .Some(move sock)); if move _none is .Some(z) { old.push(move z) } } else { l.idle.push(Idle { site: s, sock: move sock, since }) }
     }
     let n = l.busy.lookup(site) ?? 0
     let fits = found is .Some(_) || n < PER_SITE
@@ -126,49 +117,45 @@ priv fn whereis(p: std.sync.Shared<std.sync.Mutex<Lines>>, host: str, now: u64) 
 }
 
 /// The certificates to believe, read once.
-priv fn trusted(p: std.sync.Shared<std.sync.Mutex<Lines>>) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { Trouble } {
-    let have = std.sync.Shared.with_mutex<Lines, Option<std.sync.Shared<tls.TrustStore>>>(p, |mut l: Lines| if l.roots is .Some(r) { .Some(std.sync.Shared.share<tls.TrustStore>(r)) } else { .None })
-    if move have is .Some(r) { return r }
-    let store = tls.TrustStore.system() catch { _ => fail tell("There are no certificates on this computer to go by") }
-    let mine = std.sync.Shared.new<tls.TrustStore>(move store)
-    let copy = std.sync.Shared.share<tls.TrustStore>(mine)
-    let old = std.sync.Shared.with_mutex<Lines, Option<std.sync.Shared<tls.TrustStore>>>(p, |mut l: Lines| std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut l.roots, .Some(move copy)))
-    if move old is .Some(o) { std.sync.Shared.release<tls.TrustStore>(move o) }
-    mine
+priv fn trusted(p: std.sync.Shared<std.sync.Mutex<Lines>>) -> Trusting needs { Ssl, std.sys.TlsRoots } fails { Trouble } {
+    let have = std.sync.Shared.with_mutex<Lines, Trusting>(p, |mut l: Lines| l.roots.clone())
+    if have.ctx != 0 { return have }
+    let none = "There are no certificates on this computer to go by"
+    let mine = trusting(std.sys.TlsRoots.system_roots() catch { _ => fail tell(none) })
+    if mine.ctx == 0 { fail tell(none) }
+    // Another may have been quicker; there must only ever be one, since nobody counts who uses it.
+    let first = std.sync.Shared.with_mutex<Lines, Trusting>(p, |mut l: Lines| { if l.roots.ctx == 0 { l.roots = mine.clone() }; l.roots.clone() })
+    if first.ctx != mine.ctx { mine.drop_all() }
+    first
 }
 
 /// Makes a new connection.
-priv fn dial(p: std.sync.Shared<std.sync.Mutex<Lines>>, u: float.url.Url) -> http.Socket needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
+fn dial(p: std.sync.Shared<std.sync.Mutex<Lines>>, u: float.url.Url, brief: bool) -> Pipe needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
     let start = std.sys.Clock.now()
     let port = std.num.parse_u16(if u.port.is_empty() { float.url.usual_port(u.scheme) } else { u.port.clone() }) ?? 80
     let bare: str = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    let safe = u.scheme is "https" | "wss"
     let addrs = whereis(p, bare, start)?
     let i: u64 = 0
     for a in addrs {
         i += 1
         let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
         // The first of several must not use up everybody's time.
-        let secs: i64 = if i < addrs.len() { 5 } else { 20 }
+        let secs: i64 = if brief { 4 } else if i < addrs.len() { 5 } else { 20 }
         let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(std.os.Timespec { sec: secs, nsec: 0 })) catch { _ => continue }
-        if u.scheme != "https" { return http.Socket.from_fd(move fd) catch { _ => fail tell("The site can't be reached") } }
-        std.sys.Net.set_nonblocking(fd, true) catch { _ => { std.sys.Net.close(move fd) ?? (); continue } }
-        let name = tls.ServerName.parse(bare) catch { _ => { std.sys.Net.close(move fd) ?? (); fail tell("This is no name for a site") } }
-        let roots = trusted(p) catch { e => { std.sys.Net.close(move fd) ?? (); fail e } }
-        let client = tls.Client.from_shared(name, move roots, ["http/1.1"], [])
-        let seed: [u8; 32] = [0; 32]
-        let salt = std.sys.Random.bytes(32) catch { _ => { client.close(); std.sys.Net.close(move fd) ?? (); fail tell("This computer has no chance to offer") } }
-        for k in 0..32 { seed[k] = salt[k] }
-        let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
-        client.close()
-        return http.Socket.handshake(move hs, std.sys.Clock.now() + 20_000_000_000) catch {
-            tls.Error.Cert { fault, .. } => fail tell(cert_words(fault)),
-            // What a site says when there is no way to be secure that both know.
-            tls.Error.Alert { code, .. } => fail tell(if code == 70 || code == 40 { "The site only knows ways to be secure that Float doesn't" } else { "The site refused a secure connection (alert $code)" }),
-            tls.Error.Truncated { .. } => fail tell("The site hung up"),
-            tls.Error.Io { .. } => fail tell("The connection was lost"),
-            tls.Error.Protocol { .. } => fail tell("There is no secure connection to the site"),
-            std.sys.IoError { .. } => fail tell("The site hung up"),
-        }
+        let made = pipe(move fd) catch { _ => continue }
+        if !safe { return made }
+        let t = trusted(p) catch { e => { made.close(0); fail e } }
+        made.secure(t, bare, std.sys.Clock.now() + if brief { 6_000_000_000 } else { 20_000_000_000 }) catch { e => {
+            made.close(0)
+            match e {
+                .Stranger { why } => fail tell(why),
+                .Unsafe => fail tell("The site only knows ways to be secure that are no longer safe"),
+                .Late => fail tell("The site took too long to answer"),
+                _ => fail tell("The site hung up"),
+            }
+        } }
+        return made
     }
     fail tell("The site can't be reached")
 }
@@ -211,17 +198,18 @@ fn first_line(l: str) -> Option<(u64, str, bool)> {
     let at = (try l.find(" ")).ok() ?? (return .None)
     let more: str = l[at..].clone()
     more = more.trim_start().clone()
-    if more.len() < 3 { return .None }
+    // Whatever a site says may be cut anywhere but in the middle of a letter.
+    if more.len() < 3 || !more.is_char_boundary(3) { return .None }
     let n = std.num.parse_u64(more[..3].clone()) ?? (return .None)
     if n < 100 { return .None }
     let word: str = more[3..].clone()
     .Some((n, word.trim().clone(), l.starts_with("HTTP/1.0")))
 }
 
-priv fn read_head(mut s: http.Socket, until: u64) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+priv fn read_head(mut s: Pipe, until: u64) -> Head needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
     let first = true
     loop {
-        let line = s.read_line(LONGEST_LINE, until) catch { std.sys.IoError { kind, .. } => fail Trouble { why: if kind is .TimedOut { "The site took too long to answer" } else { "The site hung up without an answer" }, stale: first && !(kind is .TimedOut) }, _ => fail Trouble { why: "The site hung up without an answer", stale: first } }
+        let line = s.read_line(LONGEST_LINE, until) catch { Snag.Late => fail tell("The site took too long to answer"), _ => fail Trouble { why: "The site hung up without an answer", stale: first } }
         let .Some(l) = line else { fail Trouble { why: "The site hung up without an answer", stale: first } }
         first = false
         let words = letters(l)
@@ -277,24 +265,27 @@ fn length_of(h: Vec<(str, str)>) -> Option<u64> fails { Trouble } {
 }
 
 /// Sends a request and reads the answer as far as its body.
-pub fn open(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> Reply needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
+pub fn open(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> Reply needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
     let u = float.url.parse(a.url, .None) ?? fail tell("This is not an address")
     let site = place_of(u)
     let anew = false
+    // One that is only a try mustn't take long.
+    let brief = false
+    for h in a.headers { if h.0 == "float-brief" { brief = true } }
     loop {
         let nap: u64 = 1
-        let reused: Option<http.Socket> = .None
+        let reused: Option<Pipe> = .None
         loop {
             let now = std.sys.Clock.now()
-            let (got, old, fits) = std.sync.Shared.with_mutex<Lines, (Option<http.Socket>, Vec<http.Socket>, bool)>(p, |mut l: Lines| l.take(site, now, anew))
-            for x in move old { x.close_before(0) }
-            if fits { let none = std.mem.replace<Option<http.Socket>>(mut reused, move got); if move none is .Some(z) { z.close_before(0) }; break }
-            if move got is .Some(z) { z.close_before(0) }
+            let (got, old, fits) = std.sync.Shared.with_mutex<Lines, (Option<Pipe>, Vec<Pipe>, bool)>(p, |mut l: Lines| l.take(site, now, anew))
+            for x in move old { x.close(0) }
+            if fits { let none = std.mem.replace<Option<Pipe>>(mut reused, move got); if move none is .Some(z) { z.close(0) }; break }
+            if move got is .Some(z) { z.close(0) }
             std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
             nap = std.num.min(nap * 2, 20)
         }
         let used = reused is .Some(_)
-        let s = match move reused { .Some(x) => x, .None => dial(p, u) catch { e => { free(p, site); fail e } } }
+        let s = match move reused { .Some(x) => x, .None => dial(p, u, brief) catch { e => { free(p, site); fail e } } }
         let until = std.sys.Clock.now() + 300_000_000_000
         let sent = head_bytes(a, u)
         // What is short goes out in one piece.
@@ -307,13 +298,13 @@ pub fn open(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> Rep
         let head = try read_head(mut s, until)
         match move head {
             .Err(e) => {
-                s.close_before(0)
+                s.close(0)
                 free(p, site)
                 if used && (e.stale || fault is .Some(_)) { anew = true; continue }
                 fail e
             },
             .Ok(h) => {
-                let size = length_of(h.headers) catch { e => { s.close_before(0); free(p, site); fail e } }
+                let size = length_of(h.headers) catch { e => { s.close(0); free(p, site); fail e } }
                 let said = low(header_of(h.headers, "connection"))
                 let bare = a.method == "HEAD" || h.status is 101 | 204 | 205 | 304
                 let rest: Rest = if bare { .Over } else if low(header_of(h.headers, "transfer-encoding")).contains("chunked") { .Pieces { left: 0, first: true } } else { match size { .Some(n) => if n == 0 { .Over } else { .Count { left: n } }, .None => .Open } }
@@ -335,7 +326,7 @@ pub fn open(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> Rep
 pub enum More { Piece { data: Vec<u8> }, End, Wait }
 
 /// Reads some more of the body, waiting no longer than `ms`.
-pub fn Reply.more(mut r: Reply, ms: u64) -> More needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+pub fn Reply.more(mut r: Reply, ms: u64) -> More needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
     let until = std.sys.Clock.now() + ms * 1_000_000
     let raw = std.bytes.Bytes.new()
     let want: u64 = match r.rest {
@@ -350,7 +341,7 @@ pub fn Reply.more(mut r: Reply, ms: u64) -> More needs { std.sys.Net, std.sys.Po
                 // The end of the piece before, and then the size of the next.
                 let line = ""
                 loop {
-                    let got = r.sock.read_line(LONGEST_LINE, until) catch { std.sys.IoError { kind, .. } => { if kind is .TimedOut { return .Wait }; fail tell("The connection was lost") }, _ => fail tell("The connection was lost") }
+                    let got = r.sock.read_line(LONGEST_LINE, until) catch { Snag.Late => return .Wait, _ => fail tell("The connection was lost") }
                     let .Some(b) = got else { fail tell("The site hung up in the middle of its answer") }
                     line = letters(b)
                     if !begun && line.is_empty() { begun = true; r.rest = .Pieces { left: 0, first: true }; continue }
@@ -371,7 +362,7 @@ pub fn Reply.more(mut r: Reply, ms: u64) -> More needs { std.sys.Net, std.sys.Po
     }
     let open_end = r.rest is .Open
     let got: u64 = r.sock.read(mut raw, want, until) catch {
-        std.sys.IoError { kind, .. } => { if kind is .TimedOut { return .Wait }; if open_end { 0 } else { fail tell("The connection was lost") } },
+        Snag.Late => return .Wait,
         // A site that doesn't say how much there is may also just leave without a word.
         _ => if open_end { 0 } else { fail tell("The connection was lost") },
     }
@@ -420,19 +411,19 @@ priv fn finish(mut r: Reply) -> More fails { Trouble } {
 }
 
 /// Lets go of an answer; a connection with nothing left on it is kept for later.
-pub fn finished(p: std.sync.Shared<std.sync.Mutex<Lines>>, move r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn finished(p: std.sync.Shared<std.sync.Mutex<Lines>>, move r: Reply) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Reply { sock, site, rest, keeps, .. } = move r
-    let good = keeps && rest is .Over && sock.buffered() == 0
+    let good = keeps && rest is .Over && sock.held() == 0
     let now = std.sys.Clock.now()
-    let back: Option<http.Socket> = std.sync.Shared.with_mutex<Lines, Option<http.Socket>>(p, |mut l: Lines| {
+    let back: Option<Pipe> = std.sync.Shared.with_mutex<Lines, Option<Pipe>>(p, |mut l: Lines| {
         l.free(site)
         if good && l.idle.len() < MOST_IDLE { l.idle.push(Idle { site: site.clone(), sock: move sock, since: now }); .None } else { .Some(move sock) }
     })
-    if move back is .Some(x) { x.close_before(if good { std.sys.Clock.now() + 50_000_000 } else { 0 }) }
+    if move back is .Some(x) { x.close(if good { std.sys.Clock.now() + 50_000_000 } else { 0 }) }
 }
 
 /// A whole answer to one request.
-fn whole(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> float.page.Answer needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+fn whole(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> float.page.Answer needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let r = open(p, a) catch { e => return float.page.failed(a.url, e.why) }
     let out = r.head(a.url)
     loop {
@@ -500,6 +491,7 @@ test "the first line of an answer" {
     assert first_line("HTTP/1.0 200") == .Some((200, "", true))
     assert first_line("hello") is .None
     assert first_line("HTTP/1.1 x") is .None
+    assert first_line("HTTP/1.1 20é OK") is .None
 }
 
 test "how long an answer is" {

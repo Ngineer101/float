@@ -429,8 +429,12 @@ priv fn Parser.put(mut p: Parser, id: u32, spot: Place) {
     p.doc.insert(spot.parent, id, spot.before)
 }
 
+/// How deep a document can be written. What is deeper ends up side by side, as in other browsers.
+priv const DEEPEST: u64 = 512
+
 priv fn Parser.open_ns(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, ns: float.dom.Ns) -> u32 {
     let spot = p.place(float.dom.NIL)
+    if p.stack.len() > DEEPEST && p.doc.nodes[spot.parent].parent != float.dom.NIL { spot = Place { parent: p.doc.nodes[spot.parent].parent, before: float.dom.NIL } }
     let id = p.doc.element(name, ns, attrs.clone())
     p.put(id, spot)
     if p.form != float.dom.NIL && ns is .Html && belongs(name) && !p.doc.has_attr(id, "form") && !p.in_a_template() {

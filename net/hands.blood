@@ -99,7 +99,7 @@ pub fn Office.stop(o: Office) {
     std.sync.Channel.close<Order>(o.urgent)
 }
 
-pub fn Office.close(move o: Office) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Office.close(move o: Office) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Office { desk, orders, urgent, pool } = move o
     hang_up(move pool)
     let Desk { bell, .. } = std.sync.Mutex.into_inner(move desk)
@@ -138,15 +138,15 @@ priv fn Office.report(o: Office, room: u64, id: u64, move news: News) {
 }
 
 /// Does what is ordered until the office stops.
-pub fn Office.work(o: Office) needs { std.tasks.Tasks, std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn Office.work(o: Office) needs { std.tasks.Tasks, std.sys.Fs, http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     std.tasks.parallel_for(HANDS, |i: u64| o.hand(i < QUICK))
 }
 
-priv fn Office.hand(o: Office, quick: bool) needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn Office.hand(o: Office, quick: bool) needs { std.sys.Fs, http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if quick { o.serve_all(o.urgent) } else { o.serve_all(o.orders) }
 }
 
-priv fn Office.serve_all(o: Office, orders: std.sync.Channel<Order>) needs { std.sys.Fs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn Office.serve_all(o: Office, orders: std.sync.Channel<Order>) needs { std.sys.Fs, http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
         let x = std.sync.Channel.recv<Order>(orders) catch { _ => return }
         let Order { room, id, work } = move x
@@ -170,7 +170,7 @@ priv fn outlives(w: Work) -> bool { if w is .Stream { ask } { for h in ask.heade
 priv fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
 
 /// `Net.load`, holding on to what is shared only between the steps.
-priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let trips: Vec<Trip> = []
     for a in asks { trips.push(start(a)) }
     loop {
@@ -192,7 +192,7 @@ priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Ans
 }
 
 /// Fetches one file and hands it on piece by piece.
-priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let t = start(ask)
     let lasts_on = t.how.lasting
     loop {
@@ -208,12 +208,25 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
             if t.done is .Some(d) { o.whole(room, id, t.marked(d)); return }
             continue
         }
-        let r = open(o.pool, a) catch { e => { o.whole(room, id, float.page.failed(a.url, e.why)); return } }
+        let r = open(o.pool, a) catch { e => { if t.falls_back() { continue }; o.whole(room, id, float.page.failed(a.url, e.why)); return } }
         let got = r.head(a.url)
         o.desk.with { mut d => { d.net.arrived(mut t, a, got.clone(), now, false); if got.status is 301 | 302 | 303 | 307 | 308 && a.method == "GET" { d.net.keep(a, got, now) } } }
         let .Some(done) = t.done else { o.rest(move r); continue }
         let d = t.marked(done)
         if d.status == 0 || is_blank(d) || (got.status == 304 && d.status != 304) { finished(o.pool, move r); o.whole(room, id, d); return }
+        if t.unsure {
+            // Nothing is passed on before it is clear what it is.
+            let bad = ""
+            loop {
+                let m = r.more(60_000) catch { e => { bad = e.why; break } }
+                match move m { .Piece { data } => { for b in data { d.body.push(b) } }, .End => break, .Wait => { bad = "The site took too long to answer"; break } }
+                if d.body.len() > LARGEST { bad = "The file is too large"; break }
+            }
+            finished(o.pool, move r)
+            if bad.is_empty() && is_theirs(d.body) { bad = WALLED }
+            o.whole(room, id, if bad.is_empty() { d } else { float.page.failed(a.url, bad) })
+            return
+        }
         o.report(room, id, .Head { answer: d.clone() })
         let keep: Vec<u8> = []
         let small = true
@@ -242,7 +255,7 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
 }
 
 /// Reads what little may be left of an answer nobody needs, so that its connection can be used again.
-priv fn Office.rest(o: Office, move r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Office.rest(o: Office, move r: Reply) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for _ in 0..8 { let m = r.more(100) catch { _ => break }; if m is .End | .Wait { break } }
     finished(o.pool, move r)
 }
@@ -261,9 +274,11 @@ priv fn Office.whole(o: Office, room: u64, id: u64, d: float.page.Answer) {
 priv fn Office.gone(o: Office, room: u64, id: u64, why: str) { o.report(room, id, .Shut { code: 1006.0, reason: why.clone(), clean: false }) }
 
 /// Opens a web socket and passes on what comes and goes until one side has had enough.
-priv fn Office.talk(o: Office, room: u64, id: u64, ask: float.page.Ask, protocols: Vec<str>) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn Office.talk(o: Office, room: u64, id: u64, ask: float.page.Ask, protocols: Vec<str>) needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let to = float.url.parse(ask.url, .None) ?? float.url.Url {}
     let page = float.url.parse(ask.from, .None) ?? float.url.Url {}
+    let strict = o.desk.with { mut d => d.net.vows.hold(to.host, now_ms()) }
+    if to.scheme == "ws" && strict { to.scheme = "wss"; if to.port == "80" { to.port = "" } }
     // The same rules hold as for the page's other requests.
     let as_web = Url_as_web(to)
     if !(to.scheme is "ws" | "wss") { o.gone(room, id, "this is no web socket"); return }
@@ -276,45 +291,43 @@ priv fn Office.talk(o: Office, room: u64, id: u64, ask: float.page.Ask, protocol
     if !jar.is_empty() { heads.push(("Cookie", jar)) }
     to.hash = ""
     // Blood's web sockets offer one protocol at a time, so each of them gets its turn.
-    let conn: Option<http.WsConn> = .None
+    let conn: Option<Chat> = .None
     let fault = ""
     for i in 0..std.num.max(protocols.len(), 1) {
         let wants: Option<str> = if i < protocols.len() { .Some(protocols[i].clone()) } else { .None }
-        let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 20_000, client: http.WsClientConfig { max_frame_bytes: 64 * 1024 * 1024, max_message_bytes: 64 * 1024 * 1024 } }
-        let c = http.WsConn.connect(to.show(), heads, wants, dial) catch { e => { fault = "$e"; continue } }
-        let old = std.mem.replace<Option<http.WsConn>>(mut conn, .Some(move c))
-        if move old is .Some(x) { (move x).abort() }
+        let c = chat(o.pool, to, heads, wants) catch { e => { fault = e.why.clone(); continue } }
+        let old = std.mem.replace<Option<Chat>>(mut conn, .Some(move c))
+        if move old is .Some(x) { (move x).drop_it() }
         break
     }
     let .Some(c) = move conn else { o.gone(room, id, fault); return }
-    o.report(room, id, .Open { protocol: c.protocol_cloned() ?? "" })
+    o.report(room, id, .Open { protocol: c.protocol.clone() })
     let nap: u64 = 4
     loop {
-        if !o.wanted(room, id) { c.close(http.WsClose.Status { code: 1001, reason: "" }, 500); return }
+        if !o.wanted(room, id) { c.bye(http.WsClose.Status { code: 1001, reason: "" }, 500); return }
         let out: Vec<Letter> = o.desk.with { mut d => d.letters.remove(id) ?? [] }
         if out.len() > 0 { nap = 4 }
         for l in move out {
             let by = std.sys.Clock.now() + 30_000_000_000
             match move l {
-                .Text { data } => c.send_text(data, by) catch { _ => { c.abort(); o.gone(room, id, ""); return } },
-                .Data { data } => c.send_binary(data, by) catch { _ => { c.abort(); o.gone(room, id, ""); return } },
+                .Text { data } => c.say(.Some(data), [], by) catch { _ => { c.drop_it(); o.gone(room, id, ""); return } },
+                .Data { data } => c.say(.None, data, by) catch { _ => { c.drop_it(); o.gone(room, id, ""); return } },
                 .Bye { code, reason } => {
-                    c.close(if code == 0 { http.WsClose.NoStatus } else { http.WsClose.Status { code: code.to_u16(), reason: reason.clone() } }, 5000)
+                    c.bye(if code == 0 { http.WsClose.NoStatus } else { http.WsClose.Status { code: code.to_u16(), reason: reason.clone() } }, 5000)
                     o.report(room, id, .Shut { code: if code == 0 { 1005.0 } else { code.to_f64() }, reason, clean: true })
                     return
                 },
             }
         }
-        let ev = c.next_event(std.sys.Clock.now() + nap * 1_000_000) catch {
-            http.WsConnError.Transport(http.FetchError.Timeout {}) => { nap = std.num.min(nap * 2, 40); continue },
-            _ => { c.abort(); o.gone(room, id, ""); return },
+        let ev = c.next(std.sys.Clock.now() + nap * 1_000_000) catch {
+            e => { if e.late { nap = std.num.min(nap * 2, 40); continue }; c.drop_it(); o.gone(room, id, ""); return },
         }
         nap = 4
         match move ev {
             .Some(.Message(.Text(t))) => o.report(room, id, .Said { text: true, data: std.bytes.of_str(t) }),
             .Some(.Message(.Binary(b))) => o.report(room, id, .Said { text: false, data: b }),
             .Some(.Closed(how)) => {
-                c.abort()
+                c.drop_it()
                 match how {
                     .Clean(.Status { code, reason }) => o.report(room, id, .Shut { code: code.to_f64(), reason, clean: true }),
                     .Clean(.NoStatus) => o.report(room, id, .Shut { code: 1005.0, reason: "", clean: true }),
@@ -322,7 +335,7 @@ priv fn Office.talk(o: Office, room: u64, id: u64, ask: float.page.Ask, protocol
                 }
                 return
             },
-            .None => { c.abort(); o.gone(room, id, ""); return },
+            .None => { c.drop_it(); o.gone(room, id, ""); return },
             _ => {},
         }
     }

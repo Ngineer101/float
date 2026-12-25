@@ -11,6 +11,7 @@ priv const USAGE: str = """
       --private         forget everything when the window closes
       --full            draw the whole page, not only the first screen
       --rects           print where every element is
+      --text            print the page's words
     """
 
 priv struct Options {
@@ -22,6 +23,7 @@ priv struct Options {
     scale: f64 = 0.0
     private_: bool = false
     rects: bool = false
+    text: bool = false
 }
 
 priv fn read_options(args: Vec<str>) -> Option<Options> {
@@ -51,6 +53,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
             "--private" => { o.private_ = true },
             "--full" => { o.full = true },
             "--rects" => { o.rects = true },
+            "--text" => { o.text = true },
             _ => {
                 if args[i].starts_with("--") { return .None }
                 o.target = args[i].clone()
@@ -58,7 +61,7 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
         }
         i += 1
     }
-    if o.w == 0 || o.h == 0 || (o.target.is_empty() && (o.rects || !o.png.is_empty())) { .None } else { .Some(o) }
+    if o.w == 0 || o.h == 0 || (o.target.is_empty() && (o.rects || o.text || !o.png.is_empty())) { .None } else { .Some(o) }
 }
 
 /// Turns what was typed into an address.
@@ -71,16 +74,17 @@ priv fn address(target: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Shows a window, if the arguments ask for one. Answers whether they did.
-priv fn window(o: Options) -> bool needs { float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    if !o.png.is_empty() || o.rects { return false }
+priv fn window(o: Options) -> bool needs { float.host.Cage, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if !o.png.is_empty() || o.rects || o.text { return false }
     let user = std.sys.Env.var("HOME") ?? "/tmp"
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"
     let url = if o.target.is_empty() { float.ui.BLANK } else { address(o.target) }
     let home = "$data/float"
     if o.private_ {
         let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-        home = "$run/float-private-${std.sys.Process.pid()}"
-        std.sys.Fs.remove_tree(home) ?? ()
+        // Others may write there, so nobody can know the name beforehand.
+        home = "$run/float-private-"
+        for b in std.sys.Random.bytes(12) ?? [] { home.push("${b.to_u64()}") }
     }
     let bad = ""
     float.ui.browse(float.ui.Browsing { url, w: o.w, h: o.h, home: home.clone(), saves: "$user/Downloads", user, scale: o.scale, private_: o.private_ }) catch { float.ui.NoDisplay { why } => { bad = why.clone() } }
@@ -96,18 +100,20 @@ pub fn main() fails { std.sys.IoError } {
     let proxy = float.net.Proxy {}
     let trust = ""
     let hosts = ""
-    provide { std.sys.Host } { args = std.os.args(); proxy = float.net.read_proxy(); trust = std.sys.Env.var("SSL_CERT_FILE") ?? ""; hosts = std.sys.Fs.read_text("/etc/hosts") ?? "" }
+    let told: Vec<str> = []
+    provide { std.sys.Host } { args = std.os.args(); proxy = float.net.read_proxy(); trust = std.sys.Env.var("SSL_CERT_FILE") ?? ""; hosts = std.sys.Fs.read_text("/etc/hosts") ?? ""; for k in ["HOME", "XDG_CACHE_HOME", "PATH"] { if std.sys.Env.var(k) is .Some(v) { told.push("$k=$v") } } }
+    provide { float.host.Cage } { float.host.make_room() }
     let road = float.net.road(move proxy, hosts)
     defer std.sync.Shared.release_mutex<float.net.Road>(move road)
     let pool = float.net.lines()
-    defer { provide { std.sys.Host } { float.net.hang_up(move pool) } }
+    defer { provide { std.sys.Host, float.net.Ssl } { float.net.hang_up(move pool) } }
     if args.len() == 2 && args[0] == "--page-process" {
         provide { std.sys.Host, float.host.Cage } { float.host.page_main(args[1]) }
         return
     }
     if args.len() == 4 && args[0] == "--tab-process" {
-        provide { std.sys.Host, float.host.Cage, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
-            provide { float.net.Live(pool) } { float.host.keeper_main(args[1], args[2], args[3]) }
+        provide { std.sys.Host, float.host.Cage, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
+            provide { float.net.Live(pool) } { float.host.keeper_main(args[1], args[2], args[3], told) }
         }
         return
     }
@@ -115,8 +121,8 @@ pub fn main() fails { std.sys.IoError } {
         provide { std.sys.Host } { std.sys.Stdio.eprintln(USAGE); std.sys.Process.exit(2) }
         return
     }
-    provide { std.sys.Host, float.page.Files } { if window(o) { return } }
-    provide { std.sys.Host, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
+    provide { std.sys.Host, float.host.Cage, float.page.Files } { if window(o) { return } }
+    provide { std.sys.Host, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
         let url = address(o.target)
         let k = if o.scale > 0.0 { o.scale } else { 1.0 }
         let screen = float.css.Screen { width: o.w.to_f64(), height: o.h.to_f64(), zoom: k }
@@ -125,6 +131,7 @@ pub fn main() fails { std.sys.IoError } {
             tab.settle(5000.0)
             for _ in 0..20 { if tab.follow() { tab.settle(5000.0) } else { break } }
             for line in tab.vm.console { std.sys.Stdio.eprintln(line) }
+            if o.text { std.sys.Stdio.write_out("${tab.ask("words")}\n")?; if o.png.is_empty() && !o.rects { return } }
             if o.rects {
                 let p = tab.page()
                 let at = p.doc.next_in(float.dom.ROOT, float.dom.ROOT)

@@ -165,12 +165,15 @@ pub struct Browsing {
 }
 
 /// Runs the browser until its window closes.
-pub fn browse(b: Browsing) needs { float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { NoDisplay } {
+pub fn browse(b: Browsing) needs { float.host.Cage, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { NoDisplay } {
     let home = b.home.clone()
     let win = open(b.w, b.h, if b.private_ { "Float (private)" } else { "Float" })?
     let scale = if b.scale > 0.0 { b.scale } else { win.density() }
     if (try home.rfind("/")).ok() is .Some(i) { std.sys.Fs.make_dir_all(home[..i]) ?? () }
-    for dir in [home.clone(), "$home/sites", "$home/run"] { std.sys.Fs.create_dir_mode(dir, 0o700) ?? () }
+    float.host.write_privately()
+    // A folder that is there already may be somebody's trap.
+    if b.private_ { std.sys.Fs.create_dir_mode(home, 0o700) catch { _ => { win.close(); fail NoDisplay { why: "$home can't be made" } } } }
+    for dir in [home.clone(), "$home/sites", "$home/run"] { float.host.close_folder(dir) }
     tidy("$home/run")
     float.host.note_fonts()
     forget("$home/cookies")

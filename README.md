@@ -2,19 +2,21 @@
 
 A small web browser written from scratch in [Blood](https://github.com/anomalyco/blood): its own
 HTML and CSS engines, layout, painting, JavaScript and WebAssembly, networking and window. No other
-browser's code is inside.
+browser's code is inside. For TLS it uses the system's OpenSSL.
 
 It is an experiment. It shows many real pages well, but it has not been audited, and it lacks
-things listed below. Don't trust it with anything that matters.
+things listed below. Don't trust it with anything that matters; [SECURITY.md](SECURITY.md) says what
+protects you and what doesn't yet.
 
 ## Build and run
 
-With Blood 0.0.22, on Linux with X11:
+With Blood 0.0.22 and OpenSSL 3 (`apt install libssl-dev`), on Linux with X11:
 
     blood build -o float
     ./float https://example.com
     ./float --private
     ./float --png page.png --full https://example.com
+    ./float --text https://example.com
 
 `./float --help` lists the rest. What it remembers is in `~/.local/share/float`.
 
@@ -67,7 +69,9 @@ that were taken:
 | Addresses | 10,304 | 10,793 |
 | Streams | 1,442 | 1,494 |
 | Fetch and CORS | 2,821 | 3,011 |
-| Cookies | 618 | 658 |
+| XHR and event streams | 1,478 | 1,590 |
+| Cookies | 803 | 845 |
+| WebSockets | 973 | 1,019 |
 | IndexedDB | 1,592 | 1,633 |
 | WebAssembly's JavaScript side | 1,042 | 1,171 |
 | DOM | 4,211 | 4,753 |
@@ -91,7 +95,8 @@ and tests that stop early count only what they reported. It is no score for all 
 
 ## What is missing
 
-- **Security**: Blood's own TLS is used, which has not been audited, and only version 1.3 works.
+- **Security**: no audit, no updates, and more in [SECURITY.md](SECURITY.md).
+- **macOS**: planned; neither the window nor the sandbox exists for it yet.
 - **Media**: no audio, video, AVIF or WebGL.
 - **Network**: HTTP/1.1 only; no service workers or WebRTC.
 - **Layout**: no vertical writing, 3D transforms or printing; tables and some of grid differ from
@@ -106,4 +111,6 @@ and tests that stop early count only what they reported. It is no score for all 
 - `text/breaks_table.blood` and other tables of characters: from Unicode's data, in part by way of
   [node-unicode-data](https://github.com/node-unicode/node-unicode-data) (MIT).
 - `web/editor.js`: from web-platform-tests (3-Clause BSD; its text is in the file).
+- `net/suffixes.blood`: the [Public Suffix List](https://publicsuffix.org) (MPL 2.0), by way of
+  `tools/suffixes.py`.
 - `testdata`: see `testdata/README.md`.

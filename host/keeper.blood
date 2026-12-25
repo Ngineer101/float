@@ -63,12 +63,15 @@ pub struct Keeper {
     home: str
     /// Where files are saved.
     saves: str
+    /// All that a page's process hears of the browser's environment: where to find fonts.
+    told: Vec<str> = []
     /// What has been asked for and is not here yet, by the order's number.
     errands: Map<u64, Errand> = Map.new()
     /// The order for the page to come.
     going: u64 = 0
     next: u64 = 1
     cookies_at: i64 = 0
+    vows_at: i64 = 0
     past: Vec<Stop> = []
     at: u64 = 0
     next_room: u64 = 1
@@ -114,20 +117,23 @@ priv enum Errand {
 }
 
 /// Runs a tab for the window listening at `path`.
-pub fn keeper_main(path: str, home: str, saves: str) needs { float.page.Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
+pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>) needs { float.page.Web, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
     die_with_parent()
+    write_privately()
     let o = float.net.office()
     scope {
         let hands = fork { o.work() }
-        keep_tab(o, path, home, saves) catch { e => std.sys.Stdio.eprintln("float: $e") }
+        keep_tab(o, path, home, saves, told) catch { e => std.sys.Stdio.eprintln("float: $e") }
         o.stop()
         let _ = hands.join()
     }
     (move o).close()
 }
 
-fn keep_tab(o: float.net.Office, path: str, home: str, saves: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str>) needs { Cage, float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let program = std.sys.Process.self_path()?
+    // It holds everybody's cookies.
+    hide_memory()
     let fd = std.sys.Unix.connect(path)?
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let own = "$path-${std.sys.Process.pid()}"
@@ -135,7 +141,7 @@ fn keep_tab(o: float.net.Office, path: str, home: str, saves: str) needs { float
     let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close(move fd) ?? (); std.sys.Net.close(move listener) ?? (); fail e } }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
     o.listen(mut poller)
-    let k = Keeper { shell: wire(move fd), poller: move poller, listener: move listener, path: own.clone(), program, home: home.clone(), saves: saves.clone(), popups: std.sys.Fs.exists("$home/popups") ?? false }
+    let k = Keeper { shell: wire(move fd), poller: move poller, listener: move listener, path: own.clone(), program, home: home.clone(), saves: saves.clone(), told: told.clone(), popups: std.sys.Fs.exists("$home/popups") ?? false }
     while !k.quitting && !k.shell.broken { k.round(o) }
     k.clear(o)
     let Keeper { shell, rooms, poller: p, listener: l, .. } = move k
@@ -296,13 +302,13 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
     match g.kind {
         'L' => {
             let asks: Vec<float.page.Ask> = []
-            for _ in 0..std.num.min(g.whole(), 4096) { asks.push(fair(g.ask(), page, k.rooms[r].cross)) }
+            for _ in 0..std.num.min(g.whole(), 4096) { asks.push(humble(g.ask(), page, k.rooms[r].cross)) }
             k.cookies(o)
             o.order(float.net.Order { room, id: room << 32, work: .Fetch { asks } }, true)
         },
         'l' => {
             let n = number(mut g)
-            let a = fair(g.ask(), page, k.rooms[r].cross)
+            let a = humble(g.ask(), page, k.rooms[r].cross)
             if a.url.starts_with("kept:") { k.shelf(r, n, a); return }
             k.cookies(o)
             // What is sent for good outlives its page, and nobody hears of its answer.
@@ -340,7 +346,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
                 let now = float.page.Web.now()
                 let lines = g.texts()
                 let cross = k.rooms[r].cross
-                m.text(o.desk.with { mut d => { for line in lines { let i = (try line.find("\n")).ok() ?? 0; let at = if may_be(page, line[..i]) { line[..i].clone() } else { page.clone() }; d.net.jar.set(line[i + 1..], float.url.parse(at, .None) ?? float.url.Url {}, now, true, cross) }; d.net.jar.seen(from, now, cross).save(now) } })
+                m.text(o.desk.with { mut d => { for line in lines { let i = (try line.find("\n")).ok() ?? (continue); let at = if may_be(page, line[..i]) { line[..i].clone() } else { page.clone() }; d.net.jar.set(line[i + 1..], float.url.parse(at, .None) ?? float.url.Url {}, now, true, cross) }; d.net.jar.seen(from, now, cross).save(now) } })
                 if lines.len() > 0 { k.cookies(o) }
             } else { m.text("") }
             k.rooms[r].wire.queue(move m)
@@ -379,6 +385,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
             let a = g.ask()
             a.from = page
             a.headers = manners_of(a)
+            a.kind = form_kind(a.kind)
             a.script = false
             k.go(o, a, if g.flag() { .Replace } else { .New })
         },
@@ -567,6 +574,8 @@ fn Keeper.frame_go(mut k: Keeper, o: float.net.Office, i: u64, ask: float.page.A
     k.stay(o, i)
     let a = fair(ask, ask.from, cross)
     a.script = false
+    a.kind = form_kind(a.kind)
+    a.headers.retain(|h| h.0.starts_with("float-") || (std.text.ascii_lower_str(h.0) == "content-type" && form_kind(h.1) == h.1))
     a.headers.push(("float-kind", "frame"))
     k.seats[i].going = k.send(o, a, .Frame { seat: k.seats[i].id, got: float.page.Answer { url: "" } })
     k.busy()
@@ -806,6 +815,22 @@ priv fn fair(a: float.page.Ask, page: str, cross: bool) -> float.page.Ask {
     if cross { out.headers.push(("float-cross", "1")) }
     out
 }
+
+/// The same for files a page uses without its scripts reading them. These are only ever asked for, never
+/// sent, and nothing else goes along: whatever is not said by a script needs no other site's consent.
+priv fn humble(a: float.page.Ask, page: str, cross: bool) -> float.page.Ask {
+    let out = fair(a, page, cross)
+    if out.script || out.url.starts_with("kept:") { return out }
+    out.method = "GET"
+    out.body = []
+    out.kind = ""
+    out.headers.retain(|h| h.0.starts_with("float-"))
+    for i in 0..out.headers.len() { if out.headers[i].0 == "float-kind" && out.headers[i].1 == "frame" { out.headers[i] = ("float-kind", "") } }
+    out
+}
+
+/// The three ways a form may write what it sends.
+priv fn form_kind(k: str) -> str { if k.is_empty() || float.page.plain_kind(k) is "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain" { k.clone() } else { "text/plain" } }
 
 /// Tells the window whether anything is still on its way.
 fn Keeper.busy(mut k: Keeper) needs { std.sys.Net } {
@@ -1055,6 +1080,8 @@ fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Wa
 fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let c = std.sys.command(k.program)
     c.args = ["--page-process", k.path.clone()]
+    // What else this computer's programs were told is nothing a page should ever get to see.
+    c.env = .Some(k.told.clone())
     c.stdout = .Null
     c.stderr = .Inherit
     let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return false }
@@ -1110,6 +1137,7 @@ fn Keeper.end(mut k: Keeper, o: float.net.Office, at: u64) needs { std.sys.Net, 
 
 /// Writes down the cookies that were set, and reads those that other tabs have set meanwhile.
 fn Keeper.cookies(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Fs } {
+    k.vows(o)
     let path = "${k.home}/cookies"
     let fresh = o.desk.with { mut d => std.mem.take(mut d.net.jar.fresh) }
     if fresh.is_empty() {
@@ -1129,6 +1157,28 @@ fn Keeper.cookies(mut k: Keeper, o: float.net.Office) needs { float.page.Web, st
     j.drop_old(now)
     o.desk.with { mut d => d.net.jar.renew(move j) }
     if (try std.sys.Fs.stat(path)).ok() is .Some(s) { k.cookies_at = s.modified.ns }
+    std.sys.Fs.close(move gate) ?? ()
+}
+
+/// The same for sites that want to be reached safely.
+fn Keeper.vows(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Fs } {
+    let path = "${k.home}/safe"
+    let news = o.desk.with { mut d => d.net.vows.news() }
+    if news.is_empty() {
+        let at = std.sys.Fs.stat(path) catch { _ => return }
+        if at.modified.ns == k.vows_at { return }
+        k.vows_at = at.modified.ns
+        let v = float.net.read_vows(std.sys.Fs.read_text(path) ?? "")
+        o.desk.with { mut d => d.net.vows.renew(move v) }
+        return
+    }
+    let gate = std.sys.Fs.open("${k.home}/lock", .ReadWriteCreate) catch { _ => return }
+    std.sys.Fs.lock(gate, .Exclusive) ?? ()
+    let v = float.net.read_vows(std.sys.Fs.read_text(path) ?? "")
+    v.add(news)
+    write_down(path, std.bytes.of_str(v.save(float.page.Web.now())))
+    o.desk.with { mut d => d.net.vows.renew(move v) }
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { k.vows_at = s.modified.ns }
     std.sys.Fs.close(move gate) ?? ()
 }
 
@@ -1266,4 +1316,18 @@ test "a page can't pass for another" {
     assert !may_be("https://a.test/x", "https://b.test/x")
     assert !may_be("file:///a.html", "file:///b.html")
     assert may_be("file:///a.html", "file:///a.html#x")
+}
+
+test "a page's process that lies gets nowhere" {
+    let lie = float.page.Ask { url: "https://bank.test/pay", method: "POST", body: [1], kind: "application/json", from: "https://bank.test/", headers: [("X-Requested-With", "x"), ("Cookie", "a=b"), ("float-kind", "frame"), ("float-mode", "no-cors")] }
+    let a = humble(lie, "https://evil.test/", true)
+    assert a.from == "https://evil.test/" && a.method == "GET" && a.body.is_empty() && a.kind.is_empty()
+    for h in a.headers { assert h.0.starts_with("float-") && !(h.0 == "float-kind" && h.1 is "page" | "frame") }
+    assert a.headers.contains(("float-cross", "1"))
+    // What a script says it wants is for the rules between sites to judge, but who asks is not.
+    lie.script = true
+    lie.headers = [("float-kind", "page")]
+    let b = humble(lie, "https://evil.test/", false)
+    assert b.method == "POST" && b.from == "https://evil.test/" && b.headers == [("float-kind", "")]
+    assert form_kind("application/json") == "text/plain" && form_kind("multipart/form-data; boundary=x") == "multipart/form-data; boundary=x"
 }

@@ -802,6 +802,7 @@ const bringUp = ([n, a, m, b, top, bottom]) => {
   if (top < 0 || bottom > innerHeight) window.scrollTo({ left: pageXOffset, top: pageYOffset + top - innerHeight / 3, behavior: "instant" });
 };
 const hooks = {
+  words() { return document.body ? document.body.innerText : ""; },
   tick(...a) { if (farOf.size) sweepFar(); return tick(...a); }, jobs() { $.jobs(); },
   answer(id, ok, status, text, url, headers) { const x = asks.get(id); if (!ok) asks.delete(id); x?.head({ ok, status, text, url, headers }); },
   piece(id, b) { asks.get(id)?.piece(b); }, ended(id, why) { const x = asks.get(id); asks.delete(id); x?.over(why); },

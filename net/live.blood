@@ -5,7 +5,7 @@ namespace float.net
 priv const LARGEST: u64 = 128 * 1024 * 1024
 
 /// Fetches from the web, and reads local files. What a page may reach is decided in `why_not`.
-pub layer Live(p: std.sync.Shared<std.sync.Mutex<Lines>>): float.page.Web needs { std.tasks.Tasks, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+pub layer Live(p: std.sync.Shared<std.sync.Mutex<Lines>>): float.page.Web needs { std.tasks.Tasks, http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     fn font(address: str) -> Vec<u8> { float.paint.read_local(address, "") }
     fn fetch(asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> { fetch_all(p, asks) }
     fn now() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
@@ -16,7 +16,7 @@ pub layer Live(p: std.sync.Shared<std.sync.Mutex<Lines>>): float.page.Web needs 
 fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
 
 /// Files side by side.
-fn fetch_all(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { std.tasks.Tasks, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+fn fetch_all(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { std.tasks.Tasks, http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     if asks.len() == 1 { return [one(p, asks[0])] }
     let done = std.sync.Mutex.new<Map<u64, float.page.Answer>>(Map.new())
     // Waiting takes no processor, so there are more of these than there are processors.
@@ -27,11 +27,11 @@ fn fetch_all(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask
     out
 }
 
-priv fn one(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> float.page.Answer needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+priv fn one(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> float.page.Answer needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     if is_web(a.url) { whole(p, a) } else { float.page.read_file(a.url) }
 }
 
-priv fn one_of(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask>, i: u64, done: std.sync.Mutex<Map<u64, float.page.Answer>>) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+priv fn one_of(p: std.sync.Shared<std.sync.Mutex<Lines>>, asks: Vec<float.page.Ask>, i: u64, done: std.sync.Mutex<Map<u64, float.page.Answer>>) needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let got = one(p, asks[i])
     done.with { mut d => { d.insert(i, got.clone()) } }
 }

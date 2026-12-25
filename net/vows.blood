@@ -1,0 +1,105 @@
+/// Sites that have asked never to be reached without protection again.
+namespace float.net
+
+@derive(Copy)
+priv struct Vow {
+    /// Milliseconds since 1970; one that is over takes back an earlier one.
+    until: f64
+    /// Whether it holds for all names under this one, too.
+    below: bool
+}
+
+pub struct Vows {
+    priv list: Map<str, Vow> = Map.new()
+    /// Those heard since they were last asked for.
+    priv fresh: Map<str, Vow> = Map.new()
+}
+
+/// How many are kept.
+priv const MOST_VOWS: u64 = 20000
+
+/// Takes in what a site says about itself, which only counts when it came over a safe connection.
+pub fn Vows.hear(mut v: Vows, said: str, host: str, now: f64) {
+    if is_address(host) || said.trim().is_empty() { return }
+    let life: Option<f64> = .None
+    let below = false
+    // Only the first header counts, and nothing in it may be said twice.
+    let first: str = if (try said.find(",")).ok() is .Some(i) { said[..i].clone() } else { said.clone() }
+    for part in first.split(";") {
+        let p = std.text.ascii_lower_str(part.trim())
+        if p == "includesubdomains" { below = true }
+        if p.starts_with("max-age") {
+            let at = (try p.find("=")).ok() ?? (return)
+            if life is .Some(_) { return }
+            life = .Some((std.num.parse_u64(p[at + 1..].trim().replace("\"", "")) ?? (return)).to_f64())
+        }
+    }
+    let .Some(n) = life else { return }
+    let one = Vow { until: if n == 0.0 { 0.0 } else { now + std.num.min(n, 63072000.0) * 1000.0 }, below }
+    v.list.insert(bare_host(host), one)
+    v.fresh.insert(bare_host(host), one)
+}
+
+/// Whether a host may only be reached safely.
+pub fn Vows.hold(v: Vows, host: str, now: f64) -> bool {
+    if is_address(host) { return false }
+    let at = bare_host(host)
+    let own = true
+    loop {
+        if v.list.lookup(at) is .Some(x) && x.until > now && (own || x.below) { return true }
+        own = false
+        let dot = (try at.find(".")).ok() ?? (return false)
+        at = at[dot + 1..].clone()
+    }
+}
+
+/// Reads what `save` has written.
+pub fn read_vows(text: str) -> Vows {
+    let v = Vows {}
+    for l in text.split("\n") {
+        let p = [x.clone() for x in l.split(" ")]
+        if p.len() == 3 { v.list.insert(p[0].clone(), Vow { until: std.num.parse_f64(p[1]) ?? 0.0, below: p[2] == "1" }) }
+    }
+    v
+}
+
+pub fn Vows.save(v: Vows, now: f64) -> str {
+    let all: Vec<(u64, str)> = []
+    for h in v.list.keys() { if v.list.lookup(h) is .Some(x) && x.until > now { all.push((x.until.to_u64(), "$h ${x.until.to_u64()} ${if x.below { 1u64 } else { 0u64 }}\n")) } }
+    // The ones that would end first make room.
+    all.sort_by { a, b => b.0.cmp(a.0) }
+    let out = ""
+    for i in 0..std.num.min(all.len(), MOST_VOWS) { out.push(all[i].1) }
+    out
+}
+
+/// Gives what was heard since the last time.
+pub fn Vows.news(mut v: Vows) -> Vows { Vows { list: std.mem.replace(mut v.fresh, Map.new()) } }
+
+/// Takes over what `by` knows; what this one has just heard goes first.
+pub fn Vows.renew(mut v: Vows, move by: Vows) {
+    by.add(Vows { list: v.fresh.clone() })
+    v.list = std.mem.replace(mut by.list, Map.new())
+}
+
+pub fn Vows.add(mut v: Vows, by: Vows) { for h in by.list.keys() { if by.list.lookup(h) is .Some(x) { v.list.insert(h.clone(), x) } } }
+
+pub fn Vows.is_empty(v: Vows) -> bool { v.list.len() == 0 }
+
+test "a site's word to stay safe" {
+    let v = Vows {}
+    v.hear("max-age=100; includeSubDomains", "A.test", 1000.0)
+    v.hear("max-age=\"100\"", "b.test", 1000.0)
+    v.hear("includeSubDomains", "c.test", 1000.0)
+    v.hear("max-age=100", "10.0.0.1", 1000.0)
+    assert v.hold("a.test", 2000.0) && v.hold("x.y.a.test", 2000.0) && v.hold("a.test.", 2000.0) && !v.hold("a.test", 200000.0)
+    assert v.hold("b.test", 2000.0) && !v.hold("x.b.test", 2000.0) && !v.hold("c.test", 2000.0) && !v.hold("10.0.0.1", 2000.0) && !v.hold("notb.test", 2000.0)
+    let again = read_vows(v.save(2000.0))
+    assert again.hold("x.a.test", 2000.0) && !again.hold("x.b.test", 2000.0) && again.hold("b.test", 2000.0)
+    // Taking it back wins over what another tab has written down.
+    let mine = v.news()
+    assert !mine.is_empty() && v.news().is_empty()
+    v.hear("max-age=0", "a.test", 2000.0)
+    v.renew(move again)
+    assert !v.hold("a.test", 2000.0) && v.hold("b.test", 2000.0)
+}

@@ -1,0 +1,78 @@
+/// What another site's answer may tell a page's process. A page that has broken out of its script engine
+/// could read all its process holds, so what no picture, script or style sheet is made of stays outside.
+namespace float.net
+
+/// What to do with something another site has sent without saying who may read it.
+@derive(Eq, Copy)
+enum Wall { Open, Shut, Look }
+
+/// Judges by what an answer says it is.
+fn wall(got: float.page.Answer) -> Wall {
+    let kind = float.page.plain_kind(got.kind)
+    if kind == "image/svg+xml" { return .Open }
+    if kind is "application/pdf" | "application/zip" | "application/gzip" | "application/x-gzip" | "text/csv" | "text/event-stream" | "application/x-protobuf" | "application/msword" | "application/msexcel" || kind.starts_with("application/vnd.") || kind.starts_with("multipart/") { return .Shut }
+    let own = kind is "text/html" | "text/json" | "application/json" | "text/xml" | "application/xml" || kind.ends_with("+json") || kind.ends_with("+xml")
+    if !own && kind != "text/plain" { return .Open }
+    if low(got.header("x-content-type-options")).trim().starts_with("nosniff") || got.status == 206 { .Shut } else { .Look }
+}
+
+priv fn blank(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' | 12 }
+
+/// Judges by the look of it, since some sites call their scripts and pictures by the wrong name.
+fn is_theirs(b: [u8]) -> bool {
+    let i: u64 = 0
+    if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { i = 3 }
+    loop {
+        while i < b.len() && blank(b[i]) { i += 1 }
+        // Scripts may begin like this, too; what counts is what comes after it.
+        if !begins(b, i, "<!--") { break }
+        i += 4
+        while i < b.len() && !begins(b, i, "-->") { i += 1 }
+        i = std.num.min(i + 3, b.len())
+    }
+    if i >= b.len() { return false }
+    // What sites put in front of their data to keep it from being run.
+    for w in [")]}'", "{}&&", "for(;;);", "while(1);", "<?xml"] { if begins(b, i, w) { return true } }
+    if b[i] == '<' {
+        for w in ["<!doctype html", "<script", "<html", "<head", "<iframe", "<h1", "<div", "<font", "<table", "<a", "<style", "<title", "<b", "<body", "<br", "<p", "<meta", "<link"] {
+            if begins(b, i, w) { let at = i + w.len(); if at >= b.len() || blank(b[at]) || b[at] is '>' | '/' { return true } }
+        }
+        return false
+    }
+    if b[i] != '{' { return false }
+    // A name in quotes and a colon: that is data, and no script.
+    i += 1
+    while i < b.len() && blank(b[i]) { i += 1 }
+    if i >= b.len() || b[i] != '"' { return false }
+    i += 1
+    while i < b.len() && b[i] != '"' { if b[i] == '\\' { i += 1 }; i += 1 }
+    i += 1
+    while i < b.len() && blank(b[i]) { i += 1 }
+    i < b.len() && b[i] == ':'
+}
+
+/// Whether the bytes at `i` spell a word, whatever its case.
+priv fn begins(b: [u8], i: u64, word: str) -> bool {
+    let w: [u8] = word
+    if i + w.len() > b.len() { return false }
+    for k in 0..w.len() { let c = b[i + k]; let d = if c >= 'A' && c <= 'Z' { c + 32 } else { c }; if d != w[k] { return false } }
+    true
+}
+
+/// Whether a site keeps a file from being used on other sites' pages.
+fn kept_home(got: float.page.Answer, page: float.url.Url, end: float.url.Url) -> bool {
+    match got.header("cross-origin-resource-policy") {
+        "same-origin" => page.origin() != end.origin(),
+        "same-site" => page.host != end.host && site_of(page.host) != site_of(end.host) || (page.scheme == "http" && end.scheme == "https"),
+        _ => false,
+    }
+}
+
+priv fn of(kind: str, sniff: str) -> Wall { wall(float.page.Answer { url: "", kind: kind.clone(), headers: [("X-Content-Type-Options", sniff.clone())], status: 200 }) }
+
+test "what stays outside" {
+    assert of("text/html; charset=utf-8", "nosniff") == .Shut && of("text/html", "") == .Look && of("application/hal+json", "nosniff") == .Shut
+    assert of("image/svg+xml", "nosniff") == .Open && of("image/png", "") == .Open && of("text/javascript", "nosniff") == .Open && of("", "") == .Open && of("application/pdf", "") == .Shut
+    for t in ["<!DOCTYPE html><p>", " \n<html>", "<!-- a --> <body class=x>", "{\"name\": 1}", "{ \"a\\\"b\" : 2}", ")]}'\n[1]", "<?xml version='1.0'?>"] { assert is_theirs(std.bytes.of_str(t)) }
+    for t in ["alert(1)", "<!-- hide\nalert(1)", "cb({\"a\": 1})", "{ let a = 1 }", "[1, 2]", "", "<svg xmlns='x'>", "{\"use strict\"; x()}", "body { color: red }", "<blink"] { assert !is_theirs(std.bytes.of_str(t)) }
+}

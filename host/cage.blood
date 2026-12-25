@@ -9,6 +9,8 @@ pub extern service Cage {
     fn limit(what: i32, @ptr most: [u64]) -> i32 = "setrlimit"
     /// Finds a byte, which is one way to learn where a buffer is.
     fn seek(@ptr b: [u64], byte: i32, n: u64) -> u64 = "memchr"
+    fn umask(m: u32) -> u32 = "umask"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
 }
 
 /// Calls by number, for the two kinds of processor. Those that map memory come first; they may
@@ -77,6 +79,21 @@ pub fn lock() -> str needs { Cage } {
 }
 
 priv fn keep<T>(_v: T) {}
+
+/// Leaves room for pages whose elements stand deep inside each other, here and in the processes started from here.
+pub fn make_room() needs { Cage } { let _ = Cage.limit(3, [256 << 20, 256 << 20]) }
+
+/// From now on, what this process writes is for its user alone.
+pub fn write_privately() needs { Cage } { let _ = Cage.umask(0o077) }
+
+/// Makes a folder, or sees to it that one there already is for its user alone.
+pub fn close_folder(path: str) needs { Cage, std.sys.Fs } {
+    std.sys.Fs.create_dir_mode(path, 0o700) ?? ()
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) && s.mode & 0o077 != 0 { let _ = Cage.chmod("$path\0", 0o700) }
+}
+
+/// Leaves nothing of this process's memory where other programs can look at it, not even when it crashes.
+pub fn hide_memory() needs { Cage } { let _ = Cage.prctl(4, 0, 0, 0, 0) }
 
 /// Asks to be told when nobody looks after this process any more.
 pub fn die_with_parent() needs { Cage } { let _ = Cage.prctl(1, 9, 0, 0, 0) }

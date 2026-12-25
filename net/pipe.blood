@@ -1,0 +1,353 @@
+/// A connection to a site, plain or made safe by OpenSSL. OpenSSL only sees the bytes: what goes over
+/// the wire is read and written here.
+namespace float.net
+
+/// What is used of OpenSSL. Its objects are numbers here, and zero is none.
+pub shareable extern service Ssl {
+    fn TLS_client_method() -> u64 = "TLS_client_method"
+    fn ctx_new(method: u64) -> u64 = "SSL_CTX_new"
+    fn ctx_free(ctx: u64) = "SSL_CTX_free"
+    fn ctx_ctrl(ctx: u64, cmd: i32, n: i64, p: u64) -> i64 = "SSL_CTX_ctrl"
+    fn ctx_options(ctx: u64, o: u64) -> u64 = "SSL_CTX_set_options"
+    fn ctx_ciphers(ctx: u64, @ptr list: [u8]) -> i32 = "SSL_CTX_set_cipher_list"
+    fn ctx_verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify"
+    fn ctx_level(ctx: u64, level: i32) = "SSL_CTX_set_security_level"
+    fn ctx_store(ctx: u64) -> u64 = "SSL_CTX_get_cert_store"
+    fn store_add(store: u64, cert: u64) -> i32 = "X509_STORE_add_cert"
+    fn read_pem(bio: u64, out: u64, ask: u64, with: u64) -> u64 = "PEM_read_bio_X509"
+    fn read_der(bio: u64, out: u64) -> u64 = "d2i_X509_bio"
+    fn cert_free(cert: u64) = "X509_free"
+    fn cert_is_ca(cert: u64) -> i32 = "X509_check_ca"
+    fn cert_same(a: u64, b: u64) -> i32 = "X509_cmp"
+    fn new(ctx: u64) -> u64 = "SSL_new"
+    fn free(ssl: u64) = "SSL_free"
+    fn ctrl(ssl: u64, cmd: i32, n: i64, @ptr name: [u8]) -> i64 = "SSL_ctrl"
+    fn host(ssl: u64, @ptr name: [u8]) -> i32 = "SSL_set1_host"
+    fn host_flags(ssl: u64, flags: u32) = "SSL_set_hostflags"
+    fn param(ssl: u64) -> u64 = "SSL_get0_param"
+    fn param_ip(param: u64, @ptr ip: [u8]) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc"
+    fn alpn(ssl: u64, @ptr list: [u8], n: u32) -> i32 = "SSL_set_alpn_protos"
+    fn bios(ssl: u64, into: u64, out: u64) = "SSL_set_bio"
+    fn as_client(ssl: u64) = "SSL_set_connect_state"
+    fn shake(ssl: u64) -> i32 = "SSL_do_handshake"
+    fn read(ssl: u64, @ptr mut out: [u8], n: i32) -> i32 = "SSL_read"
+    fn write(ssl: u64, @ptr data: [u8], n: i32) -> i32 = "SSL_write"
+    fn why(ssl: u64, ret: i32) -> i32 = "SSL_get_error"
+    fn verdict(ssl: u64) -> i64 = "SSL_get_verify_result"
+    fn chain(ssl: u64) -> u64 = "SSL_get0_verified_chain"
+    fn count(stack: u64) -> i32 = "OPENSSL_sk_num"
+    fn at(stack: u64, i: i32) -> u64 = "OPENSSL_sk_value"
+    fn bye(ssl: u64) -> i32 = "SSL_shutdown"
+    fn memory() -> u64 = "BIO_s_mem"
+    fn bio(kind: u64) -> u64 = "BIO_new"
+    fn bio_free(bio: u64) -> i32 = "BIO_free"
+    fn bio_read(bio: u64, @ptr mut out: [u8], n: i32) -> i32 = "BIO_read"
+    fn bio_write(bio: u64, @ptr data: [u8], n: i32) -> i32 = "BIO_write"
+    fn forget() = "ERR_clear_error"
+    fn error() -> u64 = "ERR_get_error"
+}
+
+/// How much is moved at once.
+priv const PART: u64 = 16 * 1024
+
+/// Only ways of being secure where a key that leaks later gives nothing away, and where nobody can
+/// change what is on its way. (Those of TLS 1.3 all are.)
+priv const CIPHERS: str = "ECDHE+AESGCM:ECDHE+CHACHA20\0"
+
+/// Why a connection is no good.
+pub enum Snag {
+    Late
+    Cut
+    /// A line longer than anyone would write.
+    Long
+    /// The other side can't show that it is the site.
+    Stranger { why: str }
+    /// The two sides know no way in common.
+    Unsafe
+}
+
+/// The certificates to believe, and how to be secure: made once, and shared by all connections.
+pub struct Trusting {
+    pub ctx: u64 = 0
+    /// Certificates that whoever runs this computer has turned down.
+    pub denied: Vec<u64> = []
+}
+
+priv fn read_cert(der: [u8]) -> u64 needs { Ssl } {
+    let bio = Ssl.bio(Ssl.memory())
+    let _ = Ssl.bio_write(bio, der, der.len().to_i32())
+    let c = Ssl.read_der(bio, 0)
+    let _ = Ssl.bio_free(bio)
+    c
+}
+
+/// Sets OpenSSL up to believe `roots` and nobody else.
+pub fn trusting(roots: std.sys.RootSource) -> Trusting needs { Ssl } {
+    let t = Trusting { ctx: Ssl.ctx_new(Ssl.TLS_client_method()) }
+    if t.ctx == 0 { return t }
+    // Nothing older than TLS 1.2, and no session kept: it would tell a site who comes back.
+    let fine = Ssl.ctx_ctrl(t.ctx, 123, 0x0303, 0) == 1 && Ssl.ctx_ciphers(t.ctx, CIPHERS) == 1
+    let _ = Ssl.ctx_ctrl(t.ctx, 44, 0, 0)
+    // No compression, and no new terms halfway.
+    let _ = Ssl.ctx_options(t.ctx, 1 << 17 | 1 << 30)
+    Ssl.ctx_level(t.ctx, 2)
+    Ssl.ctx_verify(t.ctx, 1, 0)
+    let store = Ssl.ctx_store(t.ctx)
+    let n: u64 = 0
+    match roots {
+        .Pem { bytes } => {
+            let all = bytes.view_of()
+            let bio = Ssl.bio(Ssl.memory())
+            let _ = Ssl.bio_write(bio, all, all.len().to_i32())
+            loop {
+                let c = Ssl.read_pem(bio, 0, 0, 0)
+                if c == 0 { break }
+                if Ssl.store_add(store, c) == 1 { n += 1 }
+                Ssl.cert_free(c)
+            }
+            let _ = Ssl.bio_free(bio)
+        },
+        .Der { certs, ca_only, denied } => {
+            for d in certs {
+                let c = read_cert(d)
+                if c == 0 { continue }
+                if (!ca_only || Ssl.cert_is_ca(c) > 0) && Ssl.store_add(store, c) == 1 { n += 1 }
+                Ssl.cert_free(c)
+            }
+            for d in denied { let c = read_cert(d); if c != 0 { t.denied.push(c) } }
+        },
+    }
+    Ssl.forget()
+    if !fine || n == 0 { t.drop_all() }
+    t
+}
+
+/// Lets go of what `trusting` made. Connections that still use it keep what they need.
+pub fn Trusting.drop_all(mut t: Trusting) needs { Ssl } {
+    if t.ctx != 0 { Ssl.ctx_free(t.ctx) }
+    for c in t.denied { Ssl.cert_free(c) }
+    t.ctx = 0
+    t.denied = []
+}
+
+pub struct Pipe {
+    priv fd: std.os.Fd
+    priv poll: std.sys.Poller
+    /// OpenSSL's side of it, with what came in for it and what it wants sent; zero when it is plain.
+    priv ssl: u64 = 0
+    priv into: u64 = 0
+    priv out: u64 = 0
+    /// What was read and nobody has asked for yet.
+    priv rx: Vec<u8> = []
+    priv from: u64 = 0
+    priv over: bool = false
+}
+
+/// Takes over a connection just made.
+pub fn pipe(move fd: std.os.Fd) -> Pipe needs { std.sys.Net, std.sys.Poll } fails { Snag } {
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => { std.sys.Net.close(move fd) ?? (); fail .Cut } }
+    let p = std.sys.Poll.open() catch { _ => { std.sys.Net.close(move fd) ?? (); fail .Cut } }
+    let one = try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if one is .Err(_) { std.sys.Poll.close(mut p) ?? (); std.sys.Net.close(move fd) ?? (); fail .Cut }
+    Pipe { fd: move fd, poll: move p }
+}
+
+/// Waits until something can be read, or written.
+priv fn Pipe.await(mut p: Pipe, write: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let want = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify_fd(mut p.poll, p.fd.borrow(), std.sys.Token { raw: 1 }, want) catch { _ => fail .Cut }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Late }
+        let n = std.sys.Poll.wait(mut p.poll, mut events, .Some(until - now)) catch { _ => fail .Cut }
+        if n > 0 { return }
+    }
+}
+
+priv fn Pipe.send_raw(mut p: Pipe, data: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: u64 = std.sys.Net.send_from(p.fd, data, at) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { fail .Cut }; p.await(true, until)?; 0 } }
+        at += n
+    }
+}
+
+/// Reads what is there, waiting for something if nothing is. Nothing at all means the end.
+priv fn Pipe.take_raw(mut p: Pipe, until: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let again = false
+        let _ = std.sys.Net.recv_upto(p.fd, mut b, PART) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { fail .Cut }; again = true; 0u64 } }
+        if !again { return b }
+        p.await(false, until)?
+    }
+}
+
+/// Sends what OpenSSL has ready.
+priv fn Pipe.push_out(mut p: Pipe, until: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let room = Vec.filled<u8>(PART, 0)
+    loop {
+        let n = Ssl.bio_read(p.out, mut room, PART.to_i32())
+        if n <= 0 { return }
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(room[..n.to_u64()])
+        p.send_raw(b, until)?
+    }
+}
+
+/// Gives OpenSSL what has come in. Answers whether anything did.
+priv fn Pipe.pull_in(mut p: Pipe, until: u64) -> bool needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let b = p.take_raw(until)?
+    if b.len() == 0 { return false }
+    if Ssl.bio_write(p.into, b.view_of(), b.len().to_i32()) != b.len().to_i32() { fail .Cut }
+    true
+}
+
+/// What is wrong with a certificate, in words for whoever waits for the page.
+priv fn cert_words(code: i64) -> str {
+    match code {
+        10 => "The site's certificate has expired",
+        9 => "The site's certificate isn't valid yet",
+        18 | 19 | 20 | 21 | 27 => "Nobody trusted vouches for the site's certificate",
+        62 | 64 => "The certificate belongs to another site",
+        66 | 67 | 68 => "The site's certificate is too weak to believe",
+        _ => "The site's certificate is no good",
+    }
+}
+
+/// Makes a connection safe: agrees on a secret with the other side, and makes sure that it is `host`.
+pub fn Pipe.secure(mut p: Pipe, t: Trusting, host: str, until: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    p.ssl = Ssl.new(t.ctx)
+    if p.ssl == 0 { fail .Unsafe }
+    p.into = Ssl.bio(Ssl.memory())
+    p.out = Ssl.bio(Ssl.memory())
+    Ssl.bios(p.ssl, p.into, p.out)
+    let name = "$host\0"
+    if host.contains(":") || is_address(host) {
+        if Ssl.param_ip(Ssl.param(p.ssl), name) != 1 { fail .Unsafe }
+    } else {
+        // Only names made for this count, and a star stands for a whole part of a name.
+        Ssl.host_flags(p.ssl, 0x20 | 0x4)
+        if Ssl.host(p.ssl, name) != 1 || Ssl.ctrl(p.ssl, 55, 0, name) != 1 { fail .Unsafe }
+    }
+    if Ssl.alpn(p.ssl, "\u{8}http/1.1", 9) != 0 { fail .Unsafe }
+    Ssl.as_client(p.ssl)
+    loop {
+        Ssl.forget()
+        let r = Ssl.shake(p.ssl)
+        let why = if r == 1 { 0 } else { Ssl.why(p.ssl, r) }
+        let sent = try p.push_out(until)
+        if r == 1 { sent?; break }
+        if why != 2 {
+            let v = Ssl.verdict(p.ssl)
+            Ssl.forget()
+            if v != 0 { fail .Stranger { why: cert_words(v) } }
+            fail .Unsafe
+        }
+        sent?
+        if !p.pull_in(until)? { fail .Cut }
+    }
+    // Said twice on purpose: no page is worth trusting a stranger.
+    if Ssl.verdict(p.ssl) != 0 { fail .Stranger { why: cert_words(Ssl.verdict(p.ssl)) } }
+    let chain = Ssl.chain(p.ssl)
+    if chain == 0 || Ssl.count(chain) < 1 { fail .Stranger { why: cert_words(20) } }
+    for i in 0..Ssl.count(chain) {
+        for d in t.denied { if Ssl.cert_same(Ssl.at(chain, i), d) == 0 { fail .Stranger { why: "This computer is told not to believe the site's certificate" } } }
+    }
+}
+
+/// Makes sure there is something to read. Answers whether there is; if not, that was all.
+priv fn Pipe.fill(mut p: Pipe, until: u64) -> bool needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    if p.from < p.rx.len() { return true }
+    p.rx.clear()
+    p.from = 0
+    if p.over { return false }
+    if p.ssl == 0 {
+        let b = p.take_raw(until)?
+        if b.len() == 0 { p.over = true; return false }
+        p.rx.push_bytes(b.view_of())
+        return true
+    }
+    let room = Vec.filled<u8>(PART, 0)
+    loop {
+        Ssl.forget()
+        let n = Ssl.read(p.ssl, mut room, PART.to_i32())
+        if n > 0 { p.rx.push_bytes(room[..n.to_u64()]); return true }
+        let why = Ssl.why(p.ssl, n)
+        // The other side may want to hear something about it.
+        p.push_out(until)?
+        match why {
+            2 | 3 => { if !p.pull_in(until)? { p.over = true; fail .Cut } },
+            6 => { p.over = true; return false },
+            _ => { p.over = true; fail .Cut },
+        }
+    }
+}
+
+/// How much is here that nobody has read.
+pub fn Pipe.held(p: Pipe) -> u64 { p.rx.len() - p.from }
+
+/// Reads at most `most` bytes; none means the end.
+pub fn Pipe.read(mut p: Pipe, mut into: std.bytes.Bytes, most: u64, until: u64) -> u64 needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    if most == 0 || !p.fill(until)? { return 0 }
+    let n = std.num.min(most, p.held())
+    into.push_bytes(p.rx[p.from..p.from + n])
+    p.from += n
+    n
+}
+
+/// Reads a line, without its end. One that hasn't come yet stays for the next time.
+pub fn Pipe.read_line(mut p: Pipe, most: u64, until: u64) -> Option<Vec<u8>> needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let out: Vec<u8> = []
+    loop {
+        let some = p.fill(until) catch { e => { p.back(out); fail e } }
+        if !some { return if out.is_empty() { .None } else { .Some(move out) } }
+        while p.from < p.rx.len() {
+            let c = p.rx[p.from]
+            p.from += 1
+            if c == '\n' { if out.len() > 0 && out[out.len() - 1] == '\r' { let _ = out.pop() ?? 0 }; return .Some(move out) }
+            out.push(c)
+            if out.len() > most { fail .Long }
+        }
+    }
+}
+
+/// Puts back what was read too early.
+priv fn Pipe.back(mut p: Pipe, first: Vec<u8>) {
+    if first.is_empty() { return }
+    let all = first.clone()
+    all.push_bytes(p.rx[p.from..])
+    p.rx = move all
+    p.from = 0
+}
+
+pub fn Pipe.write_all(mut p: Pipe, data: [u8], until: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Snag } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(PART, data.len() - at)
+        if p.ssl == 0 {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(data[at..at + n])
+            p.send_raw(b, until)?
+        } else {
+            Ssl.forget()
+            if Ssl.write(p.ssl, data[at..at + n], n.to_i32()) != n.to_i32() { fail .Cut }
+            p.push_out(until)?
+        }
+        at += n
+    }
+}
+
+/// Says goodbye, if there is time for that, and hangs up.
+pub fn Pipe.close(move p: Pipe, until: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if p.ssl != 0 {
+        if until > std.sys.Clock.now() { Ssl.forget(); let _ = Ssl.bye(p.ssl); p.push_out(until) ?? () }
+        // Its two ends go with it.
+        Ssl.free(p.ssl)
+        Ssl.forget()
+    }
+    let Pipe { fd, poll, .. } = move p
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}

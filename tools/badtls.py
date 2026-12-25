@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Sets up servers whose certificates or manners are bad, one each, and makes sure Float refuses them all.
+
+usage: tools/badtls.py <the float program>
+"""
+import atexit, concurrent.futures, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, warnings
+
+warnings.simplefilter("ignore")
+
+FLOAT = os.path.abspath(sys.argv[1])
+D = tempfile.mkdtemp(prefix="badtls")
+atexit.register(shutil.rmtree, D, True)
+PAGE = b"<title>x</title><p>LOADED</p>"
+
+
+def run(*a):
+    r = subprocess.run(["openssl", *a], cwd=D, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"openssl {' '.join(a)}: {r.stderr}")
+
+
+def make(name, by, ext, subject="/O=x", bits="2048", digest="-sha256", days=("-days", "30")):
+    """A key and a certificate, signed by `by`, or by itself."""
+    open(f"{D}/{name}.ext", "w").write(ext)
+    run("genrsa", "-out", f"{name}.key", bits)
+    run("req", "-new", "-key", f"{name}.key", "-subj", subject, "-out", f"{name}.csr")
+    sign = ["-signkey", f"{name}.key"] if by is None else ["-CA", f"{by}.crt", "-CAkey", f"{by}.key", "-CAcreateserial"]
+    run("x509", "-req", "-in", f"{name}.csr", *sign, digest, *days, "-extfile", f"{name}.ext", "-out", f"{name}.crt")
+
+
+CA = "basicConstraints=critical,CA:true\nkeyUsage=critical,keyCertSign,cRLSign\n"
+LEAF = "basicConstraints=CA:false\n"
+HERE = LEAF + "subjectAltName=DNS:localhost\n"
+make("root", None, CA, "/CN=Test Root")
+make("other", None, CA, "/CN=Unknown Root")
+make("good", "root", HERE)
+make("ip", "root", LEAF + "subjectAltName=IP:127.0.0.1\n")
+make("stranger", "other", HERE)
+make("self", None, HERE)
+make("wrong", "root", LEAF + "subjectAltName=DNS:other.test\n")
+make("common", "root", LEAF, "/CN=localhost")
+make("partial", "root", LEAF + "subjectAltName=DNS:local*\n")
+make("bare", "root", LEAF + "subjectAltName=DNS:*\n")
+make("weak", "root", HERE, bits="1024")
+make("sha1", "root", HERE, digest="-sha1")
+make("client", "root", HERE + "extendedKeyUsage=clientAuth\n")
+make("fake", "good", HERE)
+make("inner", "root", CA + "nameConstraints=critical,permitted;DNS:other.test\n", "/CN=Only Other")
+make("beyond", "inner", HERE)
+make("odd", "root", HERE + "1.2.3.4.5=critical,DER:0500\n")
+# These two need times that `x509 -req` can't be told.
+for name, a, b in (("old", "20200101000000Z", "20210101000000Z"), ("early", "20900101000000Z", "20910101000000Z")):
+    open(f"{D}/ca.cnf", "w").write(
+        "[ca]\ndefault_ca=c\n[c]\ndatabase=db\nserial=ser\nnew_certs_dir=.\ndefault_md=sha256\npolicy=p\nx509_extensions=e\nunique_subject=no\n"
+        "[p]\nO=optional\n[e]\n" + HERE)
+    open(f"{D}/db", "w").close()
+    open(f"{D}/ser", "w").write("01\n")
+    run("genrsa", "-out", f"{name}.key", "2048")
+    run("req", "-new", "-key", f"{name}.key", "-subj", "/O=x", "-out", f"{name}.csr")
+    run("ca", "-batch", "-config", "ca.cnf", "-cert", "root.crt", "-keyfile", "root.key", "-in", f"{name}.csr", "-startdate", a, "-enddate", b, "-out", f"{name}.crt")
+for name, by in (("fake", "good"), ("beyond", "inner")):
+    open(f"{D}/{name}.crt", "a").write(open(f"{D}/{by}.crt").read())
+
+
+def serve(cert, tweak, heard):
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    c.set_ciphers("ALL:@SECLEVEL=0")
+    c.load_cert_chain(f"{D}/{cert}.crt", f"{D}/{cert}.key")
+    tweak(c)
+    s = socket.create_server(("127.0.0.1", 0))
+
+    def answer(raw):
+        try:
+            with c.wrap_socket(raw, server_side=True) as t:
+                if t.recv(65536):
+                    heard.append(1)
+                t.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
+        except OSError:
+            pass
+
+    def loop():
+        while True:
+            threading.Thread(target=answer, args=(s.accept()[0],), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return s.getsockname()[1]
+
+
+def only(v):
+    def t(c):
+        c.minimum_version = c.maximum_version = v
+    return t
+
+
+def ciphers(names):
+    def t(c):
+        c.maximum_version = ssl.TLSVersion.TLSv1_2
+        c.set_ciphers(names)
+    return t
+
+
+V = ssl.TLSVersion
+none = lambda c: None
+# What it is, the certificate, what the server does differently, whether the page may load, and the host.
+CASES = [
+    ("a good certificate", "good", none, True, "localhost"),
+    ("a good certificate for an address", "ip", none, True, "127.0.0.1"),
+    ("TLS 1.3 alone", "good", only(V.TLSv1_3), True, "localhost"),
+    ("TLS 1.2 alone", "good", only(V.TLSv1_2), True, "localhost"),
+    ("TLS 1.1", "good", only(V.TLSv1_1), False, "localhost"),
+    ("TLS 1.0", "good", only(V.TLSv1), False, "localhost"),
+    ("no forward secrecy", "good", ciphers("AES128-GCM-SHA256:@SECLEVEL=0"), False, "localhost"),
+    ("CBC", "good", ciphers("ECDHE-RSA-AES128-SHA:@SECLEVEL=0"), False, "localhost"),
+    ("no encryption", "good", ciphers("NULL-SHA256:@SECLEVEL=0"), False, "localhost"),
+    ("nobody known", "good", ciphers("AECDH-AES128-SHA:@SECLEVEL=0"), False, "localhost"),
+    ("an unknown issuer", "stranger", none, False, "localhost"),
+    ("its own issuer", "self", none, False, "localhost"),
+    ("another site's certificate", "wrong", none, False, "localhost"),
+    ("a name for an address", "good", none, False, "127.0.0.1"),
+    ("only a common name", "common", none, False, "localhost"),
+    ("part of a wildcard", "partial", none, False, "localhost"),
+    ("a wildcard for everything", "bare", none, False, "localhost"),
+    ("an expired certificate", "old", none, False, "localhost"),
+    ("a certificate from the future", "early", none, False, "localhost"),
+    ("a key of 1024 bits", "weak", none, False, "localhost"),
+    ("a SHA-1 signature", "sha1", none, False, "localhost"),
+    ("a certificate for clients", "client", none, False, "localhost"),
+    ("an issuer that is none", "fake", none, False, "localhost"),
+    ("an issuer for other names", "beyond", none, False, "localhost"),
+    ("a demand nobody understands", "odd", none, False, "localhost"),
+]
+
+
+def attempt(case):
+    what, cert, tweak, fine, host = case
+    heard = []
+    try:
+        port = serve(cert, tweak, heard)
+    except (ssl.SSLError, ValueError) as e:
+        return what, None, f"this OpenSSL can't act it: {e}"
+    env = {**os.environ, "SSL_CERT_FILE": f"{D}/root.crt", "no_proxy": "*"}
+    r = subprocess.run([FLOAT, "--text", f"https://{host}:{port}/"], capture_output=True, text=True, env=env, timeout=60)
+    # Not even the request may reach a server that isn't who it should be.
+    ok = ("LOADED" in r.stdout and bool(heard)) if fine else ("LOADED" not in r.stdout and not heard)
+    return what, ok, " ".join(r.stdout.split())[:110]
+
+
+bad = 0
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    for what, ok, said in pool.map(attempt, CASES):
+        bad += ok is False
+        print({True: "ok     ", False: "WRONG  ", None: "skipped"}[ok], what, f"({said})" if said else "")
+print("all as it should be" if not bad else f"{bad} wrong")
+sys.exit(bad > 0)

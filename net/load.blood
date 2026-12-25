@@ -15,14 +15,11 @@ pub struct Net {
     pub jar: Jar = Jar {}
     cache: Map<str, Kept> = Map.new()
     held: u64 = 0
-    /// Hosts that must only be reached over TLS, and until when.
-    pub strict: Map<str, f64> = Map.new()
+    pub vows: Vows = Vows {}
     /// What other sites have agreed to when asked, until when, by who asked and for what.
     agreed: Map<str, (f64, str, str)> = Map.new()
     /// Names and passwords that sites took, by origin, as they are sent.
     logins: Map<str, str> = Map.new()
-    /// Whether to turn addresses typed as `http:` into `https:` first.
-    pub quiet: bool = true
     /// Whether another process does all this, and this one only asks it.
     pub far: bool = false
 }
@@ -55,7 +52,25 @@ struct Trip {
     baked: bool = false
     /// Set when the cached copy only needs confirming.
     stale: bool = false
+    /// The host for which the safe way was tried although nobody had asked for it, and the address to
+    /// go back to while it isn't sure to work.
+    hoped: str = ""
+    /// Whether only a look at the body can tell if the page's process may have it.
+    unsure: bool = false
+    plain: str = ""
 }
+
+const WALLED: str = "this belongs to another site, which doesn't share it"
+
+/// Goes back to the unsafe way if the safe one was only a try.
+fn Trip.falls_back(mut t: Trip) -> bool {
+    if t.plain.is_empty() { return false }
+    t.ask.url = std.mem.replace(mut t.plain, "")
+    true
+}
+
+/// Whether a site may well be there over TLS, too: one out on the web, at the usual place.
+priv fn may_hope(u: float.url.Url) -> bool { u.port.is_empty() && u.host.contains(".") && !is_address(u.host) && !is_near(u.host) }
 
 priv fn read(s: str) -> float.url.Url { float.url.parse(s, .None) ?? float.url.Url {} }
 
@@ -65,6 +80,8 @@ struct How {
     kind: str = ""
     dest: str = ""
     mode: str = "cors"
+    /// Whether the page has said so itself.
+    said: bool = false
     creds: str = "same-origin"
     cache: str = "default"
     redirect: str = "follow"
@@ -91,7 +108,7 @@ priv fn how_of(a: float.page.Ask) -> How {
         match x.0 {
             "float-kind" => { h.kind = x.1.clone() },
             "float-dest" => { h.dest = x.1.clone() },
-            "float-mode" => { h.mode = x.1.clone() },
+            "float-mode" => { h.mode = x.1.clone(); h.said = true },
             "float-credentials" => { h.creds = x.1.clone() },
             "float-cache" => { h.cache = x.1.clone() },
             "float-redirect" => { h.redirect = x.1.clone() },
@@ -255,8 +272,15 @@ fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     let how = t.how.clone()
     if url.scheme.is_empty() { t.fail("this is not an address"); return .None }
     // Pictures and the like move over to TLS quietly.
-    let upgrade = url.scheme == "http" && ((page.scheme == "https" && !is_safe(url) && how.kind != "page" && !t.ask.script) || (n.strict.lookup(url.host) ?? 0.0) > now)
-    if upgrade { url.scheme = "https"; t.ask.url = url.show() }
+    let upgrade = url.scheme == "http" && ((page.scheme == "https" && !is_safe(url) && how.kind != "page" && !t.ask.script) || n.vows.hold(url.host, now))
+    if upgrade { url.scheme = "https"; if url.port == "80" { url.port = "" }; t.ask.url = url.show() }
+    // A visit tries the safe way first, once, where there may be one.
+    if !upgrade && url.scheme == "http" && how.kind == "page" && t.ask.method == "GET" && t.hoped != url.host && may_hope(url) {
+        t.hoped = url.host.clone()
+        t.plain = t.ask.url.clone()
+        url.scheme = "https"
+        t.ask.url = url.show()
+    }
     let why = why_not(page, url, how.kind, t.ask.script)
     if !why.is_empty() { t.fail(why); return .None }
     if url.scheme == "data" {
@@ -267,6 +291,7 @@ fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     }
     if url.scheme == "about" { if t.ask.script { t.fail("there is nothing to fetch there") } else { t.done = .Some(float.page.Answer { url: t.ask.url.clone(), kind: "text/html" }) }; return .None }
     let a = t.ask.clone()
+    if !t.plain.is_empty() { a.headers.push(("float-brief", "1")) }
     if url.scheme == "file" { return .Some(a) }
     url.hash = ""
     let named = "${float.url.decode(url.user.clone())}:${float.url.decode(url.password.clone())}"
@@ -348,7 +373,7 @@ fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
         if fits {
             if (k.until > now && how.cache != "no-cache") || how.cache is "force-cache" | "only-if-cached" {
                 let copy = k.answer.clone()
-                if copy.status == 200 { n.finish(mut t, a, move copy) } else { n.arrived(mut t, a, move copy, now, false) }
+                if copy.status == 200 { n.finish(mut t, a, move copy, true) } else { n.arrived(mut t, a, move copy, now, false) }
                 return .None
             }
             if !k.tag.is_empty() { a.headers.push(("If-None-Match", k.tag.clone())); t.stale = true }
@@ -399,6 +424,8 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
     let creds = how.creds == "include"
     let origin = if t.tainted { "null" } else { page.origin() }
     let cors = t.ask.script && t.crossed && how.mode != "no-cors"
+    if got.status == 0 && t.falls_back() { return }
+    if !t.plain.is_empty() { t.plain = "" }
     if got.status == 0 { if t.crossed { n.agreed = Map.new() }; t.done = .Some(move got); return }
     if t.probing {
         let methods = got.header("access-control-allow-methods")
@@ -416,7 +443,7 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
         let foreign = how.kind != "page" && (how.cross || t.strayed || (page.scheme is "http" | "https" && !same_site(page, url)))
         for h in got.headers { if low(h.0) == "set-cookie" { t.baked = true; n.jar.set(bytes_text(h.1), url, now, false, foreign) } }
     }
-    if url.scheme == "https" && !got.header("strict-transport-security").is_empty() { n.strict.insert(url.host.clone(), now + max_age(got.header("strict-transport-security")) * 1000.0) }
+    if url.scheme == "https" && !got.header("strict-transport-security").is_empty() { n.vows.hear(got.header("strict-transport-security"), url.host, now) }
     if got.status == 304 && t.stale {
         if n.cache.get_view(a.url) is .Some(k) {
             let copy = k.answer.clone()
@@ -425,7 +452,7 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
             let until = lasts(got, now)
             let again = Kept { answer: copy.clone(), until, tag: k.tag.clone(), changed: k.changed.clone(), vary: k.vary.clone() }
             n.cache.insert(a.url.clone(), move again)
-            if copy.status == 200 { n.finish(mut t, a, move copy); return }
+            if copy.status == 200 { n.finish(mut t, a, move copy, true); return }
             got = move copy
         }
     }
@@ -473,17 +500,19 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
         return
     }
     if whole && a.method == "GET" && got.status == 200 && url.scheme != "file" && how.cache != "no-store" { n.keep(a, got, now) }
-    n.finish(mut t, a, move got)
+    n.finish(mut t, a, move got, whole)
 }
 
 /// Headers come as the bytes they are made of; this reads them as text.
 fn bytes_text(v: str) -> str { let b: Vec<u8> = []; for c: u32 in v.chars() { b.push((c & 255).to_u8()) }; std.text.from_utf8_lossy(b) }
 
 /// Hands the answer over, hiding from scripts what isn't theirs to see.
-priv fn Net.finish(n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer) {
+priv fn Net.finish(n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer, whole: bool) {
     let page = read(t.ask.from)
     let end = read(t.ask.url)
     got.url = end.show()
+    let elsewhere = page.scheme is "http" | "https" && end.scheme is "http" | "https" && !(t.how.kind is "page" | "frame")
+    if elsewhere && (t.how.mode == "no-cors" || (!t.ask.script && !t.how.said)) && kept_home(got, page, end) { t.fail("${end.host} keeps this to itself"); return }
     if t.ask.script {
         let creds = t.how.creds == "include"
         let other = t.crossed && t.how.mode == "no-cors"
@@ -505,7 +534,13 @@ priv fn Net.finish(n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
             kept.push((name, h.1.clone()))
         }
         got.headers = move kept
-    } else if t.how.kind is "page" | "frame" { got.headers.push(("float-referrer", sent(a, "referer"))) }
+    } else if t.how.kind is "page" | "frame" { got.headers.push(("float-referrer", sent(a, "referer"))) } else if elsewhere && (t.strayed || page.origin() != end.origin()) && !agreed(got, if t.tainted { "null" } else { page.origin() }, t.how.creds == "include") {
+        let w = wall(got)
+        if w == .Shut || (w == .Look && whole && is_theirs(got.body)) { t.fail(WALLED); return }
+        t.unsure = w == .Look && !whole
+    }
+    // What a site has a page's process keep is nobody else's business, not even its own scripts'.
+    got.headers.retain(|h| !(low(h.0) is "set-cookie" | "set-cookie2"))
     t.done = .Some(move got)
 }
 
@@ -544,4 +579,46 @@ fn Net.keep(mut n: Net, a: float.page.Ask, got: float.page.Answer, now: f64) {
     if n.held + got.body.len() > MOST_KEPT { n.cache = Map.new(); n.held = 0 }
     n.held += got.body.len()
     n.cache.insert(a.url.clone(), Kept { answer: got.clone(), until, tag: move tag, changed: move changed, vary: move vary })
+}
+
+test "what another site answers stays out of the page's process" {
+    let n = Net {}
+    let send = float.page.Ask { url: "https://bank.test/", from: "https://evil.test/", headers: [("float-kind", "picture")] }
+    let html = std.bytes.of_str("<!doctype html><p>1,000,000")
+    for (kind, given, body, passes) in [("text/html", "", html.clone(), false), ("image/png", "", [137, 80], true), ("text/html", "", std.bytes.of_str("alert(1)"), true), ("application/json", "nosniff", std.bytes.of_str("[1]"), false)] {
+        let t = start(send)
+        let a = n.ready(mut t, 0.0) ?? send
+        n.arrived(mut t, a, float.page.Answer { url: a.url.clone(), status: 200, kind: kind.clone(), headers: [("X-Content-Type-Options", given.clone()), ("Set-Cookie", "id=1; HttpOnly")], body: body.clone() }, 0.0, true)
+        let got = t.done ?? float.page.Answer { url: "" }
+        assert got.ok() == passes && (passes || got.body.is_empty()) && !got.has("set-cookie")
+    }
+    // Its own site may see it, and so may one the other has named.
+    for (from, allows) in [("https://bank.test/x", ""), ("https://evil.test/", "https://evil.test")] {
+        let own = send.clone()
+        own.from = from.clone()
+        let t = start(own)
+        let a = n.ready(mut t, 0.0) ?? own
+        n.arrived(mut t, a, float.page.Answer { url: a.url.clone(), status: 200, kind: "text/html", headers: [("Access-Control-Allow-Origin", allows.clone())], body: html.clone() }, 0.0, true)
+        assert (t.done ?? float.page.Answer { url: "" }).ok()
+    }
+}
+
+test "a visit tries the safe way first" {
+    let n = Net {}
+    let t = start(float.page.Ask { url: "http://a.test/x", headers: [("float-kind", "page")] })
+    let a = n.ready(mut t, 0.0) ?? float.page.Ask { url: "" }
+    assert a.url == "https://a.test/x"
+    n.arrived(mut t, a, float.page.failed(a.url, "nobody there"), 0.0, true)
+    assert t.done is .None && (n.ready(mut t, 0.0) ?? a).url == "http://a.test/x"
+    // A site that insists gets no second way.
+    n.vows.hear("max-age=1000", "a.test", 0.0)
+    let s = start(float.page.Ask { url: "http://a.test/x", headers: [("float-kind", "page")] })
+    let b = n.ready(mut s, 0.0) ?? a
+    n.arrived(mut s, b, float.page.failed(b.url, "nobody there"), 0.0, true)
+    assert b.url == "https://a.test/x" && s.done is .Some(_)
+    for url in ["http://localhost/", "http://10.0.0.1/", "http://a.test:8000/", "http://wiki/"] {
+        let l = start(float.page.Ask { url: url.clone(), headers: [("float-kind", "page")] })
+        let fresh = Net {}
+        assert (fresh.ready(mut l, 0.0) ?? a).url == url
+    }
 }

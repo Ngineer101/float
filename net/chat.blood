@@ -1,0 +1,80 @@
+/// Web sockets: Blood's package knows how messages look, and this carries them over a `Pipe`.
+namespace float.net
+
+pub struct Chat {
+    priv pipe: Pipe
+    priv ws: http.WsClient
+    priv got: Vec<http.WsEvent> = []
+    /// The way of talking that the site has picked.
+    pub protocol: str = ""
+}
+
+/// Four bytes nobody can guess, which hide each message from whatever stands in between.
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { Snag } {
+    let r = std.sys.Random.bytes(4) catch { _ => fail .Cut }
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// Opens a web socket.
+pub fn chat(p: std.sync.Shared<std.sync.Mutex<Lines>>, u: float.url.Url, heads: Vec<(str, str)>, protocol: Option<str>) -> Chat needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
+    let r = std.sys.Random.bytes(16) catch { _ => fail tell("This computer has no chance to offer") }
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16 { nonce[i] = r[i] }
+    let most: u64 = 64 * 1024 * 1024
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    let ws = http.WsClient.connect(u.host_port(), "$path${u.query}", nonce, heads, protocol, http.WsClientConfig { max_frame_bytes: most, max_message_bytes: most }) catch { e => fail tell("$e") }
+    let pipe = dial(p, u, false)?
+    let c = Chat { pipe: move pipe, ws: move ws }
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let first: Option<http.WsEvent> = c.next(until) catch { e => { c.drop_it(); fail e } }
+    match move first {
+        .Some(.Opened { protocol: how }) => { c.protocol = how ?? ""; c },
+        _ => { c.drop_it(); fail tell("The site doesn't want to talk") },
+    }
+}
+
+/// Sends whatever is ready, answers to what the other side asked included.
+priv fn Chat.flush(mut c: Chat, until: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Snag } {
+    while c.ws.has_pending_reply() { let _ = c.ws.encode_next_reply(mask()?) }
+    while c.ws.has_tx() {
+        let n = c.ws.tx_view().len()
+        c.pipe.write_all(c.ws.tx_view(), until)?
+        c.ws.consume_tx(n)
+    }
+}
+
+/// What the other side says next, or nothing once it is gone. When time is up that is a failure
+/// with `late` set, and the talk goes on.
+pub fn Chat.next(mut c: Chat, until: u64) -> Option<http.WsEvent> needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let lost = "The connection was lost"
+    loop {
+        if c.got.len() > 0 { return .Some(c.got.remove(0) ?? fail tell(lost)) }
+        c.flush(until) catch { _ => fail tell(lost) }
+        let b = std.bytes.Bytes.new()
+        let n = c.pipe.read(mut b, 64 * 1024, until) catch { Snag.Late => fail Trouble { why: "The site took too long to answer", late: true }, _ => fail tell(lost) }
+        if n == 0 { return .None }
+        let bad = ""
+        c.ws.receive(b.view_of(), mut c.got) catch { e => { bad = "$e" } }
+        c.flush(until) ?? ()
+        if !bad.is_empty() && c.got.is_empty() { fail tell(bad) }
+    }
+}
+
+pub fn Chat.say(mut c: Chat, text: Option<str>, data: Vec<u8>, until: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let lost = "The connection was lost"
+    let m = mask() catch { _ => fail tell(lost) }
+    if text is .Some(t) { c.ws.send_text(t, m) catch { _ => fail tell(lost) } } else { c.ws.send_binary(data, m) catch { _ => fail tell(lost) } }
+    c.flush(until) catch { _ => fail tell(lost) }
+}
+
+/// Says goodbye and waits a while for the other side to do so, too.
+pub fn Chat.bye(move c: Chat, how: http.WsClose, ms: u64) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let sent = false
+    if (try mask()).ok() is .Some(m) { sent = (try c.ws.close(how, m)).ok() is .Some(_) }
+    while sent { match try c.next(until) { .Ok(.Some(.Closed(_))) => break, .Ok(.Some(_)) => {}, _ => break } }
+    c.pipe.close(until)
+}
+
+/// Hangs up without a word.
+pub fn Chat.drop_it(move c: Chat) needs { Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock } { c.pipe.close(0) }

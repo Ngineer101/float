@@ -35,8 +35,38 @@ pub fn Jar.renew(mut j: Jar, move by: Jar) {
     j.list = std.mem.take(mut by.list)
 }
 
-/// Endings under which anyone can have a name, besides plain top-level domains.
-const SHARED: [str; 58] = ["co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "com.br", "com.cn", "com.hk", "com.tw", "com.sg", "com.my", "com.mx", "com.ar", "com.tr", "com.ua", "co.kr", "co.in", "co.za", "co.il", "com.pl", "com.vn", "com.ph", "co.id", "co.th", "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "cloudfront.net", "azurewebsites.net", "fly.dev", "onrender.com", "surge.sh", "glitch.me", "repl.co", "ngrok.io", "r2.dev", "s3.amazonaws.com", "myshopify.com", "wordpress.com"]
+/// Whether the list of endings has this line.
+priv fn is_line(line: str) -> bool {
+    let all: [u8] = SUFFIXES
+    let want: [u8] = line
+    let lo: u64 = 0
+    let hi = all.len()
+    // Between `lo` and `hi`, both at the end of a line, is where it must be.
+    while lo + 1 < hi {
+        let at = (lo + hi) / 2
+        while at > lo && all[at] != '\n' { at -= 1 }
+        let i = at + 1
+        let k: u64 = 0
+        while k < want.len() && i + k < all.len() && all[i + k] == want[k] { k += 1 }
+        let there = i + k >= all.len() || all[i + k] == '\n'
+        if k == want.len() && there { return true }
+        let after = !there && (k == want.len() || all[i + k] > want[k])
+        if after { if at == lo { return false }; hi = at } else { while i < all.len() && all[i] != '\n' { i += 1 }; lo = i }
+    }
+    false
+}
+
+/// The ending of a host that belongs to nobody in particular.
+fn ending(host: str) -> str {
+    let rest = host.clone()
+    loop {
+        let dot = (try rest.find(".")).ok() ?? (return rest)
+        let up: str = rest[dot + 1..].clone()
+        if is_line("!$rest") { return up }
+        if is_line(rest) || is_line("*.$up") { return rest }
+        rest = up
+    }
+}
 
 priv fn is_address(host: str) -> bool {
     if host.starts_with("[") { return true }
@@ -57,23 +87,21 @@ pub fn is_near(host: str) -> bool {
 }
 
 /// Whether a name is one that belongs to nobody in particular, like `com` or `co.uk`.
-pub fn is_shared(host: str) -> bool {
-    if !host.contains(".") { return true }
-    for s in SHARED { if host == s { return true } }
-    false
-}
+pub fn is_shared(host: str) -> bool { let h = bare_host(host); ending(h) == h }
+
+priv fn bare_host(host: str) -> str { std.text.ascii_lower_str(if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }) }
 
 /// The part of a host that one owner holds.
 pub fn site_of(host: str) -> str {
-    if is_address(host) || is_shared(host) { return host.clone() }
-    let parts = [p.clone() for p in host.split(".")]
-    let from = parts.len() - 1
-    while from > 0 {
-        from -= 1
-        let name = std.text.join(parts[from..].to_vec(), ".")
-        if !is_shared(name) { return name }
-    }
-    host.clone()
+    if is_address(host) { return host.clone() }
+    let h = bare_host(host)
+    let end = ending(h)
+    if end == h { return host.clone() }
+    let first: str = h[..h.len() - end.len() - 1].clone()
+    let from: u64 = 0
+    let raw: [u8] = first
+    for i in 0..raw.len() { if raw[i] == '.' { from = i + 1 } }
+    host[from..].clone()
 }
 
 /// Whether two addresses belong to one site.
@@ -208,21 +236,23 @@ pub fn read_date(text: str) -> Option<f64> {
     let year: i64 = -1
     let secs: i64 = -1
     for w in text.replace(",", " ").replace("-", " ").split(" ") {
-        if w.is_empty() { continue }
+        // No part of a date is long; one that is could be too large to count with.
+        if w.is_empty() || w.len() > 12 { continue }
         if w.contains(":") {
             secs = 0
             let n: u64 = 0
-            for p in w.split(":") { secs = secs * 60 + (std.num.parse_i64(p) ?? 0); n += 1 }
+            for p in w.split(":") { if n < 3 { secs = secs * 60 + std.num.clamp(std.num.parse_i64(p) ?? 0, 0, 99) }; n += 1 }
             if n == 2 { secs = secs * 60 }
             continue
         }
         if (try std.num.parse_i64(w)).ok() is .Some(n) {
+            if n < 0 || n > 9999 { continue }
             if day < 0 && n <= 31 && w.len() <= 2 { day = n } else if year < 0 { year = if n < 70 { n + 2000 } else if n < 100 { n + 1900 } else { n } }
             continue
         }
         if w.len() >= 3 && month < 0 {
             let low = std.text.ascii_lower_str(w)
-            for m in 0..12u64 { if low[..3] == months[m * 3..m * 3 + 3] { month = m.to_i64() + 1 } }
+            for m in 0..12u64 { if low.starts_with(months[m * 3..m * 3 + 3]) { month = m.to_i64() + 1 } }
         }
     }
     if day < 1 || month < 1 || year < 1601 || secs < 0 { return .None }
@@ -243,6 +273,7 @@ test "sites" {
     assert site_of("a.b.example.com") == "example.com"
     assert site_of("10.0.0.1") == "10.0.0.1"
     assert read_date("Wed, 21 Oct 2015 07:28:00 GMT") == .Some(1445412480000.0)
+    for t in ["1 éé 2020 1:1:1", "9 Nov 9223372036854775807 1:1:1", "9 Nov 2020 9223372036854775807:9223372036854775807:1", ":::::::::", "9 Nov -5 1:1", "99999999999 Nov 2020 1:1"] { let _ = read_date(t) }
     assert read_date("Wednesday, 09-Nov-99 23:12:40 GMT") == .Some(942189160000.0)
 }
 
@@ -288,4 +319,12 @@ pub fn Jar.seen(j: Jar, u: float.url.Url, now: f64, cross: bool) -> Jar {
         if if c.host_only { c.domain == u.host } else { covers(c.domain, u.host) } { out.list.push(c.clone()) }
     }
     out
+}
+
+test "who owns a name" {
+    // The list's own examples; one without an owner is shared by everybody.
+    let all: Vec<(str, str)> = [("com", ""), ("example.com", "example.com"), ("www.example.com", "example.com"), ("example", ""), ("example.example", "example.example"), ("b.example.example", "example.example"), ("a.b.example.example", "example.example"), ("biz", ""), ("domain.biz", "domain.biz"), ("b.domain.biz", "domain.biz"), ("a.b.domain.biz", "domain.biz"), ("com", ""), ("example.com", "example.com"), ("b.example.com", "example.com"), ("a.b.example.com", "example.com"), ("uk.com", ""), ("example.uk.com", "example.uk.com"), ("b.example.uk.com", "example.uk.com"), ("a.b.example.uk.com", "example.uk.com"), ("test.ac", "test.ac"), ("mm", ""), ("c.mm", ""), ("b.c.mm", "b.c.mm"), ("a.b.c.mm", "b.c.mm"), ("jp", ""), ("test.jp", "test.jp"), ("www.test.jp", "test.jp"), ("ac.jp", ""), ("test.ac.jp", "test.ac.jp"), ("www.test.ac.jp", "test.ac.jp"), ("kyoto.jp", ""), ("test.kyoto.jp", "test.kyoto.jp"), ("ide.kyoto.jp", ""), ("b.ide.kyoto.jp", "b.ide.kyoto.jp"), ("a.b.ide.kyoto.jp", "b.ide.kyoto.jp"), ("c.kobe.jp", ""), ("b.c.kobe.jp", "b.c.kobe.jp"), ("a.b.c.kobe.jp", "b.c.kobe.jp"), ("city.kobe.jp", "city.kobe.jp"), ("www.city.kobe.jp", "city.kobe.jp"), ("ck", ""), ("test.ck", ""), ("b.test.ck", "b.test.ck"), ("a.b.test.ck", "b.test.ck"), ("www.ck", "www.ck"), ("www.www.ck", "www.ck"), ("us", ""), ("test.us", "test.us"), ("www.test.us", "test.us"), ("ak.us", ""), ("test.ak.us", "test.ak.us"), ("www.test.ak.us", "test.ak.us"), ("k12.ak.us", ""), ("test.k12.ak.us", "test.k12.ak.us"), ("www.test.k12.ak.us", "test.k12.ak.us"), ("xn--85x722f.com.cn", "xn--85x722f.com.cn"), ("xn--85x722f.xn--55qx5d.cn", "xn--85x722f.xn--55qx5d.cn"), ("www.xn--85x722f.xn--55qx5d.cn", "xn--85x722f.xn--55qx5d.cn"), ("shishi.xn--55qx5d.cn", "shishi.xn--55qx5d.cn"), ("xn--55qx5d.cn", ""), ("xn--85x722f.xn--fiqs8s", "xn--85x722f.xn--fiqs8s"), ("www.xn--85x722f.xn--fiqs8s", "xn--85x722f.xn--fiqs8s"), ("shishi.xn--fiqs8s", "shishi.xn--fiqs8s"), ("xn--fiqs8s", ""), ("xn--85x722f.com.cn", "xn--85x722f.com.cn"), ("xn--85x722f.xn--55qx5d.cn", "xn--85x722f.xn--55qx5d.cn"), ("www.xn--85x722f.xn--55qx5d.cn", "xn--85x722f.xn--55qx5d.cn"), ("shishi.xn--55qx5d.cn", "shishi.xn--55qx5d.cn"), ("xn--55qx5d.cn", ""), ("xn--85x722f.xn--fiqs8s", "xn--85x722f.xn--fiqs8s"), ("www.xn--85x722f.xn--fiqs8s", "xn--85x722f.xn--fiqs8s"), ("shishi.xn--fiqs8s", "shishi.xn--fiqs8s"), ("xn--fiqs8s", "")]
+    for x in all { assert if x.1.is_empty() { is_shared(x.0) } else { !is_shared(x.0) && site_of(x.0) == x.1 } }
+    assert site_of("a.b.github.io") == "b.github.io" && is_shared("s3.amazonaws.com") && site_of("a.co.uk.") == "a.co.uk." && is_shared("co.uk.")
+    assert is_shared("aaa") && is_shared("zw") && is_shared("xn--zfr164b") && !is_line("") && !is_line("com\nx") && !is_line("~")
 }

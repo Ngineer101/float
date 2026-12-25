@@ -23,6 +23,10 @@ pub struct Engine {
     /// How many more lines may show, where something keeps count; below zero, all.
     quota: i64 = -1
     counter: u32 = 0
+    /// What was found out about boxes before, since boxes inside each other ask the same again and again:
+    /// whether they are hollow (one for no, two for yes), and their top margins for a width.
+    hollows: Vec<u8> = []
+    tops: Map<u32, (f64, Margin)> = Map.new()
 }
 
 pub fn Engine.new(move t: Tree, move faces: float.paint.Faces, vw: f64, vh: f64) -> Engine {
@@ -370,7 +374,7 @@ fn Engine.inner(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats,
 }
 
 /// Whether margins collapse straight through a box because it holds nothing.
-fn Engine.hollow(e: Engine, id: u32) -> bool {
+fn Engine.hollow(mut e: Engine, id: u32) -> bool {
     if e.is_root(id) || e.side_h(id) != 0.0 || !(e.t.boxes[id].kind is .Block) { return false }
     let s = e.t.style(id)
     if !(s.height is .Auto) && s.height.of(0.0) != .Some(0.0) { return false }
@@ -383,7 +387,14 @@ fn Engine.hollow(e: Engine, id: u32) -> bool {
 }
 
 /// `hollow` for a child whose edges may not be resolved yet.
-fn Engine.hollow_child(e: Engine, id: u32) -> bool {
+fn Engine.hollow_child(mut e: Engine, id: u32) -> bool {
+    let i = id.to_u64()
+    while e.hollows.len() <= i { e.hollows.push(0) }
+    if e.hollows[i] == 0 { let is = e.see_hollow(id); e.hollows[i] = if is { 2 } else { 1 } }
+    e.hollows[i] == 2
+}
+
+priv fn Engine.see_hollow(mut e: Engine, id: u32) -> bool {
     let s = e.t.style(id)
     for i in [0u64, 2] {
         if s.edge(i) != 0.0 || s.padding[i] != float.css.ZERO { return false }
@@ -413,7 +424,14 @@ fn Engine.has_content(e: Engine, id: u32) -> bool {
 }
 
 /// A box's top margin joined with those of the children it touches.
-fn Engine.top_margin(e: Engine, id: u32, cw: f64) -> Margin {
+fn Engine.top_margin(mut e: Engine, id: u32, cw: f64) -> Margin {
+    if e.tops.lookup(id) is .Some(k) && k.0 == cw { return k.1 }
+    let m = e.join_tops(id, cw)
+    e.tops.insert(id, (cw, m))
+    m
+}
+
+priv fn Engine.join_tops(mut e: Engine, id: u32, cw: f64) -> Margin {
     let s = e.t.style(id)
     let m = Margin.of(s.margin[0].or_zero(cw))
     if e.is_root(id) || !(e.t.boxes[id].kind is .Block) || s.edge(0) != 0.0 || s.padding[0] != float.css.ZERO || e.t.boxes[id].lines { return m }

@@ -99,7 +99,14 @@ pub fn page_main(path: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.
     let line = std.sync.Mutex.new<Line>(Line { wire: wire(move fd) })
     // From here on nothing can be opened any more.
     let why = lock()
-    if !why.is_empty() { std.sys.Stdio.eprintln("float: pages run without a sandbox: $why") }
+    if !why.is_empty() {
+        // Better no page than one that nothing holds.
+        std.sys.Stdio.eprintln("float: no page can run, because there would be no sandbox around it: $why")
+        let Line { wire: w, .. } = std.sync.Mutex.into_inner(move line)
+        w.close()
+        std.sys.Poll.close(mut poller) ?? ()
+        return
+    }
     provide { Caged(line) } {
         live(line, move faces, mut poller)
     }
