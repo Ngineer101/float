@@ -318,6 +318,7 @@ CASES = [
     ("logs that have signed something else", "lie", none, False, "localhost"),
     ("no logs, but lists too old to go by", "unlogged", none, True, "stale"),
     ("a site known to be dangerous", "good", none, False, "bad.test"),
+    ("a list too old to warn by", "good", none, True, "stale"),
     ("a part of a dangerous site", "good", none, False, "www.bad.test"),
 ]
 

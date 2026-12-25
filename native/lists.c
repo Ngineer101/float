@@ -105,9 +105,11 @@ int float_lists_safe(const char *host) {
     return 0;
 }
 
-/* Whether a site is known to harm people, or belongs to one that is. */
+/* Whether a site is known to harm people, or belongs to one that is. Such sites come and go, so that an
+   old list would mostly warn of the wrong ones. */
 int float_lists_danger(const char *host) {
     begin();
+    if ((int64_t)time(NULL) - now.made > 30 * 86400) return 0;
     for (const char *p = host; p; p = strchr(p, '.')) { if (*p == '.') p++; if (has_name(DANGER, p)) return 1; }
     return 0;
 }
