@@ -190,17 +190,21 @@ int float_logged(SSL *ssl) {
     ASN1_TIME_diff(&days, &secs, X509_get0_notBefore(cert), X509_get0_notAfter(cert));
     const STACK_OF(SCT) *all = SSL_get0_peer_scts(ssl);
     unsigned char seen[32][32];
+    /* For those who look into why a certificate was refused. */
+    int tell = getenv("FLOAT_SAY") != NULL;
+    if (tell) fprintf(stderr, "float: a chain of %d, for %d days, with %d signatures of logs\n", links, days, all ? sk_SCT_num(all) : -1);
     int fine = 0, live = 0, first = -1, houses = 0;
     for (int i = 0; all && i < sk_SCT_num(all) && fine < 32; i++) {
         const SCT *s = sk_SCT_value(all, i);
         unsigned char *id;
         struct entry e;
-        if (SCT_get_version(s) != SCT_VERSION_V1 || SCT_get0_log_id(s, &id) != 32 || !find_log(id, &e)) continue;
+        if (SCT_get_version(s) != SCT_VERSION_V1 || SCT_get0_log_id(s, &id) != 32) continue;
         uint64_t when = SCT_get_timestamp(s);
-        if (when > (uint64_t)(t + 86400) * 1000 || (e.end && when >= e.end)) continue;
-        int again = 0;
+        int known = find_log(id, &e), open = known && when <= (uint64_t)(t + 86400) * 1000 && (!e.end || when < e.end), again = 0;
         for (int k = 0; k < fine; k++) again |= !memcmp(seen[k], id, 32);
-        if (again || !sct_holds(s, &e, cert, issuer, SCT_get_source(s) == SCT_SOURCE_X509V3_EXTENSION)) continue;
+        int holds = open && !again && sct_holds(s, &e, cert, issuer, SCT_get_source(s) == SCT_SOURCE_X509V3_EXTENSION);
+        if (tell) fprintf(stderr, "float: log %02x%02x%02x: known %d, open %d, again %d, holds %d, by way %d\n", id[0], id[1], id[2], known, open, again, holds, (int)SCT_get_source(s));
+        if (!holds) continue;
         memcpy(seen[fine++], id, 32);
         live |= !e.end;
         if (first < 0) { first = e.house; houses = 1; } else if (e.house != first) houses = 2;
