@@ -48,6 +48,8 @@ struct Trip {
     strayed: bool = false
     /// What the page's policies had to say about the way it went.
     told: Vec<str> = []
+    /// Where it came by on the way, with what was said there about other windows.
+    led: Vec<str> = []
     /// Whether cookies were set on the way.
     baked: bool = false
     /// Set when the cached copy only needs confirming.
@@ -100,6 +102,10 @@ struct How {
     guard: str = ""
     /// Whether whoever asks is on no site at all, wherever the page is from.
     opaque: bool = false
+    /// What the page has said about other sites' files in it.
+    embed: str = ""
+    /// The page around the frame that this is for.
+    around: str = ""
     /// Whether the page listens to how sending goes, for which another site has to be asked.
     heard: bool = false
 }
@@ -119,6 +125,8 @@ priv fn how_of(a: float.page.Ask) -> How {
             "float-guard" => { h.guard = x.1.clone() },
             "float-lasting" => { h.lasting = true },
             "float-cross" => { h.cross = true },
+            "float-around" => { h.around = x.1.clone() },
+            "float-embed" => { h.embed = x.1.clone() },
             "float-opaque" => { h.opaque = true },
             "float-once" => { h.once = true },
             "float-heard" => { h.heard = true },
@@ -237,7 +245,12 @@ fn start(a: float.page.Ask) -> Trip {
 }
 
 /// The answer, with a mark on it when cookies came with it.
-fn Trip.marked(t: Trip, a: float.page.Answer) -> float.page.Answer { let out = a.clone(); if t.baked { out.headers.push(("float-baked", "1")) }; for x in t.told { out.headers.push(("float-breach", x.clone())) }; out }
+fn Trip.marked(t: Trip, a: float.page.Answer) -> float.page.Answer { let out = a.clone(); if t.baked { out.headers.push(("float-baked", "1")) }; for x in t.told { out.headers.push(("float-breach", x.clone())) }; for x in t.led { out.headers.push(("float-led", x.clone())) }; out }
+
+/// Whether nothing about the user goes along, since the page takes in other sites' files only that way.
+priv fn Trip.shy(t: Trip, page: float.url.Url, url: float.url.Url) -> bool {
+    t.how.embed == "credentialless" && !(t.how.kind is "page" | "frame") && (t.how.mode == "no-cors" || (!t.ask.script && !t.how.said)) && (t.tainted || page.origin() != url.origin())
+}
 
 priv fn Trip.fail(mut t: Trip, why: str) { t.done = .Some(float.page.failed(t.ask.url, why)) }
 
@@ -309,6 +322,7 @@ fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     }
     let cors = t.ask.script && t.crossed && how.mode != "no-cors"
     let share = if t.ask.script { how.creds == "include" || (how.creds != "omit" && !t.crossed) } else { how.creds != "omit" }
+    if t.shy(page, url) { share = false }
     let origin = if t.tainted { "null" } else { page.origin() }
     let names = unusual(a)
     if cors && !t.probed && (names.len() > 0 || how.heard || !(a.method is "GET" | "HEAD" | "POST")) {
@@ -441,6 +455,7 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
         return
     }
     let share = if t.ask.script { creds || (how.creds != "omit" && !t.crossed) } else { how.creds != "omit" }
+    if t.shy(page, url) { share = false }
     if share && url.scheme != "file" {
         let foreign = how.kind != "page" && (how.cross || t.strayed || (page.scheme is "http" | "https" && !same_site(page, url)))
         for h in got.headers { if low(h.0) == "set-cookie" { t.baked = true; n.jar.set(bytes_text(h.1), url, now, false, foreign) } }
@@ -478,6 +493,8 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
     if whole && a.method == "GET" && got.status is 301 | 302 | 303 | 307 | 308 && !t.stale && how.cache != "no-store" { n.keep(a, got, now) }
     if got.status is 301 | 302 | 303 | 307 | 308 && got.has("location") {
         if cors && !agreed(got, origin, creds) { t.fail("${url.host} doesn't allow this to other sites"); return }
+        if t.kept(got, page, url) { t.fail("${url.host} keeps this to itself"); return }
+        if t.how.kind == "page" { got.url = url.show(); t.led.push("${url.origin()}\t${opener_policy(got)}") }
         t.hops += 1
         if t.hops > MOST_HOPS { t.fail("this address leads round in circles"); return }
         let .Some(next) = float.url.parse(to, .Some(url.clone())) else { t.fail("it leads to an address that makes no sense"); return }
@@ -508,13 +525,21 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
 /// Headers come as the bytes they are made of; this reads them as text.
 fn bytes_text(v: str) -> str { let b: Vec<u8> = []; for c: u32 in v.chars() { b.push((c & 255).to_u8()) }; std.text.from_utf8_lossy(b) }
 
+/// Whether the answer is one that the page may not have, going by what its site and the page have said.
+priv fn Trip.kept(t: Trip, got: float.page.Answer, page: float.url.Url, end: float.url.Url) -> bool {
+    if t.how.kind == "page" || !(page.scheme is "http" | "https" && end.scheme is "http" | "https") { return false }
+    let frame = t.how.kind == "frame"
+    if frame { return kept_home(got, read(t.how.around), end, t.how.embed, true, t.how.opaque) }
+    (t.how.mode == "no-cors" || (!t.ask.script && !t.how.said)) && kept_home(got, page, end, t.how.embed, false, t.how.opaque)
+}
+
 /// Hands the answer over, hiding from scripts what isn't theirs to see.
 priv fn Net.finish(n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.Answer, whole: bool) {
     let page = read(t.ask.from)
     let end = read(t.ask.url)
     got.url = end.show()
     let elsewhere = page.scheme is "http" | "https" && end.scheme is "http" | "https" && !(t.how.kind is "page" | "frame")
-    if elsewhere && (t.how.mode == "no-cors" || (!t.ask.script && !t.how.said)) && kept_home(got, page, end) { t.fail("${end.host} keeps this to itself"); return }
+    if t.kept(got, page, end) { t.fail("${end.host} keeps this to itself"); return }
     if t.ask.script {
         let creds = t.how.creds == "include"
         let other = t.crossed && t.how.mode == "no-cors"

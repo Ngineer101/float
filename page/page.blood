@@ -120,6 +120,9 @@ pub enum What {
 pub struct Want {
     pub url: str
     pub what: What
+    /// What goes along about the user to another site, which then has to agree to being read: "" for
+    /// everything without having to agree, "same-origin" for nothing, "include" for everything.
+    pub how: str = ""
 }
 
 /// A frame whose page is in another process: the page's number for it, and the size it has been told.
@@ -632,7 +635,9 @@ pub fn Page.want(mut p: Page, url: str, what: What, node: u32) {
     let key = "${match what { .Sheet => "s", .Picture => "p", .Font => "f", .Sprite => "v" }}$url"
     if url.is_empty() || p.asked.contains(key) { return }
     p.asked.insert(key, true)
-    p.wanted.push(Want { url: url.clone(), what })
+    let how = if what is .Font { "same-origin" } else { "" }
+    if what is .Sheet | .Picture && p.doc.has_attr(node, "crossorigin") { how = if std.text.ascii_lower_str(word_of(p.doc, node, "crossorigin")) == "use-credentials" { "include" } else { "same-origin" } }
+    p.wanted.push(Want { url: url.clone(), what, how })
 }
 
 /// What policies call the files the page asks for by itself.

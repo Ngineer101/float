@@ -194,15 +194,17 @@ expose(MessagePort, MessageChannel, BroadcastChannel);
 
 const workers = new Map();
 let workerId = 0;
+/** What a script says about other sites' files, as net/walls.blood reads it. */
+const embedOf = (v) => /^[ \t]*(require-corp|credentialless)[ \t]*(;([^",]|"[^"]*")*)?$/.exec(v)?.[1] ?? "";
 /** Gets a worker's script and starts it; `x` has `lost`, for when there is none, and `error`. */
 const hire = (url, options, shared, x) => {
   const id = ++workerId, kind = str(options.type ?? "classic");
   if (kind !== "classic" && kind !== "module") throw new TypeError(`'${kind}' is not a type of worker`);
   workers.set(id, x); x.early = [];
   // What is said to it before it is there has to wait.
-  const start = (at, name, mode, source, policy = undefined, heads = null) => {
+  const start = (at, name, mode, source, policy = undefined, heads = null, embed = "") => {
     const seeds = new Map(); for (const [u, b] of blobs) if (b instanceof Blob && b.size < 32 << 20) seeds.set(u, b);
-    const m = packUp([source, seeds, policy ?? $.manners()[0], heads ?? $.guard("words", document)]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
+    const m = packUp([source, seeds, policy ?? $.manners()[0], heads ?? $.guard("words", document), embed]), parts = m.parts.map(bytesIn); $.hire(id, at, name, mode, JSON.stringify([m.root, m.nodes, [], [], parts.length]), parts); const l = x.early; x.early = null; for (const m of l) $.post(...m); };
   if (!mayLoad(docAtWork(), "worker-src", url)) { queueTask(() => x.lost()); return id; }
   if (kind === "module") { start(url, str(options.name ?? ""), 2 + shared, ""); return id; }
   const from = $.url(url), here_ = here().origin;
@@ -210,7 +212,10 @@ const hire = (url, options, shared, x) => {
   askWhole("GET", url, ["float-kind", "script", ...guardMark(docAtWork(), "worker-src", url), "float-dest", shared ? "sharedworker" : "worker"], "", (a) => {
     if (!workers.has(id)) return;
     if (!a.ok || a.status >= 400 || !url.startsWith("blob:") && !url.startsWith("data:") && ($.url(a.url)[10] !== here_ || !/^(text|application)\/(x-)?(java|ecma)script/i.test(headerIn(a, "content-type").trim()))) { workers.delete(id); x.lost(); return; }
-    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"), /^(blob|data):/.test(url) ? null : wordsIn(a));
+    const own_ = /^(blob|data):/.test(url), embed = own_ || !isSafePage() ? "" : embedOf(headerIn(a, "cross-origin-embedder-policy"));
+    // In a page that is careful about what it takes in, a worker has to be so, too.
+    if (!shared && !own_ && !embed && family.may.has("embed")) { workers.delete(id); x.lost(); return; }
+    start(a.url, str(options.name ?? ""), shared, textIn(a.bytes, "text/javascript;charset=utf-8"), /^(blob|data):/.test(url) ? undefined : headerIn(a, "referrer-policy"), own_ ? null : wordsIn(a), embed);
   });
   return id;
 };
@@ -276,7 +281,7 @@ const work = (url) => { let f; try { f = $.script(workText, url, window); } catc
 const workModule = (url) => { $.module(url).then(() => { }, (e) => { if (e instanceof SyntaxError || e instanceof TypeError && /^Failed to fetch/.test(e.message)) { $.log(e.message); failUp({ lost: true }); } else report(e); }); };
 /** Makes the global a worker's instead of a window's. */
 const becomeWorker = (mode, name, text, parts) => {
-  const [source, seeds, policy, words] = unpack(comeIn(0, text, parts)).data; workText = source; $.manners(policy); if (words.length) $.guard("take", document, words);
+  const [source, seeds, policy, words, embed] = unpack(comeIn(0, text, parts)).data; if (embed) $.kin("embed", [embed], [], []); workText = source; $.manners(policy); if (words.length) $.guard("take", document, words);
   for (const [u, b] of seeds) { blobs.set(u, b); $.keepBlob(u, of(b).bytes, b.type); }
   const keep = new Set([...beforeWeb, ...IN_WORKERS]), shared = $.worker() === 1;
   for (const k of Object.getOwnPropertyNames(window)) if (!keep.has(k)) delete window[k];

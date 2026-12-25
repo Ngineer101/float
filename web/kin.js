@@ -51,6 +51,8 @@ const sourceAt = (addr) => { const e = farAt.get(addr); return e?.isConnected ? 
 const docAtWork = () => { const w = $.caller(); return w !== window && own.get(w)?.frameOf ? own.get(own.get(w).frameOf).frame?.document ?? document : document; };
 /** What a frame may do, in words for the keeper; nothing when its page hasn't said. */
 const reins = (e) => { const v = e.getAttribute("sandbox"); if (v === null) return ""; return "sandbox " + lower(v).split(/[\t\n\f\r ]+/).filter((w) => /^allow-[a-z-]+$/.test(w)).join(" "); };
+/** How a document in this process is shut in, by its own frame or those around it. */
+const heldIn = (d) => { let out = ""; while (d && d !== document) { const w = d.defaultView, e = w && own.get(w)?.frameOf; if (!e) break; const r = reins(e); if (r) out = out ? out.split(" ").filter((x) => r.split(" ").includes(x)).join(" ") : r; d = docOf(e); } return out; };
 const shutIn = (e) => { const r = reins(e); return nobody || r !== "" && !/ allow-same-origin( |$)/.test(r); };
 /** Has the keeper see to a frame's address. The page only gets to see what is of its own site; the rest gets a process of its own. */
 const fetchFrame = (e, method, url, type, body, given, f, done) => {
@@ -101,11 +103,13 @@ const openWindow = (u = "", name = "", features = "") => {
     const w = popups.get(name); if (w && !own.get(w).closed) { if (u !== "") steerFar(own.get(w).addr, url); return lone ? null : w; }
   }
   if (/^javascript:/.test(url)) return null;
+  const held = heldIn(docAtWork());
+  if (family.may.has("sandbox") && !family.may.has("allow-popups") || held && !held.split(" ").includes("allow-popups")) { $.log(`${url} was not opened: this frame may not open windows`); return null; }
   if (lone || !$.far()) { useUp(); $.go(url, "GET", "", "", false, true, bare ? "no-referrer" : ""); return null; }
   if (family.may.has("sandbox") && !family.may.has("allow-popups") || !family.may.has("popups") && $.clock() - activeAt > 5000) { $.log(`${url} was not opened: nobody asked for a window`); return null; }
   useUp();
   const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
-  $.kin("open", [id, url, key === "_blank" ? "" : name, $.manners()[0]], [], []);
+  $.kin("open", [id, url, key === "_blank" ? "" : name, $.manners()[0], held.split(" ").includes("allow-popups-to-escape-sandbox") ? "" : held], [], []);
   const w = farWindow(`${family.own.replace("/", "_")}.${id}/1`);
   if (name && key !== "_blank") popups.set(name, w);
   return w;

@@ -59,13 +59,98 @@ priv fn begins(b: [u8], i: u64, word: str) -> bool {
     true
 }
 
-/// Whether a site keeps a file from being used on other sites' pages.
-fn kept_home(got: float.page.Answer, page: float.url.Url, end: float.url.Url) -> bool {
-    match got.header("cross-origin-resource-policy") {
-        "same-origin" => page.origin() != end.origin(),
-        "same-site" => page.host != end.host && site_of(page.host) != site_of(end.host) || (page.scheme == "http" && end.scheme == "https"),
+/// Whether a site keeps a file from being used on other sites' pages. `embed` is what the page has said
+/// about what it takes in: with a word on that, whatever says nothing counts as kept, too.
+fn kept_home(got: float.page.Answer, page: float.url.Url, end: float.url.Url, embed: str, frame: bool, nobody: bool) -> bool {
+    if frame && embed.is_empty() { return false }
+    let word: str = got.header("cross-origin-resource-policy").trim().clone()
+    let same = !nobody && page.origin() == end.origin()
+    if !(word is "same-origin" | "same-site" | "cross-origin") { word = if embed == "require-corp" || (frame && !embed.is_empty()) { "same-origin" } else { "" } }
+    match word {
+        "same-origin" => !same,
+        "same-site" => nobody || (page.host != end.host && site_of(page.host) != site_of(end.host)) || (page.scheme == "http" && end.scheme == "https"),
         _ => false,
     }
+}
+
+/// The one word of a header that may have parameters after it, as "structured headers" have them. When
+/// anything about it is written badly it counts for nothing.
+priv fn one_word(v: str) -> str {
+    let b = std.bytes.of_str(v)
+    let (i, end) = (0u64, b.len())
+    while i < end && b[i] is ' ' | '\t' { i += 1 }
+    while end > i && b[end - 1] is ' ' | '\t' { end -= 1 }
+    let from = i
+    while i < end && (b[i] is '-' || letter(b[i])) { i += 1 }
+    let word: str = std.text.from_utf8_lossy(b[from..i].to_vec())
+    while i < end {
+        if b[i] != ';' { return "" }
+        i += 1
+        while i < end && b[i] == ' ' { i += 1 }
+        let at = i
+        while i < end && (b[i] is '-' | '_' | '.' | '*' || letter(b[i])) { i += 1 }
+        if i == at { return "" }
+        if i >= end || b[i] != '=' { continue }
+        i += 1
+        if i < end && b[i] == '"' {
+            i += 1
+            while i < end && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            if i >= end { return "" }
+            i += 1
+        } else {
+            let at = i
+            while i < end && !(b[i] is ' ' | ';' | ',' | '"') && b[i] > 32 && b[i] < 127 { i += 1 }
+            if i == at { return "" }
+        }
+    }
+    word
+}
+
+priv fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// What a page says about files of other sites in it: "require-corp", "credentialless" or nothing.
+pub fn embedder_policy(a: float.page.Answer) -> str {
+    let w = one_word(a.header("cross-origin-embedder-policy"))
+    if w is "require-corp" | "credentialless" && is_safe(read(a.url)) { w } else { "" }
+}
+
+/// What a page says about windows it opens or was opened by, or nothing. One that has also said
+/// something about files of other sites counts as another kind.
+pub fn opener_policy(a: float.page.Answer) -> str {
+    let w = one_word(a.header("cross-origin-opener-policy"))
+    if !is_safe(read(a.url)) { return "" }
+    match w {
+        "same-origin" => if embedder_policy(a).is_empty() { w } else { "same-origin-plus-coep" },
+        "same-origin-allow-popups" | "noopener-allow-popups" => w,
+        _ => "",
+    }
+}
+
+/// Whether a page has to lose touch with the windows that knew the page before it. `fresh` is for a
+/// window that has just been opened, and so far has only what its opener has said.
+pub fn parts_ways(fresh: bool, was: str, was_at: str, now: str, now_at: str) -> bool {
+    if was.is_empty() && now.is_empty() { return false }
+    if fresh && now == "noopener-allow-popups" { return true }
+    if was == now && was_at == now_at { return false }
+    !(fresh && now.is_empty() && was is "same-origin-allow-popups" | "noopener-allow-popups")
+}
+
+priv fn page_with(url: str, open: str, take: str) -> float.page.Answer { float.page.Answer { url: url.clone(), status: 200, headers: [("Cross-Origin-Opener-Policy", open.clone()), ("Cross-Origin-Embedder-Policy", take.clone())] } }
+priv fn file_with(word: str) -> float.page.Answer { float.page.Answer { url: "", status: 200, headers: [("Cross-Origin-Resource-Policy", word.clone())] } }
+
+test "pages and what is around them" {
+    assert opener_policy(page_with("https://a.test/", "same-origin; report-to=\"x,y\"", "")) == "same-origin"
+    assert opener_policy(page_with("https://a.test/", "same-origin", "require-corp")) == "same-origin-plus-coep"
+    assert opener_policy(page_with("http://a.test/", "same-origin", "")) == "" && opener_policy(page_with("https://a.test/", "same-origin, same-origin", "")) == "" && opener_policy(page_with("https://a.test/", "Same-Origin", "")) == ""
+    for w in ["same-origin;", "\u{b}same-origin", "same-origin;\tx=y", "same-origin ;x=y", "same-origin same-origin", "\"same-origin\"", "same-origin; x=\"y"] { assert one_word(w) == "" }
+    assert one_word("\tsame-origin ") == "same-origin" && one_word("same-origin;same-origin") == "same-origin" && one_word("same-origin; a=b;c=\"\\\"\"") == "same-origin"
+    let (a, b) = ("https://a.test", "https://b.test")
+    assert !parts_ways(true, "", a, "", b) && parts_ways(true, "", a, "same-origin", a) && !parts_ways(true, "same-origin", a, "same-origin", a) && parts_ways(true, "same-origin", a, "same-origin", b)
+    assert !parts_ways(true, "same-origin-allow-popups", a, "", b) && parts_ways(false, "same-origin-allow-popups", a, "", b) && parts_ways(true, "same-origin", a, "", b)
+    let (here, there, near) = (read("https://a.test/"), read("https://b.test/"), read("https://x.a.test/"))
+    assert !kept_home(file_with(""), here, there, "", false, false) && kept_home(file_with(""), here, there, "require-corp", false, false) && !kept_home(file_with(""), here, here, "require-corp", false, false)
+    assert !kept_home(file_with("cross-origin"), here, there, "require-corp", false, false) && !kept_home(file_with(""), here, there, "credentialless", false, false) && kept_home(file_with(""), here, there, "credentialless", true, false)
+    assert !kept_home(file_with("same-site"), here, near, "", false, false) && kept_home(file_with("same-origin"), here, near, "", false, false) && !kept_home(file_with("same-origin"), here, near, "", true, false)
 }
 
 priv fn of(kind: str, sniff: str) -> Wall { wall(float.page.Answer { url: "", kind: kind.clone(), headers: [("X-Content-Type-Options", sniff.clone())], status: 200 }) }

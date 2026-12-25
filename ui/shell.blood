@@ -117,6 +117,7 @@ pub struct Shell {
     /// The page that led to the next tab, and how much of that to tell.
     led: str = ""
     led_how: str = ""
+    led_held: str = ""
     /// How many of the screen's pixels go into one of the window's own.
     scale: f64
     dark: bool = false
@@ -402,7 +403,8 @@ fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.
     s.on_bar = false
     let from = std.mem.replace(mut s.led, "")
     let policy = std.mem.replace(mut s.led_how, "")
-    s.say(float.host.kin("you", if you.is_empty() { ["$id", "", "", from, policy] } else { you }, [], []))
+    let held = std.mem.replace(mut s.led_held, "")
+    s.say(float.host.kin("you", if you.is_empty() { ["$id", "", "", from, policy, "", "", held] } else { you }, [], []))
     s.panes[i].zoom = s.memory.zoom_of(url)
     s.fit()
     s.go(url, false)
@@ -583,7 +585,7 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.host.S
         'N' => { if i == s.at { s.count = g.text() } },
         'S' => { s.note = g.text() },
         'Y' => { let t = g.text(); if i == s.at { s.win.offer(t) } },
-        'B' => { let url = g.text(); s.led = g.text(); s.led_how = g.text(); if s.panes.len() < 100 { s.add(url, []) } },
+        'B' => { let url = g.text(); s.led = g.text(); s.led_how = g.text(); s.led_held = g.text(); if s.panes.len() < 100 { s.add(url, []) } },
         '>' => s.passed(i, mut g),
         'U' if i == s.at => {
             let k = s.panes[i].zoom
@@ -624,12 +626,18 @@ fn Shell.passed(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.
     match what {
         // A page among the user's files may lead to the web, but never the other way.
         "apart" if words.len() == 1 && s.panes[i].local && float.host.at_home(words[0]) == .Some(false) => s.add(words[0], []),
-        "open" if words.len() == 6 && (s.panes[i].local || float.host.at_home(words[1]) != .Some(true)) => {
+        "open" if words.len() == 9 && (s.panes[i].local || float.host.at_home(words[1]) != .Some(true)) => {
             for p in s.panes { if p.name == words[0] { return } }
             if s.panes.len() >= 100 { return }
-            s.add(words[1], [words[0].clone(), words[2].clone(), words[3].clone(), words[4].clone(), words[5].clone()])
+            s.add(words[1], [words[0].clone(), words[2].clone(), words[3].clone(), words[4].clone(), words[5].clone(), words[6].clone(), words[7].clone(), words[8].clone()])
         },
         "shut" => { s.panes[i].done = true },
+        // The tab has parted with the others: to them it is gone.
+        "cut" => {
+            let was = s.panes[i].name.clone()
+            s.panes[i].name.push("~")
+            for k in 0..s.panes.len() { if k != i { s.panes[k].wire.queue(float.host.kin("closed", [was.clone()], [], [])) } }
+        },
         "storage" | "channel" => { for k in 0..s.panes.len() { if k != i { s.panes[k].wire.queue(float.host.kin(what, words, nums, parts)) } } },
         "post" | "steer" | "close" if !words.is_empty() => {
             for k in 0..s.panes.len() { if words[0].starts_with("${s.panes[k].name}/") { s.panes[k].wire.queue(float.host.kin(what, words, nums, parts)) } }

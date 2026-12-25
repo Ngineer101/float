@@ -296,7 +296,16 @@ priv fn Tab.need_sheets(mut t: Tab) needs { float.page.Web } {
 /// Whom to tell how a file did.
 priv fn hook_of(what: float.page.What) -> str { match what { .Sheet => "sheet", .Font => "font", _ => "picture" } }
 
-priv fn sent_for(w: float.page.Want, from: str) -> float.page.Ask { float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] } }
+priv fn sent_for(w: float.page.Want, from: str) -> float.page.Ask {
+    let a = float.page.Ask { url: w.url.clone(), from: from.clone(), headers: [("float-kind", if w.what is .Sheet { "sheet" } else { "picture" })] }
+    // These are asked for as scripts do it, so that the other site has its say.
+    if !w.how.is_empty() && w.url.starts_with("http") && from.starts_with("http") {
+        a.script = true
+        a.headers.push(("float-mode", "cors"))
+        a.headers.push(("float-credentials", w.how.clone()))
+    }
+    a
+}
 
 /// Fetches files, some of which the page may have made itself.
 priv fn Tab.load(mut t: Tab, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer> needs { float.page.Web } {
