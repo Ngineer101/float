@@ -363,6 +363,7 @@ fn Shell.passkeyed(mut s: Shell, said: str) needs { float.host.Safe, float.page.
     s.panes[s.at].wish = .None
     if !s.panes[s.at].asks.is_empty() { let _ = (try s.panes[s.at].asks.remove(0)).ok() }
     let m = float.host.msg('p')
+    m.num(w.id.to_f64())
     m.num(status)
     m.num(parts.len().to_f64())
     for b in parts { m.bytes(b) }
@@ -572,7 +573,7 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.host.S
             if g.flag() { let user = g.text(); s.panes[i].typed = .Some(float.host.Login { site, user, password: g.text() }); s.panes[i].typed_at = float.page.Web.now() }
         },
         'p' => {
-            let w = float.host.Wish { new: g.flag(), site: g.text(), client: g.text(), sure: g.flag() }
+            let w = float.host.Wish { id: g.whole(), new: g.flag(), site: g.text(), client: g.text(), sure: g.flag() }
             for _ in 0..std.num.min(g.whole(), 1000) { w.ids.push(g.bytes()) }
             w.user = g.bytes()
             w.name = g.text()

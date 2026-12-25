@@ -59,7 +59,7 @@ jobs:
           else
             brew list openssl@3 > /dev/null 2>&1 || brew install -q openssl@3
           fi
-          curl -sfL --proto '=https' -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          curl -sfL --retry 5 --retry-all-errors --proto '=https' -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           echo "$BLOOD_INSTALLER  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

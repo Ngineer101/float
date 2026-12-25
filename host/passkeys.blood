@@ -17,6 +17,8 @@ pub struct Passkey {
 
 /// What a page wants: a new key, or one it has already.
 pub struct Wish {
+    /// The keeper's number for it.
+    pub id: u64 = 0
     pub new: bool
     pub site: str
     /// What gets signed along with the rest: which page wants it, and a number it has made up.

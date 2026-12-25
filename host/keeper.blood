@@ -82,9 +82,13 @@ pub struct Keeper {
     fresh: bool = true
     /// What a frame that was shut in lets the windows do that it opens.
     held: str = ""
-    /// Which page waits for a passkey, by its room and its own number for that, and when the user last
-    /// refused one.
+    /// Whether the user has typed where to go next. The page there has nothing to do with the last one.
+    loose: bool = false
+    /// Which page waits for a passkey, by its room and its own number for that. Every such wish has a
+    /// number that the window gives back with its answer, lest one page gets what was meant for another.
     wish: Option<(u64, u64)> = .None
+    wishes: u64 = 0
+    /// When the user last refused one.
     refused: f64 = 0.0
     vows_at: i64 = 0
     past: Vec<Stop> = []
@@ -292,6 +296,7 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
             let from = std.mem.take(mut k.from)
             let policy = std.mem.take(mut k.policy)
             if !from.is_empty() { ask.from = from; if !policy.is_empty() { ask.headers.push(("float-policy", policy)) } }
+            k.loose = ask.from.is_empty() && !again && !k.fresh
             k.go(o, ask, if again { .Replace } else { .New })
         },
         '>' => { let what = g.text(); let words = g.texts(); let _ = g.nums(); k.called(o, what, words, g.parts()) },
@@ -303,6 +308,7 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
         'X' => { k.quitting = true },
         'k' => { k.key = g.bytes() },
         'p' => {
+            if g.whole() != k.wishes { return }
             let .Some((room, n)) = std.mem.take(mut k.wish) else { return }
             let r = k.room(room)
             if r == k.rooms.len() { return }
@@ -452,6 +458,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
             a.headers = manners_of(a)
             a.kind = form_kind(a.kind)
             a.script = false
+            k.loose = false
             k.go(o, a, if g.flag() { .Replace } else { .New })
         },
         'B' => {
@@ -536,7 +543,7 @@ fn Keeper.called(mut k: Keeper, o: float.net.Office, what: str, words: Vec<str>,
         "storage" | "channel" => k.spread(what, words, parts, 0),
         "closed" => { for i in 0..k.rooms.len() { if k.rooms[i].seat != 0 { k.rooms[i].wire.queue(kin("closed", ["${words[0]}/1"], [], [])) } } },
         // Only the window that opened this one may do more.
-        "steer" if words.len() >= 7 && !k.opener.is_empty() && tab_in(words[5]) == tab_in(k.opener) => k.go(o, steered(words, parts, words[6]), .New),
+        "steer" if words.len() >= 7 && !k.opener.is_empty() && tab_in(words[5]) == tab_in(k.opener) => { k.loose = false; k.go(o, steered(words, parts, words[6]), .New) },
         "close" if words.len() >= 2 && !k.opener.is_empty() && tab_in(words[1]) == tab_in(k.opener) => k.shell.queue(kin("shut", [], [], [])),
         _ => {},
     }
@@ -693,7 +700,8 @@ fn Keeper.cut_ties(mut k: Keeper, a: float.page.Answer) -> bool needs { std.sys.
     // One that speaks for nobody has nothing in common with any page, not even with itself.
     let mine = own_reins(a)
     steps.push((if mine.is_empty() || holds(mine, "allow-same-origin") { site(a.url) } else { "nobody ${k.next_room}" }, policy))
-    let cut = false
+    let cut = std.mem.replace<bool>(mut k.loose, false)
+    if cut { k.held = "" }
     let any = false
     for s in steps {
         if float.net.parts_ways(k.fresh, k.coop, k.coop_at, s.1, s.0) { cut = true }
@@ -1357,6 +1365,7 @@ fn Keeper.passkey(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { floa
     let page = k.rooms[r].url.clone()
     if a.method == "DROP" {
         if k.wish is .Some(w) && w.0 == k.rooms[r].id { k.wish = .None; k.shell.queue(msg('n')) }
+        k.hand(r, n, float.page.Answer { url: "passkey:", status: 200, kind: "text/plain" }, "")
         return
     }
     let new = a.method == "MAKE"
@@ -1364,11 +1373,13 @@ fn Keeper.passkey(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { floa
     if k.rooms[r].seat != 1 || p.len() < 4 || (new && p.len() < 6) || (k.refused > 0.0 && k.touched < k.refused) { refuse = 403 }
     let site = if p.is_empty() { "" } else { passkey_site(page, p[0]) }
     if refuse == 0 && site.is_empty() { refuse = 400 }
-    if refuse == 0 && k.wish is .Some(_) { refuse = 429 }
+    if refuse == 0 && k.wish is .Some(w) && k.room(w.0) < k.rooms.len() { refuse = 429 }
     if refuse != 0 { k.hand(r, n, float.page.Answer { url: "passkey:", status: refuse, kind: "text/plain" }, ""); return }
     for b in std.bytes.of_str(p[1]) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b is '-' | '_') { k.hand(r, n, float.page.Answer { url: "passkey:", status: 403, kind: "text/plain" }, ""); return } }
     k.wish = .Some((k.rooms[r].id, n))
+    k.wishes += 1
     let m = msg('p')
+    m.num(k.wishes.to_f64())
     m.flag(new)
     m.text(site)
     m.text("{\"type\":\"webauthn.${if new { "create" } else { "get" }}\",\"challenge\":\"${p[1]}\",\"origin\":\"${login_site(page)}\",\"crossOrigin\":false}")

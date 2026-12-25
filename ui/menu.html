@@ -114,6 +114,7 @@
   }
   /** Whether a site may have a passkey: a new one for the only name there is, or one of those it has already. */
   function passkey(fresh, site, names, state, wrong) {
+    names = names.map((x) => x.length > 60 ? x.slice(0, 60) + "…" : x);
     const no = { closed: "Passkeys can't be used in a private window, or while the system's keychain is closed.", shut: "The PIN was wrong too often. To start anew, forget them under Passwords and passkeys in the menu; the sites will then need another way to sign you in.", none: `There is no passkey for ${site} here.` }[state];
     const answer = (i) => tell("passkey", [i, pin?.value ?? ""].join("\n"));
     const pin = no || !state ? null : make("input", { type: "password", placeholder: state === "make" ? "Make up a PIN for all your passkeys" : "PIN" });
