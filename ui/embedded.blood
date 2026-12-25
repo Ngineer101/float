@@ -27,6 +27,8 @@ pub fn bar_text() -> str { r##"<!doctype html>
   #zoom { flex: none; padding: 0 8px; color: var(--soft); font-size: 12px }
   input { flex: 1; min-width: 0; height: 26px; padding: 0 10px; border: 0; background: none; color: var(--ink); font: 14px sans-serif; outline: 0 }
   #place #mark { height: 24px; width: 28px; font-size: 15px; border-radius: 12px; margin-right: 2px }
+  #place #login { height: 24px; width: 34px; font-size: 13px; letter-spacing: 1px; border-radius: 12px; color: var(--on) }
+  #login[hidden] { display: none }
   #mark.on { color: #e0a100 !important }
   #find { display: none; align-items: center; height: 36px; padding: 0 6px; background: var(--row); border-bottom: 1px solid var(--line) }
   #find.on { display: flex }
@@ -38,7 +40,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
 <div id=tabs hidden></div>
 <div id=row>
   <button id=back title=Back>&#8592;</button><button id=on title=Forward>&#8594;</button><button id=again title=Reload>&#8635;</button>
-  <div id=place><span id=risk hidden>Not secure</span><input id=where spellcheck=false placeholder="Search or enter an address"><span id=zoom hidden></span><button id=mark title="Keep this page">&#9734;</button></div>
+  <div id=place><span id=risk hidden>Not secure</span><input id=where spellcheck=false placeholder="Search or enter an address"><span id=zoom hidden></span><button id=login title="Passwords (Ctrl+Shift+L)" hidden>&#8226;&#8226;&#8226;</button><button id=mark title="Keep this page">&#9734;</button></div>
   <span id=note></span>
   <button id=more title="New tab">+</button><button id=menu title=Menu>&#8801;</button>
 </div>
@@ -47,7 +49,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
   const $ = (id) => document.getElementById(id), tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
   let shown = "", typed = false;
   $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell($("again").classList.contains("busy") ? "stop" : "again");
-  $("more").onclick = () => tell("tab"); $("menu").onmousedown = (e) => { e.preventDefault(); tell("menu"); }; $("mark").onclick = () => tell("mark"); $("zoom").onclick = () => tell("same");
+  $("more").onclick = () => tell("tab"); $("menu").onmousedown = (e) => { e.preventDefault(); tell("menu"); }; $("login").onmousedown = (e) => { e.preventDefault(); tell("login"); }; $("mark").onclick = () => tell("mark"); $("zoom").onclick = () => tell("same");
   const where = $("where");
   where.onfocus = () => where.select();
   where.onblur = () => { if (typed) { typed = false; tell("typed"); } };
@@ -60,7 +62,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
   $("word").oninput = () => tell("find", $("word").value);
   $("word").onkeydown = (e) => { if (e.key === "Enter") tell(e.shiftKey ? "before" : "after", $("word").value); if (e.key === "Escape") tell("found"); };
   /** Shows what the browser is doing: its tabs, and the page in front. */
-  function show(tabs, icons, at, url, back, on, busy, finding, count, note, kept, zoom) {
+  function show(tabs, icons, at, url, back, on, busy, finding, count, note, kept, zoom, login) {
     const box = $("tabs");
     box.hidden = tabs.length < 2;
     box.replaceChildren(...tabs.map((title, i) => {
@@ -71,6 +73,7 @@ pub fn bar_text() -> str { r##"<!doctype html>
     }));
     if (url !== shown) { shown = url; if (!typed) where.value = url; }
     $("risk").hidden = !/^http:/.test(url) || /^http:\/\/(localhost|127\.|\[::1\])/.test(url);
+    $("login").hidden = !login;
     $("zoom").hidden = zoom === 100; $("zoom").textContent = zoom + "%";
     $("back").disabled = !back; $("on").disabled = !on;
     $("mark").classList.toggle("on", kept); $("mark").textContent = kept ? "\u2605" : "\u2606"; $("mark").style.visibility = /^(https?|file):/.test(url) ? "visible" : "hidden";
@@ -106,6 +109,12 @@ pub fn menu_text() -> str { r##"<!doctype html>
   .foot label { flex: 1; color: var(--soft) }
   button { height: 30px; min-width: 72px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; font: 13px sans-serif }
   button.main { background: var(--on); border-color: var(--on); color: #fff }
+  #logins { max-height: 320px; overflow: auto; margin-bottom: 12px }
+  .login { display: flex; align-items: center; gap: 6px; padding: 5px 0; border-bottom: 1px solid var(--line) }
+  .who { flex: 1; min-width: 0 }
+  .who b, .who span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .who b { font-weight: 600 }
+  .who span { color: var(--soft) }
   #files { height: 290px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 12px }
   #files div { display: flex; height: 24px; line-height: 24px; padding: 0 10px; gap: 10px }
   #files span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
@@ -166,17 +175,29 @@ pub fn menu_text() -> str { r##"<!doctype html>
   /** Something a page says or wants to know. */
   function ask(kind, host, text, given, again) {
     if (kind === "leave") text = "What you changed on it may be lost.";
+    if (kind === "keep" || kind === "change") text = text ? `For ${text}. Only Float on this computer will have it, and it puts it in when you ask.` : "Only Float on this computer will have it, and it puts it in when you ask.";
     if (kind === "danger") text = `${host} is on a list of sites that steal passwords or spread harmful programs. Such lists can be wrong, but rarely are.`;
     const field = kind === "prompt" ? make("input", { type: "text", value: given }) : kind === "login" ? make("input", { type: "text", placeholder: "Name" }) : null, other = kind === "login" ? make("input", { type: "password", placeholder: "Password" }) : null;
-    const hush = again ? make("input", { type: "checkbox" }) : null;
+    const hush = again || kind === "keep" ? make("input", { type: "checkbox" }) : null;
     const answer = (yes) => tell("answer", [yes ? 1 : 0, hush?.checked ? 1 : 0, field?.value ?? "", other?.value ?? ""].join("\n"));
-    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : kind === "danger" ? "Visit it anyway" : "OK", onclick: () => answer(true) });
-    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : kind === "danger" ? "Stay away" : "Cancel", onclick: () => answer(false) })]), main);
-    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "danger" ? "This site is dangerous" : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
+    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : kind === "danger" ? "Visit it anyway" : kind === "keep" ? "Keep" : kind === "change" ? "Change" : "OK", onclick: () => answer(true) });
+    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, kind === "keep" ? " Never for this site" : " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : kind === "danger" ? "Stay away" : kind === "keep" || kind === "change" ? "Not now" : "Cancel", onclick: () => answer(false) })]), main);
+    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "danger" ? "This site is dangerous" : kind === "keep" ? `Keep this password for ${host}?` : kind === "change" ? `Change the password kept for ${host}?` : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
     keys = (e) => { if (e.key === "Escape") answer(kind === "alert"); else if (e.key === "Enter" && e.target.localName !== "button") answer(kind !== "danger"); else return false; return true; };
     // What is easiest to press is what is safest.
     if (kind === "danger") { main.className = ""; foot.firstChild.className = "main"; }
     fit(); (field ?? (kind === "danger" ? foot.firstChild : main)).focus(); field?.select?.();
+  }
+  /** All passwords: the sites they are for and the names. The passwords themselves aren't shown. */
+  function logins(list, open) {
+    const rows = list.map(([site, user], i) => {
+      const copy = make("button", { type: "button", textContent: "Copy", onclick: () => { tell("copy", i); copy.textContent = "Copied"; } });
+      return make("div", { className: "login" }, make("div", { className: "who" }, make("b", { textContent: site.replace(/^https:\/\//, "") }), make("span", { textContent: user })), copy, make("button", { type: "button", textContent: "Forget", onclick: () => tell("drop", i) }));
+    });
+    const none = open ? "None are kept yet. Float asks when you sign in somewhere." : "None are kept in a private window, or while the system's keychain is closed.";
+    panel(make("h1", { textContent: "Passwords" }), rows.length ? make("div", { id: "logins" }, ...rows) : make("p", { textContent: none }), make("div", { className: "foot" }, make("button", { className: "main", type: "button", textContent: "Done", onclick: () => tell("done") })));
+    keys = (e) => { if (e.key !== "Escape" && e.key !== "Enter") return false; tell("done"); return true; };
+    fit();
   }
   /** Files to pick from: names, what they are (0 a folder, 1 what is wanted, 2 something else) and sizes. */
   function files(path, list, many, folder) {

@@ -20,6 +20,12 @@
   .foot label { flex: 1; color: var(--soft) }
   button { height: 30px; min-width: 72px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; font: 13px sans-serif }
   button.main { background: var(--on); border-color: var(--on); color: #fff }
+  #logins { max-height: 320px; overflow: auto; margin-bottom: 12px }
+  .login { display: flex; align-items: center; gap: 6px; padding: 5px 0; border-bottom: 1px solid var(--line) }
+  .who { flex: 1; min-width: 0 }
+  .who b, .who span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .who b { font-weight: 600 }
+  .who span { color: var(--soft) }
   #files { height: 290px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 12px }
   #files div { display: flex; height: 24px; line-height: 24px; padding: 0 10px; gap: 10px }
   #files span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
@@ -80,17 +86,29 @@
   /** Something a page says or wants to know. */
   function ask(kind, host, text, given, again) {
     if (kind === "leave") text = "What you changed on it may be lost.";
+    if (kind === "keep" || kind === "change") text = text ? `For ${text}. Only Float on this computer will have it, and it puts it in when you ask.` : "Only Float on this computer will have it, and it puts it in when you ask.";
     if (kind === "danger") text = `${host} is on a list of sites that steal passwords or spread harmful programs. Such lists can be wrong, but rarely are.`;
     const field = kind === "prompt" ? make("input", { type: "text", value: given }) : kind === "login" ? make("input", { type: "text", placeholder: "Name" }) : null, other = kind === "login" ? make("input", { type: "password", placeholder: "Password" }) : null;
-    const hush = again ? make("input", { type: "checkbox" }) : null;
+    const hush = again || kind === "keep" ? make("input", { type: "checkbox" }) : null;
     const answer = (yes) => tell("answer", [yes ? 1 : 0, hush?.checked ? 1 : 0, field?.value ?? "", other?.value ?? ""].join("\n"));
-    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : kind === "danger" ? "Visit it anyway" : "OK", onclick: () => answer(true) });
-    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : kind === "danger" ? "Stay away" : "Cancel", onclick: () => answer(false) })]), main);
-    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "danger" ? "This site is dangerous" : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
+    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : kind === "danger" ? "Visit it anyway" : kind === "keep" ? "Keep" : kind === "change" ? "Change" : "OK", onclick: () => answer(true) });
+    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, kind === "keep" ? " Never for this site" : " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : kind === "danger" ? "Stay away" : kind === "keep" || kind === "change" ? "Not now" : "Cancel", onclick: () => answer(false) })]), main);
+    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "danger" ? "This site is dangerous" : kind === "keep" ? `Keep this password for ${host}?` : kind === "change" ? `Change the password kept for ${host}?` : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
     keys = (e) => { if (e.key === "Escape") answer(kind === "alert"); else if (e.key === "Enter" && e.target.localName !== "button") answer(kind !== "danger"); else return false; return true; };
     // What is easiest to press is what is safest.
     if (kind === "danger") { main.className = ""; foot.firstChild.className = "main"; }
     fit(); (field ?? (kind === "danger" ? foot.firstChild : main)).focus(); field?.select?.();
+  }
+  /** All passwords: the sites they are for and the names. The passwords themselves aren't shown. */
+  function logins(list, open) {
+    const rows = list.map(([site, user], i) => {
+      const copy = make("button", { type: "button", textContent: "Copy", onclick: () => { tell("copy", i); copy.textContent = "Copied"; } });
+      return make("div", { className: "login" }, make("div", { className: "who" }, make("b", { textContent: site.replace(/^https:\/\//, "") }), make("span", { textContent: user })), copy, make("button", { type: "button", textContent: "Forget", onclick: () => tell("drop", i) }));
+    });
+    const none = open ? "None are kept yet. Float asks when you sign in somewhere." : "None are kept in a private window, or while the system's keychain is closed.";
+    panel(make("h1", { textContent: "Passwords" }), rows.length ? make("div", { id: "logins" }, ...rows) : make("p", { textContent: none }), make("div", { className: "foot" }, make("button", { className: "main", type: "button", textContent: "Done", onclick: () => tell("done") })));
+    keys = (e) => { if (e.key !== "Escape" && e.key !== "Enter") return false; tell("done"); return true; };
+    fit();
   }
   /** Files to pick from: names, what they are (0 a folder, 1 what is wanted, 2 something else) and sizes. */
   function files(path, list, many, folder) {

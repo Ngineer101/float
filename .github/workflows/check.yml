@@ -45,7 +45,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq clang lld libssl-dev fontconfig fonts-dejavu-core
+            sudo apt-get install -y -qq clang lld libssl-dev fontconfig fonts-dejavu-core gnome-keyring libsecret-1-0 dbus
           else
             brew list openssl@3 > /dev/null 2>&1 || brew install -q openssl@3
           fi
@@ -69,6 +69,14 @@ jobs:
       - name: Try to break out of the sandboxes
         if: (success() || failure()) && matrix.what == 'float'
         run: ./cage
+
+      - name: Keep a key in the keychain
+        if: (success() || failure()) && matrix.what == 'float'
+        run: |
+          blood build float.tools.keychain.main -o keychain
+          if [ "$RUNNER_OS" = macOS ]; then ./keychain
+          else dbus-run-session -- bash -c 'eval "$(printf pw | gnome-keyring-daemon --unlock --components=secrets)"; ./keychain; e=$?; kill ${GNOME_KEYRING_PID:-} 2> /dev/null; exit $e'
+          fi
 
       - name: Test
         if: (success() || failure()) && matrix.what == 'float'

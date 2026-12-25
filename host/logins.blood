@@ -1,0 +1,137 @@
+/// The names and passwords the user has had kept, each for one site alone. Only the window ever has
+/// them all; a page gets one when its user picks it, and only a page of that very site.
+namespace float.host
+
+@derive(Eq)
+pub struct Login {
+    /// Where it is for: the scheme, the host and the port.
+    pub site: str
+    pub user: str
+    pub password: str
+}
+
+/// What stands for a site whose passwords are never to be kept.
+priv const NEVER: str = "\u{1}never"
+
+pub struct Logins {
+    home: str
+    key: Vec<u8>
+    pub list: Vec<Login> = []
+}
+
+/// The logins kept under `home`; `key` is the one for all.
+pub fn logins(home: str, key: [u8]) -> Logins needs { Safe } { Logins { home: home.clone(), key: key_for(key, "passwords") } }
+
+/// Whether they can be kept at all.
+pub fn Logins.open(l: Logins) -> bool { l.key.len() == 32 }
+
+/// Reads them anew, since another window may have changed them.
+pub fn Logins.refresh(mut l: Logins) needs { Safe, std.sys.Fs } {
+    l.list = []
+    let path = "${l.home}/passwords"
+    if !l.open() { return }
+    let b = std.sys.Fs.read(path) catch { _ => return }
+    let .Some(text) = unseal(l.key, "passwords", b) else {
+        // The key to these is gone. They are set aside rather than written over.
+        std.sys.Fs.rename(path, "$path.locked") ?? ()
+        return
+    }
+    let g = Got { kind: 0, b: move text }
+    for _ in 0..g.whole() { if g.at >= g.b.len() { break }; l.list.push(Login { site: g.text(), user: g.text(), password: g.text() }) }
+}
+
+/// Changes them, with nobody else doing so meanwhile.
+priv fn Logins.change(mut l: Logins, gone: Login, new: Option<Login>) needs { Safe, std.sys.Fs, std.sys.Random } {
+    if !l.open() { return }
+    let gate = std.sys.Fs.open("${l.home}/lock", .ReadWriteCreate) catch { _ => return }
+    std.sys.Fs.lock(gate, .Exclusive) ?? ()
+    l.refresh()
+    l.list.retain(|x| !(x.site == gone.site && x.user == gone.user))
+    if new is .Some(n) { l.list.push(n.clone()) }
+    let m = msg(0)
+    m.num(l.list.len().to_f64())
+    for x in l.list { m.text(x.site); m.text(x.user); m.text(x.password) }
+    let b = (move m).done()
+    if seal(l.key, "passwords", b.view_of()[5..]) is .Some(s) { write_down("${l.home}/passwords", s) }
+    std.sys.Fs.close(move gate) ?? ()
+}
+
+pub fn Logins.keep(mut l: Logins, x: Login) needs { Safe, std.sys.Fs, std.sys.Random } { l.change(x, .Some(x.clone())) }
+pub fn Logins.forget(mut l: Logins, x: Login) needs { Safe, std.sys.Fs, std.sys.Random } { l.change(x, .None) }
+
+/// Asks no more about a site.
+pub fn Logins.never(mut l: Logins, site: str) needs { Safe, std.sys.Fs, std.sys.Random } { l.keep(Login { site: site.clone(), user: NEVER, password: "" }) }
+
+/// Those for a site.
+pub fn Logins.of(l: Logins, site: str) -> Vec<Login> { [x.clone() for x in l.list if x.site == site && x.user != NEVER] }
+
+/// All there are, by their sites.
+pub fn Logins.all(l: Logins) -> Vec<Login> {
+    let out = [x.clone() for x in l.list if x.user != NEVER]
+    out.sort_by { a, b => if a.site < b.site { .Less } else if a.site > b.site { .Greater } else { .Equal } }
+    out
+}
+
+/// Whether what was typed is worth asking about: it is new, or changed, and the site isn't left out.
+pub fn Logins.is_news(l: Logins, x: Login) -> bool {
+    for y in l.list { if y.site == x.site && (y.user == NEVER || (y.user == x.user && y.password == x.password)) { return false } }
+    l.open() && !x.password.is_empty() && x.password.len() < 1000 && x.user.len() < 1000 && x.user != NEVER
+}
+
+/// Whether a password was kept for that name before.
+pub fn Logins.knows(l: Logins, x: Login) -> bool { for y in l.list { if y.site == x.site && y.user == x.user { return true } }; false }
+
+/// The site a page is on, if it is one that passwords may go to: over a safe connection, or on this machine.
+pub fn login_site(url: str) -> str {
+    let u = float.url.parse(url, .None) ?? (return "")
+    if u.scheme == "https" || (u.scheme == "http" && u.host is "localhost" | "127.0.0.1" | "[::1]") { u.origin() } else { "" }
+}
+
+/// A password nobody can guess, of characters that sites take and that can't be mistaken for others.
+pub fn strong_password() -> str needs { std.sys.Random } {
+    let few: [u8] = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    loop {
+        let out = ""
+        let kinds = 0u64
+        for b in std.sys.Random.bytes(64) catch { _ => return "" } {
+            // The last ones are left out, so that every character is as likely as any other.
+            if b >= 224 { continue }
+            let i = b.to_u64() % 56
+            if out.len() is 6 | 13 { out.push("-") }
+            out.push("abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"[i..i + 1])
+            kinds |= if i < 24 { 1 } else if i < 48 { 2 } else { 4 }
+            if out.len() == 20 { break }
+        }
+        if few.len() == 56 && out.len() == 20 && kinds == 7 { return out }
+    }
+}
+
+test "kept logins" {
+    provide { std.sys.Host, Safe } {
+        let dir = "/tmp/float-logins-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? (return)
+        let l = logins(dir, std.bytes.of_str("0123456789abcdef0123456789abcdef"))
+        let a = Login { site: "https://a.test", user: "me", password: "one" }
+        l.refresh()
+        assert l.is_news(a)
+        l.keep(a)
+        assert !l.is_news(a) && l.knows(a) && l.of("https://a.test").len() == 1 && l.of("https://b.test").is_empty()
+        l.keep(Login { password: "two", ..a.clone() })
+        assert l.of("https://a.test") == [Login { password: "two", ..a.clone() }]
+        l.never("https://b.test")
+        assert !l.is_news(Login { site: "https://b.test", ..a.clone() }) && l.all().len() == 1
+        let other = logins(dir, std.bytes.of_str("0123456789abcdef0123456789abcdef"))
+        other.refresh()
+        assert other.all() == l.all()
+        assert !std.text.from_utf8_lossy(std.sys.Fs.read("$dir/passwords") ?? []).contains("a.test")
+        other.forget(a)
+        l.refresh()
+        assert l.all().is_empty()
+        let wrong = logins(dir, std.bytes.of_str("0123456789abcdef0123456789abcdeX"))
+        wrong.refresh()
+        assert wrong.list.is_empty() && (std.sys.Fs.exists("$dir/passwords.locked") ?? false)
+        std.sys.Fs.remove_tree(dir) ?? ()
+        assert strong_password().len() == 20 && strong_password() != strong_password()
+    }
+    assert login_site("https://a.test/x?y") == "https://a.test" && login_site("http://a.test/") == "" && login_site("http://localhost:80/") != "" && login_site("file:///x") == ""
+}

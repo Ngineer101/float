@@ -71,6 +71,8 @@ pub struct Keeper {
     going: u64 = 0
     next: u64 = 1
     cookies_at: i64 = 0
+    /// What cookies and sites' data are locked with. Without one, nothing is kept.
+    key: Vec<u8> = []
     vows_at: i64 = 0
     past: Vec<Stop> = []
     at: u64 = 0
@@ -139,7 +141,7 @@ pub fn enter(home: str, saves: str, user: str, notes: str, trust: str, local: bo
 /// Runs a tab for the window listening at `path`.
 ///
 /// With `local` it shows the user's own files, and leaves the web to others.
-pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { std.sys.Env, float.page.Web, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
+pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { std.sys.Env, float.page.Web, Safe, std.sys.Random, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, Cage } {
     std.sys.Fs.create_dir_mode("$home/lists", 0o700) ?? ()
     float.net.Ssl.lists_in("$home/lists\0")
     float.net.use_lists(home, std.sys.Env.var("FLOAT_LISTS") ?? "")
@@ -153,7 +155,7 @@ pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>, local: bool
     (move o).close()
 }
 
-fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn keep_tab(o: float.net.Office, path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let program = std.sys.Process.self_path()?
     let fd = std.sys.Unix.connect(path)?
     std.sys.Net.set_nonblocking(fd, true) ?? ()
@@ -182,7 +184,7 @@ fn Keeper.watch(mut k: Keeper) needs { std.sys.Poll } {
 }
 
 /// Waits for something to happen, and sees to it.
-fn Keeper.round(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.round(mut k: Keeper, o: float.net.Office) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     k.watch()
     let out: Vec<std.sys.PollEvent> = []
     let _ = std.sys.Poll.wait(mut k.poller, mut out, .None) ?? 0
@@ -207,7 +209,7 @@ fn Keeper.round(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.
 priv fn Keeper.room(k: Keeper, id: u64) -> u64 { for i in 0..k.rooms.len() { if k.rooms[i].id == id { return i } }; k.rooms.len() }
 
 /// Hears out the page and its workers.
-fn Keeper.listen(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.listen(mut k: Keeper, o: float.net.Office) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     for id in [r.id for r in k.rooms] {
         loop {
             let r = k.room(id)
@@ -267,7 +269,7 @@ fn Keeper.fire(mut k: Keeper, o: float.net.Office, id: u64) needs { std.sys.Net,
 }
 
 /// What the window says.
-fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     match g.kind {
         'G' => {
             let url = g.text()
@@ -285,6 +287,15 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
         'f' => { let r = k.room(std.mem.replace(mut k.picking, 0)); if r < k.rooms.len() { let m = msg('>'); m.b.push_bytes(g.b); k.rooms[r].wire.queue(move m) } },
         'q' => { let id = g.whole(); let yes = g.flag(); let text = g.text(); k.answered(o, id, yes, text, g.text()) },
         'X' => { k.quitting = true },
+        'k' => { k.key = g.bytes() },
+        'a' => {
+            // The page may have changed since the user picked.
+            let site = g.text()
+            if k.rooms.is_empty() || site.is_empty() || login_site(k.rooms[0].url) != site { return }
+            let m = msg('E')
+            m.text("login"); m.nums([]); m.texts([g.text(), g.text()])
+            k.rooms[0].wire.queue(move m)
+        },
         'P' => { k.halt(o); if k.rooms.len() > 0 { k.rooms[0].wire.queue(msg('w')) } },
         'V' => { let url = g.text(); k.download(o, url) },
         _ => {
@@ -299,7 +310,7 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
 fn pass(g: Got) -> Msg { let m = msg(g.kind); m.b.push_bytes(g.b); m }
 
 /// What a page asks for, or tells.
-fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let page = k.rooms[r].url.clone()
     let room = k.rooms[r].id
     let seat = k.rooms[r].seat
@@ -320,6 +331,15 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
     }
     if seat == 0 && !(g.kind is 'L' | 'l' | 't' | 's' | 'c' | 'd' | 'C' | 'X' | 'H' | 'V' | 'O' | 'Q' | '>') { return }
     if seat > 1 && g.kind is 'i' | 'b' | 'W' | 'I' | 'U' | 'J' | 'M' | 'm' | 'G' | 'y' | 'N' | 'Q' { k.framed(o, r, mut g); return }
+    if g.kind == 'a' {
+        // Which site it is for is not the page's to say.
+        let site = login_site(page)
+        if seat != 1 || site.is_empty() { return }
+        let m = msg('a')
+        m.text(site); m.flag(g.flag()); m.flag(g.flag()); m.text(g.text()); m.text(g.text())
+        k.shell.queue(move m)
+        return
+    }
     match g.kind {
         'L' => {
             let asks: Vec<float.page.Ask> = []
@@ -483,7 +503,7 @@ priv fn seat_in(address: str) -> u64 { if (try address.find("/")).ok() is .Some(
 priv fn tab_in(address: str) -> str { if (try address.find("/")).ok() is .Some(i) { address[..i].clone() } else { "" } }
 
 /// What the window process says about windows, for itself or for another tab.
-fn Keeper.called(mut k: Keeper, o: float.net.Office, what: str, words: Vec<str>, parts: Vec<Vec<u8>>) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.called(mut k: Keeper, o: float.net.Office, what: str, words: Vec<str>, parts: Vec<Vec<u8>>) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if words.is_empty() { return }
     match what {
         "you" if words.len() >= 5 => { k.tab = words[0].clone(); k.opener = words[1].clone(); k.name = words[2].clone(); k.from = words[3].clone(); k.policy = words[4].clone() },
@@ -503,7 +523,7 @@ priv fn steered(words: Vec<str>, parts: Vec<Vec<u8>>, from: str) -> float.page.A
 }
 
 /// What a page or a worker wants of other windows.
-fn Keeper.kindred(mut k: Keeper, o: float.net.Office, r: u64, what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.kindred(mut k: Keeper, o: float.net.Office, r: u64, what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let room = k.rooms[r].id
     let page = k.rooms[r].url.clone()
     if what == "channel" {
@@ -591,7 +611,7 @@ fn Keeper.kindred(mut k: Keeper, o: float.net.Office, r: u64, what: str, words: 
 priv fn Keeper.seat_of(k: Keeper, id: u64) -> u64 { for i in 0..k.seats.len() { if k.seats[i].id == id { return i } }; k.seats.len() }
 
 /// Sends for the page of a frame.
-fn Keeper.frame_go(mut k: Keeper, o: float.net.Office, i: u64, ask: float.page.Ask, cross: bool) needs { float.page.Web, std.sys.Net, std.sys.Fs } {
+fn Keeper.frame_go(mut k: Keeper, o: float.net.Office, i: u64, ask: float.page.Ask, cross: bool) needs { Safe, std.sys.Random, float.page.Web, std.sys.Net, std.sys.Fs } {
     k.stay(o, i)
     let a = fair(ask, ask.from, cross)
     a.script = false
@@ -644,7 +664,7 @@ priv fn Keeper.may_frame(k: Keeper, a: float.page.Answer, r: u64) -> bool {
 
 /// Shows a frame's page: in the page around it when that is of the same site, otherwise in a
 /// process of its own. `made` says that the page around it has written it, and wants it kept apart.
-fn Keeper.seat_page(mut k: Keeper, o: float.net.Office, id: u64, a: float.page.Answer, made: bool) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.seat_page(mut k: Keeper, o: float.net.Office, id: u64, a: float.page.Answer, made: bool) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let i = k.seat_of(id)
     if i == k.seats.len() { return }
     let up = k.room(k.seats[i].parent)
@@ -684,7 +704,7 @@ fn Keeper.seat_page(mut k: Keeper, o: float.net.Office, id: u64, a: float.page.A
 }
 
 /// Gives a page to the process that is to run it.
-fn Keeper.open_in(mut k: Keeper, r: u64, a: float.page.Answer, w: f64, h: f64, state: str, y: f64) needs { std.sys.Net, std.sys.Fs } {
+fn Keeper.open_in(mut k: Keeper, r: u64, a: float.page.Answer, w: f64, h: f64, state: str, y: f64) needs { Safe, std.sys.Random, std.sys.Net, std.sys.Fs } {
     let m = msg('O')
     m.answer(a)
     m.num(w); m.num(h); m.num(k.zoom); m.flag(k.dark)
@@ -728,7 +748,7 @@ fn Keeper.warn(mut k: Keeper, a: float.page.Answer) needs { std.sys.Net } {
 }
 
 /// Passes on what the user said.
-fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text: str, other: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text: str, other: str) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if id == LEAVE { if yes { k.part(o) } else { k.parting = .None; k.busy() }; return }
     if id == 0 {
         let .Some((url, way)) = std.mem.take(mut k.login) else { return }
@@ -751,7 +771,7 @@ fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text:
 }
 
 /// What a frame's process says about its page, which goes to the page around it.
-fn Keeper.framed(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.framed(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let up = k.room(k.rooms[r].parent)
     if up == k.rooms.len() { return }
     let helper = k.rooms[r].helper.to_f64()
@@ -846,7 +866,7 @@ fn Keeper.where_now(mut k: Keeper) needs { std.sys.Net } {
     k.shell.queue(move m)
 }
 
-fn Keeper.travel(mut k: Keeper, o: float.net.Office, steps: i64) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.travel(mut k: Keeper, o: float.net.Office, steps: i64) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let to = k.at.to_i64() + steps
     if steps == 0 || to < 0 || to >= k.past.len().to_i64() { return }
     let i = to.to_u64()
@@ -882,7 +902,7 @@ fn Keeper.waits(mut k: Keeper, move what: Parting) -> bool needs { std.sys.Net }
 }
 
 /// Does what had to wait.
-fn Keeper.part(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.part(mut k: Keeper, o: float.net.Office) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let .Some(p) = std.mem.take(mut k.parting) else { return }
     k.wary = false
     let m = msg('b')
@@ -896,7 +916,7 @@ fn Keeper.part(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.s
 
 /// Goes to an address, in place of any other it was about to go to. The page stays until the
 /// next one is here.
-fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if k.waits(.Go(ask.clone(), way.clone())) { return }
     k.give_up(o)
     k.login = .None
@@ -914,7 +934,7 @@ fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) 
 }
 
 /// Sends for something the keeper sees to itself.
-priv fn Keeper.send(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, move e: Errand) -> u64 needs { float.page.Web, std.sys.Fs } {
+priv fn Keeper.send(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, move e: Errand) -> u64 needs { Safe, std.sys.Random, float.page.Web, std.sys.Fs } {
     let id = k.next
     k.next += 1
     k.cookies(o)
@@ -943,7 +963,7 @@ fn Keeper.halt(mut k: Keeper, o: float.net.Office) needs { std.sys.Net, std.sys.
 }
 
 /// Hears what the network has brought.
-fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if x.room != 0 {
         let r = k.room(x.room)
         if r == k.rooms.len() { return }
@@ -1050,7 +1070,7 @@ priv fn shows(kind: str) -> bool {
 }
 
 /// Puts a fetched page into a process of its own, in place of the one before.
-fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Way) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.show(mut k: Keeper, o: float.net.Office, a: float.page.Answer, way: Way) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     k.dismiss(o)
     k.clear(o)
     if k.wary { k.wary = false; let m = msg('b'); m.flag(false); k.shell.queue(move m) }
@@ -1100,7 +1120,7 @@ fn Keeper.start(mut k: Keeper, o: float.net.Office, url: str) -> bool needs { st
 }
 
 /// Lets the page say goodbye, but not for longer than a moment.
-fn Keeper.dismiss(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn Keeper.dismiss(mut k: Keeper, o: float.net.Office) needs { float.page.Web, Safe, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if k.rooms.is_empty() { return }
     let r: u64 = 0
     let until = float.page.Web.now() + 300.0
@@ -1140,7 +1160,7 @@ fn Keeper.end(mut k: Keeper, o: float.net.Office, at: u64) needs { std.sys.Net, 
 // What is kept on the disk
 
 /// Writes down the cookies that were set, and reads those that other tabs have set meanwhile.
-fn Keeper.cookies(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.sys.Fs } {
+fn Keeper.cookies(mut k: Keeper, o: float.net.Office) needs { Safe, std.sys.Random, float.page.Web, std.sys.Fs } {
     k.vows(o)
     let path = "${k.home}/cookies"
     let fresh = o.desk.with { mut d => std.mem.take(mut d.net.jar.fresh) }
@@ -1148,20 +1168,28 @@ fn Keeper.cookies(mut k: Keeper, o: float.net.Office) needs { float.page.Web, st
         let at = std.sys.Fs.stat(path) catch { _ => return }
         if at.modified.ns == k.cookies_at { return }
         k.cookies_at = at.modified.ns
-        let j = float.net.Jar.load(std.sys.Fs.read_text(path) ?? "")
+        if k.key.is_empty() { return }
+        let j = float.net.Jar.load(k.read_locked("cookies"))
         o.desk.with { mut d => d.net.jar.renew(move j) }
         return
     }
+    if k.key.is_empty() { return }
     let gate = std.sys.Fs.open("${k.home}/lock", .ReadWriteCreate) catch { _ => return }
     std.sys.Fs.lock(gate, .Exclusive) ?? ()
     let now = float.page.Web.now()
-    let j = float.net.Jar.load(std.sys.Fs.read_text(path) ?? "")
+    let j = float.net.Jar.load(k.read_locked("cookies"))
     for c in fresh { j.put(c) }
-    write_down(path, std.bytes.of_str(j.save(now)))
+    if seal(k.key, "cookies", std.bytes.of_str(j.save(now))) is .Some(b) { write_down(path, b) }
     j.drop_old(now)
     o.desk.with { mut d => d.net.jar.renew(move j) }
     if (try std.sys.Fs.stat(path)).ok() is .Some(s) { k.cookies_at = s.modified.ns }
     std.sys.Fs.close(move gate) ?? ()
+}
+
+/// The text of a file under lock and key.
+fn Keeper.read_locked(k: Keeper, name: str) -> str needs { Safe, std.sys.Fs } {
+    let b = std.sys.Fs.read("${k.home}/$name") catch { _ => return "" }
+    std.text.from_utf8_lossy(unseal(k.key, name, b) ?? [])
 }
 
 /// The same for sites that want to be reached safely.
@@ -1187,7 +1215,7 @@ fn Keeper.vows(mut k: Keeper, o: float.net.Office) needs { float.page.Web, std.s
 }
 
 /// Writes a file so that it is either all there or as it was.
-priv fn write_down(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+fn write_down(path: str, data: Vec<u8>) needs { std.sys.Fs } {
     std.sys.Fs.write("$path.new", data) catch { _ => return }
     std.sys.Fs.rename("$path.new", path) ?? ()
 }
@@ -1199,40 +1227,45 @@ priv fn file_for(site: str) -> str {
     out
 }
 
-fn Keeper.kept(k: Keeper, site: str) -> Vec<str> needs { std.sys.Fs } {
-    let b = std.sys.Fs.read("${k.home}/sites/${file_for(site)}") catch { _ => return [] }
+fn Keeper.kept(k: Keeper, site: str) -> Vec<str> needs { Safe, std.sys.Random, std.sys.Fs } {
+    let name = "sites/${file_for(site)}"
+    let shut = std.sys.Fs.read("${k.home}/$name") catch { _ => return [] }
+    let .Some(b) = unseal(k.key, name, shut) else { return [] }
     let g = Got { kind: 0, b: move b }
     let _ = g.text()
     g.texts()
 }
 
-fn Keeper.keep(k: Keeper, site: str, list: Vec<str>) needs { std.sys.Fs } {
+fn Keeper.keep(k: Keeper, site: str, list: Vec<str>) needs { Safe, std.sys.Random, std.sys.Fs } {
     let m = msg(0)
     m.text(site)
     m.texts(list)
     let b = (move m).done()
     // Sites get ten megabytes each.
     if b.len() > 10 * 1024 * 1024 { return }
-    write_down("${k.home}/sites/${file_for(site)}", b.view_of()[5..].to_vec())
+    let name = "sites/${file_for(site)}"
+    if seal(k.key, name, b.view_of()[5..]) is .Some(shut) { write_down("${k.home}/$name", shut) }
 }
 
 /// Gets, writes or drops one of the databases a site keeps. `n` is the page's number for the answer.
-fn Keeper.shelf(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { std.sys.Fs, std.sys.Net } {
+fn Keeper.shelf(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { Safe, std.sys.Random, std.sys.Fs, std.sys.Net } {
     let vault = k.vault(r)
     let out = float.page.Answer { url: a.url.clone(), status: 404, kind: "application/octet-stream" }
     let left = ""
     if !vault.is_empty() {
-        let dir = "${k.home}/sites/${file_for(vault)}.kept"
+        let own = "sites/${file_for(vault)}.kept"
+        let dir = "${k.home}/$own"
+        let name = "$own/${file_for(a.url)}"
         let path = "$dir/${file_for(a.url)}"
         match a.method {
             "PUT" => {
                 for d in ["${k.home}/sites", dir.clone()] { std.sys.Fs.create_dir_mode(d, 0o700) ?? () }
                 // Sites get so much for each, and so many.
                 let many = std.sys.Fs.list(dir) ?? []
-                if a.body.len() > 256 * 1024 * 1024 || many.len() > 4000 { out.status = 507 } else { write_down(path, a.body.clone()); out.status = 200 }
+                if a.body.len() > 256 * 1024 * 1024 || many.len() > 4000 { out.status = 507 } else if seal(k.key, name, a.body) is .Some(shut) { write_down(path, shut); out.status = 200 } else { out.status = 507 }
             },
             "DELETE" => { std.sys.Fs.remove(path) ?? (); out.status = 200 },
-            _ => { try { out.body = std.sys.Fs.read(path)?; out.status = 200 } catch { _ => {} } },
+            _ => { if (try std.sys.Fs.read(path)).ok() is .Some(shut) && unseal(k.key, name, shut) is .Some(b) { out.body = b; out.status = 200 } },
         }
     } else { left = "this page belongs to no site" }
     let whole = std.mem.take(mut out.body)
@@ -1257,7 +1290,7 @@ fn Keeper.shelf(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { std.sy
 }
 
 /// Fetches something only to save it.
-fn Keeper.download(mut k: Keeper, o: float.net.Office, url: str) needs { float.page.Web, std.sys.Net, std.sys.Fs } {
+fn Keeper.download(mut k: Keeper, o: float.net.Office, url: str) needs { Safe, std.sys.Random, float.page.Web, std.sys.Net, std.sys.Fs } {
     let from = if k.at < k.past.len() { k.past[k.at].url.clone() } else { "" }
     let _ = k.send(o, float.page.Ask { url: url.clone(), from, headers: [("float-kind", "page")] }, .Save { got: float.page.Answer { url: "" }, path: "", size: 0 })
     k.busy()

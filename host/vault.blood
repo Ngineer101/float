@@ -1,0 +1,92 @@
+/// The key to what Float keeps for its user, and what is locked with it: cookies, what sites store, and
+/// passwords. The system's keychain holds the key; where there is none, it lies next to the files, and
+/// then protects them no better than their being for their user alone.
+///
+/// Only the window has the key itself. Tabs get one made from it, which opens no passwords.
+namespace float.host
+
+pub extern service Safe {
+    fn find(@ptr home: [u8], @ptr mut key: [u8]) -> i32 = "float_key_find"
+    fn keep(@ptr home: [u8], @ptr key: [u8]) -> i32 = "float_key_keep"
+    fn key_for(@ptr key: [u8], @ptr what: [u8], @ptr mut out: [u8]) = "float_key_for"
+    fn seal(@ptr key: [u8], @ptr number: [u8], @ptr name: [u8], @ptr data: [u8], n: i64, @ptr mut out: [u8]) -> i32 = "float_seal"
+    fn unseal(@ptr key: [u8], @ptr name: [u8], @ptr data: [u8], n: i64, @ptr mut out: [u8]) -> i32 = "float_unseal"
+}
+
+/// The key made for a purpose. Without the one for all it is empty, and opens nothing.
+pub fn key_for(key: [u8], what: str) -> Vec<u8> needs { Safe } {
+    if key.len() != 32 { return [] }
+    let out = [0u8; 32]
+    Safe.key_for(key, "$what\0", mut out)
+    out.to_vec()
+}
+
+/// Locks what is to go into the file `name`.
+pub fn seal(key: [u8], name: str, data: [u8]) -> Option<Vec<u8>> needs { Safe, std.sys.Random } {
+    let number = std.sys.Random.bytes(12) catch { _ => return .None }
+    if key.len() != 32 || number.len() != 12 { return .None }
+    let out: Vec<u8> = Vec.filled(data.len() + 37, 0)
+    if Safe.seal(key, number, "$name\0", data, data.len().to_i64(), mut out) == 1 { .Some(out) } else { .None }
+}
+
+/// Opens what was in the file `name`. What was written before there was a key is taken as it is.
+pub fn unseal(key: [u8], name: str, data: [u8]) -> Option<Vec<u8>> needs { Safe } {
+    if key.len() != 32 { return .None }
+    let out: Vec<u8> = Vec.filled(data.len(), 0)
+    match Safe.unseal(key, "$name\0", data, data.len().to_i64(), mut out) {
+        1 => { out.truncate(data.len() - 37); .Some(out) },
+        0 => .Some(data.to_vec()),
+        _ => .None,
+    }
+}
+
+/// The key of this Float, and whether the system's keychain holds it.
+pub struct Key { pub all: Vec<u8>, pub chained: bool }
+
+/// Gets the key, or makes one the first time. There is none at all if it is in a keychain that
+/// doesn't open now; then nothing is kept, lest what is there gets lost.
+pub fn open_key(home: str, private_: bool) -> Key needs { Safe, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let made = std.sys.Random.bytes(32) ?? []
+    // What a private window leaves on the disk can't be read once it is gone.
+    if private_ { return Key { all: made, chained: false } }
+    let own = std.sys.Fs.read("$home/key") ?? []
+    let chained = std.sys.Fs.exists("$home/keychain") ?? false
+    let plain = (std.sys.Env.var("FLOAT_KEYCHAIN") ?? "") == "off"
+    if plain && !chained { if own.len() == 32 { return Key { all: own, chained: false } }; return lay_down(home, made) }
+    let got = [0u8; 32]
+    let found = Safe.find("$home\0", mut got)
+    if found == 1 { return Key { all: got.to_vec(), chained: true } }
+    if found < 0 && chained { return Key { all: [], chained: true } }
+    // A key that lay next to the files moves into the keychain as soon as there is one.
+    let key = if own.len() == 32 { own.clone() } else { made }
+    if found == 0 && Safe.keep("$home\0", key) == 1 {
+        std.sys.Fs.write("$home/keychain", std.bytes.of_str("The key to these files is in the system's keychain.\n")) ?? ()
+        std.sys.Fs.remove("$home/key") ?? ()
+        return Key { all: key, chained: true }
+    }
+    if own.len() == 32 { return Key { all: own, chained: false } }
+    lay_down(home, key)
+}
+
+priv fn lay_down(home: str, move key: Vec<u8>) -> Key needs { std.sys.Fs } {
+    std.sys.Fs.write("$home/key", key) catch { _ => return Key { all: [], chained: false } }
+    Key { all: key, chained: false }
+}
+
+test "locks" {
+    provide { std.sys.Host, Safe } {
+        let key = key_for(std.bytes.of_str("0123456789abcdef0123456789abcdef"), "cookies")
+        let other = key_for(std.bytes.of_str("0123456789abcdef0123456789abcdef"), "passwords")
+        assert key.len() == 32 && key != other
+        let data = std.bytes.of_str("a secret")
+        let shut = seal(key, "cookies", data) ?? []
+        assert shut.len() == data.len() + 37 && unseal(key, "cookies", shut) == .Some(data.clone())
+        assert unseal(other, "cookies", shut) is .None && unseal(key, "passwords", shut) is .None && unseal([], "cookies", shut) is .None
+        let again = seal(key, "cookies", data) ?? []
+        assert again != shut
+        shut[25] ^= 1
+        assert unseal(key, "cookies", shut) is .None
+        assert unseal(key, "cookies", data) == .Some(data.clone())
+        assert unseal(key, "cookies", seal(key, "cookies", []) ?? shut) == .Some([])
+    }
+}

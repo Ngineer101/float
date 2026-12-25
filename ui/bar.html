@@ -24,6 +24,8 @@
   #zoom { flex: none; padding: 0 8px; color: var(--soft); font-size: 12px }
   input { flex: 1; min-width: 0; height: 26px; padding: 0 10px; border: 0; background: none; color: var(--ink); font: 14px sans-serif; outline: 0 }
   #place #mark { height: 24px; width: 28px; font-size: 15px; border-radius: 12px; margin-right: 2px }
+  #place #login { height: 24px; width: 34px; font-size: 13px; letter-spacing: 1px; border-radius: 12px; color: var(--on) }
+  #login[hidden] { display: none }
   #mark.on { color: #e0a100 !important }
   #find { display: none; align-items: center; height: 36px; padding: 0 6px; background: var(--row); border-bottom: 1px solid var(--line) }
   #find.on { display: flex }
@@ -35,7 +37,7 @@
 <div id=tabs hidden></div>
 <div id=row>
   <button id=back title=Back>&#8592;</button><button id=on title=Forward>&#8594;</button><button id=again title=Reload>&#8635;</button>
-  <div id=place><span id=risk hidden>Not secure</span><input id=where spellcheck=false placeholder="Search or enter an address"><span id=zoom hidden></span><button id=mark title="Keep this page">&#9734;</button></div>
+  <div id=place><span id=risk hidden>Not secure</span><input id=where spellcheck=false placeholder="Search or enter an address"><span id=zoom hidden></span><button id=login title="Passwords (Ctrl+Shift+L)" hidden>&#8226;&#8226;&#8226;</button><button id=mark title="Keep this page">&#9734;</button></div>
   <span id=note></span>
   <button id=more title="New tab">+</button><button id=menu title=Menu>&#8801;</button>
 </div>
@@ -44,7 +46,7 @@
   const $ = (id) => document.getElementById(id), tell = (what, more = "") => { location.href = "float:" + what + "?" + encodeURIComponent(more); };
   let shown = "", typed = false;
   $("back").onclick = () => tell("back"); $("on").onclick = () => tell("on"); $("again").onclick = () => tell($("again").classList.contains("busy") ? "stop" : "again");
-  $("more").onclick = () => tell("tab"); $("menu").onmousedown = (e) => { e.preventDefault(); tell("menu"); }; $("mark").onclick = () => tell("mark"); $("zoom").onclick = () => tell("same");
+  $("more").onclick = () => tell("tab"); $("menu").onmousedown = (e) => { e.preventDefault(); tell("menu"); }; $("login").onmousedown = (e) => { e.preventDefault(); tell("login"); }; $("mark").onclick = () => tell("mark"); $("zoom").onclick = () => tell("same");
   const where = $("where");
   where.onfocus = () => where.select();
   where.onblur = () => { if (typed) { typed = false; tell("typed"); } };
@@ -57,7 +59,7 @@
   $("word").oninput = () => tell("find", $("word").value);
   $("word").onkeydown = (e) => { if (e.key === "Enter") tell(e.shiftKey ? "before" : "after", $("word").value); if (e.key === "Escape") tell("found"); };
   /** Shows what the browser is doing: its tabs, and the page in front. */
-  function show(tabs, icons, at, url, back, on, busy, finding, count, note, kept, zoom) {
+  function show(tabs, icons, at, url, back, on, busy, finding, count, note, kept, zoom, login) {
     const box = $("tabs");
     box.hidden = tabs.length < 2;
     box.replaceChildren(...tabs.map((title, i) => {
@@ -68,6 +70,7 @@
     }));
     if (url !== shown) { shown = url; if (!typed) where.value = url; }
     $("risk").hidden = !/^http:/.test(url) || /^http:\/\/(localhost|127\.|\[::1\])/.test(url);
+    $("login").hidden = !login;
     $("zoom").hidden = zoom === 100; $("zoom").textContent = zoom + "%";
     $("back").disabled = !back; $("on").disabled = !on;
     $("mark").classList.toggle("on", kept); $("mark").textContent = kept ? "\u2605" : "\u2606"; $("mark").style.visibility = /^(https?|file):/.test(url) ? "visible" : "hidden";

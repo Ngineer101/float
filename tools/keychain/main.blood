@@ -1,0 +1,30 @@
+/// Puts a key into the system's keychain and gets it back, the way Float does. Leaves an entry named
+/// after a folder that doesn't exist, so it is meant for machines that are thrown away.
+namespace float.tools.keychain
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, float.host.Safe } {
+        let home = "/tmp/float-keychain-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        let bad: Vec<str> = []
+        let a = float.host.open_key(home, false)
+        if a.all.len() != 32 { bad.push("no key was made") }
+        if !a.chained { bad.push("the keychain didn't take the key") }
+        if std.sys.Fs.exists("$home/key") ?? true { bad.push("the key lies next to the files") }
+        let b = float.host.open_key(home, false)
+        if b.all != a.all || !b.chained { bad.push("the keychain gave back something else") }
+        // One that lay next to the files moves in.
+        let other = "$home-other"
+        std.sys.Fs.create_dir_mode(other, 0o700)?
+        let own: Vec<u8> = Vec.filled(32, 7)
+        std.sys.Fs.write("$other/key", own)?
+        let c = float.host.open_key(other, false)
+        if c.all != own || !c.chained || (std.sys.Fs.exists("$other/key") ?? true) { bad.push("an older key didn't move into the keychain") }
+        if float.host.open_key(home, true).all == a.all { bad.push("a private window got the key") }
+        std.sys.Fs.remove_tree(home) ?? ()
+        std.sys.Fs.remove_tree(other) ?? ()
+        for x in bad { std.sys.Stdio.eprintln(x) }
+        std.sys.Stdio.write_out(if bad.is_empty() { "the keychain keeps the key\n" } else { "" })?
+        if !bad.is_empty() { std.sys.Process.exit(1) }
+    }
+}

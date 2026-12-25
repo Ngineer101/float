@@ -900,6 +900,8 @@ const hooks = {
     if (what === "down" || what === "key") touchedAt = activeAt = $.clock();
     if (what === "blur") { if (focused) setFocus(null); return true; }
     if (passOn(what, a)) return true;
+    if (what === "login") { fillLogin(a[0], a[1]); return true; }
+    if (what === "down" || what === "key" && a[2] === "Enter") noteLogin();
     const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
     Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
     const held = { ...keysHeld };
@@ -1026,6 +1028,8 @@ const hooks = {
     const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
     e.value = v; tellChosen(e);
   },
+  /** Whether the page asks for a password, and what the user has just given. */
+  login() { return passwordsHere().length ? "1" : ""; }, typed() { const t = noted; noted = ""; return t; },
   judge() { judgeFields(); }, badge() { fetchIcon(); },
   /** Whether the page has something to say about being left, once the user has touched it. */
   wary() { return touchedAt > 0 && windowsHere().some((w) => handlerOf(w, "beforeunload") || own.get(w)?.listeners?.get("beforeunload")?.length) ? "1" : ""; },

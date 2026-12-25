@@ -75,7 +75,7 @@ priv fn address(target: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Shows a window, if the arguments ask for one. Answers whether they did.
-priv fn window(o: Options, args: Vec<str>) -> bool needs { float.host.Cage, float.net.Ssl, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn window(o: Options, args: Vec<str>) -> bool needs { float.host.Safe, float.host.Cage, float.net.Ssl, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     if !o.png.is_empty() || o.rects || o.text { return false }
     let user = std.sys.Env.var("HOME") ?? "/tmp"
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"
@@ -119,7 +119,7 @@ pub fn main() fails { std.sys.IoError } {
             let user = std.sys.Env.var("HOME") ?? "/"
             if !float.host.enter(args[1], args[1], user, std.sys.Env.var("XDG_CACHE_HOME") ?? "$user/.cache", trust, false) { return }
         }
-        provide { std.sys.Host, float.host.Cage, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
+        provide { std.sys.Host, float.host.Cage, float.host.Safe, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
             provide { float.net.Live(pool) } { float.host.look_for_news(args[1]) }
         }
         return
@@ -130,7 +130,7 @@ pub fn main() fails { std.sys.IoError } {
             let user = std.sys.Env.var("HOME") ?? "/"
             if !float.host.enter(args[2], args[3], user, std.sys.Env.var("XDG_CACHE_HOME") ?? "$user/.cache", trust, local) { return }
         }
-        provide { std.sys.Host, float.host.Cage, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
+        provide { std.sys.Host, float.host.Cage, float.host.Safe, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
             provide { float.net.Live(pool) } { float.host.keeper_main(args[1], args[2], args[3], told, local) }
         }
         return
@@ -139,7 +139,7 @@ pub fn main() fails { std.sys.IoError } {
         provide { std.sys.Host } { std.sys.Stdio.eprintln(USAGE); std.sys.Process.exit(2) }
         return
     }
-    provide { std.sys.Host, float.host.Cage, float.net.Ssl, float.page.Files } { if window(o, args) { return } }
+    provide { std.sys.Host, float.host.Cage, float.host.Safe, float.net.Ssl, float.page.Files } { if window(o, args) { return } }
     provide { std.sys.Host, float.net.Ssl } { float.net.use_lists("", std.sys.Env.var("FLOAT_LISTS") ?? "") }
     provide { std.sys.Host, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
         let url = address(o.target)

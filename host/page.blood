@@ -71,6 +71,8 @@ priv struct Told {
     ready: bool = true
     /// Whether the window knows that the page has loaded.
     loaded: bool = false
+    /// Whether the page asks for a password.
+    login: bool = false
 }
 
 /// Where the window's process leaves word of the fonts there are.
@@ -263,6 +265,13 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
         list.push(move x)
         told.title = title; told.cursor = cursor; told.icon = icon; told.link = link
     }
+    let typed = tab.ask("typed")
+    if !typed.is_empty() {
+        let x = msg('a')
+        let parts = [p.clone() for p in typed.split("\n")]
+        x.flag(told.login); x.flag(true); x.text(parts[0]); x.text(if parts.len() > 1 { parts[1].clone() } else { "" })
+        list.push(move x)
+    }
     let loaded = tab.stage is .Loaded
     if loaded != told.loaded { told.loaded = loaded; let x = msg('y'); x.flag(!loaded); list.push(move x) }
     if tab.menu() is .Some(m) { let x = msg('U'); for n in m.place { x.num(n) }; x.num(m.at); x.texts(m.items); list.push(move x) }
@@ -287,6 +296,8 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
             x.num(tab.page().scroll_x); x.num(std.f64.ceil(tab.page().wide))
             x.bytes(c.px)
             list.push(move x)
+            let login = tab.ask("login") != ""
+            if login != told.login { told.login = login; let x = msg('a'); x.flag(login); x.flag(false); x.text(""); x.text(""); list.push(move x) }
         }
     }
     line.with { mut l => for m in move list { l.wire.say(move m) }; !l.wire.broken }

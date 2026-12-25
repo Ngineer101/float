@@ -11474,6 +11474,35 @@ const kin = (what, words, nums, parts) => {
 let farMenu = null, farChoice = 0;
 "## }
 
+pub fn logins_text() -> str { r##"/* Names and passwords: noticing that some were typed, for the window to ask whether to keep them, and
+   putting in those the user has picked there. A page has no part in either. */
+const passwordsHere = () => $.call($.queryAll, document, "input[type=password i]").filter((e) => !disabledNow(e) && boxed(e));
+/** The field for the name that goes with one for a password: the one that says so, or the last before it. */
+const nameField = (p) => {
+  const f = formOf(p), all = $.call($.queryAll, f ?? document, "input").filter((e) => !disabledNow(e) && (e === p || /^(text|email|tel|url|number)$/.test(e.type)) && (e === p || boxed(e) || /username|email/i.test(e.getAttribute("autocomplete") ?? "")));
+  const said = all.filter((e) => e !== p && /username/i.test(e.getAttribute("autocomplete") ?? ""));
+  return said[0] ?? all.slice(0, Math.max(all.indexOf(p), 0)).filter((e) => boxed(e)).pop() ?? null;
+};
+const isNew = (e) => /new-password/i.test(e.getAttribute("autocomplete") ?? "");
+let noted = "", lastNoted = "";
+/** Notes what stands in the fields as the user goes on, before the page can clear them. */
+const noteLogin = () => {
+  const l = passwordsHere().filter((e) => e.value); if (!l.length) return;
+  // Of an old and a new password the new one counts, and one typed twice is one.
+  const p = l.find(isNew) ?? (l.length > 1 && l.find((e, i) => i > 0 && e.value === l[i - 1].value)) ?? l[0], e = p || l[0], name = nameField(l[0]);
+  const now = [name?.value ?? "", e.value].map((v) => v.replace(/[\r\n]/g, "")).join("\n");
+  if (now !== lastNoted) noted = lastNoted = now;
+};
+const putIn = (e, v) => { if (!e || e.value === v || e.readOnly) return; setFocus(e); e.select(); type(e, v, "insertReplacementText"); tellChange(e); };
+/** Puts in what the user has picked. Without a name it is a new password, which goes wherever one is asked for. */
+const fillLogin = (user, password) => {
+  const l = passwordsHere(), at = l.includes(focused) ? focused : null, p = at ?? l[0];
+  if (!p) { const e = focused && typing(focused) && focused.localName === "input" ? focused : null; if (e && user) putIn(e, user); return; }
+  if (user) { putIn(nameField(p), user); putIn(p, password); return; }
+  const fresh = l.filter(isNew); for (const e of fresh.length ? fresh : l.length === 3 ? l.slice(1) : l) putIn(e, password);
+};
+"## }
+
 pub fn messages_text() -> str { r##"// Messages: values that leave for another place, ports, and workers
 
 /** Errors that keep their class on the way. */
@@ -14966,6 +14995,8 @@ const hooks = {
     if (what === "down" || what === "key") touchedAt = activeAt = $.clock();
     if (what === "blur") { if (focused) setFocus(null); return true; }
     if (passOn(what, a)) return true;
+    if (what === "login") { fillLogin(a[0], a[1]); return true; }
+    if (what === "down" || what === "key" && a[2] === "Enter") noteLogin();
     const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
     Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
     const held = { ...keysHeld };
@@ -15092,6 +15123,8 @@ const hooks = {
     const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
     e.value = v; tellChosen(e);
   },
+  /** Whether the page asks for a password, and what the user has just given. */
+  login() { return passwordsHere().length ? "1" : ""; }, typed() { const t = noted; noted = ""; return t; },
   judge() { judgeFields(); }, badge() { fetchIcon(); },
   /** Whether the page has something to say about being left, once the user has touched it. */
   wary() { return touchedAt > 0 && windowsHere().some((w) => handlerOf(w, "beforeunload") || own.get(w)?.listeners?.get("beforeunload")?.length) ? "1" : ""; },

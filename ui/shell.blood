@@ -50,6 +50,12 @@ priv struct Pane {
     /// The address of the page's icon.
     icon: str = ""
     leaving: bool = false
+    /// Whether the page asks for a password, and what was last typed there, until it is kept or not.
+    login: bool = false
+    typed: Option<float.host.Login> = .None
+    typed_at: f64 = 0.0
+    /// What the user is being asked about.
+    keeping: Option<float.host.Login> = .None
 }
 
 /// Something a tab asks the user: its number, what kind of question it is, who asks, and so on.
@@ -81,6 +87,9 @@ priv enum Act {
     Save(str)
     Travel(f64)
     Again
+    /// Something for the fields of a login, and the list of all of them.
+    Fill(float.host.Login)
+    Logins
 }
 
 /// What a menu is for.
@@ -128,6 +137,11 @@ pub struct Shell {
     others: Vec<std.sys.IoChild> = []
     /// When to look for newer lists and a newer Float, in milliseconds since 1970.
     look: f64 = 0.0
+    /// What tabs lock the user's files with, and the passwords, which only this process has.
+    key: Vec<u8> = []
+    logins: float.host.Logins
+    /// Those in the list that is shown.
+    shown: Vec<float.host.Login> = []
     popup: Option<Popup> = .None
     panes: Vec<Pane> = []
     at: u64 = 0
@@ -169,7 +183,7 @@ pub struct Browsing {
 }
 
 /// Runs the browser until its window closes.
-pub fn browse(b: Browsing) needs { float.host.Cage, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { NoDisplay } {
+pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Random, float.host.Cage, float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { NoDisplay } {
     let home = b.home.clone()
     let win = open(b.w, b.h, if b.private_ { "Float (private)" } else { "Float" })?
     let scale = if b.scale > 0.0 { b.scale } else { win.density() }
@@ -180,7 +194,14 @@ pub fn browse(b: Browsing) needs { float.host.Cage, float.page.Web, std.sys.Env,
     for dir in [home.clone(), "$home/sites", "$home/run", "$home/new"] { float.host.close_folder(dir) }
     tidy("$home/run")
     float.host.note_fonts()
-    forget("$home/cookies")
+    float.host.hide_memory()
+    let key = float.host.open_key(home, b.private_)
+    if key.all.is_empty() { std.sys.Stdio.eprintln("float: the keychain with the key to your cookies and passwords doesn't open, so none are used or kept this time") }
+    let tabs_key = float.host.key_for(key.all, "tabs")
+    let logins = float.host.logins(home, key.all)
+    if b.private_ { logins = float.host.logins(home, []) }
+    logins.refresh()
+    forget("$home/cookies", tabs_key)
     let path = "$home/run/${std.sys.Process.pid()}"
     std.sys.Fs.remove(path) ?? ()
     let listener = std.sys.Unix.listen_with_mode(path, 4, 0o600) catch { _ => { win.close(); fail NoDisplay { why: "$path can't be made" } } }
@@ -193,7 +214,7 @@ pub fn browse(b: Browsing) needs { float.host.Cage, float.page.Web, std.sys.Env,
     let program = std.sys.Process.self_path() ?? "float"
     let folder = memory.setting("folder")
     if folder.is_empty() { folder = b.user.clone() }
-    let s = Shell { win: move win, bar: move bar, menu: move menu, tip: move tip, scale, dark, memory: move memory, private_: b.private_, folder, listener: move listener, path: path.clone(), program, home: home.clone(), saves: b.saves.clone(), mouse: (0.0, 0.0) }
+    let s = Shell { win: move win, bar: move bar, menu: move menu, tip: move tip, scale, dark, memory: move memory, private_: b.private_, folder, listener: move listener, path: path.clone(), program, key: move tabs_key, logins: move logins, home: home.clone(), saves: b.saves.clone(), mouse: (0.0, 0.0) }
     // What was open the last time can be had back, one by one.
     let before = std.sys.Fs.read_text("$home/open") ?? ""
     for line in before.split("\n") { if !line.is_empty() { s.closed.push(line.clone()) } }
@@ -230,11 +251,12 @@ priv fn tidy(dir: str) needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// Drops the cookies that were only for the last time the browser ran.
-priv fn forget(path: str) needs { std.sys.Fs, float.page.Web } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return }
-    let j = float.net.Jar.load(text)
+priv fn forget(path: str, key: Vec<u8>) needs { float.host.Safe, std.sys.Fs, std.sys.Random, float.page.Web } {
+    if key.is_empty() { return }
+    let shut = std.sys.Fs.read(path) catch { _ => return }
+    let j = float.net.Jar.load(std.text.from_utf8_lossy(float.host.unseal(key, "cookies", shut) ?? []))
     j.drop_passing()
-    std.sys.Fs.write(path, std.bytes.of_str(j.save(float.page.Web.now()))) ?? ()
+    if float.host.seal(key, "cookies", std.bytes.of_str(j.save(float.page.Web.now()))) is .Some(b) { std.sys.Fs.write(path, b) ?? () }
 }
 
 priv fn own_page(text: str, screen: float.css.Screen) -> float.tab.Tab needs { float.page.Web, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -253,6 +275,41 @@ fn Shell.across(s: Shell) -> f64 { s.win.w.to_f64() / s.scale }
 fn Shell.high(s: Shell) -> f64 { s.win.h.to_f64() / s.scale }
 
 fn Shell.below(s: Shell) -> f64 { std.num.max(s.high() - s.top(), 1.0) }
+
+/// Asks whether to keep what was typed, once the page has taken it: when it wants no password any more.
+fn Shell.offer_to_keep(mut s: Shell, i: u64) needs { float.host.Safe, float.page.Web, std.sys.Fs } {
+    if s.panes[i].typed is .None || s.panes[i].login || s.panes[i].busy { return }
+    let .Some(x) = std.mem.take(mut s.panes[i].typed) else { return }
+    if float.page.Web.now() - s.panes[i].typed_at > 120000.0 { return }
+    s.logins.refresh()
+    if !s.logins.is_news(x) { return }
+    let host = (float.url.parse(x.site, .None) ?? float.url.Url {}).host
+    s.panes[i].keeping = .Some(x.clone())
+    s.panes[i].asks.push(Question { id: 0, kind: if s.logins.knows(x) { "change" } else { "keep" }, host, text: x.user.clone() })
+}
+
+/// What there is for a page that asks for a password.
+fn Shell.login_menu(mut s: Shell) needs { float.host.Safe, float.page.Web, std.sys.Fs, std.sys.Random } {
+    let site = float.host.login_site(s.panes[s.at].url)
+    if !s.panes[s.at].login || site.is_empty() || !s.logins.open() { return }
+    s.logins.refresh()
+    let items: Vec<str> = []
+    let acts: Vec<Act> = []
+    for x in s.logins.of(site) { items.push(if x.user.is_empty() { "The password without a name" } else { x.user.clone() }); acts.push(.Fill(x.clone())) }
+    items.push("Make up a strong password")
+    acts.push(.Fill(float.host.Login { site, user: "", password: float.host.strong_password() }))
+    items.push("All passwords")
+    acts.push(.Logins)
+    s.pop(s.across() - 330.0, s.top() - (if s.finding { FIND } else { 0.0 }), 250.0, -1.0, items, move Use.Menu(move acts))
+}
+
+/// Lists all passwords.
+fn Shell.list_logins(mut s: Shell) needs { float.host.Safe, float.page.Web, std.sys.Fs } {
+    s.logins.refresh()
+    s.shown = s.logins.all()
+    let list = ["[${quote(x.site)}, ${quote(x.user)}]" for x in s.shown]
+    s.panel("logins([${std.text.join(list, ",")}], ${s.logins.open()})", 460.0, .Question)
+}
 
 /// Has a process of its own look for newer lists and a newer Float. What it finds is used the next time.
 fn Shell.keep_up(mut s: Shell) needs { float.page.Web, std.sys.Process } {
@@ -278,6 +335,9 @@ fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.
     s.next_id += 1
     let w = float.host.wire(move fd)
     w.watch(mut s.win.poller, id, true)
+    let m = float.host.msg('k')
+    m.bytes(s.key.clone())
+    w.queue(move m)
     let i = std.num.min(s.at + 1, s.panes.len())
     s.panes.push(Pane { id, local, wire: move w, child: move child, name: if you.is_empty() { "$id" } else { you[0].clone() }, opener: if you.is_empty() { "" } else { you[1].clone() } })
     for k in 0..s.panes.len() - 1 - i { let a = s.panes.len() - 1 - k; s.panes.swap(a, a - 1) }
@@ -353,7 +413,7 @@ fn Shell.edit(mut s: Shell, field: str) needs { float.page.Web } {
 }
 
 /// One round: paints what is new, waits for something to happen, and sees to it.
-fn Shell.step(mut s: Shell) -> bool needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.step(mut s: Shell) -> bool needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let wait = s.bar.turn()
     let other = if s.popup is .Some(_) { s.menu.turn() } else { -1.0 }
     if other >= 0.0 && (wait < 0.0 || other < wait) { wait = other }
@@ -378,6 +438,7 @@ fn Shell.step(mut s: Shell) -> bool needs { float.page.Web, std.sys.Fs, std.sys.
     if s.panes.is_empty() { return false }
     if s.going { s.part() }
     s.keep_up()
+    for i in 0..s.panes.len() { s.offer_to_keep(i) }
     if s.bar.take_copy() is .Some(text) { s.win.offer(text) }
     if s.menu.take_copy() is .Some(text) { s.win.offer(text) }
     s.wonder()
@@ -386,7 +447,7 @@ fn Shell.step(mut s: Shell) -> bool needs { float.page.Web, std.sys.Fs, std.sys.
 }
 
 /// What a tab has to say.
-fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     match g.kind {
         'W' => {
             let w = g.whole()
@@ -420,6 +481,7 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
                 s.panes[i].url = url.clone()
                 s.panes[i].came = std.f64.floor(float.page.Web.now())
                 s.panes[i].hushed = false
+                s.panes[i].login = false
                 s.panes[i].asked = 0
                 if !s.private_ { s.memory.visit(url, "", s.panes[i].came) }
                 let zoom = s.memory.zoom_of(url)
@@ -443,6 +505,11 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
             if s.icons.len() > 500 { s.icons = Map.new() }
             let png = image.png.encode(image.Image { w: 32, h: 32, pixels: move px }) catch { _ => return }
             let _ = s.icons.insert(s.panes[i].icon.clone(), "data:image/png;base64,${float.page.base64(png)}")
+        },
+        'a' => {
+            let site = g.text()
+            s.panes[i].login = g.flag()
+            if g.flag() { let user = g.text(); s.panes[i].typed = .Some(float.host.Login { site, user, password: g.text() }); s.panes[i].typed_at = float.page.Web.now() }
         },
         'b' => { s.panes[i].wary = g.flag() },
         'L' => { s.panes[i].busy = g.flag() },
@@ -622,12 +689,17 @@ fn Shell.reply(mut s: Shell, i: u64, id: u64, yes: bool, text: str, other: str) 
 
 /// Hears what the user said, line by line: whether they agreed, whether they want no more of
 /// this, and what they typed.
-fn Shell.answered(mut s: Shell, said: str) needs { std.sys.Net } {
+fn Shell.answered(mut s: Shell, said: str) needs { float.host.Safe, std.sys.Random, std.sys.Fs, std.sys.Net } {
     s.unpop()
     if s.panes[s.at].asks.is_empty() { return }
     let .Some(q) = (try s.panes[s.at].asks.remove(0)).ok() else { return }
     let v: Vec<str> = [p.clone() for p in said.split("\n")]
     if v.len() != 4 { return }
+    if q.kind is "keep" | "change" {
+        let .Some(x) = std.mem.take(mut s.panes[s.at].keeping) else { return }
+        if v[0] == "1" { s.logins.keep(x) } else if v[1] == "1" { s.logins.never(x.site) }
+        return
+    }
     if q.kind == "leave" && v[0] != "1" { s.panes[s.at].leaving = false; s.going = false }
     s.panes[s.at].asked += 1
     s.reply(s.at, q.id, v[0] == "1", v[2].clone(), v[3].clone())
@@ -733,7 +805,7 @@ fn Shell.handle_popup(mut s: Shell, e: Event) -> bool needs { float.page.Web, st
     }
 }
 
-fn Shell.handle(mut s: Shell, what: Event) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.handle(mut s: Shell, what: Event) needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let e = measured(what, s.scale)
     let top = s.top()
     if s.handle_popup(e) { return }
@@ -791,7 +863,7 @@ fn Shell.handle(mut s: Shell, what: Event) needs { float.page.Web, std.sys.Fs, s
 }
 
 /// The browser's own keys. Answers whether this was one of them.
-fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let control = held & 4 != 0
     let alt = held & 8 != 0
     let low = std.text.ascii_lower_str(key)
@@ -805,6 +877,7 @@ fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.
     if key == "Escape" && s.panes[s.at].busy { s.say(float.host.msg('P')) }
     if !control { return false }
     match low {
+        "l" if held & 1 != 0 => s.login_menu(),
         "l" => s.edit("where"),
         "t" => s.act(if held & 1 != 0 { .Reopen } else { .Tab }),
         "w" => s.close(s.at),
@@ -832,7 +905,7 @@ fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.
 fn Shell.again(mut s: Shell) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } { let url = s.panes[s.at].url.clone(); s.go(url, true) }
 
 /// Does what a choice of a menu or a key stands for.
-fn Shell.act(mut s: Shell, a: Act) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.act(mut s: Shell, a: Act) needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     match a {
         .No => {},
         .Tab => { s.add(BLANK, []); s.edit("where") },
@@ -854,6 +927,8 @@ fn Shell.act(mut s: Shell, a: Act) needs { float.page.Web, std.sys.Fs, std.sys.U
         .Save(url) => { let m = float.host.msg('V'); m.text(url); s.say(move m) },
         .Travel(n) => s.travel(n),
         .Again => s.again(),
+        .Fill(x) => { let m = float.host.msg('a'); m.text(x.site); m.text(x.user); m.text(x.password); s.say(move m); s.on_bar = false },
+        .Logins => s.list_logins(),
     }
 }
 
@@ -865,7 +940,7 @@ fn Shell.main_menu(mut s: Shell) needs { float.page.Web } {
         (if s.closed.is_empty() { "\u{1}Reopen closed tab\tCtrl+Shift+T" } else { "Reopen closed tab\tCtrl+Shift+T" }, .Reopen),
         ("Find in page\tCtrl+F", .Find),
         ("Larger\tCtrl++", .Zoom(s.next_size(true))), ("Smaller\tCtrl+-", .Zoom(s.next_size(false))), ("Actual size (${std.f64.round(zoom * 100.0).to_u64()}%)\tCtrl+0", .Zoom(1.0)),
-        ("Bookmarks", .Go("about:bookmarks")), ("History\tCtrl+H", .Go("about:history")), ("Settings", .Go("about:settings")),
+        ("Bookmarks", .Go("about:bookmarks")), ("History\tCtrl+H", .Go("about:history")), ("Passwords", .Logins), ("Settings", .Go("about:settings")),
         ("View source\tCtrl+U", .Source), ("Quit\tCtrl+Q", .Quit),
     ]
     let items: Vec<str> = []
@@ -938,7 +1013,7 @@ fn Shell.shut(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Net, std.sys
 fn Shell.stop_finding(mut s: Shell) needs { float.page.Web, std.sys.Net } { s.look("", 0.0); s.finding = false; s.word = ""; s.count = ""; s.on_bar = false; s.fit() }
 
 /// Does what the bar or a menu asked for.
-fn Shell.obey(mut s: Shell) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.obey(mut s: Shell) needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if s.menu.take_going() is .Some(a) && s.popup is .Some(_) {
         let (what, more) = asked(a.url)
         match what {
@@ -946,6 +1021,9 @@ fn Shell.obey(mut s: Shell) needs { float.page.Web, std.sys.Fs, std.sys.Unix, st
             "answer" => s.answered(more),
             "value" => { s.unpop(); let m = float.host.msg('D'); m.num(-2.0); m.text(more); s.say(move m) },
             "folder" => s.enter(more),
+            "copy" => { let i = std.num.parse_u64(more) ?? 0; if i < s.shown.len() { s.win.offer(s.shown[i].password.clone()) } },
+            "drop" => { let i = std.num.parse_u64(more) ?? 0; if i < s.shown.len() { s.logins.forget(s.shown[i].clone()); s.list_logins() } },
+            "done" => { s.shown = []; s.unpop() },
             "files" => s.gave([p.clone() for p in more.split("\n") if !p.is_empty()]),
             _ => {},
         }
@@ -960,6 +1038,7 @@ fn Shell.obey(mut s: Shell) needs { float.page.Web, std.sys.Fs, std.sys.Unix, st
         "stop" => s.say(float.host.msg('P')),
         "tab" => s.act(.Tab),
         "menu" => s.main_menu(),
+        "login" => s.login_menu(),
         "mark" => s.act(.Mark),
         "same" => s.act(.Zoom(1.0)),
         "typed" => s.suggest(more),
@@ -984,7 +1063,7 @@ priv fn asked(url: str) -> (str, str) {
 }
 
 /// Does what was picked from the menu.
-fn Shell.pick(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.pick(mut s: Shell, i: u64) needs { float.host.Safe, std.sys.Random, float.page.Web, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let .Some(p) = std.mem.take(mut s.popup) else { return }
     s.unpop()
     match p.use_ {
@@ -1052,7 +1131,7 @@ fn Shell.tell_bar(mut s: Shell) needs { float.page.Web, std.sys.Net } {
     let icons = [quote(s.icons.lookup(p.icon) ?? "") for p in s.panes]
     let p: view Pane = s.panes[s.at]
     let url = if p.url == BLANK { "" } else { p.url.clone() }
-    let line = "show([${std.text.join(names, ",")}], [${std.text.join(icons, ",")}], ${s.at}, ${quote(url)}, ${p.back}, ${p.on}, ${p.busy}, ${s.finding}, ${quote(s.count)}, ${quote(s.note)}, ${s.memory.is_marked(p.url)}, ${std.f64.round(p.zoom * 100.0)})"
+    let line = "show([${std.text.join(names, ",")}], [${std.text.join(icons, ",")}], ${s.at}, ${quote(url)}, ${p.back}, ${p.on}, ${p.busy}, ${s.finding}, ${quote(s.count)}, ${quote(s.note)}, ${s.memory.is_marked(p.url)}, ${std.f64.round(p.zoom * 100.0)}, ${p.login && s.logins.open() && !float.host.login_site(p.url).is_empty()})"
     if line == s.told { return }
     let title = if p.title.is_empty() { "Float" } else { "${p.title} – Float${if s.private_ { " (private)" } else { "" }}" }
     s.told = line.clone()

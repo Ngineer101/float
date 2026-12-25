@@ -50,9 +50,9 @@ Package {
             "ERR_clear_error",
             "ERR_get_error",
         ]
-        common: Link { c_sources: ["native/cage.c", "native/trust.c", "native/lists.c"], include_dirs: ["native"] }
+        common: Link { c_sources: ["native/cage.c", "native/trust.c", "native/lists.c", "native/vault.c"], include_dirs: ["native"] }
         linux: Link { libs: ["ssl", "crypto"] }
-        macos: Link { c_flags: ["-I/opt/homebrew/include"], libs: ["ssl", "crypto", "sandbox"], ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"] }
+        macos: Link { c_flags: ["-I/opt/homebrew/include"], libs: ["ssl", "crypto", "sandbox"], ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"], frameworks: ["CoreFoundation", "Security"] }
     }
     toolchain: "0.0.22"
     deps: [
