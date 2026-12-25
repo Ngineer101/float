@@ -2027,9 +2027,11 @@ const constants = (c, list) => { for (const k in list) for (const o of [c, c.pro
 let telling = false;
 /** Set when something goes wrong, for those who have to know whether their listeners did well. */
 let brokeAt = null;
+/** An error as the console shows it. */
+const spelled = (e) => { if (!isObj(e)) return str(e); const s = e.stack; if (typeof s !== "string" || !s) return str(e); let m = ""; try { m = str(e.message ?? ""); } catch { } return m && !s.includes(m) ? `${m}\n${s}` : s; };
 const report = (e, w = window) => {
   brokeAt = true;
-  if (telling) { $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e))); return; }
+  if (telling) { $.log("Uncaught " + spelled(e)); return; }
   telling = true;
   try {
     const at = /\((\S+):(\d+):(\d+)\)|at (\S+):(\d+):(\d+)/.exec(isObj(e) && typeof e.stack === "string" ? e.stack : "");
@@ -2038,7 +2040,7 @@ const report = (e, w = window) => {
     if (!dispatch(w, ev)) return;
     if ($.worker()) { failUp(init); return; }
   } catch { } finally { telling = false; }
-  $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e)));
+  $.log("Uncaught " + spelled(e));
 };
 const guard = (f, self, ...args) => { try { return Reflect.apply(f, self, args); } catch (e) { report(e); } };
 
@@ -14825,7 +14827,7 @@ const hooks = {
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
   loaded() { stage = "complete"; queueTask(tallyFonts); fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
   leave() { for (const w of windowsHere()) { fire(w, "pagehide", { persisted: false }, PageTransitionEvent); fire(w, "unload"); } areas.local.save(); areas.session.save(); saveBases(); },
-  unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) ? v.stack || show(v, 0, []) : str(v))); },
+  unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) && !v.stack ? show(v, 0, []) : spelled(v))); },
   resized() { fire(window, "resize"); choosePictures(); }, scrolled,
   /** Goes through the part of the history that this page made itself; answers whether that got there. */
   travelled(n) {

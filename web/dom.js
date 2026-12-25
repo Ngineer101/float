@@ -29,9 +29,11 @@ const constants = (c, list) => { for (const k in list) for (const o of [c, c.pro
 let telling = false;
 /** Set when something goes wrong, for those who have to know whether their listeners did well. */
 let brokeAt = null;
+/** An error as the console shows it. */
+const spelled = (e) => { if (!isObj(e)) return str(e); const s = e.stack; if (typeof s !== "string" || !s) return str(e); let m = ""; try { m = str(e.message ?? ""); } catch { } return m && !s.includes(m) ? `${m}\n${s}` : s; };
 const report = (e, w = window) => {
   brokeAt = true;
-  if (telling) { $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e))); return; }
+  if (telling) { $.log("Uncaught " + spelled(e)); return; }
   telling = true;
   try {
     const at = /\((\S+):(\d+):(\d+)\)|at (\S+):(\d+):(\d+)/.exec(isObj(e) && typeof e.stack === "string" ? e.stack : "");
@@ -40,7 +42,7 @@ const report = (e, w = window) => {
     if (!dispatch(w, ev)) return;
     if ($.worker()) { failUp(init); return; }
   } catch { } finally { telling = false; }
-  $.log("Uncaught " + (isObj(e) ? e.stack || str(e) : str(e)));
+  $.log("Uncaught " + spelled(e));
 };
 const guard = (f, self, ...args) => { try { return Reflect.apply(f, self, args); } catch (e) { report(e); } };
 

@@ -810,7 +810,7 @@ const hooks = {
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
   loaded() { stage = "complete"; queueTask(tallyFonts); fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
   leave() { for (const w of windowsHere()) { fire(w, "pagehide", { persisted: false }, PageTransitionEvent); fire(w, "unload"); } areas.local.save(); areas.session.save(); saveBases(); },
-  unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) ? v.stack || show(v, 0, []) : str(v))); },
+  unhandled(p, v) { if (fire(window, "unhandledrejection", { cancelable: true, promise: p, reason: v }, PromiseRejectionEvent)) $.log("Uncaught (in promise) " + (isObj(v) && !v.stack ? show(v, 0, []) : spelled(v))); },
   resized() { fire(window, "resize"); choosePictures(); }, scrolled,
   /** Goes through the part of the history that this page made itself; answers whether that got there. */
   travelled(n) {

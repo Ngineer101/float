@@ -339,7 +339,8 @@ pub fn Reply.more(mut r: Reply, ms: u64) -> More needs { std.sys.Net, std.sys.Po
     let until = std.sys.Clock.now() + ms * 1_000_000
     let raw = std.bytes.Bytes.new()
     let want: u64 = match r.rest {
-        .Over => return .End,
+        // What unpacks the body may still hold the last of it.
+        .Over => return finish(mut r)?,
         .Open => 64 * 1024,
         .Count { left } => std.num.min(left, 64 * 1024),
         .Pieces { left, first } => {
