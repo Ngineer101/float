@@ -73,6 +73,10 @@ pub struct Keeper {
     cookies_at: i64 = 0
     /// What cookies and sites' data are locked with. Without one, nothing is kept.
     key: Vec<u8> = []
+    /// Which page waits for a passkey, by its room and its own number for that, and when the user last
+    /// refused one.
+    wish: Option<(u64, u64)> = .None
+    refused: f64 = 0.0
     vows_at: i64 = 0
     past: Vec<Stop> = []
     at: u64 = 0
@@ -288,6 +292,15 @@ fn Keeper.told(mut k: Keeper, o: float.net.Office, mut g: Got) needs { float.pag
         'q' => { let id = g.whole(); let yes = g.flag(); let text = g.text(); k.answered(o, id, yes, text, g.text()) },
         'X' => { k.quitting = true },
         'k' => { k.key = g.bytes() },
+        'p' => {
+            let .Some((room, n)) = std.mem.take(mut k.wish) else { return }
+            let r = k.room(room)
+            if r == k.rooms.len() { return }
+            let status = g.whole()
+            if status != 200 { k.refused = float.page.Web.now() }
+            let text = [url_base64(b) for b in g.parts()]
+            k.hand(r, n, float.page.Answer { url: "passkey:", status, kind: "text/plain", body: std.bytes.of_str(std.text.join(text, "\n")) }, "")
+        },
         'a' => {
             // The page may have changed since the user picked.
             let site = g.text()
@@ -351,6 +364,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
             let n = number(mut g)
             let a = humble(g.ask(), page, k.rooms[r].cross)
             if a.url.starts_with("kept:") { k.shelf(r, n, a); return }
+            if a.url.starts_with("passkey:") { k.passkey(r, n, a); return }
             k.cookies(o)
             // What is sent for good outlives its page, and nobody hears of its answer.
             for h in a.headers { if h.0 == "float-parting" { k.next += 1; o.order(float.net.Order { room: 0, id: k.next - 1, work: .Fetch { asks: [a.clone()] } }, false); return } }
@@ -838,7 +852,7 @@ priv fn fair(a: float.page.Ask, page: str, cross: bool) -> float.page.Ask {
 /// sent, and nothing else goes along: whatever is not said by a script needs no other site's consent.
 priv fn humble(a: float.page.Ask, page: str, cross: bool) -> float.page.Ask {
     let out = fair(a, page, cross)
-    if out.script || out.url.starts_with("kept:") { return out }
+    if out.script || out.url.starts_with("kept:") || out.url.starts_with("passkey:") { return out }
     out.method = "GET"
     out.body = []
     out.kind = ""
@@ -1247,6 +1261,63 @@ fn Keeper.keep(k: Keeper, site: str, list: Vec<str>) needs { Safe, std.sys.Rando
     if seal(k.key, name, b.view_of()[5..]) is .Some(shut) { write_down("${k.home}/$name", shut) }
 }
 
+/// Asks the window for a passkey. What gets signed is put together here, since a page could say
+/// anything about where it is from.
+fn Keeper.passkey(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { float.page.Web, std.sys.Net } {
+    let refuse = 0u64
+    let p = [x.clone() for x in std.text.from_utf8_lossy(a.body).split("\n")]
+    let page = k.rooms[r].url.clone()
+    if a.method == "DROP" {
+        if k.wish is .Some(w) && w.0 == k.rooms[r].id { k.wish = .None; k.shell.queue(msg('n')) }
+        return
+    }
+    let new = a.method == "MAKE"
+    // Only the page itself, and after a no only once the user has done something again.
+    if k.rooms[r].seat != 1 || p.len() < 4 || (new && p.len() < 6) || (k.refused > 0.0 && k.touched < k.refused) { refuse = 403 }
+    let site = if p.is_empty() { "" } else { passkey_site(page, p[0]) }
+    if refuse == 0 && site.is_empty() { refuse = 400 }
+    if refuse == 0 && k.wish is .Some(_) { refuse = 429 }
+    if refuse != 0 { k.hand(r, n, float.page.Answer { url: "passkey:", status: refuse, kind: "text/plain" }, ""); return }
+    for b in std.bytes.of_str(p[1]) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b is '-' | '_') { k.hand(r, n, float.page.Answer { url: "passkey:", status: 403, kind: "text/plain" }, ""); return } }
+    k.wish = .Some((k.rooms[r].id, n))
+    let m = msg('p')
+    m.flag(new)
+    m.text(site)
+    m.text("{\"type\":\"webauthn.${if new { "create" } else { "get" }}\",\"challenge\":\"${p[1]}\",\"origin\":\"${login_site(page)}\",\"crossOrigin\":false}")
+    m.flag(p[2] != "0")
+    let ids = [from_base64(x) for x in p[3].split(",") if !x.is_empty()]
+    m.num(ids.len().to_f64())
+    for x in ids { m.bytes(x) }
+    let user: Vec<u8> = []
+    if new { user = from_base64(p[4]) }
+    m.bytes(user)
+    m.text(if new { std.text.from_utf8_lossy(from_base64(p[5])) } else { "" })
+    k.shell.queue(move m)
+}
+
+/// Gives a page an answer that came from here rather than from the web.
+fn Keeper.hand(mut k: Keeper, r: u64, n: u64, move out: float.page.Answer, left: str) needs { std.sys.Net } {
+    let whole = std.mem.take(mut out.body)
+    let id = n.to_f64()
+    let m = msg('h')
+    m.num(id)
+    m.answer(out)
+    k.rooms[r].wire.queue(move m)
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(at + 1024 * 1024, whole.len())
+        let m = msg('p')
+        m.num(id)
+        m.bytes(whole[at..end].to_vec())
+        k.rooms[r].wire.queue(move m)
+        at = end
+    }
+    let m = msg('e')
+    m.num(id)
+    m.text(left)
+    k.rooms[r].wire.queue(move m)
+}
+
 /// Gets, writes or drops one of the databases a site keeps. `n` is the page's number for the answer.
 fn Keeper.shelf(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { Safe, std.sys.Random, std.sys.Fs, std.sys.Net } {
     let vault = k.vault(r)
@@ -1268,25 +1339,7 @@ fn Keeper.shelf(mut k: Keeper, r: u64, n: u64, a: float.page.Ask) needs { Safe, 
             _ => { if (try std.sys.Fs.read(path)).ok() is .Some(shut) && unseal(k.key, name, shut) is .Some(b) { out.body = b; out.status = 200 } },
         }
     } else { left = "this page belongs to no site" }
-    let whole = std.mem.take(mut out.body)
-    let id = n.to_f64()
-    let m = msg('h')
-    m.num(id)
-    m.answer(out)
-    k.rooms[r].wire.queue(move m)
-    let at: u64 = 0
-    while at < whole.len() {
-        let end = std.num.min(at + 1024 * 1024, whole.len())
-        let m = msg('p')
-        m.num(id)
-        m.bytes(whole[at..end].to_vec())
-        k.rooms[r].wire.queue(move m)
-        at = end
-    }
-    let m = msg('e')
-    m.num(id)
-    m.text(left)
-    k.rooms[r].wire.queue(move m)
+    k.hand(r, n, out, left)
 }
 
 /// Fetches something only to save it.

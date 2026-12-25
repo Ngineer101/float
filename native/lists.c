@@ -188,27 +188,32 @@ int float_logged(SSL *ssl) {
     /* What the browsers have agreed on: two logs, or three if it holds for longer than half a year,
        run by at least two different houses, and at least one that is still trusted. */
     ASN1_TIME_diff(&days, &secs, X509_get0_notBefore(cert), X509_get0_notAfter(cert));
-    const STACK_OF(SCT) *all = SSL_get0_peer_scts(ssl);
+    /* Nearly all sites have them in their certificate. OpenSSL collects those that came another way, but
+       hands over none at all if anything about them is odd, and so isn't asked for these. */
+    STACK_OF(SCT) *own = X509_get_ext_d2i(cert, NID_ct_precert_scts, NULL, NULL);
+    const STACK_OF(SCT) *others = SSL_get0_peer_scts(ssl);
+    int nown = own ? sk_SCT_num(own) : 0, nothers = others ? sk_SCT_num(others) : 0;
     unsigned char seen[32][32];
     /* For those who look into why a certificate was refused. */
     int tell = getenv("FLOAT_SAY") != NULL;
-    if (tell) fprintf(stderr, "float: a chain of %d, for %d days, with %d signatures of logs\n", links, days, all ? sk_SCT_num(all) : -1);
+    if (tell) fprintf(stderr, "float: a chain of %d, for %d days, with %d and %d signatures of logs\n", links, days, nown, others ? nothers : -1);
     int fine = 0, live = 0, first = -1, houses = 0;
-    for (int i = 0; all && i < sk_SCT_num(all) && fine < 32; i++) {
-        const SCT *s = sk_SCT_value(all, i);
+    for (int i = 0; i < nown + nothers && fine < 32; i++) {
+        const SCT *s = i < nown ? sk_SCT_value(own, i) : sk_SCT_value(others, i - nown);
         unsigned char *id;
         struct entry e;
         if (SCT_get_version(s) != SCT_VERSION_V1 || SCT_get0_log_id(s, &id) != 32) continue;
         uint64_t when = SCT_get_timestamp(s);
         int known = find_log(id, &e), open = known && when <= (uint64_t)(t + 86400) * 1000 && (!e.end || when < e.end), again = 0;
         for (int k = 0; k < fine; k++) again |= !memcmp(seen[k], id, 32);
-        int holds = open && !again && sct_holds(s, &e, cert, issuer, SCT_get_source(s) == SCT_SOURCE_X509V3_EXTENSION);
-        if (tell) fprintf(stderr, "float: log %02x%02x%02x: known %d, open %d, again %d, holds %d, by way %d\n", id[0], id[1], id[2], known, open, again, holds, (int)SCT_get_source(s));
+        int holds = open && !again && sct_holds(s, &e, cert, issuer, i < nown || SCT_get_source(s) == SCT_SOURCE_X509V3_EXTENSION);
+        if (tell) fprintf(stderr, "float: log %02x%02x%02x: known %d, open %d, again %d, holds %d\n", id[0], id[1], id[2], known, open, again, holds);
         if (!holds) continue;
         memcpy(seen[fine++], id, 32);
         live |= !e.end;
         if (first < 0) { first = e.house; houses = 1; } else if (e.house != first) houses = 2;
     }
+    if (own) SCT_LIST_free(own);
     ERR_clear_error();
     return fine >= (days > 180 ? 3 : 2) && houses > 1 && live ? 1 : -1;
 }

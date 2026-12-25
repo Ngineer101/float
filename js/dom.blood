@@ -1474,7 +1474,7 @@ fn Vm.outlines(mut vm: Vm, l: Vec<float.css.Outline>) -> Val {
 
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
     vm.web_from = vm.codes.len().to_u32()
-    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), typing_text(), forms_text(), logins_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), fonts_text(), pictures_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), typing_text(), forms_text(), logins_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), fonts_text(), pictures_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), passkeys_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.web_to = vm.codes.len().to_u32()
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {

@@ -105,10 +105,10 @@ def make_list(file, by, taken, about=None, when=("-crldays", "7")):
     run("crl", "-in", "list.pem", "-outform", "DER", "-out", file)
 
 
-def make_word(name, by, back):
+def make_word(name, by, back, ca="root"):
     """What a site sends along about its certificate."""
     write_db([(name, back)])
-    run("ocsp", "-index", "db", "-rsigner", f"{by}.crt", "-rkey", f"{by}.key", "-CA", "root.crt", "-issuer", "root.crt", "-cert", f"{name}.crt", "-ndays", "5", "-respout", f"{name}.word", "-noverify")
+    run("ocsp", "-index", "db", "-rsigner", f"{by}.crt", "-rkey", f"{by}.key", "-CA", f"{ca}.crt", "-issuer", f"{ca}.crt", "-cert", f"{name}.crt", "-ndays", "5", "-respout", f"{name}.word", "-noverify")
 
 
 POINT = "crlDistributionPoints=URI:" + AT + "/{}\n"
@@ -192,6 +192,8 @@ def make_logged(name, logs, days=90, spoil=False):
 
 make_logged("logged", ["log1", "log2"])
 make_logged("unlogged", [])
+make_word("logged", "public", False, "public")
+make_word("unlogged", "public", False, "public")
 make_logged("once", ["log1"])
 make_logged("twice", ["log1", "log1"])
 make_logged("onehouse", ["log1", "log3"])
@@ -308,6 +310,8 @@ CASES = [
     ("a promise that wasn't", "promise", none, False, "localhost"),
     ("a promise kept with a forgery", "forged", serve_word, False, "localhost"),
     ("a public one in two logs", "logged", none, True, "localhost"),
+    ("a public one in two logs, with word that it holds", "logged", serve_word, True, "localhost"),
+    ("a public one in no log, with word that it holds", "unlogged", serve_word, False, "localhost"),
     ("a public one in no log", "unlogged", none, False, "localhost"),
     ("a public one in one log", "once", none, False, "localhost"),
     ("the same log twice", "twice", none, False, "localhost"),

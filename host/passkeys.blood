@@ -1,0 +1,221 @@
+/// Passkeys: for each account at a site a key made here, which the site knows the public half of.
+///
+/// The page only asks, and gets what is to go to its site. Its keeper sees to it that a site is only
+/// spoken for by its own pages, and the window has the keys and asks the user.
+namespace float.host
+
+pub struct Passkey {
+    /// What the key is known by.
+    id: Vec<u8>
+    /// The domain it is for.
+    pub site: str
+    /// The site's own mark for the account, and what the user knows it by.
+    user: Vec<u8>
+    pub name: str
+    own: Vec<u8>
+}
+
+/// What a page wants: a new key, or one it has already.
+pub struct Wish {
+    pub new: bool
+    pub site: str
+    /// What gets signed along with the rest: which page wants it, and a number it has made up.
+    pub client: str
+    pub user: Vec<u8> = []
+    pub name: str = ""
+    /// Whether the user has to show that it is them, with a PIN.
+    pub sure: bool = false
+    /// The keys it may be, or for a new one those that the site has already.
+    pub ids: Vec<Vec<u8>> = []
+}
+
+pub struct Passkeys {
+    home: str
+    key: Vec<u8>
+    pub list: Vec<Passkey> = []
+    /// What a PIN has to come to, and what goes in with it; both empty as long as there is none.
+    priv pin: Vec<u8> = []
+    priv salt: Vec<u8> = []
+    /// How often in a row a wrong one was given.
+    priv wrong: u64 = 0
+}
+
+/// How many wrong PINs are taken before there is no more trying, until the passkeys are thrown away.
+priv const TRIES: u64 = 10
+
+pub fn passkeys(home: str, key: [u8]) -> Passkeys needs { Safe } { Passkeys { home: home.clone(), key: key_for(key, "passkeys") } }
+
+pub fn Passkeys.open(p: Passkeys) -> bool { p.key.len() == 32 }
+pub fn Passkeys.has_pin(p: Passkeys) -> bool { p.pin.len() == 32 }
+pub fn Passkeys.shut(p: Passkeys) -> bool { p.wrong >= TRIES }
+
+pub fn Passkeys.refresh(mut p: Passkeys) needs { Safe, std.sys.Fs } {
+    p.list = []
+    p.pin = []
+    p.salt = []
+    p.wrong = 0
+    if !p.open() { return }
+    let path = "${p.home}/passkeys"
+    let shut = std.sys.Fs.read(path) catch { _ => return }
+    let .Some(b) = unseal(p.key, "passkeys", shut) else { std.sys.Fs.rename(path, "$path.locked") ?? (); return }
+    let g = Got { kind: 0, b: move b }
+    p.salt = g.bytes()
+    p.pin = g.bytes()
+    p.wrong = g.whole()
+    for _ in 0..g.whole() { if g.at >= g.b.len() { break }; p.list.push(Passkey { id: g.bytes(), site: g.text(), user: g.bytes(), name: g.text(), own: g.bytes() }) }
+}
+
+priv fn Passkeys.write(p: Passkeys) -> bool needs { Safe, std.sys.Fs, std.sys.Random } {
+    let m = msg(0)
+    m.bytes(p.salt.clone()); m.bytes(p.pin.clone()); m.num(p.wrong.to_f64()); m.num(p.list.len().to_f64())
+    for x in p.list { m.bytes(x.id.clone()); m.text(x.site); m.bytes(x.user.clone()); m.text(x.name); m.bytes(x.own.clone()) }
+    let b = (move m).done()
+    let .Some(s) = seal(p.key, "passkeys", b.view_of()[5..]) else { return false }
+    write_down("${p.home}/passkeys", s)
+    true
+}
+
+/// Whether this is the PIN. The first one ever given becomes it.
+pub fn Passkeys.is_user(mut p: Passkeys, pin: str) -> bool needs { Safe, std.sys.Fs, std.sys.Random } {
+    if pin.len() < 4 || pin.contains("\0") || p.shut() { return false }
+    let out = [0u8; 32]
+    if !p.has_pin() {
+        p.salt = std.sys.Random.bytes(16) ?? (return false)
+        if Safe.slow("$pin\0", p.salt, mut out) != 1 { return false }
+        p.pin = out.to_vec()
+        return p.write()
+    }
+    // It counts as wrong until it has turned out right, so that nobody gets a free try by ending this.
+    p.wrong += 1
+    if !p.write() || Safe.slow("$pin\0", p.salt, mut out) != 1 { return false }
+    let differ = 0u8
+    for i in 0..32 { differ |= out[i] ^ p.pin[i] }
+    if differ != 0 { return false }
+    p.wrong = 0
+    p.write()
+}
+
+/// The keys that would do for a wish.
+pub fn Passkeys.fit(p: Passkeys, w: Wish) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.list.len() { if p.list[i].site == w.site && (w.ids.is_empty() || w.ids.contains(p.list[i].id)) { out.push(i) } }
+    out
+}
+
+/// Throws a key away. With the last one the PIN goes, too, so that one who has forgotten it can start anew.
+pub fn Passkeys.forget(mut p: Passkeys, i: u64) needs { Safe, std.sys.Fs, std.sys.Random } {
+    if i >= p.list.len() { return }
+    let _ = (try p.list.remove(i)).ok()
+    if p.list.is_empty() { p.pin = []; p.salt = []; p.wrong = 0 }
+    let _ = p.write()
+}
+
+priv fn push16(mut b: Vec<u8>, n: u64) { b.push((n >> 8).to_u8()); b.push((n & 255).to_u8()) }
+
+/// What every answer of a key starts with: for whom it is, what the user did, and how often it was used,
+/// which isn't counted.
+priv fn head(site: str, flags: u8) -> Vec<u8> {
+    let b = std.crypto.sha256(std.bytes.of_str(site)).to_vec()
+    b.push(flags)
+    for _ in 0..4 { b.push(0) }
+    b
+}
+
+/// Makes a key, in place of any other for that account. Gives what the page is to have: the key's name,
+/// what was signed for, and the parts of the answer, in the order that `web/passkeys.js` reads them.
+pub fn Passkeys.make(mut p: Passkeys, w: Wish, sure: bool) -> Vec<Vec<u8>> needs { Safe, std.sys.Fs, std.sys.Random } {
+    let own = [0u8; 512]
+    let open = [0u8; 64]
+    let n = Safe.pair(mut own, mut open)
+    let id = std.sys.Random.bytes(32) ?? (return [])
+    if n <= 0 { return [] }
+    p.list.retain(|x| !(x.site == w.site && x.user == w.user))
+    p.list.push(Passkey { id: id.clone(), site: w.site.clone(), user: w.user.clone(), name: w.name.clone(), own: own[..n.to_u64()].to_vec() })
+    if !p.write() { return [] }
+    // 1: the user is there, 4: it is them, 64: a key follows.
+    let auth = head(w.site, if sure { 0x45 } else { 0x41 })
+    for _ in 0..16 { auth.push(0) }
+    push16(mut auth, id.len())
+    auth.push_bytes(id)
+    // The public half as COSE has it: {1: 2, 3: -7, -1: 1, -2: x, -3: y}.
+    auth.push_bytes([0xa5u8, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32])
+    auth.push_bytes(open[..32])
+    auth.push_bytes([0x22u8, 0x58, 32])
+    auth.push_bytes(open[32..])
+    // {"fmt": "none", "attStmt": {}, "authData": …}: nobody vouches for this key.
+    let whole: Vec<u8> = [0xa3, 0x63]
+    whole.push_bytes(std.bytes.of_str("fmt")); whole.push(0x64); whole.push_bytes(std.bytes.of_str("none"))
+    whole.push(0x67); whole.push_bytes(std.bytes.of_str("attStmt")); whole.push(0xa0)
+    whole.push(0x68); whole.push_bytes(std.bytes.of_str("authData")); whole.push(0x59); push16(mut whole, auth.len()); whole.push_bytes(auth)
+    // The public half as X.509 has it.
+    let spki: Vec<u8> = [0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04]
+    spki.push_bytes(open)
+    [id, std.bytes.of_str(w.client), whole, auth, spki]
+}
+
+/// Signs with a key, for the page to show its site.
+pub fn Passkeys.sign(p: Passkeys, i: u64, w: Wish, sure: bool) -> Vec<Vec<u8>> needs { Safe } {
+    if i >= p.list.len() || p.list[i].site != w.site { return [] }
+    let auth = head(w.site, if sure { 5 } else { 1 })
+    let text = auth.clone()
+    text.push_bytes(std.crypto.sha256(std.bytes.of_str(w.client)))
+    let out = [0u8; 80]
+    let own = p.list[i].own.clone()
+    let n = Safe.sign(own, own.len().to_i64(), text, text.len().to_i64(), mut out)
+    if n <= 0 { return [] }
+    [p.list[i].id.clone(), std.bytes.of_str(w.client), auth, out[..n.to_u64()].to_vec(), p.list[i].user.clone()]
+}
+
+/// The domain a page may ask for: its own, or one that this belongs to, but none that many share.
+pub fn passkey_site(page: str, wanted: str) -> str {
+    if login_site(page).is_empty() { return "" }
+    let host = std.text.ascii_lower_str((float.url.parse(page, .None) ?? (return "")).host)
+    if float.net.is_address(host) { return "" }
+    let site = if wanted.is_empty() { host.clone() } else { std.text.ascii_lower_str(wanted) }
+    if site == host || (host.ends_with(".$site") && !float.net.is_shared(site)) { site } else { "" }
+}
+
+/// Writes bytes the way addresses have them.
+fn url_base64(b: Vec<u8>) -> str { float.page.base64(b).replace("+", "-").replace("/", "_").replace("=", "") }
+
+/// Reads bytes written the way addresses have them. Anything else than such a text is nothing.
+pub fn from_base64(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (held, bits) = (0u32, 0u32)
+    for c in std.bytes.of_str(text) {
+        let v = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 } else if c == '-' { 62 } else if c == '_' { 63 } else { return [] }
+        held = held << 6 | v.to_u32()
+        bits += 6
+        if bits >= 8 { bits -= 8; out.push((held >> bits & 255).to_u8()); held &= (1 << bits) - 1 }
+    }
+    out
+}
+
+test "kept passkeys" {
+    provide { std.sys.Host, Safe } {
+        let dir = "/tmp/float-passkeys-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? (return)
+        let all = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let p = passkeys(dir, all)
+        p.refresh()
+        let w = Wish { new: true, site: "a.test", client: "x", user: [1, 2], name: "me" }
+        let made = p.make(w, true)
+        assert made.len() == 5 && made[0].len() == 32 && p.fit(w) == [0]
+        assert p.fit(Wish { site: "b.test", ..w.clone() }).is_empty()
+        assert p.sign(0, w, true).len() == 5 && p.sign(0, Wish { site: "b.test", ..w.clone() }, true).is_empty()
+        // Another for the same account takes its place.
+        let _ = p.make(w, true)
+        assert p.list.len() == 1
+        assert !p.has_pin() && p.is_user("1234") && p.has_pin() && p.is_user("1234") && !p.is_user("1235")
+        let q = passkeys(dir, all)
+        q.refresh()
+        assert q.list.len() == 1 && q.has_pin() && q.is_user("1234")
+        for _ in 0..TRIES { assert !q.is_user("0000") }
+        assert q.shut() && !q.is_user("1234")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+    assert passkey_site("https://www.a.co.uk/", "") == "www.a.co.uk" && passkey_site("https://www.a.co.uk/", "a.co.uk") == "a.co.uk"
+    assert passkey_site("https://www.a.co.uk/", "co.uk") == "" && passkey_site("https://a.test/", "b.test") == "" && passkey_site("https://ba.test/", "a.test") == ""
+    assert passkey_site("http://a.test/", "a.test") == "" && passkey_site("http://localhost:1/", "localhost") == "localhost" && passkey_site("https://127.0.0.1/", "127.0.0.1") == ""
+    assert from_base64("AP_-") == [0, 255, 254] && from_base64("AA").len() == 1 && from_base64("A=").is_empty()
+}

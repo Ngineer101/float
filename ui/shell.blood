@@ -54,6 +54,8 @@ priv struct Pane {
     login: bool = false
     typed: Option<float.host.Login> = .None
     typed_at: f64 = 0.0
+    /// What the page wants a passkey for.
+    wish: Option<float.host.Wish> = .None
     /// What the user is being asked about.
     keeping: Option<float.host.Login> = .None
 }
@@ -140,6 +142,7 @@ pub struct Shell {
     /// What tabs lock the user's files with, and the passwords, which only this process has.
     key: Vec<u8> = []
     logins: float.host.Logins
+    passkeys: float.host.Passkeys
     /// Those in the list that is shown.
     shown: Vec<float.host.Login> = []
     popup: Option<Popup> = .None
@@ -200,6 +203,8 @@ pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Rando
     let tabs_key = float.host.key_for(key.all, "tabs")
     let logins = float.host.logins(home, key.all)
     if b.private_ { logins = float.host.logins(home, []) }
+    let passkeys = float.host.passkeys(home, key.all)
+    if b.private_ { passkeys = float.host.passkeys(home, []) }
     logins.refresh()
     forget("$home/cookies", tabs_key)
     let path = "$home/run/${std.sys.Process.pid()}"
@@ -214,7 +219,7 @@ pub fn browse(b: Browsing) needs { std.sys.Stdio, float.host.Safe, std.sys.Rando
     let program = std.sys.Process.self_path() ?? "float"
     let folder = memory.setting("folder")
     if folder.is_empty() { folder = b.user.clone() }
-    let s = Shell { win: move win, bar: move bar, menu: move menu, tip: move tip, scale, dark, memory: move memory, private_: b.private_, folder, listener: move listener, path: path.clone(), program, key: move tabs_key, logins: move logins, home: home.clone(), saves: b.saves.clone(), mouse: (0.0, 0.0) }
+    let s = Shell { win: move win, bar: move bar, menu: move menu, tip: move tip, scale, dark, memory: move memory, private_: b.private_, folder, listener: move listener, path: path.clone(), program, key: move tabs_key, logins: move logins, passkeys: move passkeys, home: home.clone(), saves: b.saves.clone(), mouse: (0.0, 0.0) }
     // What was open the last time can be had back, one by one.
     let before = std.sys.Fs.read_text("$home/open") ?? ""
     for line in before.split("\n") { if !line.is_empty() { s.closed.push(line.clone()) } }
@@ -303,12 +308,64 @@ fn Shell.login_menu(mut s: Shell) needs { float.host.Safe, float.page.Web, std.s
     s.pop(s.across() - 330.0, s.top() - (if s.finding { FIND } else { 0.0 }), 250.0, -1.0, items, move Use.Menu(move acts))
 }
 
-/// Lists all passwords.
+/// Lists all passwords, and after them the passkeys.
 fn Shell.list_logins(mut s: Shell) needs { float.host.Safe, float.page.Web, std.sys.Fs } {
     s.logins.refresh()
+    s.passkeys.refresh()
     s.shown = s.logins.all()
-    let list = ["[${quote(x.site)}, ${quote(x.user)}]" for x in s.shown]
+    let list = ["[${quote(x.site)}, ${quote(x.user)}, false]" for x in s.shown]
+    for x in s.passkeys.list { list.push("[${quote(x.site)}, ${quote(x.name)}, true]") }
     s.panel("logins([${std.text.join(list, ",")}], ${s.logins.open()})", 460.0, .Question)
+}
+
+/// Forgets what a page wanted a passkey for, since it is gone or has given up.
+fn Shell.drop_wish(mut s: Shell, i: u64) {
+    if s.panes[i].wish is .None { return }
+    s.panes[i].wish = .None
+    if i == s.at && s.held() && !s.panes[i].asks.is_empty() && s.panes[i].asks[0].kind == "passkey" { s.unpop() }
+    s.panes[i].asks.retain(|q| q.kind != "passkey")
+}
+
+/// Asks the user whether a site may have a passkey, and which.
+fn Shell.ask_passkey(mut s: Shell, wrong: str) needs { float.host.Safe, float.page.Web, std.sys.Fs } {
+    s.passkeys.refresh()
+    let .Some(w) = s.panes[s.at].wish.clone() else { let _ = (try s.panes[s.at].asks.remove(0)).ok(); return }
+    let fit = s.passkeys.fit(w)
+    let names: Vec<str> = if w.new { [quote(w.name)] } else { [quote(s.passkeys.list[i].name) for i in fit] }
+    let pin = if !w.sure && s.passkeys.has_pin() { "" } else if s.passkeys.has_pin() { "ask" } else { "make" }
+    let state = if !s.passkeys.open() { "closed" } else if s.passkeys.shut() { "shut" } else if !w.new && fit.is_empty() { "none" } else { pin }
+    s.panel("passkey(${w.new}, ${quote(w.site)}, [${std.text.join(names, ",")}], ${quote(state)}, ${quote(wrong)})", 420.0, .Question)
+}
+
+/// Does what the user said to that: which account it is to be, or nothing, and the PIN.
+fn Shell.passkeyed(mut s: Shell, said: str) needs { float.host.Safe, float.page.Web, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let .Some(w) = s.panes[s.at].wish.clone() else { s.unpop(); return }
+    let v = [p.clone() for p in said.split("\n")]
+    s.passkeys.refresh()
+    let parts: Vec<Vec<u8>> = Vec.new()
+    let status: f64 = 403.0
+    if v.len() == 2 && !v[0].is_empty() {
+        let sure = !v[1].is_empty()
+        if sure || w.sure || !s.passkeys.has_pin() {
+            if !s.passkeys.is_user(v[1]) { s.ask_passkey(if v[1].len() < 4 { "A PIN has at least 4 characters." } else { "That is not the PIN." }); return }
+        }
+        let fit = s.passkeys.fit(w)
+        // A site that names keys it has doesn't want another one for the same account here.
+        let taken = w.new && !w.ids.is_empty() && !fit.is_empty()
+        let i = std.num.parse_u64(v[0]) ?? 0
+        if taken { status = 409.0 }
+        if w.new && !taken { parts = s.passkeys.make(w, sure) }
+        if !w.new && i < fit.len() { parts = s.passkeys.sign(fit[i], w, sure) }
+        if !parts.is_empty() { status = 200.0 }
+    }
+    s.unpop()
+    s.panes[s.at].wish = .None
+    if !s.panes[s.at].asks.is_empty() { let _ = (try s.panes[s.at].asks.remove(0)).ok() }
+    let m = float.host.msg('p')
+    m.num(status)
+    m.num(parts.len().to_f64())
+    for b in parts { m.bytes(b) }
+    s.say(move m)
 }
 
 /// Has a process of its own look for newer lists and a newer Float. What it finds is used the next time.
@@ -482,6 +539,7 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.host.S
                 s.panes[i].came = std.f64.floor(float.page.Web.now())
                 s.panes[i].hushed = false
                 s.panes[i].login = false
+                s.drop_wish(i)
                 s.panes[i].asked = 0
                 if !s.private_ { s.memory.visit(url, "", s.panes[i].came) }
                 let zoom = s.memory.zoom_of(url)
@@ -511,6 +569,15 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.host.S
             s.panes[i].login = g.flag()
             if g.flag() { let user = g.text(); s.panes[i].typed = .Some(float.host.Login { site, user, password: g.text() }); s.panes[i].typed_at = float.page.Web.now() }
         },
+        'p' => {
+            let w = float.host.Wish { new: g.flag(), site: g.text(), client: g.text(), sure: g.flag() }
+            for _ in 0..std.num.min(g.whole(), 1000) { w.ids.push(g.bytes()) }
+            w.user = g.bytes()
+            w.name = g.text()
+            s.panes[i].wish = .Some(move w)
+            s.panes[i].asks.push(Question { id: 0, kind: "passkey", host: "", text: "" })
+        },
+        'n' => s.drop_wish(i),
         'b' => { s.panes[i].wary = g.flag() },
         'L' => { s.panes[i].busy = g.flag() },
         'N' => { if i == s.at { s.count = g.text() } },
@@ -627,10 +694,11 @@ fn Shell.dial(mut s: Shell, x: f64, y: f64, colors: bool, given: Vec<str>) needs
 fn Shell.held(s: Shell) -> bool { if s.popup is .Some(p) { p.use_ is .Question | .Files } else { false } }
 
 /// Puts the next question of the tab in front to the user.
-fn Shell.wonder(mut s: Shell) needs { float.page.Web, std.sys.Fs } {
+fn Shell.wonder(mut s: Shell) needs { float.host.Safe, float.page.Web, std.sys.Fs } {
     if s.held() || s.panes[s.at].asks.is_empty() { return }
     let kind = s.panes[s.at].asks[0].kind.clone()
     if kind == "files" { s.list_files(); return }
+    if kind == "passkey" { s.ask_passkey(""); return }
     let q: view Question = s.panes[s.at].asks[0]
     let line = "ask(${quote(q.kind)}, ${quote(q.host)}, ${quote(q.text)}, ${quote(q.given)}, ${q.id != 0 && !(q.kind is "leave" | "danger") && s.panes[s.at].asked > 0})"
     s.panel(line, 420.0, .Question)
@@ -1022,7 +1090,12 @@ fn Shell.obey(mut s: Shell) needs { float.host.Safe, std.sys.Random, float.page.
             "value" => { s.unpop(); let m = float.host.msg('D'); m.num(-2.0); m.text(more); s.say(move m) },
             "folder" => s.enter(more),
             "copy" => { let i = std.num.parse_u64(more) ?? 0; if i < s.shown.len() { s.win.offer(s.shown[i].password.clone()) } },
-            "drop" => { let i = std.num.parse_u64(more) ?? 0; if i < s.shown.len() { s.logins.forget(s.shown[i].clone()); s.list_logins() } },
+            "drop" => {
+                let i = std.num.parse_u64(more) ?? 0
+                if i < s.shown.len() { s.logins.forget(s.shown[i].clone()) } else { s.passkeys.forget(i - s.shown.len()) }
+                s.list_logins()
+            },
+            "passkey" => s.passkeyed(more),
             "done" => { s.shown = []; s.unpop() },
             "files" => s.gave([p.clone() for p in more.split("\n") if !p.is_empty()]),
             _ => {},

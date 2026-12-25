@@ -154,3 +154,40 @@ int float_unseal(const unsigned char *key, const char *name, const unsigned char
     ERR_clear_error();
     return ok ? 1 : -1;
 }
+
+/* --- Passkeys: a key for each account, made here, of which a site only ever sees the public half. */
+
+#include <openssl/core_names.h>
+#include <openssl/ec.h>
+#include <openssl/x509.h>
+
+/* Makes a P-256 key. `own` has room for 512 bytes and gets the secret half, `open` 64 for the public one.
+   Answers how long the secret half is. */
+int float_pair(unsigned char *own, unsigned char *open) {
+    EVP_PKEY *k = EVP_EC_gen("P-256");
+    unsigned char point[65], *p = own;
+    size_t n = 0;
+    int len = k ? i2d_PrivateKey(k, NULL) : 0;
+    if (len <= 0 || len > 512 || !EVP_PKEY_get_octet_string_param(k, OSSL_PKEY_PARAM_PUB_KEY, point, sizeof point, &n) || n != 65 || point[0] != 4) len = 0;
+    if (len) { i2d_PrivateKey(k, &p); memcpy(open, point + 1, 64); }
+    EVP_PKEY_free(k);
+    ERR_clear_error();
+    return len;
+}
+
+/* Signs with such a key. `out` has room for 80 bytes. */
+int float_sign(const unsigned char *own, int64_t nown, const unsigned char *data, int64_t n, unsigned char *out) {
+    size_t len = 80;
+    EVP_PKEY *k = d2i_AutoPrivateKey(NULL, &own, (long)nown);
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = k && c && EVP_DigestSignInit(c, NULL, EVP_sha256(), NULL, k) == 1 && EVP_DigestSign(c, out, &len, data, (size_t)n) == 1;
+    EVP_MD_CTX_free(c);
+    EVP_PKEY_free(k);
+    ERR_clear_error();
+    return ok ? (int)len : 0;
+}
+
+/* Turns a PIN into something that takes long to guess from. `out` has room for 32 bytes. */
+int float_slow(const char *pin, const unsigned char *salt, unsigned char *out) {
+    return EVP_PBE_scrypt(pin, strlen(pin), salt, 16, 1 << 16, 8, 1, 128ull << 20, out, 32) == 1;
+}

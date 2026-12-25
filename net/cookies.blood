@@ -68,7 +68,7 @@ fn ending(host: str) -> str {
     }
 }
 
-priv fn is_address(host: str) -> bool {
+pub fn is_address(host: str) -> bool {
     if host.starts_with("[") { return true }
     let raw: [u8] = host
     for c in raw { if !(c == '.' || (c >= '0' && c <= '9')) { return false } }

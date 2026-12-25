@@ -11,6 +11,9 @@ pub extern service Safe {
     fn key_for(@ptr key: [u8], @ptr what: [u8], @ptr mut out: [u8]) = "float_key_for"
     fn seal(@ptr key: [u8], @ptr number: [u8], @ptr name: [u8], @ptr data: [u8], n: i64, @ptr mut out: [u8]) -> i32 = "float_seal"
     fn unseal(@ptr key: [u8], @ptr name: [u8], @ptr data: [u8], n: i64, @ptr mut out: [u8]) -> i32 = "float_unseal"
+    fn pair(@ptr mut own: [u8], @ptr mut open: [u8]) -> i32 = "float_pair"
+    fn sign(@ptr own: [u8], nown: i64, @ptr data: [u8], n: i64, @ptr mut out: [u8]) -> i32 = "float_sign"
+    fn slow(@ptr pin: [u8], @ptr salt: [u8], @ptr mut out: [u8]) -> i32 = "float_slow"
 }
 
 /// The key made for a purpose. Without the one for all it is empty, and opens nothing.

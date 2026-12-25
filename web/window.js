@@ -525,6 +525,7 @@ class Navigator {
   get userActivation() { return of(this).activation ??= new UserActivation(own); }
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
+  get credentials() { return isSafePage() ? credentials : undefined; }
   javaEnabled() { return false; } sendBeacon(u, b = null) { const d = docAtWork(), p = $.url(str(u), baseOf(d), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); if (!mayLoad(d, "connect-src", p[0])) return true; ask("POST", p[0], [...guardMark(d, "connect-src", p[0]), "float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
   get clipboard() { return { writeText: (t) => { $.copy?.(str(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException("Reading the clipboard is not allowed.", "NotAllowedError")) }; } get permissions() { return { query: (d) => Promise.resolve({ name: d?.name, state: "denied", onchange: null, addEventListener() { }, removeEventListener() { } }) }; }
 }
@@ -598,6 +599,7 @@ const connectSource = (e) => {
     over() { if (rest.endsWith("\r")) line(rest.slice(0, -1)); lost(); },
   });
 };
+if (isSafePage()) expose(Credential, CredentialsContainer, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse);
 expose(MediaQueryList, Storage, Navigator, Performance, PerformanceObserver, Crypto, Screen, Location, History, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource);
 
 
@@ -678,7 +680,7 @@ const pseudoIn = (t) => {
 const customElements = new CustomElementRegistry();
 of(customElements).doc = () => document;
 {
-  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
+  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: isSafePage(), origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
   delete fixed.indexedDB;
   fixed.clientInformation = fixed.navigator;
   fixed.visualViewport = Object.defineProperties(new EventTarget(), Object.getOwnPropertyDescriptors({ get width() { return innerWidth; }, get height() { return innerHeight; }, offsetLeft: 0, offsetTop: 0, get pageLeft() { return scrollX; }, get pageTop() { return scrollY; }, scale: 1 }));
