@@ -349,7 +349,8 @@ fn Grammar.fit(g: Grammar, f: Form, t: [Tok], from: u64, at: Option<Place>) -> V
                 for x in g.fit(body[0], t[..last], i + 1, at) {
                     if skip_space(t, x.end) < last { continue }
                     let call: Vec<Tok> = [.Func(name.clone())]
-                    put_after(mut call, x.out)
+                    // What came before a comma may have gone without saying.
+                    put_after(mut call, if x.out.len() > 0 && x.out[0] is .Comma { trimmed(x.out[1..]) } else { x.out.clone() })
                     if call[call.len() - 1] is .Comma { let _ = call.pop() ?? Tok.Space }
                     call.push(.Close(')'))
                     out.push(Fit { end, out: call, got: x.got.clone() })

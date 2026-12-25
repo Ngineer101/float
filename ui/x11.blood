@@ -398,7 +398,7 @@ fn Window.lend(mut w: Window, b: Vec<u8>) needs { std.sys.Net } {
     out.push(31)
     out.push(0)
     put16(mut out, 0)
-    for v in [get32(b, 4), to, get32(b, 16), want, done, 0u32] { put32(mut out, v.to_u64()) }
+    for v in [get32(b, 4), to, get32(b, 16), want, done, 0u32, 0u32] { put32(mut out, v.to_u64()) }
     w.request(25, 0, out)
 }
 

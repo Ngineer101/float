@@ -426,6 +426,14 @@ pub fn Doc.next_in(d: Doc, id: u32, top: u32) -> u32 {
     d.next_skipping(id, top)
 }
 
+/// The node at a place in the document: a text, or the child so many in, or what follows the last.
+pub fn Doc.at_place(d: Doc, id: u32, n: u64) -> u32 {
+    if d.nodes[id].first == NIL { return if d.nodes[id].kind is .Text || n == 0 { id } else { d.next_skipping(id, NIL) } }
+    let kid = d.nodes[id].first
+    for _ in 0..n { if kid == NIL { break }; kid = d.nodes[kid].next }
+    if kid == NIL { d.next_skipping(id, NIL) } else { kid }
+}
+
 /// Like `next_in`, but passes over the children of `id`.
 pub fn Doc.next_skipping(d: Doc, id: u32, top: u32) -> u32 {
     let at = id

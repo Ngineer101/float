@@ -110,6 +110,7 @@ pub struct Style {
     pub visible: bool = true
     /// Lets the mouse through.
     pub no_pointer: bool = false
+    pub no_select: bool = false
     pub hand: bool = false
     pub marker: Marker = .Disc
     pub marker_inside: bool = false
@@ -213,6 +214,7 @@ pub fn Style.inherit(p: Style) -> Style {
         spacing: p.spacing
         vars: p.vars
         no_pointer: p.no_pointer
+        no_select: p.no_select
         hand: p.hand
         vector: p.vector
     }
@@ -795,6 +797,7 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             s.overflow_hidden = s.over[0] != 0 || s.over[1] != 0
         },
         "pointer-events" => { s.no_pointer = k == "none" },
+        "user-select" => { if k != "auto" { s.no_select = k == "none" } },
         "cursor" => { s.hand = k == "pointer" },
         "opacity" => { if parse_number(t, u) is .Some(n) { s.opacity = std.num.clamp(n, 0.0, 1.0) } },
         "z-index" => { s.z = if t.len() > 0 && t[0] is .Num(n) { .Some(n.to_i64()) } else { .None } },

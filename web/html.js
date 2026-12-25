@@ -769,8 +769,8 @@ class Range extends AbstractRange {
   detach() { }
   toString() { const s = of(this); if (s.start === s.end && (s.start.nodeType === 3 || s.start.nodeType === 4)) return s.start.data.slice(s.startAt, s.endAt); let out = s.start.nodeType === 3 || s.start.nodeType === 4 ? s.start.data.slice(s.startAt) : ""; const w = document.createTreeWalker(this.commonAncestorContainer, 12); for (let n = w.nextNode(); n; n = w.nextNode()) if (n !== s.start && n !== s.end && comparePoints(n, 0, s.start, s.startAt) >= 0 && comparePoints(n, n.length, s.end, s.endAt) <= 0) out += n.data; return s.end.nodeType === 3 || s.end.nodeType === 4 ? out + s.end.data.slice(0, s.endAt) : out; }
   createContextualFragment(text) { let c = of(this).start; if (c.nodeType !== 1) c = c.parentElement; if (!c || c.localName === "html") c = document.createElement("body"); return $.call($.nParse, c, str(text)); }
-  getBoundingClientRect() { const s = of(this), e = s.start.nodeType === 1 ? s.start : s.start.parentElement; return e ? rectOf(e) : new DOMRect(); }
-  getClientRects() { return [this.getBoundingClientRect()]; }
+  getBoundingClientRect() { const s = of(this); return rectList([around(rangeRects(s))], docOf(s.start)).item(0); }
+  getClientRects() { const s = of(this); return rectList(rangeRects(s), docOf(s.start)); }
 }
 constants(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
 const parentNeeded = (n) => { nodeArg(n); if (!n.parentNode) oops("InvalidNodeTypeError", "The node has no parent."); return n.parentNode; };
@@ -779,7 +779,8 @@ const boundary = (r, which, n, i) => {
   if (i > lengthOf(n)) oops("IndexSizeError", "The offset is past the end.");
   const s = of(r), other = which === "start" ? "end" : "start";
   s[which] = n; s[which + "At"] = i;
-  if (n.getRootNode() !== s[other].getRootNode() || (which === "start" ? comparePoints(n, i, s.end, s.endAt) > 0 : comparePoints(n, i, s.start, s.startAt) < 0)) { s[other] = n; s[other + "At"] = i; }
+  if (rootOf(n) !== rootOf(s[other]) || (which === "start" ? comparePoints(n, i, s.end, s.endAt) > 0 : comparePoints(n, i, s.start, s.startAt) < 0)) { s[other] = n; s[other + "At"] = i; }
+  const sel = own.get(docOf(n))?.selection; if (sel && of(sel).r === r) selectionMoved(sel);
 };
 const copyRange = (s) => {
   const f = s.start.ownerDocument?.createDocumentFragment() ?? document.createDocumentFragment();
@@ -823,23 +824,138 @@ const cutRange = (r, keep) => {
   Object.assign(of(r), { start: to, startAt: Math.min(at, lengthOf(to)), end: to, endAt: Math.min(at, lengthOf(to)) });
   return f;
 };
+/** What is selected in one document: a range, and whether it was made from its end. */
+const chosenIn = (sel) => { const s = of(sel); return s.r && rootOf(of(s.r).start) === s.doc ? s.r : null; };
+const rootOf = (n) => $.call($.nRoot, n);
+const choose = (sel, r, back = false) => { const s = of(sel); s.r = r; s.back = back; selectionMoved(sel); };
+const rangeOver = (a, i, b, j) => { const r = new Range(); Object.assign(of(r), { start: a, startAt: i, end: b, endAt: j }); return r; };
+const placeArg = (n, i) => { if (n.nodeType === 10) oops("InvalidNodeTypeError", "A doctype has no points."); if (i > lengthOf(n)) oops("IndexSizeError", "The offset is past the end."); };
+const nothingChosen = () => oops("InvalidStateError", "Nothing is selected.");
 class Selection {
   constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); }
-  get rangeCount() { return of(this).r ? 1 : 0; }
-  getRangeAt(i) { if (i !== 0 || !of(this).r) oops("IndexSizeError", "There is no such range."); return of(this).r; }
-  addRange(r) { if (!of(this).r) { of(this).r = r; selectionMoved(); } } removeRange(r) { if (of(this).r === r) of(this).r = null; } removeAllRanges() { of(this).r = null; selectionMoved(); } empty() { this.removeAllRanges(); }
-  get anchorNode() { return of(this).r?.startContainer ?? null; } get anchorOffset() { return of(this).r?.startOffset ?? 0; } get focusNode() { return of(this).r?.endContainer ?? null; } get focusOffset() { return of(this).r?.endOffset ?? 0; }
-  get isCollapsed() { return of(this).r?.collapsed ?? true; } get type() { return !of(this).r ? "None" : of(this).r.collapsed ? "Caret" : "Range"; } get direction() { return "none"; }
-  collapse(n, i = 0) { if (n === null) { this.removeAllRanges(); return; } const r = new Range(); r.setStart(n, i); r.collapse(true); of(this).r = r; selectionMoved(); } setPosition(n, i) { this.collapse(n, i); }
-  collapseToStart() { const r = of(this).r; if (!r) oops("InvalidStateError", "Nothing is selected."); this.collapse(r.startContainer, r.startOffset); } collapseToEnd() { const r = of(this).r; if (!r) oops("InvalidStateError", "Nothing is selected."); this.collapse(r.endContainer, r.endOffset); }
-  extend(n, i = 0) { const r = of(this).r; if (!r) oops("InvalidStateError", "Nothing is selected."); if (comparePoints(n, i, r.startContainer, r.startOffset) < 0) r.setStart(n, i); else r.setEnd(n, i); selectionMoved(); }
-  setBaseAndExtent(a, i, b, j) { const r = new Range(); if (comparePoints(a, i, b, j) <= 0) { r.setStart(a, i); r.setEnd(b, j); } else { r.setStart(b, j); r.setEnd(a, i); } of(this).r = r; selectionMoved(); }
-  selectAllChildren(n) { const r = new Range(); r.selectNodeContents(n); of(this).r = r; selectionMoved(); }
-  deleteFromDocument() { of(this).r?.deleteContents(); } containsNode(n) { return of(this).r?.intersectsNode(n) ?? false; }
-  toString() { return of(this).r?.toString() ?? ""; }
+  get anchorNode() { const r = chosenIn(this); return !r ? null : of(this).back ? of(r).end : of(r).start; } get anchorOffset() { const r = chosenIn(this); return !r ? 0 : of(this).back ? of(r).endAt : of(r).startAt; }
+  get focusNode() { const r = chosenIn(this); return !r ? null : of(this).back ? of(r).start : of(r).end; } get focusOffset() { const r = chosenIn(this); return !r ? 0 : of(this).back ? of(r).startAt : of(r).endAt; }
+  get isCollapsed() { return chosenIn(this)?.collapsed ?? true; } get rangeCount() { return chosenIn(this) ? 1 : 0; }
+  get type() { const r = chosenIn(this); return !r ? "None" : r.collapsed ? "Caret" : "Range"; } get direction() { const r = chosenIn(this); return !r || r.collapsed || of(this).loose ? "none" : of(this).back ? "backward" : "forward"; }
+  getRangeAt(i) { need(arguments, 1, "getRangeAt"); const r = chosenIn(this); if (i >>> 0 !== 0 || !r) oops("IndexSizeError", "There is no such range."); return r; }
+  addRange(r) { need(arguments, 1, "addRange"); if (!(r instanceof Range)) throw new TypeError("The argument is not a Range"); if (rootOf(of(r).start) !== of(this).doc || chosenIn(this)) return; choose(this, r); }
+  removeRange(r) { need(arguments, 1, "removeRange"); if (!(r instanceof Range)) throw new TypeError("The argument is not a Range"); if (of(this).r !== r) oops("NotFoundError", "The range is not selected."); choose(this, null); }
+  removeAllRanges() { if (of(this).r) choose(this, null); } empty() { this.removeAllRanges(); }
+  getComposedRanges() { const r = chosenIn(this); return r ? [new StaticRange(r)] : []; }
+  collapse(n, i = 0) { need(arguments, 1, "collapse"); if (n === null || n === undefined) { this.removeAllRanges(); return; } nodeArg(n); i >>>= 0; placeArg(n, i); if (rootOf(n) !== of(this).doc) return; choose(this, rangeOver(n, i, n, i)); }
+  setPosition(n, i = 0) { need(arguments, 1, "setPosition"); this.collapse(n, i); }
+  collapseToStart() { const r = chosenIn(this) ?? nothingChosen(); this.collapse(r.startContainer, r.startOffset); } collapseToEnd() { const r = chosenIn(this) ?? nothingChosen(); this.collapse(r.endContainer, r.endOffset); }
+  extend(n, i = 0) { need(arguments, 1, "extend"); nodeArg(n); i >>>= 0; if (rootOf(n) !== of(this).doc) return; if (!chosenIn(this)) nothingChosen(); const a = this.anchorNode, j = this.anchorOffset; placeArg(n, i); const back = comparePoints(n, i, a, j) < 0; choose(this, back ? rangeOver(n, i, a, j) : rangeOver(a, j, n, i), back); }
+  setBaseAndExtent(a, i, b, j) { need(arguments, 4, "setBaseAndExtent"); nodeArg(a); nodeArg(b); i >>>= 0; j >>>= 0; if (i > lengthOf(a) || j > lengthOf(b)) oops("IndexSizeError", "The offset is past the end."); const d = of(this).doc; if (rootOf(a) !== d || rootOf(b) !== d) return; const back = comparePoints(b, j, a, i) < 0; choose(this, back ? rangeOver(b, j, a, i) : rangeOver(a, i, b, j), back); }
+  selectAllChildren(n) { need(arguments, 1, "selectAllChildren"); nodeArg(n); if (n.nodeType === 10) oops("InvalidNodeTypeError", "A doctype has no contents."); if (rootOf(n) !== of(this).doc) return; choose(this, rangeOver(n, 0, n, $.call($.nKids, n, false).length)); }
+  modify(how = "", way = "", unit = "") {
+    how = lower(str(how)); way = lower(str(way)); unit = lower(str(unit));
+    if (!chosenIn(this) || how !== "move" && how !== "extend" || !/^(forward|backward|left|right)$/.test(way)) return;
+    const on = way === "forward" || way === "right", to = stride(this.focusNode, this.focusOffset, on, unit);
+    if (how === "extend") { if (to) this.extend(...to); } else if (!this.isCollapsed && unit === "character") { if (on) this.collapseToEnd(); else this.collapseToStart(); } else if (to) this.collapse(...to);
+  }
+  deleteFromDocument() { chosenIn(this)?.deleteContents(); }
+  containsNode(n, partly = false) { need(arguments, 1, "containsNode"); nodeArg(n); const r = chosenIn(this); if (!r || rootOf(n) !== of(this).doc) return false; const s = of(r), p = n.parentNode; if (partly) return r.intersectsNode(n); if (!p) return comparePoints(s.start, s.startAt, n, 0) < 0 && comparePoints(s.end, s.endAt, n, lengthOf(n)) > 0; const i = childIndex(n); return comparePoints(s.start, s.startAt, p, i) <= 0 && comparePoints(s.end, s.endAt, p, i + 1) >= 0; }
+  toString() { const r = chosenIn(this); return r && !r.collapsed ? shownRange(of(r)) : ""; }
 }
-const theSelection = new Selection(own);
-const selectionMoved = () => queueTask(() => fire(document, "selectionchange"));
+const selectionOf = (doc) => { if (doc !== document && !of(doc).view) return null; const s = of(doc); if (!s.selection) { s.selection = new Selection(own); of(s.selection).doc = doc; } return s.selection; };
+const selectionMoved = (sel) => { const s = of(sel); if (s.told) return; s.told = true; queueTask(() => { s.told = false; fire(s.doc, "selectionchange"); }); };
+/** What the page paints as selected follows the range, however that came to change. */
+let painted = null;
+const showChosen = () => {
+  const s = own.get(document)?.selection, r = s && chosenIn(s), e = r && !r.collapsed ? of(r) : null;
+  if (!e) { if (painted) { painted = null; $.choose(null); } return; }
+  if (painted && painted[0] === e.start && painted[1] === e.startAt && painted[2] === e.end && painted[3] === e.endAt) return;
+  painted = [e.start, e.startAt, e.end, e.endAt]; $.choose(...painted);
+};
+const nextNode = (n, on) => { if (on) { if (n.firstChild) return n.firstChild; for (; n; n = n.parentNode) if (n.nextSibling) return n.nextSibling; return null; } if (n.previousSibling) { n = n.previousSibling; while (n.lastChild) n = n.lastChild; return n; } return n.parentNode; };
+/** The next text that shows, before or after a node. */
+const nextText = (n, on) => { do n = nextNode(n, on); while (n && !(n.nodeType === 3 && $.textShown(n, 0, n.length).trim())); return n; };
+const wordAt = (t, i) => { const kind = (c) => c === undefined ? 0 : /[\p{L}\p{N}\p{M}_]/u.test(c) ? 1 : /\s/.test(c) ? 2 : 3; let k = kind(t[i]); if (!k || k !== 1 && kind(t[i - 1]) === 1) { i--; k = kind(t[i]); } if (!k) return [0, 0]; let a = i, b = i + 1; if (k !== 3) { while (a > 0 && kind(t[a - 1]) === k) a--; while (b < t.length && kind(t[b]) === k) b++; } return [a, b]; };
+const blockAround = (n) => { let e = n.nodeType === 1 ? n : n.parentElement; while (e?.parentElement && /^(inline|contents)$/.test($.call($.style, e, "display"))) e = e.parentElement; return e; };
+/** The first and the last place in the block around a node. */
+const blockEnds = (n) => { const e = blockAround(n); let a = e, b = e; while (a.firstChild) a = a.firstChild; while (b.lastChild) b = b.lastChild; return [a, 0, b, lengthOf(b)]; };
+/** Where a caret goes from a place by a character, a word, a line or more. */
+const stride = (n, i, on, unit) => {
+  if (n.nodeType !== 3) { const k = $.call($.nKids, n, false)[on ? i : i - 1], t = !k ? nextText(n, on) : k.nodeType === 3 ? k : nextText(k, on); if (!t) return null; n = t; i = on ? 0 : t.length; }
+  if (unit === "character") { if (on ? i < n.length : i > 0) { const c = n.data.codePointAt(on ? i : Math.max(i - 2, 0)), two = c > 0xffff && (on || i > 1); return [n, i + (on ? 1 : -1) * (two ? 2 : 1)]; } const t = nextText(n, on); return t ? [t, on ? Math.min(1, t.length) : t.length - 1] : null; }
+  if (unit === "word") { const d = n.data; let k = i; if (on) { while (k < d.length && !/[\p{L}\p{N}_]/u.test(d[k])) k++; while (k < d.length && /[\p{L}\p{N}_]/u.test(d[k])) k++; } else { while (k > 0 && !/[\p{L}\p{N}_]/u.test(d[k - 1])) k--; while (k > 0 && /[\p{L}\p{N}_]/u.test(d[k - 1])) k--; } if (k !== i) return [n, k]; const t = nextText(n, on); return t ? stride(t, on ? 0 : t.length, on, unit) : null; }
+  if (unit === "line" || unit === "lineboundary") { const r = $.textRects(n, i, i)[0]; if (!r) return null; const y = r[1] + r[3] / 2 + (unit === "line" ? on ? r[3] * 1.2 : -r[3] * 1.2 : 0); return $.textAt(unit === "line" ? r[0] : on ? 1e6 : -1e6, y, 1, n.parentElement); }
+  if (unit === "documentboundary") { const b = blockEnds(document.body ?? document.documentElement); return on ? [b[2], b[3]] : [b[0], b[1]]; }
+  const b = blockEnds(n); return on ? [b[2], b[3]] : [b[0], b[1]];
+};
+/** The text between two places as it shows, with line breaks between blocks. */
+const shownRange = (s) => {
+  let out = "", on = false, done = false;
+  const line = () => { if (on && out && !out.endsWith("\n")) out = out.replace(/ +$/, "") + "\n"; };
+  const walk = (n) => {
+    if (n.nodeType === 3 || n.nodeType === 4) { if (n === s.start) on = true; if (on) out += $.textShown(n, n === s.start ? s.startAt : 0, n === s.end ? s.endAt : n.length); if (n === s.end) done = true; return; }
+    if (n.nodeType === 1 && n.localName === "br") { if (on) out += "\n"; }
+    const d = n.nodeType === 1 ? $.call($.style, n, "display") : "contents", block = d !== "contents" && d !== "none" && !d.startsWith("inline") && d !== "table-cell";
+    if (block) line();
+    if (n.localName === "p" && on && out && !out.endsWith("\n\n")) out += "\n";
+    let i = 0;
+    for (const k of $.call($.nKids, n, false)) { if (n === s.start && i === s.startAt) on = true; if (n === s.end && i === s.endAt) done = true; if (done) return; walk(k); if (done) return; i++; }
+    if (n === s.start && i === s.startAt) on = true; if (n === s.end) { done = true; return; }
+    if (d === "table-cell" && n.nextElementSibling && on) out += "\t";
+    if (block) line();
+    if (n.localName === "p" && on && out && !out.endsWith("\n\n")) out += "\n";
+  };
+  let c = s.start; while (!$.call($.nContains, c, s.end)) c = c.parentNode;
+  walk(c);
+  return out;
+};
+/** Calls `f` for every node that is in a range at least in part, saying whether it is whole. */
+const eachIn = (s, f) => {
+  let n = s.start, whole = true; const stop = s.end;
+  if (n.nodeType === 1 || n.nodeType === 9 || n.nodeType === 11) { const k = $.call($.nKids, n, false)[s.startAt]; if (k) n = k; else { for (; n && !n.nextSibling; n = n.parentNode) if (n === stop) return; n = n?.nextSibling; } }
+  const last = stop.nodeType === 3 || stop.nodeType === 4 ? null : $.call($.nKids, stop, false)[s.endAt] ?? null, past = last ? null : nextAfter(stop);
+  for (; n && n !== last && (stop.nodeType === 3 || n !== past); n = nextNode(n, true)) { f(n, !$.call($.nContains, n, stop) || n === stop && stop.nodeType !== 3); if (n === stop && stop.nodeType !== 1) return; }
+};
+const nextAfter = (n) => { for (; n; n = n.parentNode) if (n.nextSibling) return n.nextSibling; return null; };
+const rectList = (l, doc) => { const [x, y] = doc === document ? [0, 0] : originOf(doc), out = Object.create(DOMRectList.prototype), a = l.map((r) => new DOMRect(r[0] - x, r[1] - y, r[2], r[3])); a.forEach((r, i) => { Object.defineProperty(out, i, { value: r, enumerable: true, configurable: true }); }); of(out).list = a; return out; };
+class DOMRectList { constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); } get length() { return of(this).list.length; } item(i) { need(arguments, 1, "item"); return of(this).list[i >>> 0] ?? null; } }
+Object.defineProperty(DOMRectList.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
+const rangeRects = (s) => {
+  const out = [], d = docOf(s.start); let held = null;
+  if (rootOf(s.start) !== d && !of(rootOf(s.start)).host) return out;
+  eachIn(s, (n, whole) => { if (n.nodeType === 3) out.push(...$.textRects(n, n === s.start ? s.startAt : 0, n === s.end ? s.endAt : n.length)); else if (n.nodeType === 1 && whole && !(held && $.call($.nContains, held, n))) { held = n; out.push(...$.pieces(n)); } });
+  return out;
+};
+const around = (l) => { const some = l.filter((r) => r[2] || r[3]); if (!some.length) return l[0] ?? [0, 0, 0, 0]; const x = Math.min(...some.map((r) => r[0])), y = Math.min(...some.map((r) => r[1])); return [x, y, Math.max(...some.map((r) => r[0] + r[2])) - x, Math.max(...some.map((r) => r[1] + r[3])) - y]; };
+class CaretPosition { constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); } get offsetNode() { return of(this).node; } get offset() { return of(this).at; } getClientRect() { const s = of(this), r = s.node.nodeType === 3 ? $.textRects(s.node, s.at, s.at)[0] : null; return r ? rectList([r], docOf(s.node)).item(0) : null; } }
+expose(DOMRectList, CaretPosition);
+const caretFrom = (doc, x, y) => { need({ length: x === undefined || y === undefined ? 0 : 2 }, 2, "caretPositionFromPoint"); const e = fromPoint(doc, x, y); if (!e) return null; const [u, v] = originOf(doc); if (typing(e)) return [e, $.caretAt(e, +x + u, +y + v)]; const p = $.textAt(+x + u, +y + v, 0); return p && $.call($.nContains, e, p[0]) ? p : [e, 0]; };
+// What is cut, copied and pasted
+
+class DataTransferItem {
+  constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); }
+  get kind() { return of(this).file ? "file" : "string"; } get type() { return of(this).type; }
+  getAsString(f) { need(arguments, 1, "getAsString"); if (f === null || of(this).file) return; const t = of(this).text; queueTask(() => { guard(f, undefined, t); }); } getAsFile() { return of(this).file ?? null; } webkitGetAsEntry() { return null; }
+}
+class DataTransferItemList {
+  constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); }
+  get length() { return of(this).list.length; }
+  add(v, type = undefined) { need(arguments, 1, "add"); const l = of(this).list, i = new DataTransferItem(own); if (v instanceof File) Object.assign(of(i), { file: v, type: lower(v.type) }); else { if (type === undefined) throw new TypeError("The text has no type"); type = lower(str(type)); if (l.some((x) => !of(x).file && of(x).type === type)) oops("NotSupportedError", "There is one of this type already."); Object.assign(of(i), { text: str(v), type }); } l.push(i); this[l.length - 1] = i; return i; }
+  remove(i) { need(arguments, 1, "remove"); const l = of(this).list; if (i < l.length) { l.splice(i, 1); delete this[l.length]; l.forEach((x, k) => { this[k] = x; }); } } clear() { const l = of(this).list; for (let i = 0; i < l.length; i++) delete this[i]; l.length = 0; }
+}
+Object.defineProperty(DataTransferItemList.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
+const kindOfData = (t) => { t = lower(str(t)); return t === "text" ? "text/plain" : t === "url" ? "text/uri-list" : t; };
+class DataTransfer {
+  constructor() { const i = new DataTransferItemList(own); of(i).list = []; Object.assign(of(this), { items: i, effect: "none", allowed: "none" }); }
+  get dropEffect() { return of(this).effect; } set dropEffect(v) { v = str(v); if (/^(none|copy|link|move)$/.test(v)) of(this).effect = v; }
+  get effectAllowed() { return of(this).allowed; } set effectAllowed(v) { v = str(v); if (/^(none|copy|copyLink|copyMove|link|linkMove|move|all|uninitialized)$/.test(v)) of(this).allowed = v; }
+  get items() { return of(this).items; } get types() { const l = of(of(this).items).list, out = l.filter((x) => !of(x).file).map((x) => x.type); if (l.some((x) => of(x).file)) out.push("Files"); return Object.freeze(out); }
+  get files() { return fileList(of(of(this).items).list.filter((x) => of(x).file).map((x) => of(x).file)); }
+  setDragImage() { need(arguments, 3, "setDragImage"); }
+  getData(t) { need(arguments, 1, "getData"); const k = kindOfData(t), x = of(of(this).items).list.find((i) => !of(i).file && i.type === k); return !x ? "" : lower(str(t)) === "url" ? of(x).text.split(/\r?\n/).find((l) => l && l[0] !== "#") ?? "" : of(x).text; }
+  setData(t, v) { need(arguments, 2, "setData"); this.clearData(t); this.items.add(str(v), kindOfData(t)); }
+  clearData(t = undefined) { const s = of(this).items, k = t === undefined ? null : kindOfData(t); for (let i = of(s).list.length; i--;) if (!of(of(s).list[i]).file && (k === null || of(s).list[i].type === k)) s.remove(i); }
+}
+expose(DataTransfer, DataTransferItem, DataTransferItemList);
+/** Tells the page about a cut, copy or paste; answers what it left in the clipboard, or null when it leaves that to the browser. */
+const clipboard = (what, at, text) => { const d = new DataTransfer(); if (what === "paste") d.setData("text/plain", text); return fire(at, what, { bubbles: true, cancelable: true, composed: true, clipboardData: d }, ClipboardEvent) ? null : d.getData("text/plain"); };
+
 class NodeFilter { }
 constants(NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048 });
 const judge = (s, n) => { if (s.busy) oops("InvalidStateError", "The filter is already running."); if (!(s.show >>> (n.nodeType - 1) & 1)) return 3; if (s.filter === null) return 1; s.busy = true; try { return typeof s.filter === "function" ? s.filter(n) : s.filter.acceptNode(n); } finally { s.busy = false; } };
@@ -920,7 +1036,9 @@ class Document extends Node {
   adoptNode(n) { nodeArg(n); if (n.nodeType === 9) oops("NotSupportedError", "A document can't be adopted."); if (of(n).host) oops("HierarchyRequestError", "A shadow root can't be adopted."); if (n.nodeType === 2) return n; adopt(n, this); return n; }
   elementFromPoint(x, y) { return fromPoint(this, x, y); }
   elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) out.push(e); return out; }
-  hasFocus() { return true; } getSelection() { return theSelection; }
+  hasFocus() { return true; } getSelection() { return selectionOf(this); }
+  caretPositionFromPoint(x, y, o = undefined) { const p = caretFrom(this, x, y); if (!p) return null; const c = new CaretPosition(own); Object.assign(of(c), { node: p[0], at: p[1] }); return c; }
+  caretRangeFromPoint(x = 0, y = 0) { const p = caretFrom(this, x, y); if (!p) return null; const r = this.createRange(); r.setStart(p[0], p[1]); r.collapse(true); return r; }
   write(...list) { writeInto(this, list.map(str).join("")); }
   writeln(...list) { writeInto(this, list.map(str).join("") + "\n"); }
   open(...list) { if (list.length > 2) return viewOf(this).open(...list); return openDocument(this); } close() { closeDocument(this); }

@@ -52,6 +52,7 @@ const tick = (paint) => {
     for (const x of list) if (!x.gone) { guard(x.f, window, frameTime); $.jobs(); }
     look();
   }
+  showChosen();
   if (timers.size === 0 && !tasks.length && idle.length) { const x = idle.shift(); guard(x.f, window, { didTimeout: false, timeRemaining: () => 40 }); $.jobs(); }
   if (tasks.length) return -5;
   if (frames.length || idle.length) return 0;
@@ -213,6 +214,7 @@ class Blob {
 class File extends Blob { constructor(parts, name, o = {}) { need(arguments, 2, "File"); super(parts, o); of(this).name = str(name); of(this).date = o?.lastModified ?? Date.now(); } get name() { return of(this).name; } get lastModified() { return of(this).date; } get webkitRelativePath() { return ""; } }
 class FileList { item(i) { return this[i] ?? null; } }
 $.hide(FileList.prototype, Symbol.iterator, Array.prototype.values, 5);
+const fileList = (l) => { const f = Object.create(FileList.prototype); l.forEach((x, i) => { f[i] = x; }); return $.hide(f, "length", l.length, 1), f; };
 class FileReader extends EventTarget {
   get readyState() { return of(this).state ?? 0; } get result() { return of(this).result ?? null; } get error() { return null; }
   readAsText(b) { readFile(this, b, (x) => $.bytes(x)); } readAsArrayBuffer(b) { readFile(this, b, (x) => x.slice(0)); } readAsBinaryString(b) { readFile(this, b, (x) => { let s = ""; for (const c of new Uint8Array(x)) s += String.fromCharCode(c); return s; }); } readAsDataURL(b) { readFile(this, b, (x) => `data:${b.type || "application/octet-stream"};base64,${$.base64(x)}`); }
@@ -615,7 +617,7 @@ const functions = {
     if (part[0] !== ":") return styleFor({ e, fixed: true, part: "" });
     const p = pseudoIn(part);
     return styleFor({ e, fixed: true, part: p ?? "", gone: p === null });
-  }, getSelection() { return theSelection; },
+  }, getSelection() { return selectionOf(document); },
   matchMedia(q) { const m = Object.create(MediaQueryList.prototype); of(m).media = $.queries(str(q)).join(", "); of(m).was = m.matches; mediaLists.add(m); return m; },
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
   alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
@@ -693,6 +695,29 @@ const type = (e, text, how) => {
   e.setSelectionRange(a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
+/** What the mouse is selecting: from where, and in characters, words or blocks. */
+let picking = null;
+const unitAt = (p, count) => { if (count === 1 || p[0].nodeType !== 3) return [p[0], p[1], p[0], p[1]]; if (count === 2) { const [a, b] = wordAt(p[0].data, p[1]); return [p[0], a, p[0], b]; } return blockEnds(p[0]); };
+const pickFrom = (t, field, x, y, held) => {
+  picking = null;
+  if (field) { const sel = selectionOf(document); if (!sel.isCollapsed) sel.removeAllRanges(); const at = $.caretAt(field, x, y), v = field.value, [a, b] = mouse.count === 1 ? [at, at] : mouse.count === 2 ? wordAt(v, at) : [v.lastIndexOf("\n", at - 1) + 1, (v.indexOf("\n", at) + v.length + 1) % (v.length + 1)]; const from = held.shiftKey ? caret(field)[0] : a; field.setSelectionRange(Math.min(from, a), Math.max(from, b)); picking = { field, a: from, b: held.shiftKey ? from : b }; return; }
+  const sel = selectionOf(document);
+  if (t.closest?.("a[href], img, button, select, input, [draggable=true]")) return;
+  const p = $.textAt(x, y, 2);
+  if (!p || typing(p[0]) || !fire(p[0].parentElement ?? t, "selectstart", { bubbles: true, cancelable: true })) { if (!sel.isCollapsed) sel.removeAllRanges(); return; }
+  if (held.shiftKey && sel.rangeCount) { picking = { from: [sel.anchorNode, sel.anchorOffset, sel.anchorNode, sel.anchorOffset], count: 1 }; pickOn(x, y); return; }
+  const u = unitAt(p, mouse.count);
+  picking = { from: u, count: mouse.count };
+  sel.setBaseAndExtent(...u);
+};
+const pickOn = (x, y) => {
+  if (y < 0 || y > innerHeight) { if (picking.field) scrollFrom(picking.field, 0, y < 0 ? -20 : 20); else window.scrollBy(0, y < 0 ? y : y - innerHeight); }
+  if (picking.field) { const f = picking.field, at = $.caretAt(f, x, y); f.setSelectionRange(Math.min(picking.a, at), Math.max(picking.b, at), at < picking.a ? "backward" : "forward"); return; }
+  const p = $.textAt(x, y, 1), a = picking.from;
+  if (!p || typing(p[0]) || rootOf(p[0]) !== document || !$.call($.nContains, document, a[0])) return;
+  const b = unitAt(p, picking.count), back = comparePoints(b[0], b[1], a[0], a[1]) < 0;
+  selectionOf(document).setBaseAndExtent(back ? a[2] : a[0], back ? a[3] : a[1], back ? b[0] : b[2], back ? b[1] : b[3]);
+};
 const focusables = () => tabScope([...$.call($.nKids, document, false)], focused);
 let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
@@ -748,6 +773,7 @@ const hooks = {
       point("pointerover", t, x, y, { relatedTarget: old }); point("mouseover", t, x, y, { relatedTarget: old });
       for (const e of b.reverse()) if (!a.includes(e)) { point("pointerenter", e, x, y, { bubbles: false, relatedTarget: old }); point("mouseenter", e, x, y, { bubbles: false, relatedTarget: old }); }
     }
+    if (picking && buttons & 1) pickOn(x, y); else picking = null;
     point("pointermove", t, x, y, { buttons, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held }); point("mousemove", t, x, y, { buttons, ...held });
     mouse.at = [x, y];
   },
@@ -762,11 +788,11 @@ const hooks = {
     const l = t.closest?.("label")?.control;
     if (f || !l) setFocus(f ?? null, { preventScroll: true });
     if (button === 0 && t.closest) { const l = t.closest("select"); if (l && !l.multiple && !(l.size > 1) && !disabledNow(l)) opened = chooser = l; }
-    if (f && typing(f)) f.setSelectionRange(...(mouse.count > 1 ? [0, f.value.length] : [0, 0].fill($.caretAt(f, x, y))));
+    if (button === 0) pickFrom(t, f && typing(f) ? f : null, x, y, held);
   },
   up(x, y, button, held) {
     const t = $.at(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
-    $.press(null);
+    $.press(null); picking = null;
     point("pointerup", t, x, y, init); point("mouseup", t, x, y, init);
     let c = mouse.down; const over = []; for (let e = t; e; e = above(e)) over.push(e); while (c && !over.includes(c)) c = above(c);
     mouse.down = null;
@@ -829,10 +855,16 @@ const hooks = {
         case "ArrowUp": case "ArrowDown": if (e.type === "number") { stepBy(e, key === "ArrowUp" ? 1 : -1); fire(e, "input", { bubbles: true }); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
         case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { if (of(e).typed) { of(e).typed = false; fire(e, "change", { bubbles: true }); } const f = formOf(e); if (f) { const by = controlsOf(f).find((c) => c.type === "submit" || c.type === "image"); if (by) by.click(); else submitForm(f, null); } return true; }
       }
-      if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { $.copy(v.slice(a, b)); if (lower(key) === "x") type(e, "", "deleteByCut"); return true; } return false; }
+      if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
       if (text) { type(e, text, "insertText"); return true; }
       return false;
     }
+    const sel = selectionOf(document);
+    if (held.ctrlKey || held.metaKey) {
+      if (lower(key) === "a") { const b = document.body ?? document.documentElement; if ($.call($.style, b, "user-select") !== "none") sel.selectAllChildren(b); return true; }
+      if (lower(key) === "c" || lower(key) === "x") { const text = sel.toString(), got = clipboard(lower(key) === "x" ? "cut" : "copy", e ?? (sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement) ?? t, ""); if (got !== null) $.copy(got); else if (text) $.copy(text); return got !== null || !!text; }
+    }
+    if (held.shiftKey && !sel.isCollapsed && /^(Arrow|Home|End)/.test(key)) { const w = held.ctrlKey || held.altKey, u = { ArrowLeft: ["backward", w ? "word" : "character"], ArrowRight: ["forward", w ? "word" : "character"], ArrowUp: ["backward", "line"], ArrowDown: ["forward", "line"], Home: ["backward", w ? "documentboundary" : "lineboundary"], End: ["forward", w ? "documentboundary" : "lineboundary"] }[key]; sel.modify("extend", ...u); return true; }
     if (e?.localName === "select" && (key === "ArrowUp" || key === "ArrowDown")) { const l = optionsOf(e); let i = e.selectedIndex; do i += key === "ArrowUp" ? -1 : 1; while (l[i]?.disabled); if (l[i]) { e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); } return true; }
     if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
@@ -842,7 +874,7 @@ const hooks = {
     return false;
   },
   keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; if (t) fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); },
-  paste(text) { if (typing(focused)) type(focused, text, "insertFromPaste"); },
+  paste(text) { const t = focused ?? document.body ?? document.documentElement; if (t && clipboard("paste", t, text) === null && typing(focused)) type(focused, focused.localName === "textarea" ? text : text.replace(/[\r\n]+/g, " "), "insertFromPaste"); },
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */

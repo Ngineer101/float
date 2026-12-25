@@ -167,6 +167,11 @@ pub enum Dom {
     ScrollBox
     Caret
     CaretAt
+    TextRects
+    TextAt
+    TextShown
+    Pieces
+    Choose
     SetShadow
     Reslot
     Flag
@@ -272,7 +277,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
-        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
+        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("textRects", 3, .TextRects), ("textAt", 4, .TextAt), ("textShown", 3, .TextShown), ("pieces", 1, .Pieces), ("choose", 4, .Choose), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
         ("ease", 1, .Ease), ("place", 4, .Place), ("advance", 1, .Advance), ("motionWait", 0, .MotionWait), ("motions", 2, .Motions), ("motion", 1, .Motion), ("motionKeys", 1, .MotionKeys), ("motionPut", 5, .MotionPut), ("motionTime", 4, .MotionTime), ("motionDrop", 1, .MotionDrop),
     ]
 }
@@ -947,6 +952,35 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         .SheetText => { let url = vm.str_arg(a, 0); return if w.page.sheet_text(url) is .Some(t) { vm.str(t) } else { .Null } },
         .Caret => {
             w.page.caret = .Some(float.page.Caret { node: vm.node_of(v), from: vm.num_arg(a, 1).to_u64(), to: vm.num_arg(a, 2).to_u64() })
+            w.page.follow = true
+            return .Undef
+        },
+        .TextRects => {
+            w.page.refresh()
+            let out: Vec<Val> = []
+            for r in w.page.text_rects(vm.node_of(v), vm.num_arg(a, 1).to_u64(), vm.num_arg(a, 2).to_u64()) { out.push(vm.rect_value(float.paint.Rect { x: r.x - w.page.scroll_x, y: r.y - w.page.scroll_y, ..r })) }
+            return vm.array(out)
+        },
+        .Pieces => {
+            w.page.refresh()
+            let out: Vec<Val> = []
+            let n = vm.node_of(v)
+            if w.page.engine is .Some(e) { for r in e.pieces(n) { out.push(vm.rect_value(float.paint.Rect { x: r.x - w.page.scroll_x, y: r.y - w.page.scroll_y, ..r })) } }
+            return vm.array(out)
+        },
+        .TextAt => {
+            w.page.refresh()
+            let got = w.page.text_at(vm.num_arg(a, 0) + w.page.scroll_x, vm.num_arg(a, 1) + w.page.scroll_y, vm.num_arg(a, 2).to_u64(), vm.node_of(vm.arg(a, 3)))
+            let .Some(x) = got else { return .Null }
+            let n = vm.wrap(mut w, x.0)
+            return vm.array([n, .Num(x.1.to_f64())])
+        },
+        .TextShown => {
+            w.page.refresh()
+            return vm.str(w.page.text_shown(vm.node_of(v), vm.num_arg(a, 1).to_u64(), vm.num_arg(a, 2).to_u64()))
+        },
+        .Choose => {
+            w.page.chosen = if v is .Null { .None } else { .Some(float.page.Chosen { from: vm.node_of(v), start: vm.num_arg(a, 1).to_u64(), to: vm.node_of(vm.arg(a, 2)), end: vm.num_arg(a, 3).to_u64() }) }
             return .Undef
         },
         .CaretAt => {

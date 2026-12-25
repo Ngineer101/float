@@ -255,5 +255,6 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
 /// Tells one look of a page from another.
 pub fn look_of(p: float.page.Page) -> str {
     let c = if p.caret is .Some(c) { "${c.node} ${c.from} ${c.to}" } else { "" }
-    "${p.looks} ${p.scroll_x} ${p.scroll_y} ${p.pics.by_url.len()} ${p.scene.focus} $c"
+    let d = if p.chosen is .Some(c) { "${c.from} ${c.start} ${c.to} ${c.end}" } else { "" }
+    "$d ${p.looks} ${p.scroll_x} ${p.scroll_y} ${p.pics.by_url.len()} ${p.scene.focus} $c"
 }

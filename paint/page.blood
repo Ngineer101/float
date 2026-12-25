@@ -487,7 +487,10 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
             },
             .Text => {
                 if st.visible && fy < at.clip.y + at.clip.h && fy + f.h > at.clip.y {
-                    p.words(mut c, e.faces, x, st, e.t.boxes[f.box].text, f.from, f.to, fx, fy + f.baseline - f.y, f.w, at)
+                    let mark = if p.shape || e.marks.len() == 0 { Option<float.layout.Mark>.None } else { e.marks.lookup(f.box) }
+                    if mark is .Some(m) && m.from < f.to && m.to > f.from { p.marked(mut c, e, x, st, f, m, fx, fy, at) } else {
+                        p.words(mut c, e.faces, x, st, e.t.boxes[f.box].text, f.from, f.to, fx, fy + f.baseline - f.y, f.w, at)
+                    }
                 }
             },
             .Ellipsis => { if st.visible { p.words(mut c, e.faces, x, st, "\u{2026}", 0, 3, fx, fy + f.baseline - f.y, f.w, at) } },
@@ -497,28 +500,29 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
 
 priv fn Painter.marker(p: Painter, mut c: Canvas, e: float.layout.Engine, id: u32, at: Place) {
     let b: view float.layout.Box = e.t.boxes[id]
-    let s = e.t.style(id)
+    let own = e.t.style(id)
+    let s = if b.mark != float.layout.NIL { e.t.styles[b.mark] } else { own }
     let m = e.faces.metrics(e.faces.face_of(s), s.font_size)
-    if !(s.display is .ListItem) {
+    if !(own.display is .ListItem) {
         // A ticked checkbox or radio button.
         let w = e.faces.measure(s, b.marker)
         p.text(mut c, e.faces, s, b.marker, 0, b.marker.len(), at.x + (if b.lines { b.w - w - 5.0 } else { (b.w - w) / 2.0 }), at.y + b.h / 2.0 + (m.ascent - m.descent) / 2.0, w, at)
         return
     }
-    let base = at.y + (b.baseline ?? ((e.line_height(s) + (m.ascent - m.descent)) / 2.0))
-    if s.marker is .Disc | .Circle | .Square {
+    let base = at.y + (b.baseline ?? ((e.line_height(own) + (m.ascent - m.descent)) / 2.0))
+    if own.marker is .Disc | .Circle | .Square && s.generated == float.css.NONE {
         let size = std.f64.round(s.font_size * 0.35)
         let r = Rect { x: at.x - size - s.font_size * 0.5, y: std.f64.round(base - s.font_size * 0.3 - size / 2.0), w: size, h: size }
         let col = fade(s.color, at.alpha)
-        if s.marker is .Square { c.fill(r, at.clip, col) } else {
+        if own.marker is .Square { c.fill(r, at.clip, col) } else {
             let shape = rounded(r, [size / 2.0, size / 2.0, size / 2.0, size / 2.0])
-            if s.marker is .Circle { shape.push(reversed(rounded(shrink(r, [1.0, 1.0, 1.0, 1.0]), [size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0]))) }
+            if own.marker is .Circle { shape.push(reversed(rounded(shrink(r, [1.0, 1.0, 1.0, 1.0]), [size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0, size / 2.0 - 1.0]))) }
             c.fill_mask(rasterize(shape), 0, 0, at.clip, .Flat(col))
         }
         return
     }
     let w = e.faces.measure(s, b.marker)
-    p.text(mut c, e.faces, s, b.marker, 0, b.marker.len(), at.x - w - s.font_size * 0.35, base, w, at)
+    p.text(mut c, e.faces, s, b.marker, 0, b.marker.len(), at.x - w - (if s.generated == float.css.NONE { s.font_size * 0.35 } else { 0.0 }), base, w, at)
 }
 
 /// Fits a picture into its box.
@@ -543,6 +547,24 @@ priv fn Painter.replaced(p: Painter, mut c: Canvas, s: float.css.Style, shot: Sh
     g.picture(shot.img, Rect { x: r.x - area.x, y: r.y - area.y, ..r }, Rect { w: area.w, h: area.h }, 1.0)
     g.keep(rasterize(rounded(Rect { x: box.x - area.x, y: box.y - area.y, ..box }, round)))
     c.join(move g, area.x.to_i64(), area.y.to_i64(), area, at.alpha)
+}
+
+/// Text of which some is selected.
+priv fn Painter.marked(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, st: float.css.Style, f: float.layout.Frag, m: float.layout.Mark, fx: f64, fy: f64, at: Place) {
+    let text: view str = e.t.boxes[f.box].text
+    let left = fx + (if m.from <= f.from { 0.0 } else { e.faces.measure(st, text[f.from..m.from]) })
+    let right = if m.to >= f.to { fx + f.w } else { fx + e.faces.measure(st, text[f.from..m.to]) }
+    let base = fy + f.baseline - f.y
+    let all = at.clip
+    let before = Place { clip: all.meet(Rect { x: all.x, y: all.y, w: left - all.x, h: all.h }), ..at }
+    let after = Place { clip: all.meet(Rect { x: right, y: all.y, w: all.x + all.w - right, h: all.h }), ..at }
+    if m.from > f.from { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, before) }
+    if m.to < f.to { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, after) }
+    let over = Rect { x: left, y: fy, w: right - left, h: f.h }
+    c.fill(over, all, m.back)
+    let look = st
+    if m.ink is .Some(ink) { look.ink = .Some(ink); look.text_shadow = float.css.NONE }
+    p.words(mut c, e.faces, x, look, text, f.from, f.to, fx, base, f.w, Place { clip: all.meet(Rect { x: left, y: all.y, w: right - left, h: all.h }), ..at })
 }
 
 /// Text with its shadows.

@@ -972,7 +972,7 @@ class Element extends Node {
   insertAdjacentElement(where, e) { if (!(e instanceof Element)) throw new TypeError("The argument is not an Element"); return adjacent(this, lower(str(where)), e); }
   insertAdjacentText(where, t) { adjacent(this, lower(str(where)), document.createTextNode(str(t))); }
   getBoundingClientRect() { return rectOf(this); }
-  getClientRects() { const r = rectOf(this); const l = r.width || r.height || $.call($.metrics, this)[6] ? [r] : []; l.item = (i) => l[i] ?? null; return l; }
+  getClientRects() { if (this.namespaceURI !== HTML && this.parentElement?.namespaceURI === this.namespaceURI) { const r = $.call($.rect, this); return rectList(r[2] || r[3] ? [r] : [], docOf(this)); } return rectList($.pieces(this), docOf(this)); }
   checkVisibility() { return $.call($.metrics, this)[6] > 0; }
   get clientTop() { return Math.round($.call($.metrics, this)[0]); }
   get clientLeft() { return Math.round($.call($.metrics, this)[1]); }

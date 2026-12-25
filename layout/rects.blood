@@ -37,9 +37,9 @@ priv fn note(node: u32, r: float.paint.Rect, mut out: Vec<float.paint.Rect>, mut
 
 priv fn Engine.rects_in(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.paint.Rect>, mut seen: Vec<bool>) {
     let b: view Box = e.t.boxes[id]
-    note(b.node, float.paint.Rect { x, y, w: b.w, h: b.h }, mut out, mut seen)
+    if !b.made { note(b.node, float.paint.Rect { x, y, w: b.w, h: b.h }, mut out, mut seen) }
     for f in b.frags {
-        if f.part is .Atom | .Ellipsis { continue }
+        if f.part is .Atom | .Ellipsis || e.t.boxes[f.box].made || e.t.boxes[f.box].node == b.node { continue }
         let (nx, ny) = e.t.nudge(f.box, id)
         let r = float.paint.Rect { x: x + f.x + nx, y: y + f.y + ny, w: f.w, h: f.h }
         note(e.t.boxes[f.box].node, r, mut out, mut seen)
@@ -61,11 +61,13 @@ priv fn Engine.kid_rects(e: Engine, id: u32, x: f64, y: f64, mut out: Vec<float.
 /// Notes which box belongs to each node. Call it after `run`.
 pub fn Engine.index(mut e: Engine, nodes: u64) {
     e.boxes_of = Vec.filled<u32>(nodes, NIL)
+    e.texts_of = Vec.filled<u32>(nodes, NIL)
     e.held = []
     e.find_held(0)
     for i in 0..e.t.boxes.len() {
         let n = e.t.boxes[i].node
-        if n != NIL && n.to_u64() < nodes && e.boxes_of[n] == NIL && !(e.t.boxes[i].kind is .Text) { e.boxes_of[n] = i.to_u32() }
+        if n == NIL || n.to_u64() >= nodes || e.t.boxes[i].made { continue }
+        if !(e.t.boxes[i].kind is .Text) { if e.boxes_of[n] == NIL { e.boxes_of[n] = i.to_u32() } } else if e.texts_of[n] == NIL || e.t.boxes[i].more == e.texts_of[n] { e.texts_of[n] = i.to_u32() }
     }
 }
 

@@ -233,6 +233,10 @@ pub struct Page {
     pub scrolls: Map<u32, float.layout.Extent> = Map.new()
     /// Where text is being typed.
     pub caret: Option<Caret> = .None
+    /// Whether the field has yet to be scrolled to its caret.
+    pub follow: bool = false
+    /// What is selected of the page's own text.
+    pub chosen: Option<Chosen> = .None
     /// Fonts that came in and wait for the layout to be over.
     priv fonts: Vec<(str, Option<Vec<u8>>)> = []
     priv faces: float.paint.Faces = float.paint.Faces.fixed()
@@ -273,6 +277,15 @@ pub struct Caret {
     pub node: u32
     pub from: u64
     pub to: u64
+}
+
+/// Everything from one place in the document to another, each a node and how many units or children in.
+@derive(Copy, Eq)
+pub struct Chosen {
+    pub from: u32
+    pub start: u64
+    pub to: u32
+    pub end: u64
 }
 
 pub fn Page.new(url: str, move doc: float.dom.Doc, screen: float.css.Screen, move faces: float.paint.Faces) -> Page {

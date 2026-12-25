@@ -55,6 +55,10 @@ priv const DEFAULTS: str = """
     input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-align: left; text-shadow: none; text-indent: 0; text-transform: none; letter-spacing: 0 }
     input, textarea, select { background: white; border: 2px -float-native #767676; padding: 1px 2px }
     select { box-sizing: border-box; background: #efefef; border-width: 1px; padding: 0 17px 1px 4px }
+    ::placeholder { color: #757575 }
+    ::file-selector-button { display: inline-block; font: 13.333px sans-serif; color: black; background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; margin-right: 4px; text-align: center; box-sizing: border-box }
+    ::backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 2147483000 }
+    dialog::backdrop { background: rgba(0, 0, 0, .1) }
     textarea { font-family: monospace; white-space: pre-wrap; border-width: 1px; padding: 2px }
     button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px -float-native #767676; padding: 1px 6px; text-align: center; box-sizing: border-box }
     input[type=search] { box-sizing: border-box }
@@ -123,6 +127,8 @@ pub struct Styles {
     pub of: Vec<u32> = []
     pub before: Map<u32, u32> = Map.new()
     pub after: Map<u32, u32> = Map.new()
+    /// The styles of other pseudo-elements, by `place_of`.
+    parts: Map<u64, u32> = Map.new()
     pub extras: Extras = Extras {}
     /// The text of generated boxes, by `Style.generated`.
     pub texts: Vec<str> = []
@@ -168,6 +174,8 @@ priv struct Index {
     far: bool = false
     beside: bool = false
     styled: bool = false
+    /// Which pseudo-elements there are rules for.
+    kinds: u32 = 0
 }
 
 /// Whether a selector looks at what is in an element, at what stands before it, or at its own style.
@@ -342,6 +350,7 @@ priv fn Index.of(rules: Vec<Rule>) -> Index {
             x.far = x.far || far
             x.beside = x.beside || beside
             x.styled = x.styled || styled
+            x.kinds = x.kinds | rules[r].selectors[s].pseudo.bit()
             let id = ""
             let class = ""
             let tag = ""
@@ -832,8 +841,8 @@ pub fn Stylist.touched_by(c: Stylist, name: str) -> u8 {
 /// Works out every style, given those from before, which changes set out from. `steady` promises
 /// that the same rules still apply, except in the trees of `stale`.
 pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene, move old: Styles, steady: bool, stale: Vec<u32>) -> Styles {
-    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, vars, worn, .. } = move old
-    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras, vars: move vars, worn: move worn }, steady }
+    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, vars, worn, parts, .. } = move old
+    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras, vars: move vars, worn: move worn, parts: move parts }, steady }
     if s.grammar.list.len() == 0 { s.grammar = Grammar.new() }
     if s.inline.len() > 5000 { s.inline = Map.new() }
     if s.steady {
@@ -1133,7 +1142,59 @@ fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f: Foun
 }
 
 /// Where what is known of an element, or of one of its generated parts, is kept.
-fn place_of(id: u32, part: Pseudo) -> u64 { id.to_u64() * 3 + (match part { .Before => 1, .After => 2, _ => 0 }) }
+fn place_of(id: u32, part: Pseudo) -> u64 {
+    match part {
+        .None => id.to_u64() * 3,
+        .Before => id.to_u64() * 3 + 1,
+        .After => id.to_u64() * 3 + 2,
+        _ => (part.bit().to_u64() << 40) | id.to_u64(),
+    }
+}
+
+/// The style of a generated part of an element, when it has one of its own.
+pub fn Styles.part(s: Styles, id: u32, part: Pseudo) -> Option<u32> {
+    match part {
+        .None => if id.to_u64() < s.of.len() { .Some(s.of[id]) } else { .None },
+        .Before => s.before.lookup(id),
+        .After => s.after.lookup(id),
+        _ => s.parts.lookup(place_of(id, part)),
+    }
+}
+
+/// Whether any rule is about such a part.
+priv fn Stylist.speaks_of(c: Stylist, part: Pseudo) -> bool {
+    let bit = part.bit()
+    if c.ua.index.kinds & bit != 0 { return true }
+    for x in c.scopes { if x.index.kinds & bit != 0 { return true } }
+    false
+}
+
+/// Styles the parts of an element that stand in for something it shows anyway.
+priv fn Stylist.stand_ins(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, rem: f64, mut s: Styles, scope: u64) {
+    if st.display is .ListItem { c.stand_in(d, scene, id, st, rem, .Marker, mut s, scope) }
+    if d.nodes[id].ns is .Html && (d.nodes[id].name == "input" || d.nodes[id].name == "textarea") {
+        if d.has_attr(id, "placeholder") { c.stand_in(d, scene, id, st, rem, .Placeholder, mut s, scope) }
+        if d.attr(id, "type") is .Some(k) && same_word(k, "file") { c.stand_in(d, scene, id, st, rem, .FileButton, mut s, scope) }
+    }
+    if d.on_top.len() > 0 && d.on_top.contains(id) { c.stand_in(d, scene, id, st, rem, .Backdrop, mut s, scope) }
+    if st.display is .Block | .ListItem | .InlineBlock | .TableCell { c.stand_in(d, scene, id, st, rem, .FirstLetter, mut s, scope) }
+}
+
+priv fn Stylist.stand_in(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, rem: f64, part: Pseudo, mut s: Styles, scope: u64) {
+    if !c.speaks_of(part) { return }
+    let own = c.recall(d, scene, id, part, scope, mut s)
+    if own.len() == 0 { return }
+    let made = c.resolve(own, st, rem, mut s, st.inherit(), scope, d, id, part)
+    if made.position is .Absolute | .Fixed || !(made.float is .None) { made.display = blockify(made.display) }
+    c.set_off(d, scene, id, part, mut made, st, rem, scope, own, mut s)
+    if part is .Marker && made.generated != NONE {
+        let words = s.extras.contents[made.generated].clone()
+        made.generated = s.texts.len().to_u32()
+        s.texts.push(s.write(d, id, words))
+    }
+    s.parts.insert(place_of(id, part), s.list.len().to_u32())
+    s.list.push(made)
+}
 
 /// Whether any rules in force say what elements set out from.
 fn Stylist.starts(c: Stylist, scope: u64) -> bool { c.scopes[0].starts || c.scopes[scope].starts }
@@ -1179,6 +1240,7 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
     let root_size = if is_root { st.font_size } else { rem }
     s.count()
     s.depth += 1
+    c.stand_ins(d, scene, id, st, root_size, mut s, scope)
     c.generated(d, scene, id, st, root_size, .Before, mut s, scope)
     if inner != float.dom.NIL {
         for f in c.frames { if f.0 == inner { f.1.frame(d, scene, inner, id, mut s) } }
@@ -1221,6 +1283,24 @@ pub fn Stylist.pseudo_style(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32,
     made
 }
 
+/// The ink and the ground of selected text in an element, where the page says anything about it.
+pub fn Stylist.selected(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, mut s: Styles) -> Option<(Option<Rgba>, Rgba)> {
+    if !c.speaks_of(.Selection) { return .None }
+    let at = id
+    while at != float.dom.NIL && d.nodes[at].kind is .Element && at.to_u64() < s.of.len() {
+        let own = c.recall(d, scene, at, .Selection, c.scope_at(d, at), mut s)
+        if own.len() > 0 {
+            let st = s.list[s.of[at]]
+            let made = c.pseudo_style(d, scene, at, st, .Selection, mut s)
+            let inked = false
+            for x in own { if x.prop == "color" || x.prop == "-webkit-text-fill-color" { inked = true } }
+            return .Some((if inked { .Some(made.ink ?? made.color) } else { .None }, made.background))
+        }
+        at = box_around(d, at)
+    }
+    .None
+}
+
 /// Styles what an element generates before or after its contents.
 priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, rem: f64, pseudo: Pseudo, mut s: Styles, scope: u64) {
     let own = c.recall(d, scene, id, pseudo, scope, mut s)
@@ -1231,11 +1311,12 @@ priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, s
         return
     }
     s.count()
+    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
+    c.set_off(d, scene, id, pseudo, mut made, st, rem, scope, own, mut s)
+    if made.generated == NONE { return }
     let words = s.extras.contents[made.generated].clone()
     made.generated = s.texts.len().to_u32()
     s.texts.push(s.write(d, id, words))
-    if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
-    c.set_off(d, scene, id, pseudo, mut made, st, rem, scope, own, mut s)
     let at = s.list.len().to_u32()
     s.list.push(made)
     if pseudo is .Before { s.before.insert(id, at) } else { s.after.insert(id, at) }

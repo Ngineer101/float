@@ -10,6 +10,9 @@ pub struct Engine {
     abs: Vec<u32> = []
     /// The main box of each node.
     boxes_of: Vec<u32> = []
+    texts_of: Vec<u32> = []
+    /// What is selected, by text box.
+    pub marks: Map<u32, Mark> = Map.new()
     /// Boxes that keep their place while something scrolls around them, outer ones first.
     held: Vec<u32> = []
 }

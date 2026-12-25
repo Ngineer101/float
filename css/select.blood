@@ -15,8 +15,36 @@ pub enum Pseudo {
     None
     Before
     After
+    Marker
+    Placeholder
+    Selection
+    FirstLetter
+    FirstLine
+    Backdrop
+    FileButton
     /// Parsed, but nothing draws it, so its rules never apply.
     Other
+}
+
+/// The pseudo-element of a name in small letters.
+pub fn pseudo_of(name: str) -> Pseudo {
+    match name {
+        "before" => .Before,
+        "after" => .After,
+        "marker" => .Marker,
+        "placeholder" | "-webkit-input-placeholder" => .Placeholder,
+        "selection" => .Selection,
+        "first-letter" => .FirstLetter,
+        "first-line" => .FirstLine,
+        "backdrop" => .Backdrop,
+        "file-selector-button" | "-webkit-file-upload-button" => .FileButton,
+        _ => .Other,
+    }
+}
+
+/// A place among a set of pseudo-elements.
+fn Pseudo.bit(p: Pseudo) -> u32 {
+    match p { .None => 0, .Before => 1, .After => 2, .Marker => 4, .Placeholder => 8, .Selection => 16, .FirstLetter => 32, .FirstLine => 64, .Backdrop => 128, .FileButton => 256, .Other => 512 }
 }
 
 @derive(Copy, Eq, Show)
@@ -184,15 +212,11 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool, implied: bool
                     let end = skip_value(t, i)
                     if t[i] is .Ident(raw) {
                         let name = std.text.ascii_lower_str(raw)
-                        if name == "before" {
-                            pseudo = .Before
-                        } else if name == "after" {
-                            pseudo = .After
-                        } else if name == "first-line" || name == "first-letter" {
-                            pseudo = .Other
+                        if name == "before" || name == "after" || name == "first-line" || name == "first-letter" {
+                            pseudo = pseudo_of(name)
                         } else if double {
                             if !known_part(name) { fail Bad {} }
-                            pseudo = .Other
+                            pseudo = pseudo_of(name)
                         } else {
                             parts.push(plain_pseudo(name)?)
                         }

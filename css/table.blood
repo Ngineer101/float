@@ -65,7 +65,7 @@ const TABLE: str = """
     <area-word> ; - ; - ; left | center | right | span-left | span-right | x-start | x-end | span-x-start | span-x-end | self-x-start | self-x-end | span-self-x-start | span-self-x-end | span-all | top | bottom | span-top | span-bottom | y-start | y-end | span-y-start | span-y-end | self-y-start | self-y-end | span-self-y-start | span-self-y-end | block-start | block-end | span-block-start | span-block-end | inline-start | inline-end | span-inline-start | span-inline-end | self-block-start | self-block-end | self-inline-start | self-inline-end | start | end | span-start | span-end | self-start | self-end | span-self-start | span-self-end
     <mask-image-part> ; - ; - ; none | <image> | <url>
     <width-value> ; - ; - ; auto | <box-size>
-    <image> ; - ; - ; <url> | <gradient> | image( <color> ) | cross-fade( [ <image> && <percentage [0,100]> ? | <color> && <percentage [0,100]> ? ] # ) | image-set( <image-option> # )  | paint( <declaration-value> ) | element( <declaration-value> ) | light-dark( <image> , <image> )
+    <image> ; - ; - ; <url> | <gradient> | image( <color> ) | cross-fade( [ <image> && <percentage [0,100]> ? | <color> && <percentage [0,100]> ? ] # ) | image-set( <image-option> # ) | -webkit-image-set( <image-option> # )  | paint( <declaration-value> ) | element( <declaration-value> ) | light-dark( <image> , <image> )
     <image-option> ; - ; - ; [ <image> | <string> ] && [ <resolution [0,]> || type( <string> ) ] ?
     <hue-space> ; - ; - ; hsl | hwb | lch | oklch
     <flat-space> ; - ; - ; srgb | srgb-linear | display-p3 | display-p3-linear | a98-rgb | prophoto-rgb | rec2020 | lab | oklab | xyz=xyz-d65 | xyz-d50 | xyz-d65
@@ -74,11 +74,11 @@ const TABLE: str = """
     <stops> ; - ; - ; <stop> [ , [ <length-percentage> , ] ? <stop> ] *
     <turn-stop> ; - ; - ; <color> && <angle-percentage> {1;2} ?
     <turn-stops> ; - ; - ; <turn-stop> [ , [ <angle-percentage> , ] ? <turn-stop> ] *
-    <straight> ; - ; - ; [ to~ bottom~ ,~ | [ <angle0> | to [ [ left | right ] || [ top | bottom ] ] ] || <mix-space> , ] ? <stops>
+    <straight> ; - ; - ; [ to~ bottom~ ,~ | [ [ <angle0> | to [ [ left | right ] || [ top | bottom ] ] ] || <mix-space> ] , ] ? <stops>
     <extent> ; - ; - ; closest-corner | closest-side | farthest-corner~ | farthest-side
     <round-shape> ; - ; - ; circle && <extent> | ellipse~ && <extent> | circle~ && <length [0,]> | ellipse~ && <length-percentage [0,]> {2;2} | circle | ellipse~ | <extent> | <length [0,]> | <length-percentage [0,]> {2;2}
-    <rounds> ; - ; - ; [ [ ellipse~ && farthest-corner~ | ellipse~ | farthest-corner~ ] ,~ | [ <round-shape> ? [ at <position> ] ? ] ! || <mix-space> , ] ? <stops>
-    <turns> ; - ; - ; [ [ [ from <angle0> ] ? [ at <position> ] ? ] ! || <mix-space> , ] ? <turn-stops>
+    <rounds> ; - ; - ; [ [ ellipse~ && farthest-corner~ | ellipse~ | farthest-corner~ ] ,~ | [ [ <round-shape> ? [ at~ center~ center~ | at~ center~ | at <position> ] ? ] ! || <mix-space> ] , ] ? <stops>
+    <turns> ; - ; - ; [ [ [ [ from <angle0> ] ? [ at~ center~ center~ | at~ center~ | at <position> ] ? ] ! || <mix-space> ] , ] ? <turn-stops>
     <gradient> ; - ; - ; linear-gradient( <straight> ) | repeating-linear-gradient( <straight> ) | radial-gradient( <rounds> ) | repeating-radial-gradient( <rounds> ) | conic-gradient( <turns> ) | repeating-conic-gradient( <turns> ) | -webkit-linear-gradient( <old-straight> ) | -webkit-repeating-linear-gradient( <old-straight> ) | -webkit-radial-gradient( <declaration-value> ) | -webkit-repeating-radial-gradient( <declaration-value> ) | -webkit-gradient( <declaration-value> )
     <old-straight> ; - ; - ; [ [ <angle0> | [ left | right ] || [ top | bottom ] ] , ] ? <stops>
     <baseline-position> ; - ; - ; [ first~ | last ] ? && baseline

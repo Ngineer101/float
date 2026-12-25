@@ -1050,10 +1050,11 @@ pub struct Past {
     /// The rules of elements that have changed, and what their `style` attributes were.
     pub found: Map<u64, Found> = Map.new()
     pub worn: Map<u32, str> = Map.new()
+    pub parts: Map<u64, u32> = Map.new()
 }
 
 priv fn Past.style(p: Past, id: u32, part: Pseudo) -> Option<Style> {
-    let at = match part { .Before => p.before.lookup(id) ?? 0, .After => p.after.lookup(id) ?? 0, _ => if id.to_u64() < p.of.len() { p.of[id] } else { 0 } }
+    let at = match part { .Before => p.before.lookup(id) ?? 0, .After => p.after.lookup(id) ?? 0, .None => if id.to_u64() < p.of.len() { p.of[id] } else { 0 }, _ => p.parts.lookup(place_of(id, part)) ?? 0 }
     if at == 0 || at.to_u64() >= p.list.len() { return .None }
     let s = p.list[at]
     if s.display is .None { .None } else { .Some(s) }
@@ -1530,13 +1531,13 @@ pub fn Styles.advance(mut s: Styles, d: float.dom.Doc, now: f64, mut touched: Ve
         if phase != was { how = EVERYTHING }
         if m.kind == TRANSITION && phase is .After {
             // The next change sets out from where this one got to.
-            let row = match m.part { .Before => s.before.lookup(m.node) ?? 0, .After => s.after.lookup(m.node) ?? 0, _ => if m.node.to_u64() < s.of.len() { s.of[m.node] } else { 0 } }
+            let row = s.part(m.node, m.part) ?? 0
             if row != 0 { s.extras.own_all(); s.list[row].put(mut s.extras, m.tracks[0].what, m.tracks[0].beats[1].worth) }
             let _ = s.motions.list.remove(i) catch { _ => Motion { id: 0, node: 0, kind: 0 } }
             continue
         }
         if how < EVERYTHING && phase is .Active && at is .Some(p) && m.met {
-            let row = match m.part { .Before => s.before.lookup(m.node) ?? 0, .After => s.after.lookup(m.node) ?? 0, _ => if m.node.to_u64() < s.of.len() { s.of[m.node] } else { 0 } }
+            let row = s.part(m.node, m.part) ?? 0
             if row != 0 {
                 let kids = m.part is .None && d.nodes[m.node].first != float.dom.NIL
                 let changed = false

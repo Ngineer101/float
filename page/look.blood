@@ -38,10 +38,10 @@ pub fn Page.computed(mut p: Page, id: u32, prop: str, part: str) -> str {
     if !(p.doc.nodes[id].kind is .Element) { return "" }
     // Those that don't show are only worked out for whoever asks.
     let _ = p.stylist.unshown(p.doc, p.scene, id, mut p.styles)
-    if part.contains("before") || part.contains("after") {
-        let which: float.css.Pseudo = if part.contains("before") { .Before } else { .After }
+    if !part.is_empty() {
+        let which = float.css.pseudo_of(part)
         let own = p.styles.list[p.styles.of[id]]
-        let at = if which is .Before { p.styles.before.lookup(id) } else { p.styles.after.lookup(id) }
+        let at = p.styles.part(id, which)
         let st = if at is .Some(k) { p.styles.list[k] } else { p.stylist.pseudo_style(p.doc, p.scene, id, own, which, mut p.styles) }
         return p.stylist.computed(p.doc, p.scene, mut p.styles, id, which, st, prop, .None)
     }
@@ -145,9 +145,33 @@ priv fn Page.place_of(p: Page, e: float.layout.Engine, node: u32, units: u64) ->
     out
 }
 
+/// Scrolls a field so far that its caret shows.
+priv fn Page.follow_caret(mut p: Page) {
+    if !p.follow { return }
+    p.follow = false
+    let .Some(at) = p.caret else { return }
+    let .Some(e) = p.engine else { return }
+    let b = e.box_of(at.node)
+    if b == float.layout.NIL { return }
+    let box: view float.layout.Box = e.t.boxes[b]
+    let r = p.rects[at.node]
+    let c = p.place_of(e, at.node, at.to)
+    let now = p.scrolls.lookup(at.node) ?? float.layout.Extent { w: 0.0, h: 0.0 }
+    let left = r.x + box.border[3] + box.pad[3]
+    let right = r.x + r.w - box.border[1] - box.pad[1] - 2.0
+    let top = r.y + box.border[0] + box.pad[0]
+    let bottom = r.y + r.h - box.border[2] - box.pad[2]
+    let to = now
+    if c.x < left { to.w -= left - c.x + 20.0 } else if c.x > right { to.w += c.x - right }
+    if c.h > bottom - top { to.h = 0.0 } else if c.y < top { to.h -= top - c.y } else if c.y + c.h > bottom { to.h += c.y + c.h - bottom }
+    if std.f64.abs(to.w - now.w) > 0.5 || std.f64.abs(to.h - now.h) > 0.5 { p.scroll_box(at.node, std.num.max(to.w, 0.0), std.num.max(to.h, 0.0)) }
+}
+
 /// Paints the part of the page that starts at `x`, `y`.
 pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
     p.refresh()
+    p.follow_caret()
+    p.mark_chosen()
     let .Some(e) = p.engine else { return }
     float.paint.draw(mut c, e, p.styles.extras, p.pics, x, y, p.watched)
     let .Some(at) = p.caret else { return }
@@ -165,4 +189,85 @@ pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
     c.fill(float.paint.Rect { x: a.x - x, y: a.y - y, w: r.w, h: a.h }, clip, ink)
     if b.y - a.y > a.h { c.fill(float.paint.Rect { x: 0.0, y: a.y + a.h - y, w: 1.0e6, h: b.y - a.y - a.h }, clip, ink) }
     c.fill(float.paint.Rect { x: r.x - x, y: b.y - y, w: b.x - r.x, h: b.h }, clip, ink)
+}
+
+/// Counts the UTF-16 units in the first bytes of a text.
+priv fn units_to(raw: [u8], end: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < end && i < raw.len() {
+        let (c, size) = float.paint.decode(raw, i)
+        n += if c > 0xffff { 2 } else { 1 }
+        i += size
+    }
+    n
+}
+
+/// Where the text of a node from `from` to `to` is on the page, line by line.
+pub fn Page.text_rects(p: Page, node: u32, from: u64, to: u64) -> Vec<float.paint.Rect> {
+    let out: Vec<float.paint.Rect> = []
+    let .Some(e) = p.engine else { return out }
+    let raw: view str = p.doc.nodes[node].data
+    for (box, a, z) in e.parts_of(node, raw, byte_place(raw, from), byte_place(raw, to)) {
+        if a == z && from != to { continue }
+        for r in e.stretch_rects(box, a, z) { out.push(r) }
+        if from == to && out.len() > 0 { break }
+    }
+    out
+}
+
+/// What is shown of the text of a node from `from` to `to`.
+pub fn Page.text_shown(p: Page, node: u32, from: u64, to: u64) -> str {
+    let out = ""
+    let .Some(e) = p.engine else { return out }
+    let raw: view str = p.doc.nodes[node].data
+    for (box, a, z) in e.parts_of(node, raw, byte_place(raw, from), byte_place(raw, to)) {
+        let s = e.t.style(box)
+        if s.visible && !s.no_select { let made: view str = e.t.boxes[box].text; out.push(made[a..z]) }
+    }
+    out
+}
+
+/// The node whose text is closest to a point of the page, and where in it, in UTF-16 units. `chosen`
+/// is 0 for any text, 1 for what can be selected, and 2 to answer nothing where selecting can't begin.
+pub fn Page.text_at(p: Page, x: f64, y: f64, chosen: u64, within: u32) -> Option<(u32, u64)> {
+    let .Some(e) = p.engine else { return .None }
+    let hit = if within != float.dom.NIL { within } else { e.hit(x, y) }
+    if chosen == 2 && e.box_of(hit) != float.layout.NIL && e.t.style(e.box_of(hit)).no_select { return .None }
+    let .Some(got) = e.text_near(hit, x, y, chosen > 0) else { return .None }
+    let node = e.t.boxes[got.0].node
+    if !(p.doc.nodes[node].kind is .Text) { return .Some((node, units_to(e.t.boxes[got.0].text, got.1))) }
+    let raw: view str = p.doc.nodes[node].data
+    .Some((node, units_to(raw, e.back_to(got.0, raw, got.1))))
+}
+
+/// Notes on every text box how much of it is selected.
+priv fn Page.mark_chosen(mut p: Page) {
+    let .Some(got) = std.mem.take(mut p.engine) else { return }
+    let e = move got
+    e.marks.clear()
+    if p.chosen is .Some(c) && c.from.to_u64() < p.doc.nodes.len() && c.to.to_u64() < p.doc.nodes.len() {
+        // A place among children is the child there, or whatever follows the last one.
+        let at = p.doc.at_place(c.from, c.start)
+        let stop = if p.doc.nodes[c.to].kind is .Text { c.to } else { p.doc.at_place(c.to, c.end) }
+        let looks: Map<u32, (Option<float.css.Rgba>, float.css.Rgba)> = Map.new()
+        let last = c.to
+        while at != float.dom.NIL {
+            if at == stop && !(at == last && p.doc.nodes[at].kind is .Text) { break }
+            if p.doc.nodes[at].kind is .Text {
+                let raw = p.doc.nodes[at].data.clone()
+                let a = if at == c.from { byte_place(raw, c.start) } else { 0 }
+                let z = if at == c.to { byte_place(raw, c.end) } else { raw.len() }
+                let up = p.doc.nodes[at].parent
+                for (box, i, j) in e.parts_of(at, raw, a, z) {
+                    if i >= j || e.t.style(box).no_select { continue }
+                    if !looks.contains(up) { looks.insert(up, p.stylist.selected(p.doc, p.scene, up, mut p.styles) ?? (.None, float.css.Rgba { r: 178, g: 212, b: 255 })) }
+                    if looks.lookup(up) is .Some(l) { e.marks.insert(box, float.layout.Mark { from: i, to: j, ink: l.0, back: l.1 }) }
+                }
+            }
+            if at == stop { break }
+            at = p.doc.next_in(at, float.dom.NIL)
+        }
+    }
+    p.engine = .Some(move e)
 }

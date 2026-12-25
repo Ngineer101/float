@@ -205,6 +205,7 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
         if !is_web(a.url) {
             let got = one(o.pool, a)
             o.desk.with { mut d => d.net.arrived(mut t, a, got.clone(), now, true) }
+            if t.done is .Some(d) { o.whole(room, id, t.marked(d)); return }
             continue
         }
         let r = open(o.pool, a) catch { e => { o.whole(room, id, float.page.failed(a.url, e.why)); return } }
