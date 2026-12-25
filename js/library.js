@@ -834,7 +834,7 @@ $.methods(StringPrototype, {
     if (isObj(re)) { if (isRegex(re)) { const f = re.flags; if (f === undefined || f === null) fail("flags is missing"); if ($.strFind($.toStr(f), "g", 0) < 0) fail("String.prototype.matchAll called with a non-global RegExp argument"); } const r = viaSymbol(this, re, matchAllSym); if (r) return r[0]; }
     const s = thisStr(this); return makeRegex(re, "g")[matchAllSym](s);
   },
-  normalize(form = undefined) { const s = thisStr(this), f = form === undefined ? "NFC" : $.toStr(form); if (f !== "NFC" && f !== "NFD" && f !== "NFKC" && f !== "NFKD") throw $.range("The normalization form should be one of NFC, NFD, NFKC, NFKD."); return $.normalForm(s, f === "NFD" || f === "NFKD" ? 1 : 0, 0); },
+  normalize(form = undefined) { const s = thisStr(this), f = form === undefined ? "NFC" : $.toStr(form); if (f !== "NFC" && f !== "NFD" && f !== "NFKC" && f !== "NFKD") throw $.range("The normalization form should be one of NFC, NFD, NFKC, NFKD."); return $.normalForm(s, f === "NFC" ? 0 : f === "NFD" ? 1 : f === "NFKC" ? 2 : 3, 0); },
   padEnd(n, fill = undefined) { return pad(this, n, fill, false); },
   padStart(n, fill = undefined) { return pad(this, n, fill, true); },
   repeat(count) { const s = thisStr(this), n = $.toInt(count); if (n < 0 || n === Infinity) throw $.range("Invalid count value: " + count); return $.repeat(s, n); },

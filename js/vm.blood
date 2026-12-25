@@ -63,6 +63,8 @@ pub struct Vm {
     pub atoms: Atoms = Atoms.new()
     pub objs: Vec<Obj> = []
     texts: Vec<Text> = []
+    /// What normal forms are made with, once a script asked for one.
+    forms: Option<float.text.Forms> = .None
     shapes: Vec<Shape> = []
     pub cells: Vec<Val> = []
     free: Vec<u32> = []

@@ -1,0 +1,393 @@
+/// Characters: the forms text can be written in, and names of sites beyond ASCII.
+namespace float.text
+
+/// What a form is made with. Reading the tables takes a moment, so keep it.
+pub struct Forms {
+    /// Where the parts of a character start in `flat`, how many there are, and whether they only look alike.
+    priv parts: Map<u32, (u32, u32, bool)> = Map.new()
+    priv flat: Vec<u32> = []
+    priv pairs: Map<u64, u32> = Map.new()
+    priv orders: Map<u32, u32> = Map.new()
+}
+
+pub enum Form {
+    Nfc
+    Nfd
+    Nfkc
+    Nfkd
+}
+
+priv fn digit(c: u8) -> u32 { if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 10 } else { 99 } }
+
+/// Reads a number in base 36 and moves past it.
+priv fn number(b: [u8], mut i: u64) -> u32 {
+    let v: u32 = 0
+    while i < b.len() && digit(b[i]) < 36 {
+        v = v * 36 + digit(b[i])
+        i += 1
+    }
+    v
+}
+
+pub fn Forms.new() -> Forms {
+    let f = Forms {}
+    let b: [u8] = PARTS
+    let i: u64 = 0
+    let c: u32 = 0
+    while i < b.len() {
+        c += number(b, mut i)
+        let kind = b[i]
+        let from = f.flat.len()
+        while i < b.len() && b[i] != ' ' {
+            i += 1
+            f.flat.push(number(b, mut i))
+        }
+        i += 1
+        f.parts.insert(c, (from.to_u32(), (f.flat.len() - from).to_u32(), kind == '~'))
+        if kind == '.' && f.flat.len() - from == 2 { f.pairs.insert(f.flat[from].to_u64() << 32 | f.flat[from + 1].to_u64(), c) }
+    }
+    let o: [u8] = ORDERS
+    i = 0
+    c = 0
+    while i < o.len() {
+        let n = number(o, mut i)
+        i += 1
+        let v = number(o, mut i)
+        i += 1
+        if v > 0 { for k in 0..n { f.orders.insert(c + k, v) } }
+        c += n
+    }
+    f
+}
+
+priv fn Forms.order(f: Forms, c: u32) -> u32 { if c < 0x300 { 0 } else { f.orders.lookup(c) ?? 0 } }
+
+priv fn Forms.split(f: Forms, c: u32, alike: bool, mut out: Vec<u32>) {
+    if c >= 0xac00 && c < 0xd7a4 {
+        // Korean syllables are built by rule.
+        let k = c - 0xac00
+        out.push(0x1100 + k / 588)
+        out.push(0x1161 + k % 588 / 28)
+        if k % 28 > 0 { out.push(0x11a7 + k % 28) }
+        return
+    }
+    if c >= 0xa0 && f.parts.lookup(c) is .Some(p) && (alike || !p.2) {
+        for k in p.0..p.0 + p.1 { f.split(f.flat[k], alike, mut out) }
+        return
+    }
+    out.push(c)
+}
+
+/// Text in one of its normal forms.
+pub fn Forms.write(f: Forms, text: [u32], form: Form) -> Vec<u32> {
+    let flat: Vec<u32> = []
+    for c in text { f.split(c, form is .Nfkc | .Nfkd, mut flat) }
+    // Marks on one letter go by their order.
+    for i in 1..flat.len() {
+        let c = flat[i]
+        let o = f.order(c)
+        if o == 0 { continue }
+        let j = i
+        while j > 0 && f.order(flat[j - 1]) > o {
+            flat[j] = flat[j - 1]
+            j -= 1
+        }
+        flat[j] = c
+    }
+    if form is .Nfd | .Nfkd { return flat }
+    let out: Vec<u32> = []
+    let start: Option<u64> = .None
+    let before: u32 = 0
+    for c in flat {
+        let o = f.order(c)
+        if start is .Some(at) && (before < o || (before == 0 && at + 1 == out.len())) {
+            if f.join(out[at], c) is .Some(v) {
+                out[at] = v
+                continue
+            }
+        }
+        if o == 0 { start = .Some(out.len()) }
+        before = o
+        out.push(c)
+    }
+    out
+}
+
+priv fn Forms.join(f: Forms, a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return .Some(0xac00 + (a - 0x1100) * 588 + (b - 0x1161) * 28) }
+    if a >= 0xac00 && a < 0xd7a4 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 { return .Some(a + b - 0x11a7) }
+    f.pairs.lookup(a.to_u64() << 32 | b.to_u64())
+}
+
+/// The characters of a text, as numbers.
+pub fn points(s: str) -> Vec<u32> {
+    let b: [u8] = s
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, n) = float.paint.decode(b, i)
+        out.push(c)
+        i += n
+    }
+    out
+}
+
+pub fn text_of(list: [u32]) -> str {
+    let out = ""
+    for c in list { std.text.push_char(mut out, std.text.Char.check(c) ?? std.text.Char(0xfffd)) }
+    out
+}
+
+/// What a table of runs says about characters.
+priv struct Runs {
+    ends: Vec<u32> = []
+    says: Vec<u8> = []
+    more: Map<u64, Vec<u32>> = Map.new()
+}
+
+priv fn read_runs(table: str) -> Runs {
+    let b: [u8] = table
+    let r = Runs {}
+    let i: u64 = 0
+    let c: u32 = 0
+    while i < b.len() {
+        c += number(b, mut i)
+        r.ends.push(c)
+        r.says.push(b[i])
+        i += 1
+        if i < b.len() && b[i] != ' ' {
+            let to: Vec<u32> = [number(b, mut i)]
+            while i < b.len() && b[i] == '.' {
+                i += 1
+                to.push(number(b, mut i))
+            }
+            r.more.insert(r.ends.len() - 1, move to)
+        }
+        i += 1
+    }
+    r
+}
+
+priv fn Runs.at(r: Runs, c: u32) -> u64 {
+    let low: u64 = 0
+    let high = r.ends.len() - 1
+    while low < high {
+        let mid = (low + high) / 2
+        if r.ends[mid] <= c { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn Runs.of(r: Runs, c: u32) -> u8 { r.says[r.at(c)] }
+
+/// A site's name the way the network knows it, or nothing when it isn't one.
+pub fn ascii_name(name: str) -> Option<str> {
+    let b: [u8] = name
+    let plain = true
+    for c in b { if c >= 128 { plain = false; break } }
+    // The standard takes plain names as they are, even those that claim to be coded.
+    if plain { return .Some(std.text.ascii_lower_str(name)) }
+    let f = Forms.new()
+    let domains = read_runs(DOMAINS)
+    let list: Vec<u32> = []
+    for c in points(name) {
+        let at = domains.at(c)
+        match domains.says[at] {
+            'I' => {},
+            'M' => { if domains.more.get_view(at) is .Some(to) { for k in 0..to.len() { list.push(to[k]) } } },
+            'R' => {
+                let one = f.write([c], .Nfkc)
+                for x in f.write(points(std.text.lower(text_of(one))), .Nfkc) { list.push(x) }
+            },
+            _ => list.push(c),
+        }
+    }
+    list = f.write(list, .Nfc)
+    let labels: Vec<Vec<u32>> = [[]]
+    for c in list { if c == '.' { labels.push([]) } else { labels[labels.len() - 1].push(c) } }
+    let out: Vec<str> = []
+    let marks = read_runs(MARKS)
+    let joining = read_runs(JOINING)
+    for i in 0..labels.len() {
+        let l = labels[i].clone()
+        let coded = l.len() >= 4 && l[0] == 'x' && l[1] == 'n' && l[2] == '-' && l[3] == '-'
+        if coded {
+            // What the code stands for must be a name that needed it.
+            let .Some(was) = decoded(l) else { return .None }
+            if was.len() == 0 { return .None }
+            let beyond = false
+            for c in was { if c >= 128 { beyond = true } }
+            if !beyond || f.write(was, .Nfc) != was { return .None }
+            labels[i] = was
+            l = labels[i].clone()
+        }
+        if l.len() == 0 { continue }
+        if marks.of(l[0]) == 'Y' { return .None }
+        for c in l { if domains.of(c) != 'V' { return .None } }
+        if !joins(f, joining, l) { return .None }
+    }
+    let ways = read_runs(DIRECTIONS)
+    let both = false
+    for l in labels { for c in l { if c >= 128 && ways.of(c) is 'R' | 'A' | 'D' { both = true } } }
+    for l in labels {
+        if both && !one_way(ways, l) { return .None }
+        let far = false
+        for c in l { if c >= 128 { far = true } }
+        out.push(if far { "xn--${encoded(l)}" } else { text_of(l) })
+    }
+    .Some(std.text.join(out, "."))
+}
+
+/// Whether the invisible joiners in a label stand where they change something.
+priv fn joins(f: Forms, joining: Runs, l: [u32]) -> bool {
+    for i in 0..l.len() {
+        if !(l[i] == 0x200c || l[i] == 0x200d) { continue }
+        if i > 0 && f.order(l[i - 1]) == 9 { continue }
+        if l[i] == 0x200d { return false }
+        let a = i
+        while a > 0 && joining.of(l[a - 1]) == 'T' { a -= 1 }
+        if a == 0 || !(joining.of(l[a - 1]) is 'L' | 'D') { return false }
+        let z = i + 1
+        while z < l.len() && joining.of(l[z]) == 'T' { z += 1 }
+        if z == l.len() || !(joining.of(l[z]) is 'R' | 'D') { return false }
+    }
+    true
+}
+
+/// Whether a label reads in one direction from end to end.
+priv fn one_way(ways: Runs, l: [u32]) -> bool {
+    if l.len() == 0 { return true }
+    let kinds: Vec<u8> = []
+    for c in l { kinds.push(ways.of(c)) }
+    let end = kinds.len()
+    while end > 0 && kinds[end - 1] == 'N' { end -= 1 }
+    if end == 0 { return false }
+    let last = kinds[end - 1]
+    if kinds[0] is 'R' | 'A' {
+        let digits: u8 = 0
+        for k in kinds {
+            if !(k is 'R' | 'A' | 'D' | 'E' | 'N' | 'O') { return false }
+            if k is 'D' | 'E' {
+                if digits != 0 && digits != k { return false }
+                digits = k
+            }
+        }
+        return last is 'R' | 'A' | 'D' | 'E'
+    }
+    if kinds[0] != 'L' { return false }
+    for k in kinds { if !(k is 'L' | 'E' | 'N' | 'O') { return false } }
+    last is 'L' | 'E'
+}
+
+priv fn next_bias(delta: u32, count: u32, first: bool) -> u32 {
+    let d = if first { delta / 700 } else { delta / 2 }
+    d += d / count
+    let k: u32 = 0
+    while d > 455 {
+        d = d / 35
+        k += 36
+    }
+    k + 36 * d / (d + 38)
+}
+
+priv fn threshold(k: u32, bias: u32) -> u32 { if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias } }
+
+/// Reads a label in punycode, `xn--` and all.
+priv fn decoded(l: [u32]) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let cut: u64 = 3
+    for i in 4..l.len() {
+        if l[i] >= 128 { return .None }
+        if l[i] == '-' { cut = i }
+    }
+    for i in 4..std.num.max(cut, 4) { out.push(l[i]) }
+    let at = cut + 1
+    let n: u64 = 128
+    let i: u64 = 0
+    let bias: u32 = 72
+    while at < l.len() {
+        let old = i
+        let w: u64 = 1
+        let k: u32 = 36
+        loop {
+            if at >= l.len() { return .None }
+            let c = l[at]
+            at += 1
+            let d: u32 = if c >= 'a' && c <= 'z' { c - 'a' } else if c >= '0' && c <= '9' { c - '0' + 26 } else { return .None }
+            i += d.to_u64() * w
+            if i > 0x7fff_ffff { return .None }
+            let t = threshold(k, bias)
+            if d < t { break }
+            w *= (36 - t).to_u64()
+            if w > 0x7fff_ffff { return .None }
+            k += 36
+        }
+        let count = out.len() + 1
+        bias = next_bias((i - old).to_u32(), count.to_u32(), old == 0)
+        n += i / count
+        i = i % count
+        if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { return .None }
+        out.push(0)
+        let j = out.len() - 1
+        while j > i {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[i] = n.to_u32()
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Writes a label in punycode, without the `xn--`.
+priv fn encoded(l: [u32]) -> str {
+    let digits = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let out = ""
+    for c in l { if c < 128 { std.text.push_char(mut out, std.text.Char(c)) } }
+    let basic = out.len().to_u32()
+    let done = basic
+    if basic > 0 { out.push("-") }
+    let n: u32 = 128
+    let delta: u32 = 0
+    let bias: u32 = 72
+    while done.to_u64() < l.len() {
+        let next: u32 = 0xffff_ffff
+        for c in l { if c >= n && c < next { next = c } }
+        delta += (next - n) * (done + 1)
+        n = next
+        for c in l {
+            if c < n { delta += 1 }
+            if c != n { continue }
+            let q = delta
+            let k: u32 = 36
+            loop {
+                let t = threshold(k, bias)
+                if q < t { break }
+                let d = (t + (q - t) % (36 - t)).to_u64()
+                out.push(digits[d..d + 1])
+                q = (q - t) / (36 - t)
+                k += 36
+            }
+            out.push(digits[q.to_u64()..q.to_u64() + 1])
+            bias = next_bias(delta, done + 1, done == basic)
+            delta = 0
+            done += 1
+        }
+        delta += 1
+        n += 1
+    }
+    out
+}
+
+test "normal forms and names" {
+    let f = Forms.new()
+    assert text_of(f.write(points("é"), .Nfd)).len() == 3
+    assert text_of(f.write(f.write(points("ệ한"), .Nfd), .Nfc)) == "ệ한"
+    assert text_of(f.write(points("ﬁ①"), .Nfkc)) == "fi1"
+    assert ascii_name("Bücher.example") == .Some("xn--bcher-kva.example")
+    assert ascii_name("日本語。JP") == .Some("xn--wgv71a119e.jp")
+    assert ascii_name("xn--wgv71a119e.jp") == .Some("xn--wgv71a119e.jp")
+    assert ascii_name("faß.de") == .Some("xn--fa-hia.de")
+    assert ascii_name("a\u{200c}b") is .None
+    assert ascii_name("ä.xn--a") is .None
+}

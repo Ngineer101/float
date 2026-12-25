@@ -66,6 +66,12 @@ pub enum Simple {
     Has(Vec<Selector>)
     Nth { a: i64, b: i64, last: bool, typed: bool }
     State(State)
+    /// The element a shadow tree belongs to, if it matches one of these, or is in something that does.
+    Host { list: Vec<Selector>, plain: bool, around: bool }
+    /// What stands in the slot that the rest of the compound is about.
+    Slotted(Vec<Selector>)
+    /// A named part in the shadow tree of the element that the rest is about.
+    Part(Vec<str>)
 }
 
 /// One compound selector and how it joins the one before it.
@@ -178,8 +184,18 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
                     } else if t[i] is .Func(name) {
                         let name = std.text.ascii_lower_str(name)
                         if double {
-                            if name != "part" && name != "slotted" && name != "highlight" && !name.starts_with("view-transition") { fail Bad {} }
-                            pseudo = .Other
+                            let args = inside(t[i..end])
+                            if name == "slotted" {
+                                let .Some(list) = parse_selectors(args, [], false, false) else { fail Bad {} }
+                                parts.push(.Slotted(move list))
+                            } else if name == "part" {
+                                let names: Vec<str> = []
+                                for x in args { if x is .Ident(n) { names.push(n.clone()) } else if !(x is .Space) { fail Bad {} } }
+                                parts.push(.Part(move names))
+                            } else {
+                                if name != "highlight" && !name.starts_with("view-transition") { fail Bad {} }
+                                pseudo = .Other
+                            }
                         } else { parts.push(func_pseudo(name, inside(t[i..end]), parent)?) }
                     } else {
                         fail Bad {}
@@ -306,7 +322,8 @@ priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
         "invalid" => .State(.Invalid),
         "valid" => .State(.Valid),
         "defined" => .State(.Defined),
-        "visited" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "fullscreen" | "playing" | "paused" | "muted" | "seeking" | "buffering" | "stalled" | "volume-locked" | "current" | "past" | "future" | "host" | "in-range" | "out-of-range" | "picture-in-picture" | "xr-overlay" | "target-current" | "active-view-transition" => .State(.Never),
+        "host" => .Host { list: [], plain: true, around: false },
+        "visited" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "fullscreen" | "playing" | "paused" | "muted" | "seeking" | "buffering" | "stalled" | "volume-locked" | "current" | "past" | "future" | "in-range" | "out-of-range" | "picture-in-picture" | "xr-overlay" | "target-current" | "active-view-transition" => .State(.Never),
         _ => fail Bad {},
     }
 }
@@ -340,7 +357,11 @@ priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple 
             for x in args { if x is .Ident(l) { return .Dir(std.text.ascii_lower_str(l) == "rtl") } }
             fail Bad {}
         },
-        "state" | "host" | "host-context" | "active-view-transition-type" => .State(.Never),
+        "host" | "host-context" => {
+            let .Some(list) = parse_selectors(args, none, false, false) else { fail Bad {} }
+            .Host { list: move list, plain: false, around: name == "host-context" }
+        },
+        "state" | "active-view-transition-type" => .State(.Never),
         _ => fail Bad {},
     }
 }
@@ -387,6 +408,9 @@ priv fn weigh(steps: Vec<Step>) -> u64 {
                 .Is(l) => heaviest(l),
                 .Not(l) => heaviest(l),
                 .Has(l) => heaviest(l),
+                .Host { list, .. } => 0x100 + heaviest(list),
+                .Slotted(l) => 1 + heaviest(l),
+                .Part => 1,
             }
         }
     }
@@ -433,7 +457,8 @@ priv fn matches_from(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, id: u3
         .Same => true,
         .Child => {
             at = parent_element(d, id)
-            at != float.dom.NIL && reaches(s, k, d, scene, at, anchor)
+            if at == float.dom.NIL { return from_host(s, k, d, scene, id) }
+            reaches(s, k, d, scene, at, anchor)
         },
         .Next => {
             at = element_before(d, id)
@@ -442,7 +467,7 @@ priv fn matches_from(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, id: u3
         .Descendant => {
             loop {
                 at = parent_element(d, at)
-                if at == float.dom.NIL { break false }
+                if at == float.dom.NIL { break from_host(s, k, d, scene, id) }
                 if reaches(s, k, d, scene, at, anchor) { break true }
             }
         },
@@ -568,7 +593,33 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
             if a == 0 { diff == 0 } else { diff % a == 0 && diff / a >= 0 }
         },
         .State(s) => in_state(s, d, scene, id),
+        .Host { list, plain, around } => {
+            if plain { return d.shadows.contains(id) }
+            if !around { return matches_any(list, d, scene, id) }
+            let at = id
+            while at != float.dom.NIL {
+                if d.nodes[at].kind is .Element && matches_any(list, d, scene, at) { return true }
+                let up = d.nodes[at].parent
+                at = if up == float.dom.NIL { d.hosts.lookup(at) ?? float.dom.NIL } else { up }
+            }
+            false
+        },
+        // Whoever looks for these has compared them already.
+        .Slotted | .Part => true,
     }
+}
+
+/// Whether a compound is about the element that a shadow tree belongs to.
+pub fn about_host(s: Step) -> bool {
+    for p in s.parts { if p is .Host { return true } }
+    false
+}
+
+/// Matches the start of a selector with the element that the shadow tree of `id` belongs to.
+priv fn from_host(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
+    if k != 1 || d.hosts.len() == 0 || !about_host(s.steps[0]) { return false }
+    let .Some(host) = d.hosts.lookup(d.top_of(id)) else { return false }
+    matches_from(s, 0, d, scene, host, float.dom.NIL)
 }
 
 /// Whether something a relative selector describes exists around `id`.
@@ -595,11 +646,11 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
     match s {
         .Root => d.nodes[id].parent != float.dom.NIL && d.nodes[d.nodes[id].parent].kind is .Document,
         .Link => (name == "a" || name == "area") && d.has_attr(id, "href"),
-        .Hover => d.inside(scene.hover, id),
-        .Active => d.inside(scene.active, id),
+        .Hover => d.within(scene.hover, id),
+        .Active => d.within(scene.active, id),
         .Never => false,
         .Scope => if scene.scope == float.dom.NIL { in_state(.Root, d, scene, id) } else { scene.scope == id },
-        .FocusWithin => d.inside(scene.focus, id),
+        .FocusWithin => d.within(scene.focus, id),
         .Focus => scene.focus == id,
         .Checked => (name == "input" || name == "option") && d.is_checked(id),
         .Disabled => is_control(name) && d.is_disabled(id),

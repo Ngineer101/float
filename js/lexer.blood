@@ -386,6 +386,7 @@ priv fn Lexer.number(mut l: Lexer, mut octal: bool) -> T fails { SyntaxError } {
         i += 2
         let v: f64 = 0.0
         let n: u64 = 0
+        let begin = i
         while i < b.len() {
             if b[i] == '_' && n > 0 && !(hex_digit(at_byte(b, i + 1)) is .None) && at_byte(b, i - 1) != '_' {
                 i += 1
@@ -400,7 +401,9 @@ priv fn Lexer.number(mut l: Lexer, mut octal: bool) -> T fails { SyntaxError } {
         if n == 0 { fail l.bad("a number without digits") }
         if at_byte(b, i) == 'n' {
             l.at = i + 1
-            return .Big(l.atoms.of(number_text(v)))
+            let plain = std.text.from_utf8_lossy(l.src[begin..i]).replace("_", "")
+            let big = std.bigint.BigInt.parse_radix(plain, base) catch { _ => std.bigint.BigInt.zero() }
+            return .Big(l.atoms.of(big.to_str_radix(10u32)))
         }
         l.at = i
         l.after_number()?

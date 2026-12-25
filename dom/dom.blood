@@ -97,6 +97,16 @@ pub struct Doc {
     /// Shadow roots by their element, and the other way round.
     pub shadows: Map<u32, u32> = Map.new()
     pub hosts: Map<u32, u32> = Map.new()
+    /// Templates that were read and stand for a shadow root.
+    pub declared: Vec<u32> = []
+    /// The documents that frames show, and the other way round.
+    pub frames: Map<u32, u32> = Map.new()
+    pub framed: Map<u32, u32> = Map.new()
+    /// Where documents in frames came from.
+    pub urls: Map<u32, str> = Map.new()
+    /// What each slot shows, and the other way round. `assign` brings them up to date.
+    pub slotted: Map<u32, Vec<u32>> = Map.new()
+    pub slots: Map<u32, u32> = Map.new()
     /// The documents that were read as XML.
     pub xmls: Set<u32> = Set.new()
     /// Checkboxes that are neither on nor off.
@@ -248,6 +258,89 @@ pub fn Doc.inside(d: Doc, id: u32, ancestor: u32) -> bool {
         at = d.nodes[at].parent
     }
     false
+}
+
+/// Hands the children of elements with a shadow root to the slots in there.
+pub fn Doc.assign(mut d: Doc) {
+    d.slotted = Map.new()
+    d.slots = Map.new()
+    for host in d.shadows.keys() {
+        let root = d.shadows.lookup(host) ?? NIL
+        let names: Map<str, u32> = Map.new()
+        let at = d.next_in(root, root)
+        while at != NIL {
+            if d.is_html(at, "slot") {
+                let name = if d.attr(at, "name") is .Some(v) { v.to_owned() } else { "" }
+                if !names.contains(name) { names.insert(name, at) }
+            }
+            at = d.next_in(at, root)
+        }
+        if names.len() == 0 { continue }
+        let kid = d.nodes[host].first
+        while kid != NIL {
+            if d.nodes[kid].kind is .Element | .Text {
+                let name = if d.attr(kid, "slot") is .Some(v) { v.to_owned() } else { "" }
+                if names.lookup(name) is .Some(slot) {
+                    d.slotted.push_entry(slot, kid)
+                    d.slots.insert(kid, slot)
+                }
+            }
+            kid = d.nodes[kid].next
+        }
+    }
+}
+
+/// What an element shows in place of its own children, if it does.
+pub fn Doc.shown_kids(d: Doc, id: u32) -> Option<Vec<u32>> {
+    if d.shadows.len() == 0 { return .None }
+    if d.shadows.lookup(id) is .Some(root) {
+        let out: Vec<u32> = []
+        let kid = d.nodes[root].first
+        while kid != NIL { out.push(kid); kid = d.nodes[kid].next }
+        return .Some(out)
+    }
+    if d.nodes[id].name == "slot" && d.slotted.get_view(id) is .Some(l) { return .Some(l.to_owned()) }
+    .None
+}
+
+/// The next node of the page, going through shadow trees and the documents in frames as well.
+pub fn Doc.next_shown(d: Doc, id: u32) -> u32 {
+    if d.shadows.len() == 0 && d.frames.len() == 0 { return d.next_in(id, ROOT) }
+    if d.frames.lookup(id) is .Some(inner) { return inner }
+    if d.shadows.lookup(id) is .Some(root) { return root }
+    if d.nodes[id].first != NIL { return d.nodes[id].first }
+    let at = id
+    while at != ROOT && at != NIL {
+        if d.nodes[at].next != NIL { return d.nodes[at].next }
+        let up = d.nodes[at].parent
+        if up == NIL {
+            if d.hosts.lookup(at) is .Some(host) {
+                if d.nodes[host].first != NIL { return d.nodes[host].first }
+                up = host
+            } else { up = d.framed.lookup(at) ?? NIL }
+        }
+        at = up
+    }
+    NIL
+}
+
+/// Like `inside`, but follows how the page is shown: from what a slot shows to the slot, and out of shadow trees.
+pub fn Doc.within(d: Doc, id: u32, ancestor: u32) -> bool {
+    if d.shadows.len() == 0 { return d.inside(id, ancestor) }
+    let at = id
+    while at != NIL {
+        if at == ancestor { return true }
+        let up = d.slots.lookup(at) ?? d.nodes[at].parent
+        at = if up == NIL { d.hosts.lookup(at) ?? NIL } else { up }
+    }
+    false
+}
+
+/// The top of the tree a node is in: a document, a shadow root or whatever isn't in the page.
+pub fn Doc.top_of(d: Doc, id: u32) -> u32 {
+    let at = id
+    while d.nodes[at].parent != NIL { at = d.nodes[at].parent }
+    at
 }
 
 /// The node after `id` in document order that is still below `top`, or `NIL`.

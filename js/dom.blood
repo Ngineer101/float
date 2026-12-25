@@ -83,12 +83,21 @@ pub enum Dom {
     Screen
     Media
     Url
+    UrlWith
+    Pack
     Ask
     Go
     Run
     Module
     ImportMap
-    Write
+    ParserOpen
+    ParserWrite
+    ParserStep
+    ParserHold
+    ParserFree
+    ParserEnd
+    SetFrame
+    Declared
     Bytes
     RandomBytes
     Cookie
@@ -143,8 +152,8 @@ pub struct World {
     pub replacing: bool = false
     /// Addresses to open in tabs of their own.
     pub opens: Vec<str> = []
-    /// Text from `document.write` that the parser should read next.
-    pub written: str = ""
+    /// What reads the markup of documents, by the document.
+    pub parsers: Vec<(u32, float.html.Parser)> = []
     /// Changes to the address that need no loading, and whether each replaces the last,
     /// with what a script said about it.
     pub moves: Vec<(str, bool, str)> = []
@@ -179,9 +188,9 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 1, .Parse), ("parseDoc", 1, .ParseDoc), ("charset", 2, .Charset),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
-        ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 1, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
+        ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("write", 1, .Write),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
@@ -323,6 +332,25 @@ priv fn is_live(d: float.dom.Doc, top: u32) -> bool {
     false
 }
 
+priv fn World.parser_at(w: World, doc: u32) -> Option<u64> {
+    for i in 0..w.parsers.len() { if w.parsers[i].0 == doc { return .Some(i) } }
+    .None
+}
+
+priv fn World.drop_parser(mut w: World, doc: u32) {
+    if w.parser_at(doc) is .Some(i) { let _ = try w.parsers.remove(i) }
+}
+
+/// Reads the markup of a document up to the next script, answering that, or `NIL` where the text
+/// ends. Only with `last` is that the end of the document.
+pub fn World.read_on(mut w: World, doc: u32, last: bool) -> u32 {
+    let .Some(i) = w.parser_at(doc) else { return float.dom.NIL }
+    let script = w.parsers[i].1.step(mut w.page.doc, last)
+    w.version = (w.version + 1) & 0x7fff_ffff
+    w.page.touch(float.page.SHEETS)
+    script
+}
+
 fn World.changed(mut w: World) {
     w.version = (w.version + 1) & 0x7fff_ffff
     w.page.touch(float.page.STYLE)
@@ -433,7 +461,18 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for r in float.css.split_rules(text) { out.push(vm.str(r.clone())) }
             return vm.array(out)
         },
-        .Adopt => { w.page.adopted = vm.str_arg(a, 0); w.page.touch(float.page.SHEETS); return .Undef },
+        .Declared => {
+            let out: Vec<Val> = []
+            for t in std.mem.take(mut w.page.doc.declared) { out.push(vm.wrap(mut w, t)) }
+            return vm.array(out)
+        },
+        .Adopt => {
+            let text = vm.str_arg(a, 0)
+            let to = vm.node_of(vm.arg(a, 1))
+            w.page.adopted.insert(if to == float.dom.NIL { float.dom.ROOT } else { to }, text)
+            w.page.touch(float.page.SHEETS)
+            return .Undef
+        },
         .Scroll => return vm.array([.Num(w.page.scroll_x), .Num(w.page.scroll_y)]),
         .ScrollTo => { w.page.refresh(); let y = vm.num_arg(a, 1); let x = vm.num_arg(a, 0); w.page.scroll_to(x, y); return .Undef },
         .Focus => { w.page.scene.focus = vm.node_of(v); w.page.touch(float.page.STYLE); return .Undef },
@@ -458,6 +497,18 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let out: Vec<Val> = []
             for s in u.parts() { out.push(vm.str(s.clone())) }
             return vm.array(out)
+        },
+        .UrlWith => {
+            let .Some(u) = float.url.parse(vm.str_arg(a, 0), .None) else { return .Null }
+            let out: Vec<Val> = []
+            for s in u.with(vm.num_arg(a, 1).to_u64(), vm.str_arg(a, 2)).parts() { out.push(vm.str(s.clone())) }
+            return vm.array(out)
+        },
+        .Pack => {
+            let kind = vm.num_arg(a, 1).to_u64()
+            let b = vm.bytes_arg(a, 2)
+            let made: Option<Vec<u8>> = if vm.num_arg(a, 0) == 1.0 { .Some(pack(kind, b)) } else { unpack(kind, b) }
+            return if made is .Some(out) { vm.bytes_value(out.clone()) } else { .Null }
         },
         .Charset => {
             let name = vm.str_arg(a, 1)
@@ -500,7 +551,6 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             }
             return .Undef
         },
-        .Write => { let s = vm.str_arg(a, 0); w.written.push(s); return .Undef },
         .Bytes => {
             // Text as UTF-8 bytes, or a buffer's bytes as text.
             if v is .Str(_) { let s = vm.str_arg(a, 0); return vm.bytes_value(bytes_of(s)) }
@@ -741,6 +791,24 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.page.touch(float.page.STYLE)
             .Undef
         },
+        .ParserOpen => {
+            w.drop_parser(id)
+            if id == float.dom.ROOT { w.page.doc.quirks = .No } else { w.page.doc.nodes[id].data = "" }
+            w.parsers.push((id, float.html.Parser.onto(id, v is .Bool(on) && on)))
+            .Undef
+        },
+        .ParserWrite => {
+            let s = vm.str_arg(a, 0)
+            if w.parser_at(id) is .Some(i) { w.parsers[i].1.write(s) }
+            .Undef
+        },
+        .ParserStep => {
+            let n = w.read_on(id, v is .Bool(on) && on)
+            if n == float.dom.NIL { .Null } else { vm.wrap(mut w, n) }
+        },
+        .ParserHold => { if w.parser_at(id) is .Some(i) { w.parsers[i].1.hold() }; .Undef },
+        .ParserFree => { if w.parser_at(id) is .Some(i) { w.parsers[i].1.free() }; .Undef },
+        .ParserEnd => { w.drop_parser(id); .Undef },
         .Content => { let n = w.page.doc.nodes[id].content; vm.wrap(mut w, n) },
         .Inner => vm.str(float.html.inner_html(w.page.doc, id)),
         .Outer => vm.str(float.html.outer_html(w.page.doc, id)),
@@ -875,6 +943,19 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.page.doc.shadows.insert(id, root)
             w.page.doc.hosts.insert(root, id)
             w.changed()
+            w.page.touch(float.page.SHEETS)
+            .Undef
+        },
+        .SetFrame => {
+            let doc = vm.node_of(v)
+            if w.page.doc.frames.lookup(id) is .Some(old) { let _ = w.page.doc.framed.remove(old) }
+            if doc == float.dom.NIL { let _ = w.page.doc.frames.remove(id) } else {
+                w.page.doc.frames.insert(id, doc)
+                w.page.doc.framed.insert(doc, id)
+                w.page.doc.urls.insert(doc, vm.str_arg(a, 1))
+            }
+            w.changed()
+            w.page.touch(float.page.SHEETS)
             .Undef
         },
         .SetRules => { let t = vm.str_arg(a, 0); w.page.rewritten.insert(id, move t); w.page.touch(float.page.SHEETS); .Undef },
@@ -909,7 +990,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), canvas_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)
@@ -976,4 +1057,29 @@ fn World.random(mut w: World, n: u64) -> Vec<u8> {
 test "bytes as base64" {
     assert float.page.base64(bytes_of("hi!")) == "aGkh"
     assert float.page.base64(bytes_of("a")) == "YQ=="
+}
+
+priv fn pack(kind: u64, b: [u8]) -> Vec<u8> {
+    match kind { 0 => std.compress.deflate.deflate_zlib(b), 1 => std.compress.deflate.deflate(b), _ => std.compress.gzip.compress(b) }
+}
+
+/// Unpacks compressed data, or answers nothing when it is damaged, cut off or followed by something else.
+priv fn unpack(kind: u64, b: [u8]) -> Option<Vec<u8>> {
+    if kind == 2 {
+        let out: Vec<u8> = []
+        let d = std.compress.gzip.Decoder.new()
+        let at: u64 = 0
+        while at < b.len() {
+            let (used, _) = d.push_bounded(b[at..], 1 << 20, mut out) catch { _ => return .None }
+            at += used
+            if d.is_finished() && at < b.len() { return .None }
+        }
+        let _ = d.finish(mut out) catch { _ => return .None }
+        return if d.is_finished() && d.members() == 1 { .Some(out) } else { .None }
+    }
+    let options = std.compress.deflate.Options.default()
+    if kind == 0 { return (try std.compress.deflate.inflate_zlib(b, options)).ok() }
+    let got = std.compress.deflate.inflate_consumed(b, options, std.compress.deflate.WINDOW) catch { _ => return .None }
+    if got.consumed != b.len() { return .None }
+    .Some(got.bytes.clone())
 }

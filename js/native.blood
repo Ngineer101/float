@@ -1045,7 +1045,20 @@ fn Vm.native(mut vm: Vm, f: Native, this: Val, a: Args) -> Val fails { Thrown } 
         .Import => vm.import_call(v)?,
         .BoundTo => if v is .Obj(o) && vm.objs[o].kind is .Bound { f, .. } { .Obj(f) } else { .Undef },
         .BigNum => if v is .Big(b) { .Num(vm.bigs[b].to_f64()) } else { v },
-        .NormalForm => { let s = normal_form(vm.str_arg(a, 0), vm.num_arg(a, 1) == 1.0, vm.num_arg(a, 2) == 1.0); vm.str(move s) },
+        .NormalForm => {
+            let s = vm.str_arg(a, 0)
+            let b: [u8] = s
+            let plain = true
+            for c in b { if c >= 128 { plain = false; break } }
+            if plain { return vm.str(move s) }
+            let forms = std.mem.take(mut vm.forms) ?? float.text.Forms.new()
+            let form: float.text.Form = match vm.num_arg(a, 1).to_u64() { 0 => .Nfc, 1 => .Nfd, 2 => .Nfkc, _ => .Nfkd }
+            let list = forms.write(float.text.points(s), form)
+            // Comparing words starts without their accents.
+            if vm.num_arg(a, 2) == 1.0 { list.retain(|c| !(c >= 0x300 && c < 0x370)) }
+            vm.forms = .Some(move forms)
+            vm.str(float.text.text_of(list))
+        },
         .Forget => {
             let o = vm.obj(v)?
             let k = vm.to_key(vm.arg(a, 1))?
@@ -1135,68 +1148,6 @@ priv fn units_before(s: str, at: u64) -> f64 { units(s[..at]).to_f64() }
 
 // Accents
 
-/// Letters that have accented forms, and for each accent from U+0300 on those that exist.
-priv const ACCENTS: [(u32, str, str); 11] = [
-    (0x300, "AEIOUaeiouNnWwYy", "ÀÈÌÒÙàèìòùǸǹẀẁỲỳ"),
-    (0x301, "AEIOUYaeiouyCcLlNnRrSsZzGgWwKkMmPp", "ÁÉÍÓÚÝáéíóúýĆćĹĺŃńŔŕŚśŹźǴǵẂẃḰḱḾḿṔṕ"),
-    (0x302, "AEIOUaeiouCcGgHhJjSsWwYyZz", "ÂÊÎÔÛâêîôûĈĉĜĝĤĥĴĵŜŝŴŵŶŷẐẑ"),
-    (0x303, "ANOanoIiUuEeYyVv", "ÃÑÕãñõĨĩŨũẼẽỸỹṼṽ"),
-    (0x304, "AEIOUaeiouYyGg", "ĀĒĪŌŪāēīōūȲȳḠḡ"),
-    (0x306, "AaEeGgIiOoUu", "ĂăĔĕĞğĬĭŎŏŬŭ"),
-    (0x307, "CcEeGgIZzAaOoBbDdFfHhMmNnPpRrSsTtWwXxYy", "ĊċĖėĠġİŻżȦȧȮȯḂḃḊḋḞḟḢḣṀṁṄṅṖṗṘṙṠṡṪṫẆẇẊẋẎẏ"),
-    (0x308, "AEIOUaeiouyYHhWwXxt", "ÄËÏÖÜäëïöüÿŸḦḧẄẅẌẍẗ"),
-    (0x30a, "AaUuwy", "ÅåŮůẘẙ"),
-    (0x30c, "CcDdEeNnRrSsTtZzAaIiOoUuGgKkHhj", "ČčĎďĚěŇňŘřŠšŤťŽžǍǎǏǐǑǒǓǔǦǧǨǩȞȟǰ"),
-    (0x327, "CcGgKkLlNnRrSsTtEeDdHh", "ÇçĢģĶķĻļŅņŖŗŞşŢţȨȩḐḑḨḩ"),
-]
-
-/// Splits accents off letters or joins them again, for Latin letters and Korean syllables.
-fn normal_form(s: str, split: bool, strip: bool) -> str {
-    let b: [u8] = s
-    let ascii = true
-    for c in b { if c >= 128 { ascii = false; break } }
-    if ascii { return s.clone() }
-    let whole: Map<u32, (u32, u32)> = Map.new()
-    let joined: Map<u64, u32> = Map.new()
-    for row in ACCENTS {
-        let x: [u8] = row.1
-        let y: [u8] = row.2
-        let j: u64 = 0
-        for i in 0..x.len() {
-            let (v, n) = float.paint.decode(y, j)
-            j += n
-            whole.insert(v, (x[i].to_u32(), row.0))
-            joined.insert(x[i].to_u64() << 32 | row.0.to_u64(), v)
-        }
-    }
-    let flat: Vec<u32> = []
-    let i: u64 = 0
-    while i < b.len() {
-        let (c, n) = float.paint.decode(b, i)
-        i += n
-        if whole.lookup(c) is .Some(p) { flat.push(p.0); flat.push(p.1) } else if c >= 0xac00 && c < 0xd7a4 && !strip {
-            let k = c - 0xac00
-            flat.push(0x1100 + k / 588)
-            flat.push(0x1161 + k % 588 / 28)
-            if k % 28 > 0 { flat.push(0x11a7 + k % 28) }
-        } else { flat.push(c) }
-    }
-    let out: Vec<u32> = []
-    for c in flat {
-        if strip && c >= 0x300 && c < 0x370 { continue }
-        let n = out.len()
-        if !split && n > 0 {
-            let last = out[n - 1]
-            if joined.lookup(last.to_u64() << 32 | c.to_u64()) is .Some(v) { out[n - 1] = v; continue }
-            if last >= 0x1100 && last < 0x1113 && c >= 0x1161 && c < 0x1176 { out[n - 1] = 0xac00 + (last - 0x1100) * 588 + (c - 0x1161) * 28; continue }
-            if last >= 0xac00 && last < 0xd7a4 && (last - 0xac00) % 28 == 0 && c > 0x11a7 && c < 0x11c3 { out[n - 1] = last + c - 0x11a7; continue }
-        }
-        out.push(c)
-    }
-    let text = ""
-    for c in out { push_unit(mut text, c) }
-    text
-}
 
 // Numbers
 

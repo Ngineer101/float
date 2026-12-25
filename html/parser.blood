@@ -63,10 +63,47 @@ pub struct Parser {
     /// A `<script>` that just closed and should run before parsing goes on.
     priv ready: u32 = float.dom.NIL
     priv done: bool = false
+    /// What follows the scripts that are running, innermost last, once one of them has written.
+    priv tails: Vec<Option<Vec<u8>>> = []
 }
 
 pub fn Parser.new(input: [u8], scripting: bool) -> Parser {
     Parser { doc: float.dom.Doc.new(), tok: Tokenizer.new(input), scripting }
+}
+
+/// A parser that fills the document `root`, which may stand beside others.
+pub fn Parser.onto(root: u32, scripting: bool) -> Parser {
+    let p = Parser.new([], scripting)
+    p.root = root
+    p
+}
+
+/// Parses into `doc` as `advance` does. Unless this is the `last` of the text, something that isn't
+/// whole yet stays for later.
+pub fn Parser.step(mut p: Parser, mut doc: float.dom.Doc, last: bool) -> u32 {
+    let from = doc.nodes.len()
+    let quirks = doc.quirks
+    let beside = p.root != float.dom.ROOT
+    if beside { doc.quirks = if doc.nodes[p.root].data == "BackCompat" { .Yes } else { .No } }
+    p.doc = std.mem.replace(mut doc, float.dom.Doc.new())
+    p.tok.partial = !last
+    let script = p.advance()
+    doc = std.mem.replace(mut p.doc, float.dom.Doc.new())
+    if beside {
+        if doc.quirks is .Yes { doc.nodes[p.root].data = "BackCompat" }
+        doc.quirks = quirks
+        for i in from..doc.nodes.len() { doc.nodes[i].owner = p.root }
+    }
+    script
+}
+
+/// A script is about to run; what it writes comes before the rest of the text.
+pub fn Parser.hold(mut p: Parser) { p.tails.push(.None) }
+
+/// The script is done.
+pub fn Parser.free(mut p: Parser) {
+    let tail = p.tails.pop() ?? .None
+    if tail is .Some(t) { p.tok.input.append_copy(t) }
 }
 
 /// Parses a whole document without running scripts.
@@ -140,7 +177,7 @@ pub fn Parser.advance(mut p: Parser) -> u32 {
     while !p.done {
         let current = p.adjusted()
         p.tok.allow_cdata = current != float.dom.NIL && !(p.doc.nodes[current].ns is .Html)
-        let tok = p.tok.next()
+        let .Some(tok) = p.tok.pull() else { return float.dom.NIL }
         if p.skip_lf {
             p.skip_lf = false
             if tok is .Chars(data) && data.starts_with("\n") {
@@ -160,14 +197,16 @@ pub fn Parser.advance(mut p: Parser) -> u32 {
     float.dom.NIL
 }
 
-/// Splices `text` in at the current point, as `document.write` does.
+/// Adds text where a script that runs now would write it, or else at the end.
 pub fn Parser.write(mut p: Parser, text: str) {
-    let next = Vec.with_capacity<u8>(p.tok.input.len() + text.len())
+    let n = p.tails.len()
+    if n > 0 && p.tails[n - 1] is .None {
+        p.tails[n - 1] = .Some(p.tok.input.view_of()[p.tok.at..].to_vec())
+        p.tok.input = []
+        p.tok.at = 0
+    }
     let add = normalize_newlines(text)
-    next.append_copy(add)
-    for i in p.tok.at..p.tok.input.len() { next.push(p.tok.input[i]) }
-    p.tok.input = move next
-    p.tok.at = 0
+    p.tok.input.append_copy(add)
 }
 
 // --- The stack of open elements ---
@@ -906,6 +945,7 @@ priv fn Parser.in_head(mut p: Parser, tok: Token) {
 priv fn Parser.end_template(mut p: Parser) {
     if !p.has_open("template") { return }
     p.imply_all_ends()
+    if p.top_is("template") && p.doc.has_attr(p.top(), "shadowrootmode") { let t = p.top(); p.doc.declared.push(t) }
     p.pop_through("template")
     p.clear_to_marker()
     if p.templates.len() > 0 { p.templates.truncate(p.templates.len() - 1) }

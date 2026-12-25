@@ -198,6 +198,10 @@ fn Tree.grow(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u3
     if d.is_html(node, "ol") { count = std.num.parse_i64(attr_or(d, node, "start", "1")) ?? 1 }
     t.pseudo(d, css, node, css.before, parent)
     let kid = d.nodes[node].first
+    let list = d.shown_kids(node) ?? []
+    let special = d.shadows.len() > 0 && d.shown_kids(node) is .Some(_)
+    let next: u64 = 0
+    if special { kid = if list.len() > 0 { list[0] } else { float.dom.NIL } }
     while kid != float.dom.NIL {
         if d.nodes[kid].kind is .Text {
             // Nothing but space between the items of a row or grid is no item, whatever keeps spaces.
@@ -228,7 +232,8 @@ fn Tree.grow(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u3
                 t.settle(id)
             }
         }
-        kid = d.nodes[kid].next
+        next += 1
+        kid = if !special { d.nodes[kid].next } else if next < list.len() { list[next] } else { float.dom.NIL }
     }
     t.pseudo(d, css, node, css.after, parent)
 }
@@ -276,6 +281,11 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
     }
     if d.is_html(node, "br") { return t.add(parent, Box { kind: .Break, node, style }) }
     let replaced = match name { "img" | "svg" | "video" | "canvas" | "iframe" | "object" | "embed" | "audio" => true, _ => false }
+    if name == "iframe" && d.frames.lookup(node) is .Some(inner) {
+        let id = t.add(parent, Box { kind: .Block, node, style })
+        t.grow(d, css, sizes, inner, id)
+        return id
+    }
     if replaced {
         let size = sizes.get(node) catch {
             NotFound {} => match name {

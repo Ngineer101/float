@@ -147,7 +147,8 @@ const rulesOf = (sheet) => {
 };
 const saveSheet = (sheet) => { const s = of(sheet), text = s.off ? " " : (s.list ?? rulesOf(sheet)).map((r) => r.cssText).join("\n") || " "; if (s.e) $.call($.setRules, s.e, text); else adopted(); };
 let adoptedList = [];
-const adopted = () => $.adopt(adoptedList.map((s) => of(s).off ? "" : of(s).list.map((r) => r.cssText).join("\n")).join("\n"));
+/** Hands over the sheets that have no element. Each sheet's text is made once, however many roots share it. */
+const adopted = () => { const done = new Map(), text = (s) => { let t = done.get(s); if (t === undefined) done.set(s, t = of(s).off ? "" : (of(s).list ?? rulesOf(s)).map((r) => r.cssText).join("\n")); return t; }; $.adopt(adoptedList.map(text).join("\n")); for (const r of adoptedRoots) $.adopt(of(r).adopted.map(text).join("\n"), r); };
 const sheetOf = (e) => { if (!e.isConnected || e.localName === "link" && !/(^|\s)stylesheet(\s|$)/i.test(e.rel)) return null; const s = of(e); if (!s.sheet) { s.sheet = Object.create(CSSStyleSheet.prototype); of(s.sheet).e = e; } if (e.localName === "link") of(s.sheet).href = e.href; return s.sheet; };
 class StyleSheetList { get length() { return itemsOf(this).length; } item(i) { return itemsOf(this)[i] ?? null; } }
 $.hide(StyleSheetList.prototype, Symbol.iterator, Array.prototype.values, 5);
@@ -157,6 +158,8 @@ constants(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE:
 
 // HTML elements
 
+/** Where a document in a frame begins on the page, scrolling included. */
+const startOf = (d) => { if (d === document) return [0, 0]; const [x, y] = originOf(d), s = $.scroll(), v = of(d).view, f = v && of(v).frameOf, t = f ? $.call($.scrolled, f) : [0, 0]; return [x + s[0] - t[0], y + s[1] - t[1]]; };
 class HTMLElement extends Element {
   constructor() {
     const d = byClass.get(new.target);
@@ -172,8 +175,8 @@ class HTMLElement extends Element {
   set innerText(v) { const f = document.createDocumentFragment(); str(v === null ? "" : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) f.append(document.createElement("br")); if (line) f.append(line); }); replaceAll(this, f); }
   get outerText() { return this.innerText; }
   get offsetParent() { const m = $.call($.metrics, this); return this === document.body || this === document.documentElement || !m[6] || $.call($.style, this, "position") === "fixed" ? null : m[7]; }
-  get offsetTop() { const p = this.offsetParent, r = $.call($.rects, this); return Math.round(p && p !== document.body ? r[1] - $.call($.rects, p)[1] - $.call($.metrics, p)[0] : r[1]); }
-  get offsetLeft() { const p = this.offsetParent, r = $.call($.rects, this); return Math.round(p && p !== document.body ? r[0] - $.call($.rects, p)[0] - $.call($.metrics, p)[1] : r[0]); }
+  get offsetTop() { const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[1] - $.call($.rects, p)[1] - $.call($.metrics, p)[0] : r[1] - startOf(d)[1]); }
+  get offsetLeft() { const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[0] - $.call($.rects, p)[0] - $.call($.metrics, p)[1] : r[0] - startOf(d)[0]); }
   get offsetWidth() { return Math.round($.call($.rects, this)[2]); }
   get offsetHeight() { return Math.round($.call($.rects, this)[3]); }
   get hidden() { return this.hasAttribute("hidden"); }
@@ -362,7 +365,7 @@ const Audio = function Audio(src) { const e = document.createElement("audio"); i
 Audio.prototype = HTMLAudioElement.prototype; $.hide(window, "Audio", Audio, 5);
 element("track", class HTMLTrackElement extends HTMLElement { }, { link: "src", text: "kind srclang label", flag: "default" });
 element("script", class HTMLScriptElement extends HTMLElement {
-  get text() { let s = ""; for (const k of $.call($.nKids, this, false)) if (k.nodeType === 3) s += k.data; return s; } set text(v) { this.textContent = v; }
+  get text() { let s = ""; for (const k of $.call($.nKids, this, false)) if (k.nodeType === 3 || k.nodeType === 4) s += k.data; return s; } set text(v) { this.textContent = v; }
   get async() { return this.hasAttribute("async") || of(this).loose === true; } set async(v) { of(this).loose = false; this.toggleAttribute("async", !!v); }
   static supports(type) { return type === "classic" || type === "module" || type === "importmap"; }
 }, { link: "src", text: "type charset crossOrigin integrity referrerPolicy event htmlFor=for", flag: "defer noModule" });
@@ -906,6 +909,7 @@ expose(AbstractRange, StaticRange, Range, Selection, NodeFilter, TreeWalker, Nod
 
 const baseOf = (doc) => { const b = $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
 class Document extends Node {
+  static parseHTMLUnsafe(text) { need(arguments, 1, "parseHTMLUnsafe"); $.declared(); const d = $.parseDoc(str(text)); rootTemplates(); of(d).url = "about:blank"; return d; }
   constructor() { const d = Object.setPrototypeOf($.nMake(9, "", "", false, null), new.target.prototype); of(d).xml = true; $.call($.flag, d, "xml", true); return d; }
   get implementation() { return of(this).implementation ??= (() => { const i = Object.create(DOMImplementation.prototype); of(i).doc = this; return i; })(); }
   get URL() { return this === document ? $.pageUrl() : of(this).url ?? "about:blank"; } get documentURI() { return this.URL; }
@@ -921,7 +925,7 @@ class Document extends Node {
   get cookie() { return this === document ? $.cookie() : ""; } set cookie(v) { if (this === document) $.cookie(str(v)); }
   get referrer() { return ""; } get domain() { return location.hostname; } set domain(v) { }
   get readyState() { return this === document ? stage : of(this).stage ?? "complete"; } get hidden() { return false; } get visibilityState() { return "visible"; } get defaultView() { return this === document ? window : of(this).view ?? null; }
-  get currentScript() { return this === document ? running : null; } get activeElement() { return focused ?? this.body ?? this.documentElement; } get scrollingElement() { return this.compatMode === "BackCompat" ? this.body : this.documentElement; }
+  get currentScript() { return this === document ? running : null; } get activeElement() { return (focused && seenFrom(this, focused)) ?? this.body ?? this.documentElement; } get scrollingElement() { return this.compatMode === "BackCompat" ? this.body : this.documentElement; }
   get styleSheets() { return of(this).sheets ??= sheetList(this); }
   get adoptedStyleSheets() { return adoptedList; } set adoptedStyleSheets(l) { adoptedList = [...l]; adopted(); }
   get location() { return this === document ? location : null; } set location(v) { location.href = v; }
@@ -961,12 +965,12 @@ class Document extends Node {
   createNodeIterator(root, show = 0xffffffff, filter = null) { nodeArg(root); const w = new NodeIterator(own); Object.assign(of(w), { root, at: root, before: true, show: show >>> 0, filter }); return w; }
   importNode(n, deep = false) { nodeArg(n); if (n.nodeType === 9 || of(n).host) oops("NotSupportedError", "This node can't be imported."); return copy(n, isObj(deep) ? !deep.selfOnly : !!deep, this); }
   adoptNode(n) { nodeArg(n); if (n.nodeType === 9) oops("NotSupportedError", "A document can't be adopted."); if (of(n).host) oops("HierarchyRequestError", "A shadow root can't be adopted."); if (n.nodeType === 2) return n; adopt(n, this); return n; }
-  elementFromPoint(x, y) { return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? null : $.at(+x, +y); }
+  elementFromPoint(x, y) { return fromPoint(this, x, y); }
   elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) out.push(e); return out; }
   hasFocus() { return true; } getSelection() { return theSelection; }
-  write(...list) { const t = list.map(str).join(""); if (stage === "loading") $.write(t); else { if (!of(this).written) { this.body?.replaceChildren(); of(this).written = true; } this.body?.insertAdjacentHTML("beforeend", t); } }
-  writeln(...list) { this.write(...list, "\n"); }
-  open() { if (stage !== "loading") { of(this).written = true; this.body?.replaceChildren(); } return this; } close() { of(this).written = false; }
+  write(...list) { writeInto(this, list.map(str).join("")); }
+  writeln(...list) { writeInto(this, list.map(str).join("") + "\n"); }
+  open(...list) { if (list.length > 2) return viewOf(this).open(...list); return openDocument(this); } close() { closeDocument(this); }
   execCommand() { return false; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ""; }
   startViewTransition(f) { const done = Promise.resolve().then(() => (typeof f === "function" ? f : f?.update)?.()); return { ready: done, finished: done, updateCallbackDone: done, skipTransition() { } }; }
   exitFullscreen() { return Promise.resolve(); } hasStorageAccess() { return Promise.resolve(true); } requestStorageAccess() { return Promise.resolve(); } getAnimations() { return []; }
@@ -974,6 +978,8 @@ class Document extends Node {
 mix(Document, parentNode);
 getters(Document.prototype, { firstElementChild: $.eFirst, lastElementChild: $.eLast });
 handlers(Document.prototype, [...globalEvents, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange"]);
+/** The element of a tree at a point of what its window shows. */
+const fromPoint = (root, x, y) => { const [u, v] = originOf(docOf(root)); x = +x + u; y = +y + v; return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? null : seenFrom(root, $.at(x, y)); };
 class HTMLDocument extends Document { }
 class XMLDocument extends Document { }
 class DOMImplementation {
@@ -982,7 +988,7 @@ class DOMImplementation {
   createDocumentType(n, a, b) { need(arguments, 3, "createDocumentType"); n = str(n); if (/[\s>\0]/.test(n)) oops("InvalidCharacterError", "This is not a valid name."); return $.nMake(10, n, str(a), str(b), of(this).doc ?? document); }
   hasFeature() { return true; }
 }
-class DOMParser { parseFromString(text, type) { type = str(type); const as = (d) => { of(d).url = document.URL; return d; }; if (type === "text/html") return as($.parseDoc(str(text))); if (!/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) throw new TypeError(`'${type}' is not a type this can parse`); return as(Object.setPrototypeOf($.parseDoc(str(text), type), Document.prototype)); } }
+class DOMParser { parseFromString(text, type) { type = str(type); const as = (d) => { of(d).url = document.URL; return d; }; if (type === "text/html") { const d = as($.parseDoc(str(text))); rootTemplates(false); return d; } if (!/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) throw new TypeError(`'${type}' is not a type this can parse`); return as(Object.setPrototypeOf($.parseDoc(str(text), type), Document.prototype)); } }
 class XMLSerializer { serializeToString(n) { need(arguments, 1, "serializeToString"); return toXml(nodeArg(n)); } }
 expose(Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer);
 $.protos({ "#document": HTMLDocument.prototype, "#xmldocument": XMLDocument.prototype, "#cdata": CDATASection.prototype });

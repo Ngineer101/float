@@ -833,7 +833,13 @@ class DOMRect extends DOMRectReadOnly {
   get x() { return of(this).x; } set x(v) { of(this).x = +v; } get y() { return of(this).y; } set y(v) { of(this).y = +v; }
   get width() { return of(this).width; } set width(v) { of(this).width = +v; } get height() { return of(this).height; } set height(v) { of(this).height = +v; }
 }
-const rectOf = (e) => { const r = $.call($.rect, e); return new DOMRect(r[0], r[1], r[2], r[3]); };
+/** Where the view of a document begins in that of the page. */
+const originOf = (d) => { const v = d === document ? null : of(d).view, f = v ? of(v).frameOf : null; if (!f) return [0, 0]; const r = $.call($.rect, f), m = $.call($.metrics, f); return [r[0] + m[1], r[1] + m[0]]; };
+const rectOf = (e) => { const r = $.call($.rect, e), d = docOf(e); if (d === document) return new DOMRect(r[0], r[1], r[2], r[3]); const [x, y] = originOf(d); return new DOMRect(r[0] - x, r[1] - y, r[2], r[3]); };
+/** The element around another, also out of a shadow tree or a frame. */
+const above = (e) => { const p = $.call($.nParent, e); if (p === null) return null; const t = $.call($.nType, p); return t === 1 ? p : t === 11 ? own.get(p)?.host ?? null : t === 9 && p !== document && of(p).view ? of(of(p).view).frameOf ?? null : null; };
+/** The element in the tree of `root` that stands for one deeper in. */
+const seenFrom = (root, e) => { while (e && $.call($.nRoot, e) !== root) { let r = $.call($.nRoot, e); e = $.call($.nType, r) === 11 ? own.get(r)?.host ?? null : of(r).view ? of(of(r).view).frameOf ?? null : null; } return e; };
 
 // Elements
 
@@ -881,7 +887,7 @@ class Element extends Node {
   getElementsByTagNameNS(s, n) { n = str(n); s = s === null ? "" : str(s); return collection(() => $.call($.byTag, this, n, s)); }
   getElementsByClassName(n) { n = str(n); return collection(() => $.call($.byClass, this, n)); }
   get innerHTML() { return isXml(this) ? $.call($.nKids, this, false).map((k) => toXml(k, true)).join("") : $.call($.nInner, this); }
-  setHTMLUnsafe(v) { this.innerHTML = str(v); } getHTML() { return this.innerHTML; }
+  setHTMLUnsafe(v) { replaceAll(this.localName === "template" && this.namespaceURI === HTML ? this.content : this, markup(this, str(v), true)); } getHTML(o = undefined) { return htmlOf(this, o); }
   set innerHTML(v) { const f = markup(this, v === null ? "" : str(v)); replaceAll(this.localName === "template" && this.namespaceURI === HTML ? this.content : this, f); }
   get outerHTML() { return isXml(this) ? toXml(this, true) : $.call($.nOuter, this); }
   set outerHTML(v) { const p = this.parentNode; if (!p) return; if (p.nodeType === 9) oops("NoModificationAllowedError", "The document's element can't be replaced this way."); p.replaceChild(markup(p.nodeType === 11 ? document.createElement("body") : p, v === null ? "" : str(v)), this); }
@@ -963,8 +969,8 @@ const toXml = (n, strict = false, scope = { "": null, xml: XMLSPACE }, state = {
   if (body === "" && !n.firstChild) { if (space !== HTML) return `<${name}${out}/>`; if (/^(area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|menuitem|meta|param|source|track|wbr)$/.test(n.localName)) return `<${name}${out} />`; }
   return `<${name}${out}>${body}</${name}>`;
 };
-const markup = (context, text) => {
-  if (isXml(context)) {
+const markup = (context, text, whole = false) => {
+  if (isXml(context) && !whole) {
     let spaces = "", at = context, seen = new Set();
     for (; at; at = at.parentElement) { if (!seen.has(at.prefix ?? "") && at.namespaceURI) { seen.add(at.prefix ?? ""); spaces += ` xmlns${at.prefix ? ":" + at.prefix : ""}="${escapeXml(at.namespaceURI, true)}"`; } for (const a of at.attributes) if (a.namespaceURI === XMLNS) { const p = a.name === "xmlns" ? "" : a.localName; if (!seen.has(p)) { seen.add(p); spaces += ` ${a.name}="${escapeXml(a.value, true)}"`; } } }
     const d = $.parseDoc(`<r${spaces}>${text}</r>`.replace(/^<r/, spaces.includes(' xmlns="') ? "<r" : "<r"), "application/xml"), root = d.documentElement;
@@ -973,7 +979,7 @@ const markup = (context, text) => {
     while (root.firstChild) insert(f, root.firstChild, null);
     return f;
   }
-  const f = $.call($.nParse, context, text); for (const s of $.call($.queryAll, f, "script")) of(s).started = true; return f; };
+  const f = $.call($.nParse, context, text); rootTemplates(whole); for (const s of $.call($.queryAll, f, "script")) of(s).started = true; return f; };
 const adjacent = (e, w, n) => {
   switch (w) {
     case "beforebegin": if (!e.parentNode) return null; insert(e.parentNode, n, e); break;
@@ -986,12 +992,12 @@ const adjacent = (e, w, n) => {
 };
 const scrollBox = (e, x, y) => { const a = $.call($.scrolled, e); $.call($.scrollBox, e, x, y); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => fire(e, "scroll")); };
 const reveal = (e, block) => {
-  for (let p = e.parentElement; p; p = p.parentElement) {
+  for (let p = above(e); p; p = above(p)) {
     if (isRoot(p) || !/auto|scroll|hidden/.test($.call($.style, p, "overflow"))) continue;
-    const a = rectOf(e), b = rectOf(p);
+    const [x, y, w, h] = $.call($.rect, e), [u, v, k, l] = $.call($.rect, p), a = new DOMRect(x, y, w, h), b = new DOMRect(u, v, k, l);
     if (a.top < b.top || a.bottom > b.bottom) scrollBox(p, p.scrollLeft, p.scrollTop + (block === "end" ? a.bottom - b.bottom : block === "center" ? (a.top + a.bottom - b.top - b.bottom) / 2 : a.top - b.top));
   }
-  const r = rectOf(e), y = pageYOffset;
+  const at = $.call($.rect, e), r = new DOMRect(at[0], at[1], at[2], at[3]), y = pageYOffset;
   if (block === "nearest") { if (r.top < 0) window.scrollTo(pageXOffset, y + r.top); else if (r.bottom > innerHeight) window.scrollTo(pageXOffset, y + r.bottom - innerHeight); return; }
   window.scrollTo(pageXOffset, y + (block === "end" ? r.bottom - innerHeight : block === "center" ? r.top - (innerHeight - r.height) / 2 : r.top));
 };
@@ -1001,32 +1007,54 @@ expose(Node, CharacterData, Text, CDATASection, Comment, ProcessingInstruction, 
 
 // Shadow trees
 
+const adoptedRoots = new Set();
 class ShadowRoot extends DocumentFragment {
   constructor() { throw new TypeError("Illegal constructor"); }
   get host() { return of(this).host; }
   get mode() { return of(this).mode; }
   get delegatesFocus() { return !!of(this).delegates; }
-  get slotAssignment() { return "named"; }
+  get slotAssignment() { return "named"; } get clonable() { return !!of(this).clonable; } get serializable() { return !!of(this).serializable; }
+  setHTMLUnsafe(v) { replaceAll(this, markup(of(this).host, str(v), true)); } getHTML(o = undefined) { return htmlOf(this, o); }
   get innerHTML() { return $.call($.nInner, this); }
   set innerHTML(v) { replaceAll(this, markup(of(this).host, v === null ? "" : str(v))); }
-  get activeElement() { return focused && $.call($.nContains, this, focused) ? focused : null; }
+  get activeElement() { return focused ? seenFrom(this, focused) : null; }
   get styleSheets() { return sheetList(this); }
   get adoptedStyleSheets() { return of(this).adopted ??= []; }
-  set adoptedStyleSheets(l) { of(this).adopted = [...l]; }
-  elementFromPoint(x, y) { return document.elementFromPoint(x, y); }
+  set adoptedStyleSheets(l) { of(this).adopted = [...l]; adoptedRoots.add(this); adopted(); }
+  elementFromPoint(x, y) { return fromPoint(this, x, y); }
 }
-const attachShadow = (e, init) => {
+const attachShadow = (e, init, declared = false) => {
   if (!isObj(init) || init.mode !== "open" && init.mode !== "closed") throw new TypeError("mode must be 'open' or 'closed'");
   const s = of(e);
+  if (s.shadow && of(s.shadow).declared && !declared && of(s.shadow).mode === init.mode) { of(s.shadow).declared = false; replaceAll(s.shadow, null); return s.shadow; }
   if (s.shadow) oops("NotSupportedError", "The element already has a shadow root.");
   if (e.namespaceURI !== HTML || !/-/.test(e.localName) && !/^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(e.localName)) oops("NotSupportedError", "This element can't have a shadow root.");
   const r = Object.setPrototypeOf($.nMake(11, "", "", false, e.ownerDocument), ShadowRoot.prototype);
-  Object.assign(of(r), { host: e, mode: init.mode, delegates: !!init.delegatesFocus });
+  Object.assign(of(r), { host: e, mode: init.mode, delegates: !!init.delegatesFocus, declared, clonable: !!init.clonable, serializable: !!init.serializable });
   s.shadow = r;
   $.call($.setShadow, e, r);
   return r;
 };
 expose(ShadowRoot);
+/** Turns the templates that say so into shadow roots, those parsed since the last time. */
+const rootTemplates = (wanted = true) => {
+  for (const t of $.declared()) {
+    if (!wanted) continue;
+    const e = $.call($.nParent, t), mode = lower(t.getAttribute("shadowrootmode"));
+    if (!e || $.call($.nType, e) !== 1 || !/^(open|closed)$/.test(mode)) continue;
+    let r; try { r = attachShadow(e, { mode, delegatesFocus: t.hasAttribute("shadowrootdelegatesfocus"), clonable: t.hasAttribute("shadowrootclonable"), serializable: t.hasAttribute("shadowrootserializable") }, true); } catch { continue; }
+    $.call($.nDetach, t);
+    replaceAll(r, $.call($.nContent, t));
+  }
+};
+/** The markup inside a node, with the shadow roots asked for. */
+const htmlOf = (n, o = undefined) => {
+  const all = !!o?.serializableShadowRoots, given = o?.shadowRoots ? [...o.shadowRoots] : [];
+  if (!all && !given.length) return $.call($.nInner, n);
+  const put = (x) => { const c = $.call($.nClone, x, false); $.call($.nInsert, c, $.nMake(3, "\u0001", "", false, null), null); const [a, b] = $.call($.nOuter, c).split("\u0001"); return [a, b]; };
+  const inside = (x) => { let out = ""; const r = own.get(x)?.shadow; if (r && (of(r).serializable && all || given.includes(r))) out += `<template shadowrootmode="${of(r).mode}"${of(r).delegates ? ' shadowrootdelegatesfocus=""' : ""}${of(r).serializable ? ' shadowrootserializable=""' : ""}${of(r).clonable ? ' shadowrootclonable=""' : ""}>${inside(r)}</template>`; for (const k of $.call($.nKids, x, false)) { if (k.nodeType !== 1 || !$.call($.nKids, k, false).length && !own.get(k)?.shadow) out += $.call($.nOuter, k); else { const [a, b] = put(k); out += a + inside(k) + b; } } return out; };
+  return inside(n);
+};
 
 // Custom elements
 

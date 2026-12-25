@@ -18,11 +18,8 @@ pub struct Tab {
     /// Functions of the web's own script for the browser to call.
     hooks: float.js.Val = .Undef
     pub stage: Stage = .Parsing
-    parser: float.html.Parser
     /// The whole text of a page that is XML.
     xml: str = ""
-    /// Scripts that run once the markup is read.
-    later: Vec<u32> = []
     /// How far the page's clock runs ahead of the real one, in milliseconds.
     ahead: f64 = 0.0
     /// Whether someone is watching, so that frames shouldn't come faster than they can be seen.
@@ -82,7 +79,8 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
         vm.world[0].page.doc.xmls.insert(float.dom.ROOT)
         xml = std.mem.take(mut markup)
     }
-    Tab { vm: move vm, hooks, xml, parser: float.html.Parser.new(markup, true) }
+    vm.world[0].parsers.push((float.dom.ROOT, float.html.Parser.new(markup, true)))
+    Tab { vm: move vm, hooks, xml }
 }
 
 fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val needs { float.page.Web } {
@@ -109,9 +107,14 @@ priv fn Tab.parse_xml(mut t: Tab) needs { float.page.Web } {
 priv fn Tab.script(mut t: Tab, script: u32) needs { float.page.Web } {
     t.need_sheets()
     let e = t.vm.node_value(script)
-    if t.call("script", [e]) is .Num(n) {
-        if n == 1.0 { t.run_file(script) }
-        if n == 2.0 { t.later.push(script) }
+    let _ = t.call("script", [e])
+    // It may have written another that has to be fetched, and that one too.
+    loop {
+        let v = t.call("blocked", [])
+        let next = t.vm.node_of(v)
+        if next == float.dom.NIL { break }
+        t.need_sheets()
+        t.run_file(next)
     }
 }
 
@@ -120,31 +123,25 @@ priv fn is_xml(kind: str) -> bool {
     k == "text/xml" || k == "application/xml" || (k.ends_with("+xml") && k != "image/svg+xml")
 }
 
-priv fn Tab.trade(mut t: Tab) {
-    let doc = std.mem.replace(mut t.parser.doc, float.dom.Doc.new())
-    t.parser.doc = std.mem.replace(mut t.vm.world[0].page.doc, move doc)
-}
-
 /// Reads the markup to its end, running scripts on the way.
 fn Tab.parse(mut t: Tab) needs { float.page.Web } {
-    if !t.xml.is_empty() { t.parse_xml() }
-    loop {
-        t.trade()
-        let script = t.parser.advance()
-        t.trade()
-        t.vm.world[0].page.touch(float.page.SHEETS)
-        if script == float.dom.NIL { break }
-        let _ = t.call("grown", [])
-        t.script(script)
-        let more = std.mem.take(mut t.vm.world[0].written)
-        if !more.is_empty() { t.parser.write(more) }
+    if !t.xml.is_empty() { t.parse_xml() } else {
+        loop {
+            let script = t.vm.world[0].read_on(float.dom.ROOT, true)
+            if script == float.dom.NIL { break }
+            let _ = t.call("grown", [])
+            t.script(script)
+        }
     }
     let _ = t.call("grown", [])
     let _ = t.call("parsed", [])
     let interactive = t.vm.str("interactive")
     let _ = t.call("stage", [interactive])
     t.need_sheets()
-    for script in std.mem.take(mut t.later) {
+    loop {
+        let v = t.call("late", [])
+        let script = t.vm.node_of(v)
+        if script == float.dom.NIL { break }
         let e = t.vm.node_value(script)
         if t.call("isModule", [e]) is .Bool(on) && on {
             let _ = t.call("module", [e])
@@ -270,7 +267,7 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
         if !busy { break }
         t.bake(true)
     }
-    if t.stage is .Loading && t.vm.world[0].requests.len() == 0 {
+    if t.stage is .Loading && t.vm.world[0].requests.len() == 0 && t.call("settled", []) is .Bool(true) {
         t.stage = .Loaded
         let _ = t.call("loaded", [])
         let _ = t.call("tick", [.Bool(true)])
@@ -281,6 +278,8 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     let frame = !t.paced || now - t.framed >= 15.0 || now < t.framed
     if frame { t.framed = now }
     let next = if t.call("tick", [.Bool(frame)]) is .Num(n) { n } else { -1.0 }
+    // The last frame may just have come in, and then the page itself has loaded.
+    if t.stage is .Loading && t.vm.world[0].requests.len() == 0 && t.call("settled", []) is .Bool(true) { return 0.0 }
     if t.paced && next >= 0.0 && next < 4.0 { next = if frame { 15.0 } else { 4.0 } }
     if t.vm.wanted.len() > 0 || t.vm.world[0].requests.len() > 0 { 0.0 } else { next }
 }

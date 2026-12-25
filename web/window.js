@@ -2,6 +2,7 @@
 
 let stage = "loading", running = null, timeOrigin = $.clock();
 const document = $.document();
+of(document).parser = { sync: true, held: 0, closed: true, blocked: null, late: [], over: false };
 const queueTask = (f, ms = 0) => { startTimer(f, ms, [], false); };
 
 // Timers
@@ -52,28 +53,20 @@ class URL {
   static revokeObjectURL(id) { blobs.delete(str(id)); }
   get href() { return of(this).p[0]; } set href(v) { const p = $.url(str(v)); if (!p) throw new TypeError("Invalid URL"); of(this).p = p; refreshQuery(this); }
   get origin() { return of(this).p[10]; }
-  get protocol() { return of(this).p[1]; } set protocol(v) { change(this, 1, str(v).replace(/:.*$/, "") + ":"); }
-  get username() { return of(this).p[2]; } set username(v) { change(this, 2, encodeURIComponent(v)); }
-  get password() { return of(this).p[3]; } set password(v) { change(this, 3, encodeURIComponent(v)); }
-  get host() { return of(this).p[4]; } set host(v) { const m = /^([^:\/?#]+|\[.*?\])(?::(\d*))?/.exec(str(v)); if (!m) return; change(this, 5, m[1]); if (m[2]) change(this, 6, m[2]); }
-  get hostname() { return of(this).p[5]; } set hostname(v) { change(this, 5, str(v)); }
-  get port() { return of(this).p[6]; } set port(v) { change(this, 6, /^\d*/.exec(str(v))[0]); }
-  get pathname() { return of(this).p[7]; } set pathname(v) { v = str(v).replace(/\?/g, "%3F").replace(/#/g, "%23"); change(this, 7, v.startsWith("/") ? v : "/" + v); }
-  get search() { return of(this).p[8]; } set search(v) { v = str(v).replace(/#/g, "%23"); change(this, 8, v === "" || v === "?" ? "" : v.startsWith("?") ? v : "?" + v); refreshQuery(this); }
-  get hash() { return of(this).p[9]; } set hash(v) { v = str(v); change(this, 9, v === "" || v === "#" ? "" : v.startsWith("#") ? v : "#" + v); }
+  get protocol() { return of(this).p[1]; } set protocol(v) { change(this, 1, v); }
+  get username() { return of(this).p[2]; } set username(v) { change(this, 2, v); }
+  get password() { return of(this).p[3]; } set password(v) { change(this, 3, v); }
+  get host() { return of(this).p[4]; } set host(v) { change(this, 4, v); }
+  get hostname() { return of(this).p[5]; } set hostname(v) { change(this, 5, v); }
+  get port() { return of(this).p[6]; } set port(v) { change(this, 6, v); }
+  get pathname() { return of(this).p[7]; } set pathname(v) { change(this, 7, v); }
+  get search() { return of(this).p[8]; } set search(v) { change(this, 8, v); refreshQuery(this); }
+  get hash() { return of(this).p[9]; } set hash(v) { change(this, 9, v); }
   get searchParams() { const s = of(this); if (!s.query) { s.query = new URLSearchParams(s.p[8]); of(s.query).url = this; } return s.query; }
   toString() { return this.href; } toJSON() { return this.href; }
 }
 const blobs = new Map();
-const change = (u, i, v) => {
-  const p = [...of(u).p];
-  p[i] = v;
-  const special = /^(https?|wss?|ftp|file):$/.test(p[1]);
-  const user = p[2] || p[3] ? p[2] + (p[3] ? ":" + p[3] : "") + "@" : "";
-  const host = p[5] + (p[6] ? ":" + p[6] : ""), slashes = special || p[5] || of(u).p[0].startsWith(of(u).p[1] + "//");
-  const made = $.url(`${p[1]}${slashes ? "//" + user + host : ""}${p[7]}${p[8]}${p[9]}`);
-  if (made && (i !== 1 || /^(https?|wss?|ftp|file):$/.test(made[1]) === /^(https?|wss?|ftp|file):$/.test(of(u).p[1]))) of(u).p = made;
-};
+const change = (u, i, v) => { of(u).p = $.urlWith(of(u).p[0], i, str(v)); };
 const refreshQuery = (u) => { const q = of(u).query; if (q) of(q).list = fromQuery(of(u).p[8]); };
 const unplus = (s) => { const b = []; s = s.replace(/\+/g, " "); if (!s.includes("%")) return s; return s.replace(/(?:%[\da-f]{2})+/gi, (m) => { const l = new Uint8Array(m.length / 3); for (let i = 0; i < l.length; i++) l[i] = parseInt(m.slice(i * 3 + 1, i * 3 + 3), 16); return $.bytes(l.buffer); }); };
 const fromQuery = (s) => { s = str(s); if (s.startsWith("?")) s = s.slice(1); return s.split("&").filter((x) => x).map((x) => { const i = x.indexOf("="); return i < 0 ? [unplus(x), ""] : [unplus(x.slice(0, i)), unplus(x.slice(i + 1))]; }); };
@@ -226,35 +219,6 @@ pairs(FormData, (o) => of(o).list);
 const multipart = (data) => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r?\n/g, "%0D%0A"); for (const [k, v] of data) { out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
 expose(TextEncoder, TextDecoder, Blob, File, FileList, FileReader, FormData);
 
-// Streams, as far as reading a body goes
-
-class ReadableStream {
-  constructor(source = {}) {
-    const s = of(this); Object.assign(s, { queue: [], waits: [], state: "open", source });
-    s.control = { enqueue: (v) => { if (s.state !== "open") throw new TypeError("The stream is closed"); const w = s.waits.shift(); if (w) w.ok({ value: v, done: false }); else s.queue.push(v); }, close: () => { if (s.state !== "open") return; s.state = "closed"; for (const w of s.waits.splice(0)) w.ok({ value: undefined, done: true }); }, error: (e) => { s.state = "bad"; s.error = e; for (const w of s.waits.splice(0)) w.no(e); }, get desiredSize() { return 1 - s.queue.length; } };
-    if (source.start) s.started = Promise.resolve(source.start(s.control)).catch((e) => s.control.error(e));
-  }
-  get locked() { return !!of(this).reader; }
-  getReader() { if (this.locked) throw new TypeError("The stream is locked"); return of(this).reader = new ReadableStreamDefaultReader(this); }
-  cancel(why) { const s = of(this); s.state = "closed"; s.queue = []; return Promise.resolve(s.source.cancel?.(why)); }
-  tee() { const chunks = [], r = this.getReader(), made = [0, 1].map(() => new ReadableStream({ async pull(c) { const v = await r.read(); for (const m of made) { if (v.done) of(m).control.close(); else of(m).control.enqueue(v.value); } } })); return made; }
-  pipeThrough(t) { this.pipeTo(t.writable); return t.readable; }
-  async pipeTo(w) { const r = this.getReader(), to = w.getWriter(); for (;;) { const { value, done } = await r.read(); if (done) break; await to.write(value); } await to.close(); }
-  async *[Symbol.asyncIterator]() { const r = this.getReader(); try { for (;;) { const { value, done } = await r.read(); if (done) return; yield value; } } finally { r.releaseLock(); } }
-  static from(list) { return new ReadableStream({ async start(c) { for await (const v of list) c.enqueue(v); c.close(); } }); }
-}
-class ReadableStreamDefaultReader {
-  constructor(stream) { of(this).stream = stream; }
-  read() { const s = of(of(this).stream); if (s.queue.length) return Promise.resolve({ value: s.queue.shift(), done: false }); if (s.state === "closed") return Promise.resolve({ value: undefined, done: true }); if (s.state === "bad") return Promise.reject(s.error); return new Promise((ok, no) => { s.waits.push({ ok, no }); if (s.source.pull && !s.pulling) { s.pulling = true; Promise.resolve(s.started).then(() => s.source.pull(s.control)).then(() => { s.pulling = false; }, (e) => s.control.error(e)); } }); }
-  releaseLock() { of(of(this).stream).reader = null; } cancel(why) { return of(this).stream.cancel(why); } get closed() { return new Promise(() => { }); }
-}
-class WritableStream { constructor(sink = {}) { of(this).sink = sink; sink.start?.({ error() { } }); } get locked() { return false; } getWriter() { const k = of(this).sink; let last = Promise.resolve(); return { write: (v) => last = last.then(() => k.write?.(v)), close: () => last.then(() => k.close?.()), abort: (e) => Promise.resolve(k.abort?.(e)), releaseLock() { }, ready: Promise.resolve(), closed: new Promise(() => { }), desiredSize: 1 }; } }
-class TransformStream { constructor(t = {}) { let c; this.readable = new ReadableStream({ start(x) { c = x; } }); const out = { enqueue: (v) => c.enqueue(v), terminate: () => c.close(), error: (e) => c.error(e) }; this.writable = new WritableStream({ start() { return t.start?.(out); }, write(v) { return t.transform ? t.transform(v, out) : out.enqueue(v); }, async close() { await t.flush?.(out); c.close(); } }); } }
-class TextDecoderStream extends TransformStream { constructor(l) { const d = new TextDecoder(l); super({ transform(v, c) { const t = d.decode(v, { stream: true }); if (t) c.enqueue(t); }, flush(c) { const t = d.decode(); if (t) c.enqueue(t); } }); } }
-class TextEncoderStream extends TransformStream { constructor() { const e = new TextEncoder(); super({ transform(v, c) { c.enqueue(e.encode(v)); } }); } }
-const streamOf = (make) => new ReadableStream({ start(c) { const b = make(); if (b.length) c.enqueue(b); c.close(); } });
-expose(ReadableStream, ReadableStreamDefaultReader, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream);
-
 // Fetching
 
 let askId = 0;
@@ -271,8 +235,8 @@ pairs(Headers, (o) => of(o).list);
 /** A body's bytes, and the type they have unless told otherwise. */
 const bodyOf = (v) => v === null || v === undefined ? [null, null] : v instanceof Blob ? [of(v).bytes, v.type || null] : v instanceof URLSearchParams ? [$.bytes(v.toString()), "application/x-www-form-urlencoded;charset=UTF-8"] : v instanceof FormData ? (() => { const [b, m] = multipart(v); return [b, `multipart/form-data; boundary=${m}`]; })() : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? [whole_(bytesOf(v)), null] : v instanceof ReadableStream ? [v, null] : [$.bytes(str(v).toWellFormed()), "text/plain;charset=UTF-8"];
 const body = {
-  get body() { const s = of(this); if (s.body === null) return null; return s.stream ??= s.body instanceof ReadableStream ? s.body : streamOf(() => new Uint8Array(s.body)); }, get bodyUsed() { return !!of(this).used; },
-  async arrayBuffer() { const s = of(this); if (s.used || s.stream && of(s.stream).reader) throw new TypeError("The body has already been read"); if (s.body === null) return new ArrayBuffer(0); s.used = true; if (s.body instanceof ReadableStream) { const l = []; for await (const c of s.body) l.push(typeof c === "string" ? bytesOf(c) : c); return whole_(joinBytes(l)); } return s.body.slice(0); },
+  get body() { const s = of(this); if (s.body === null) return null; return s.stream ??= s.body instanceof ReadableStream ? s.body : streamOf(() => new Uint8Array(s.body.slice(0))); }, get bodyUsed() { const s = of(this); return !!(s.used || s.stream && own.get(s.stream).disturbed); },
+  async arrayBuffer() { const s = of(this); if (s.used || s.stream && (own.get(s.stream).reader || own.get(s.stream).disturbed)) throw new TypeError("The body has already been read"); if (s.body === null) return new ArrayBuffer(0); s.used = true; if (s.body instanceof ReadableStream) { const l = []; for await (const c of s.body) l.push(typeof c === "string" ? bytesOf(c) : c); return whole_(joinBytes(l)); } return s.body.slice(0); },
   async text() { const t = $.bytes(await this.arrayBuffer()); return t[0] === "\ufeff" ? t.slice(1) : t; }, async json() { return JSON.parse(await this.text()); }, async blob() { return new Blob([await this.arrayBuffer()], { type: this.headers.get("content-type") ?? "" }); }, async bytes() { return new Uint8Array(await this.arrayBuffer()); },
   async formData() { const t = await this.text(), f = new FormData(); const m = /boundary=("?)([^";]+)\1/.exec(this.headers.get("content-type") ?? ""); if (!m) { for (const [k, v] of new URLSearchParams(t)) f.append(k, v); return f; } for (const part of t.split("--" + m[2]).slice(1, -1)) { const i = part.indexOf("\r\n\r\n"), n = /name="([^"]*)"/.exec(part), file = /filename="([^"]*)"/.exec(part.slice(0, i)), v = part.slice(i + 4, -2); f.append(n?.[1] ?? "", file ? new File([v], file[1]) : v); } return f; },
 };
@@ -296,7 +260,7 @@ mix(Request, body);
 class Response {
   constructor(b = null, init = {}) { const s = of(this), n = init?.status ?? 200; if (n < 200 || n > 599) throw new RangeError("The status is out of range"); const [x, type] = bodyOf(b); if (x !== null && [101, 204, 205, 304].includes(n)) throw new TypeError("This status can't have a body"); Object.assign(s, { status: n, statusText: str(init?.statusText ?? ""), headers: new Headers(init?.headers), body: x, type: "default", url: "", redirected: false }); if (type && !s.headers.has("content-type")) s.headers.append("content-type", type); }
   get ok() { const n = of(this).status; return n >= 200 && n < 300; }
-  clone() { if (this.bodyUsed) throw new TypeError("The body has already been read"); const s = of(this), r = new Response(); Object.assign(of(r), s, { headers: new Headers(s.headers), stream: undefined }); if (s.body instanceof ReadableStream) { const [a, b] = s.body.tee(); s.body = a; s.stream = undefined; of(r).body = b; } return r; }
+  clone() { if (this.bodyUsed) throw new TypeError("The body has already been read"); const s = of(this), r = new Response(); Object.assign(of(r), s, { headers: new Headers(s.headers), stream: undefined }); if (s.body instanceof ReadableStream) { const [a, b] = teeOf(own.get(s.body)).map((x) => x.self); s.body = a; s.stream = undefined; of(r).body = b; } return r; }
   static error() { const r = new Response(); Object.assign(of(r), { status: 0, type: "error" }); return r; } static json(v, init = {}) { const h = new Headers(init.headers); if (!h.has("content-type")) h.set("content-type", "application/json"); return new Response(JSON.stringify(v), { ...init, headers: h }); } static redirect(u, n = 302) { return new Response(null, { status: 200, headers: { location: $.url(str(u), baseOf(document), document.characterSet)[0] } }); }
 }
 for (const k of ["status", "statusText", "headers", "type", "url", "redirected"]) Object.defineProperty(Response.prototype, k, { get() { return of(this)[k]; }, enumerable: true, configurable: true });
@@ -416,14 +380,15 @@ const frameOf = (e) => {
   ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
     get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
-    get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
-    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return dispatchPublic(w, ev); }, postMessage(data) { const copied = structuredClone(data); queueTask(() => dispatch(w, new MessageEvent("message", { data: copied, origin: location.origin, source: window }))); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo() { }, scroll() { }, scrollBy() { },
+    get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, get scrollX() { return $.call($.scrolled, e)[0]; }, get scrollY() { return $.call($.scrolled, e)[1]; }, get pageXOffset() { return $.call($.scrolled, e)[0]; }, get pageYOffset() { return $.call($.scrolled, e)[1]; },
+    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(data) { const copied = structuredClone(data); queueTask(() => dispatch(w, new MessageEvent("message", { data: copied, origin: location.origin, source: window }))); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
   }));
   for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
   of(w).frameOf = e;
   f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
   $.call($.flag, f.document, "quirks", true);
+  $.call($.setFrame, e, f.document, document.URL);
   return f;
 };
 /** Puts a document into a frame, runs its scripts one after another and then tells that it is there. */
@@ -432,35 +397,23 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   if (!f) return;
   of(f.document).view = null;
   f.url = url;
-  const d = f.document = frameDoc(text, kind, url, f.window), w = f.window, list = [...$.call($.queryAll, d, "script")];
-  of(d).stage = "loading"; of(d).charset = charset;
-  $.touch();
-  if (e.sandbox?.length && !e.sandbox.contains("allow-scripts")) list.length = 0;
-  const late = [];
-  const next = () => {
-    if (f.document !== d || !e.isConnected) return;
-    const s = list.shift() ?? late.shift();
-    if (!s) {
-      of(d).stage = "interactive"; fire(d, "readystatechange"); fire(d, "DOMContentLoaded", { bubbles: true });
-      const wait = [...$.call($.queryAll, d, "iframe")].filter((x) => of(x).turn === undefined);
-      for (const x of wait) loadFrame(x);
-      queueTask(() => { if (f.document !== d) return; of(d).stage = "complete"; fire(d, "readystatechange"); fire(w, "load"); done(); });
-      return;
-    }
-    if (!s.isConnected || of(s).started) return next();
-    const how = scriptKind(s), src = s.getAttribute("src");
-    if (how !== "classic" || s.noModule) return next();
-    if (src !== null && s.defer && !of(s).late) { of(s).late = true; late.push(s); return next(); }
-    of(s).started = true;
-    if (src === null) { execute(s, s.text, d.URL); return next(); }
-    ask("GET", s.src, ["float-kind", "script"], "", (a) => { finishScript({ e: s, got: a }); next(); }, false);
-  };
-  next();
+  const xml = /[\/+]xml\b/.test(kind), d = f.document = xml ? $.parseDoc(text, kind) : $.nMake(9, "", "", false, null), scripts = !e.sandbox?.length || e.sandbox.contains("allow-scripts");
+  Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset });
+  $.call($.setFrame, e, d, /^about:/.test(url) ? document.URL : url);
+  const p = startParser(d, false, done, scripts);
+  if (xml) {
+    const list = [...$.call($.queryAll, d, "script")];
+    const next = () => { if (of(d).parser !== p) return; const s = list.shift(); if (!s) { finishReading(d, p); return; } p.over = true; if (scripts && !of(s).started && scriptKind(s) === "classic") { of(s).started = true; const src = s.getAttribute("src") ?? s.getAttributeNS("http://www.w3.org/1999/xlink", "href"); if (src !== null) { ask("GET", $.url(src, d.baseURI)?.[0] ?? src, ["float-kind", "script"], "", (a) => { finishScript({ e: s, got: a }); next(); }, false); return; } execute(s, s.text, url); } next(); };
+    next();
+    return;
+  }
+  $.call($.pWrite, d, /^text\/html/.test(kind) || kind === "" ? text : /^image\//.test(kind) ? `<!doctype html><img src="${url}">` : `<!doctype html><pre>${escapeXml(text)}</pre>`);
+  drive(d);
 };
 const goFrame = (e, url, method = "GET", body = "", type = "") => {
-  const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn === turn && e.isConnected) fire(e, "load"); };
+  const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); };
   url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
-  if (/^javascript:/.test(url)) return;
+  if (/^javascript:/.test(url)) { frameOf(e); queueTask(done); return; }
   if (/^about:/.test(url)) { const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
   ask(method, url, ["float-kind", "frame", ...(type ? ["content-type", type] : [])], body, (a) => {
@@ -482,9 +435,15 @@ const navigate = (from, target, url, method = "GET", body = "", type = "") => {
   else if (method === "GET") { goTo(url, false); return; }
   $.go(url, method, body, type, false);
 };
+/** Whether frames in a document are still on their way, and who wants to know when they aren't. */
+const framesPending = (d) => $.call($.queryAll, d, "iframe").some((e) => of(e).pending);
+let frameWaiters = [];
+const frameDone = (e) => { of(e).pending = false; for (const w of frameWaiters.splice(0)) afterFrames(w.d, w.f); };
+const afterFrames = (d, f) => { if (framesPending(d)) frameWaiters.push({ d, f }); else f(); };
 const loadFrame = (e) => {
   const s = of(e);
-  if (e.hasAttribute("srcdoc")) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => fire(e, "load")); }); return; }
+  s.pending = true;
+  if (e.hasAttribute("srcdoc")) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => { fire(e, "load"); frameDone(e); }); }); return; }
   frameOf(e);
   goFrame(e, e.getAttribute("src") ?? "");
 };
@@ -669,7 +628,7 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
 // What the browser calls
 
 const mouse = { over: null, down: null, button: 0, last: 0, count: 0, at: [0, 0] };
-const point = (type, target, x, y, init = {}) => fire(target, type, { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, movementX: x - mouse.at[0], movementY: y - mouse.at[1], ...init }, type.startsWith("pointer") || type === "click" || type === "auxclick" || type === "contextmenu" ? PointerEvent : MouseEvent);
+const point = (type, target, x, y, init = {}, from = originOf(docOf(target))) => fire(target, type, { bubbles: true, cancelable: true, composed: true, view: viewOf(target), clientX: x - from[0], clientY: y - from[1], screenX: x, screenY: y, movementX: x - mouse.at[0], movementY: y - mouse.at[1], ...init }, type.startsWith("pointer") || type === "click" || type === "auxclick" || type === "contextmenu" ? PointerEvent : MouseEvent);
 const typing = (e) => e && (e.localName === "textarea" || e.localName === "input" && valueMode(e.type) === "value") && !disabledNow(e) && !e.hasAttribute("readonly");
 /** Puts text in place of what is selected in a field, as typing does. */
 const type = (e, text, how) => {
@@ -691,26 +650,15 @@ const hooks = {
   tick, jobs() { $.jobs(); },
   answer(id, ok, status, text, url, headers, bytes) { const f = asks.get(id); asks.delete(id); if (f) f({ ok, status, text, url, headers, bytes }); },
   picture(url, ok) { settlePicture(url, ok); }, sheet(url, ok) { const l = sheets.get(url); sheets.delete(url); for (const f of l ?? []) f(ok); },
+  settled() { return !framesPending(document) && !readerIn(document); },
   waiting() { return asks.size + pictures.size; },
-  /** Runs a script the parser has reached: 0 when done, 1 to fetch it first, 2 when it can wait for the end, 3 when it runs whenever it is ready. */
-  script(e) {
-    const s = of(e), src = e.getAttribute("src"), kind = scriptKind(e);
-    if (s.started || kind === "" || src === null && e.text === "") return 0;
-    s.started = true;
-    if (kind === "importmap") { importMap(e.text); return 0; }
-    if (kind === "classic" && e.noModule) return 0;
-    if (kind === "module") { if (e.hasAttribute("async")) { runModule(e, e.text); return 3; } return 2; }
-    if (src === null) { execute(e, e.text, $.pageUrl()); return 0; }
-    if (!e.src) { fire(e, "error"); return 0; }
-    if (e.hasAttribute("async")) { loadScript(e, false); return 3; }
-    return e.hasAttribute("defer") ? 2 : 1;
-  },
+  script(e) { return reach(document, e); }, blocked() { return of(document).parser.blocked; }, late() { return of(document).parser.late.shift() ?? null; },
   src(e) { return e.src; }, isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },
-  run(e, ok, text, url) { if (!ok) { fire(e, "error"); return; } execute(e, text, url); fire(e, "load"); },
+  run(e, ok, text, url) { const p = readerIn(document); if (p) p.blocked = null; during(document, () => { if (!ok) { fire(e, "error"); return; } execute(e, text, url); fire(e, "load"); }); },
   /** Brings what the parser has made to life. */
-  grown() { if (registry.size) for (const [name, d] of registry) for (const e of $.call($.queryAll, document, d.local === name ? name : `${d.local}[is="${name}"]`)) queueUpgrade(e); },
-  parsed() { for (const e of $.call($.queryAll, document, "img")) if (!pictures.has(e)) loadImage(e); for (const e of $.call($.queryAll, document, "link[rel~=stylesheet]")) if (!of(e).got) loadLink(e); for (const e of $.call($.queryAll, document, "iframe")) loadFrame(e); for (const e of $.call($.queryAll, document, "[autofocus]")) { setFocus(e); break; } },
-  stage(s) { stage = s; fire(document, "readystatechange"); if (s === "interactive") return; },
+  grown() { rootTemplates(); if (registry.size) for (const [name, d] of registry) for (const e of $.call($.queryAll, document, d.local === name ? name : `${d.local}[is="${name}"]`)) queueUpgrade(e); },
+  parsed() { of(document).parser.over = true; $.call($.pEnd, document); settleIn(document); for (const e of $.call($.queryAll, document, "[autofocus]")) { setFocus(e); break; } },
+  stage(s) { setStageOf(document, s); },
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
   loaded() { stage = "complete"; fire(document, "readystatechange"); fire(window, "load"); fire(window, "pageshow", { persisted: false }, PageTransitionEvent); if (here().hash) toFragment(); },
   leave() { fire(window, "pagehide", { persisted: false }, PageTransitionEvent); fire(window, "unload"); },
@@ -732,7 +680,7 @@ const hooks = {
     const t = $.at(x, y) ?? document.documentElement;
     if (!t) return;
     if (t !== mouse.over) {
-      const old = mouse.over?.isConnected ? mouse.over : null, up = (e) => { const l = []; for (; e; e = e.parentElement) l.push(e); return l; }, a = up(old), b = up(t);
+      const old = mouse.over?.isConnected ? mouse.over : null, up = (e) => { const l = []; for (; e; e = above(e)) l.push(e); return l; }, a = up(old), b = up(t);
       mouse.over = t; $.hover(t);
       if (old) { point("pointerout", old, x, y, { relatedTarget: t }); point("mouseout", old, x, y, { relatedTarget: t }); for (const e of a) if (!b.includes(e)) { point("pointerleave", e, x, y, { bubbles: false, relatedTarget: t }); point("mouseleave", e, x, y, { bubbles: false, relatedTarget: t }); } }
       point("pointerover", t, x, y, { relatedTarget: old }); point("mouseover", t, x, y, { relatedTarget: old });
@@ -748,7 +696,7 @@ const hooks = {
     const init = { button, buttons: 1 << button, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
     point("pointerdown", t, x, y, init);
     if (!point("mousedown", t, x, y, init)) return;
-    let f = t; while (f && !canFocus(f)) f = f.parentElement;
+    let f = t; while (f && !canFocus(f)) f = above(f);
     const l = t.closest?.("label")?.control;
     if (f || !l) setFocus(f ?? null, { preventScroll: true });
     if (button === 0 && t.closest) { const l = t.closest("select"); if (l && !l.multiple && !(l.size > 1) && !disabledNow(l)) opened = chooser = l; }
@@ -758,7 +706,7 @@ const hooks = {
     const t = $.at(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
     $.press(null);
     point("pointerup", t, x, y, init); point("mouseup", t, x, y, init);
-    let c = mouse.down; while (c && !c.contains(t)) c = c.parentElement;
+    let c = mouse.down; const over = []; for (let e = t; e; e = above(e)) over.push(e); while (c && !over.includes(c)) c = above(c);
     mouse.down = null;
     if (!c) return;
     if (button === 0) { point("click", c, x, y, init); if (mouse.count === 2) point("dblclick", c, x, y, init); } else { if (button === 2 && point("contextmenu", c, x, y, init)) asked = [x, y, c.closest?.("a[href], area[href]")?.href ?? "", c.localName === "img" ? c.currentSrc || c.src : ""]; if (point("auxclick", c, x, y, init) && button === 1) { const l = c.closest?.("a[href], area[href]"); if (l) $.go(l.href, "GET", "", "", false, true); } }
@@ -766,7 +714,7 @@ const hooks = {
   wheel(x, y, dx, dy, held) {
     const t = $.at(x, y) ?? document.documentElement;
     if (!fire(t, "wheel", { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held }, WheelEvent)) return;
-    for (let e = t; e && !isRoot(e); e = e.parentElement) { if (!/auto|scroll/.test($.call($.style, e, "overflow"))) continue; const a = $.call($.scrolled, e); scrollBox(e, a[0] + dx, a[1] + dy); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) return; }
+    for (let e = t; e && !isRoot(e); e = above(e)) { if (!/auto|scroll/.test($.call($.style, e, "overflow"))) continue; const a = $.call($.scrolled, e); scrollBox(e, a[0] + dx, a[1] + dy); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) return; }
     window.scrollBy(dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
