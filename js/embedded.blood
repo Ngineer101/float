@@ -3011,11 +3011,11 @@ class Request {
     init ??= {}; if (!isObj(init)) throw new TypeError("The options are not an object");
     const s = of(this), from = input instanceof Request ? of(input) : null, o = {};
     for (const k of ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window"]) { const v = init[k]; if (v === undefined) continue; o[k] = CHOICES[k] ? str(v) : v; if (CHOICES[k] && !CHOICES[k].includes(o[k])) throw new TypeError(`'${o[k]}' is not a valid ${k}`); }
-    if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(document), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
+    if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
     if (o.window !== undefined && o.window !== null) throw new TypeError("The window can only be null");
     Object.assign(s, { mode: from?.mode ?? "cors", credentials: from?.credentials ?? "same-origin", cache: from?.cache ?? "default", redirect: from?.redirect ?? "follow", referrer: from?.referrer ?? "about:client", referrerPolicy: from?.referrerPolicy ?? "", integrity: from?.integrity ?? "", keepalive: from?.keepalive ?? false, method: from?.method ?? "GET" });
     if (Object.keys(o).length) { if (s.mode === "navigate") s.mode = "same-origin"; s.referrer = "about:client"; s.referrerPolicy = ""; }
-    if (o.referrer !== undefined) { const r = str(o.referrer); if (r === "") s.referrer = ""; else { const p = $.url(r, baseOf(document), "UTF-8"); if (!p) throw new TypeError(`'${r}' is not a valid address`); s.referrer = p[0] === "about:client" || p[10] !== here().origin ? "about:client" : p[0]; } }
+    if (o.referrer !== undefined) { const r = str(o.referrer); if (r === "") s.referrer = ""; else { const p = $.url(r, baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`'${r}' is not a valid address`); s.referrer = p[0] === "about:client" || p[10] !== here().origin ? "about:client" : p[0]; } }
     if (o.referrerPolicy !== undefined) s.referrerPolicy = o.referrerPolicy;
     if (o.mode === "navigate") throw new TypeError("Only the browser navigates"); if (o.mode !== undefined) s.mode = o.mode;
     if (o.credentials !== undefined) s.credentials = o.credentials; if (o.cache !== undefined) s.cache = o.cache; if (s.cache === "only-if-cached" && s.mode !== "same-origin") throw new TypeError("'only-if-cached' is only for the same origin");
@@ -3051,7 +3051,7 @@ class Response {
   clone() { const s = of(this); if (usedUp(s)) throw new TypeError("The body has already been read"); const r = answerFrom(of(s.headers).list.map((p) => [...p]), { status: s.status, statusText: s.statusText, type: s.type, url: s.url, redirected: s.redirected }, of(s.headers).guard); twice(s, of(r)); return r; }
   static error() { return answerFrom([], { status: 0, type: "error" }); }
   static json(v, init = {}) { need(arguments, 1, "json"); const t = JSON.stringify(v); if (t === undefined) throw new TypeError("The value can't be written as JSON"); return setUp(Object.create(Response.prototype), init, $.bytes(t.toWellFormed()), "application/json"); }
-  static redirect(u, n = 302) { need(arguments, 1, "redirect"); const p = $.url(str(u), baseOf(document), "UTF-8"); if (!p) throw new TypeError(`'${u}' is not a valid address`); n = Number(n) & 0xffff; if (![301, 302, 303, 307, 308].includes(n)) throw new RangeError("This status doesn't lead elsewhere"); return answerFrom([["location", p[0], "location"]], { status: n }); }
+  static redirect(u, n = 302) { need(arguments, 1, "redirect"); const p = $.url(str(u), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`'${u}' is not a valid address`); n = Number(n) & 0xffff; if (![301, 302, 303, 307, 308].includes(n)) throw new RangeError("This status doesn't lead elsewhere"); return answerFrom([["location", p[0], "location"]], { status: n }); }
 }
 for (const k of ["status", "statusText", "headers", "type", "url", "redirected"]) Object.defineProperty(Response.prototype, k, { get() { return of(this)[k]; }, enumerable: true, configurable: true });
 mix(Response, body);
@@ -3066,7 +3066,7 @@ const local = (url, method = "GET", range = null) => {
 };
 const requestParts = (method, url, headers, body_, x) => { let range = null; for (let i = 0; i < headers.length; i += 2) if (lower(headers[i]) === "range") range = headers[i + 1]; const l = local(url, method, range); if (l) { queueTask(() => { x.head(l); if (!l.ok) return; if (l.bytes.byteLength) x.piece(l.bytes); x.over(""); }); return 0; } return askParts(method, url, noSite() ? [...headers, "float-opaque", "1"] : headers, body_, x); };
 /** Whether what runs here belongs to no site, so that all others are strangers to it. */
-const noSite = () => { const u = here(); return u.origin === "null" && u.protocol === "data:"; };
+const noSite = () => { if (nobody) return true; const u = here(); return u.origin === "null" && u.protocol === "data:"; };
 const markIn = (l, k) => { for (let i = 0; i < l.length; i += 2) if (l[i] === k) return l[i + 1]; return ""; };
 let lasting = 0;
 const fetch = function fetch(input, init = undefined) {
@@ -3117,7 +3117,10 @@ const parseJson = JSON.parse;
 const mimeIn = (v) => { const e = essence(v); if (!e) return null; const m = { e, charset: null }; for (const x of v.matchAll(/;[\t\n\r ]*([^=;]+)=("(?:[^"\\]|\\.)*"?|[^;]*)/g)) if (lower(x[1]) === "charset" && m.charset === null) { let c = x[2]; c = c[0] === '"' ? c.replace(/^"|"$/g, "").replace(/\\(.)/g, "$1") : c.trimEnd(); if (c) m.charset = c; } return m; };
 const xmlType = (e) => e === "text/xml" || e === "application/xml" || e.endsWith("+xml");
 /** The type of an answer: the last one named that makes sense, with the character set that goes with it. */
-const mimeOf = (h) => { const v = headerOf(h, "content-type"); if (v === null) return null; let out = null; for (const p of v.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) { const m = mimeIn(p); if (!m || m.e === "*/*") continue; if (m.charset === null && out?.e === m.e) m.charset = out.charset; out = m; } return out; };
+const mimeOf = (h) => mimeFrom(headerOf(h, "content-type"));
+/** The kind in headers as they came. */
+const mimeAt = (a) => { const l = []; for (let i = 0; i < a.headers.length; i += 2) if (lower(a.headers[i]) === "content-type") l.push(a.headers[i + 1]); return mimeFrom(l.length ? l.join(", ") : null); };
+const mimeFrom = (v) => { if (v === null) return null; let out = null; for (const p of v.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) { const m = mimeIn(p); if (!m || m.e === "*/*") continue; if (m.charset === null && out?.e === m.e) m.charset = out.charset; out = m; } return out; };
 const stillAsks = (s) => s.state === 3 || s.state === 4;
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() { super(); Object.assign(of(this), { state: 0, headers: newHeaders("request"), got: null, kind: "", ms: 0, creds: false, over: true, list: [], mime: undefined, up: new XMLHttpRequestUpload(own) }); }
@@ -3137,7 +3140,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     need(arguments, 2, "open"); method = byteText(method); url = str(url);
     if (viewOf(document) !== window) oops("InvalidStateError", "The page is gone.");
     if (!TOKEN.test(method)) oops("SyntaxError", `'${method}' is not a valid method.`); if (/^(connect|trace|track)$/i.test(method)) oops("SecurityError", `'${method}' is not allowed.`);
-    const p = $.url(url.toWellFormed(), baseOf(document), document.characterSet), s = of(this), sync = arguments.length > 2 && !wait; if (!p) oops("SyntaxError", `'${url}' is not a valid address.`);
+    const p = $.url(url.toWellFormed(), baseOf(docAtWork()), document.characterSet), s = of(this), sync = arguments.length > 2 && !wait; if (!p) oops("SyntaxError", `'${url}' is not a valid address.`);
     let at = p[0]; if (user !== undefined && user !== null || pass !== undefined && pass !== null) { const u = new URL(at); if (u.host) { if (user !== undefined && user !== null) u.username = str(user); if (pass !== undefined && pass !== null) u.password = str(pass); at = u.href; } }
     if (sync && !$.worker() && (s.ms || s.kind)) oops("InvalidAccessError", "A page can't wait for a request like this.");
     dropAsk(s.id); s.clock = undefined;
@@ -3624,7 +3627,7 @@ element("dir", class HTMLDirectoryElement extends HTMLElement { }, { flag: "comp
 element("marquee", class HTMLMarqueeElement extends HTMLElement { start() { } stop() { } }, { text: "behavior bgColor direction height width" });
 element("iframe", class HTMLIFrameElement extends HTMLElement {
   get contentWindow() { return frameOf(this)?.window ?? null; }
-  get contentDocument() { return frameOf(this)?.document ?? null; }
+  get contentDocument() { const f = frameOf(this); return f && !f.away ? f.document : null; }
   getSVGDocument() { return null; }
 }, { link: "src", text: "srcdoc name width height allow referrerPolicy loading align scrolling frameBorder marginHeight marginWidth", flag: "allowFullscreen", tokens: "sandbox" });
 element("canvas", class HTMLCanvasElement extends HTMLElement {
@@ -3747,7 +3750,7 @@ element("form", class HTMLFormElement extends HTMLElement {
   reset() { resetForm(this); }
   checkValidity() { return controlsOf(this).filter((e) => e.checkValidity && !e.checkValidity()).length === 0; }
   reportValidity() { return this.checkValidity(); }
-}, { text: "name target acceptCharset=accept-charset autocomplete rel", flag: "noValidate" });
+}, { tokens: "relList=rel", text: "rel name target acceptCharset=accept-charset autocomplete", flag: "noValidate" });
 const formTraps = { get(o, k) { if (typeof k === "string" && !(k in o)) { const i = indexOf(k); if (i >= 0) return o.elements[i]; return o.elements.namedItem(k) ?? undefined; } return Reflect.get(o, k, o); } };
 $.hide(HTMLFormElement.prototype, Symbol.iterator, function () { return [...this.elements][Symbol.iterator](); }, 5);
 
@@ -3860,6 +3863,7 @@ mix(HTMLInputElement, selection); mix(HTMLTextAreaElement, selection);
 for (const c of [HTMLProgressElement, HTMLMeterElement]) Object.defineProperty(c.prototype, "labels", Object.getOwnPropertyDescriptor(control, "labels"));
 
 /** The names and values a form sends. */
+const crumbUrl = (d) => d !== document && /^https?:/.test(of(d).url ?? "") ? of(d).url : undefined;
 const dirOf = (e) => e.matches(":dir(rtl)") ? "rtl" : "ltr";
 const entriesOf = (form, by) => {
   const out = [];
@@ -4262,7 +4266,7 @@ class Document extends Node {
   set title(v) { let t = $.call($.query, this, "title"); if (!t) { if (!this.head) return; t = this.createElement("title"); this.head.append(t); } t.textContent = v; }
   get dir() { return this.documentElement?.dir ?? ""; } set dir(v) { if (this.documentElement) this.documentElement.dir = v; }
   get lastModified() { const d = new Date(), p = (n) => str(n).padStart(2, "0"); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }
-  get cookie() { return this === document ? $.cookie() : ""; } set cookie(v) { if (this === document) $.cookie(str(v)); }
+  get cookie() { if (nobody) forbid(); if (!of(this).view && this !== document) return ""; return $.cookie(undefined, crumbUrl(this)); } set cookie(v) { if (nobody) forbid(); if (of(this).view || this === document) $.cookie(str(v), crumbUrl(this)); }
   get referrer() { return of(this).referrer ?? (this === document ? $.manners()[1] : ""); } get domain() { return location.hostname; } set domain(v) { }
   get readyState() { return this === document ? stage : of(this).stage ?? "complete"; } get hidden() { return false; } get visibilityState() { return "visible"; } get defaultView() { return this === document ? window : of(this).view ?? null; }
   get currentScript() { return this === document ? running : null; } get activeElement() { return (focused && seenFrom(this, focused)) ?? this.body ?? this.documentElement; } get scrollingElement() { return this.compatMode === "BackCompat" ? this.body : this.documentElement; }
@@ -4346,6 +4350,142 @@ class DOMParser { parseFromString(text, type) { type = str(type); const as = (d)
 class XMLSerializer { serializeToString(n) { need(arguments, 1, "serializeToString"); return toXml(nodeArg(n)); } }
 expose(Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer);
 $.protos({ "#document": HTMLDocument.prototype, "#xmldocument": XMLDocument.prototype, "#cdata": CDATASection.prototype });
+"## }
+
+pub fn kin_text() -> str { r##"// Windows in other processes: pages of other sites in frames, the page around this one, and windows
+// that this one has opened. They go by an address, and all they can do for each other is to pass
+// messages. The keeper says who has sent one; nobody can speak for another.
+
+/** Where this window stands: its own address, those of its parent, its top and its opener, its name, and some words on what it may do. */
+const family = (() => { const l = $.family(); return { own: l[0] ?? "", parent: l[1] ?? "", top: l[2] ?? "", opener: l[3] ?? "", name: l[4] ?? "", may: new Set((l[5] ?? "").split(" ")) }; })();
+/** Whether this page belongs to no site: a frame that its page has shut in, or one written into an address. */
+const nobody = family.may.has("nobody");
+/** The iframes whose pages are elsewhere, by number and by address. */
+const farOf = new Map(), farAt = new Map();
+let farIds = 0;
+const farWindows = new Map();
+const forbid = () => oops("SecurityError", "This window belongs to another site.");
+/** A window elsewhere, as much of it as other sites get to see. */
+const farWindow = (addr) => {
+  if (farWindows.has(addr)) return farWindows.get(addr);
+  const s = { addr, closed: false }, post = Object.freeze(function postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postFar(addr, v, to, moved); });
+  const steer = (u) => { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); steerFar(addr, p[0]); };
+  const place = new Proxy(Object.create(null), { get(o, k) { if (k === "replace") return (u) => steer(u); if (typeof k === "symbol" || k === "then") return undefined; return forbid(); }, set(o, k, v) { if (k !== "href") forbid(); steer(v); return true; }, has: forbid, ownKeys: forbid, getPrototypeOf: () => null, setPrototypeOf: () => false, defineProperty: forbid, deleteProperty: forbid, getOwnPropertyDescriptor: forbid });
+  const fns = { postMessage: post, close: () => { $.kin("close", [addr], [], []); }, focus: () => { $.kin("focus", [addr], [], []); }, blur: () => { } };
+  const w = new Proxy(Object.create(null), {
+    get(o, k) {
+      if (Object.hasOwn(fns, k)) return fns[k];
+      switch (k) {
+        case "window": case "self": case "frames": return w; case "closed": return s.closed; case "length": return 0; case "location": return place; case "opener": return null;
+        case "parent": return addr === family.parent && family.parent !== family.top ? farWindow(family.top) : w; case "top": return addr === family.parent ? farWindow(family.top) : w;
+        case "then": case Symbol.toStringTag: case Symbol.hasInstance: case Symbol.isConcatSpreadable: return undefined;
+      }
+      return forbid();
+    },
+    set(o, k, v) { if (k !== "location") forbid(); steer(v); return true; },
+    has(o, k) { if (/^(window|self|frames|closed|length|location|opener|parent|top|postMessage|close|focus|blur)$/.test(String(k))) return true; if (k === "then" || typeof k === "symbol") return false; return forbid(); },
+    ownKeys: () => [], getOwnPropertyDescriptor(o, k) { if (k === "then" || typeof k === "symbol") return undefined; return forbid(); }, getPrototypeOf: () => null, setPrototypeOf: (o, p) => p === null, isExtensible: () => true, preventExtensions: () => false, defineProperty: forbid, deleteProperty: forbid,
+  });
+  farWindows.set(addr, w); own.set(w, s);
+  return w;
+};
+const postFar = (addr, v, to, moved) => {
+  let list = []; if (isObj(to)) { list = movedIn(to); to = to.targetOrigin; } else list = movedIn(moved);
+  to = to === undefined ? "/" : str(to);
+  if (to !== "*") { to = to === "/" ? window.origin : $.url(to)?.[10]; if (!to) oops("SyntaxError", "The target is not an origin."); }
+  sendOut(addr, "", packUp(v, list), to);
+};
+const steerFar = (addr, url, method = "GET", body = "", type = "", policy = "") => { $.kin("steer", [addr, method, url, type, policy], [], [whole_(bytesOf(body))]); };
+/** The window that a message has come from. */
+const sourceAt = (addr) => { const e = farAt.get(addr); return e?.isConnected ? frameOf(e).window : farWindow(addr); };
+
+// Frames
+
+/** The document whose script is asking. */
+const docAtWork = () => { const w = $.caller(); return w !== window && own.get(w)?.frameOf ? own.get(own.get(w).frameOf).frame?.document ?? document : document; };
+/** What a frame may do, in words for the keeper; nothing when its page hasn't said. */
+const reins = (e) => { const v = e.getAttribute("sandbox"); if (v === null) return ""; return "sandbox " + lower(v).split(/[\t\n\f\r ]+/).filter((w) => /^allow-[a-z-]+$/.test(w)).join(" "); };
+const shutIn = (e) => { const r = reins(e); return nobody || r !== "" && !/ allow-same-origin( |$)/.test(r); };
+/** Has the keeper see to a frame's address. The page only gets to see what is of its own site; the rest gets a process of its own. */
+const fetchFrame = (e, method, url, type, body, given, f, done) => {
+  const s = of(e), id = s.farId ??= ++farIds;
+  farOf.set(id, e); s.answered = f; s.arrived = done;
+  $.kin("frame", [method, url, type, policyOf(e), e.name, reins(e), document.URL], [id, given ? 1 : 0], [whole_(bytesOf(body))]);
+};
+const goneFar = (id) => { const e = farOf.get(id); farOf.delete(id); if (!e) return; const s = of(e); farAt.delete(s.frame?.away); $.kin("gone", [], [id], []); if (s.frame) s.frame.away = ""; s.farId = undefined; $.call($.stranger, e, 0); };
+const sweepFar = () => { for (const [id, e] of farOf) if (!e.isConnected) goneFar(id); };
+/** The frame under a place that has its page elsewhere, and where that place is in it. */
+const farUnder = (x, y) => { if (!farAt.size) return null; const e = $.at(x, y); if (e?.localName !== "iframe" || !of(e).frame?.away) return null; return e; };
+const placeIn = (e, x, y) => { const r = rectOf(e), n = (k) => parseFloat($.call($.style, e, k)) || 0; return [x - r.left - n("border-left-width") - n("padding-left"), y - r.top - n("border-top-width") - n("padding-top")]; };
+let farHeld = null, farOver = null;
+const tellFar = (e, what, nums, words = []) => { $.kin("input", [what, ...words], [of(e).farId, ...nums], []); };
+/** Passes on what the user does in a frame whose page is elsewhere. */
+const passOn = (what, a) => {
+  if (!farAt.size) return false;
+  if (what === "key" || what === "keyUp" || what === "paste") {
+    if (focused?.localName !== "iframe" || !of(focused).frame?.away) return false;
+    if (what === "paste") tellFar(focused, what, [], [a[0]]); else tellFar(focused, what, [a[0], a[1]], [a[2], a[3], a[4] ?? ""]);
+    return true;
+  }
+  if (what === "leave") { if (farOver) tellFar(farOver, "leave", []); farOver = null; return false; }
+  if (!/^(move|down|up|wheel)$/.test(what)) return false;
+  const e = farHeld?.isConnected ? farHeld : farUnder(a[0], a[1]);
+  if (farOver && farOver !== e) { if (farOver.isConnected) tellFar(farOver, "leave", []); farOver = null; }
+  if (!e) return false;
+  if (what === "wheel") { const v = of(e).view_; if (!v || (a[3] === 0 || (a[3] < 0 ? v.y <= 0 : v.y + v.h >= v.tall - 1)) && (a[2] === 0 || (a[2] < 0 ? v.x <= 0 : v.x + v.w >= v.wide - 1))) return false; }
+  if (what === "move" && farOver !== e) hooks.move(a[0], a[1], 0, {});
+  farOver = e;
+  if (what === "down") { farHeld = e; if (focused !== e) setFocus(e, { preventScroll: true }); } else if (what === "up") farHeld = null;
+  tellFar(e, what, [...placeIn(e, a[0], a[1]), ...a.slice(2)]);
+  return true;
+};
+
+// Windows that this one opens
+
+/** Those that go by a name. */
+const popups = new Map();
+let touchedAt = -1e9;
+const openWindow = (u = "", name = "", features = "") => {
+  u = str(u); name = str(name ?? ""); features = lower(str(features ?? ""));
+  const url = u === "" ? "about:blank" : $.url(u, baseOf(document), document.characterSet)?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`), key = lower(name);
+  const has = (w) => { const m = new RegExp(`(?:^|[\\s,])${w}(?:\\s*=\\s*([^\\s,]*))?(?=$|[\\s,])`).exec(features); return !!m && !/^(0|no|false)$/.test(m[1] ?? "yes"); }, bare = has("noreferrer"), lone = bare || has("noopener");
+  if (key === "_self" || key === "_parent" || key === "_top") { if (u !== "") navigate(document.documentElement, key, url); return key === "_self" ? window : window[key.slice(1)]; }
+  if (name && key !== "_blank") {
+    const e = $.call($.queryAll, document, "iframe").find((e) => e.name === name); if (e) { if (u !== "") goFrame(e, url); return e.contentWindow; }
+    const w = popups.get(name); if (w && !own.get(w).closed) { if (u !== "") steerFar(own.get(w).addr, url); return lone ? null : w; }
+  }
+  if (/^javascript:/.test(url)) return null;
+  if (lone || !$.far()) { $.go(url, "GET", "", "", false, true, bare ? "no-referrer" : ""); return null; }
+  if (family.may.has("sandbox") && !family.may.has("allow-popups") || !family.may.has("popups") && $.clock() - touchedAt > 5000) { $.log(`${url} was not opened: nobody asked for a window`); return null; }
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+  $.kin("open", [id, url, key === "_blank" ? "" : name, $.manners()[0]], [], []);
+  const w = farWindow(`${family.own.replace("/", "_")}.${id}/1`);
+  if (name && key !== "_blank") popups.set(name, w);
+  return w;
+};
+
+/** What the keeper passes on, from windows elsewhere or about them. */
+const kin = (what, words, nums, parts) => {
+  const e = nums.length ? farOf.get(nums[0]) : null, s = e && of(e);
+  switch (what) {
+    case "post": { const [from, origin, key, text] = words, m = comeIn(from, text, parts), door = doors.get(`${from}:${key}`); if (door) deliver(door, m); else if (key === "" && !$.worker()) handOver(window, m, { origin, source: sourceAt(from) }); return; }
+    case "answer": { if (!s?.answered) return; const f = s.answered; if (s.frame) { farAt.delete(s.frame.away); s.frame.away = ""; } $.call($.stranger, e, 0); f(nums[1] === 0 ? { ok: false, why: words[1] ?? "" } : { ok: true, status: nums[1], url: words[0], headers: words.slice(1), bytes: parts[0] }); return; }
+    case "away": { if (!s) return; const f = frameOf(e); if (!f) return; farAt.delete(f.away); f.away = words[0]; farAt.set(words[0], e); s.view_ = null; f.document = frameDoc("", "text/html", "about:blank", f.window); $.call($.setFrame, e, null, ""); $.call($.stranger, e, nums[0]); return; }
+    case "loaded": { if (!s?.arrived) return; s.arrived(); return; }
+    case "view": if (s) s.view_ = { y: nums[1], tall: nums[2], x: nums[3], wide: nums[4], w: nums[5], h: nums[6] }; return;
+    case "cursor": if (s) s.cursor_ = words[0]; return;
+    case "menu": if (s) { const r = rectOf(e), o = placeIn(e, 0, 0); farMenu = { id: nums[0], list: [nums[1] - o[0], nums[2] - o[1], nums[3], nums[4], nums[5], ...words] }; } return;
+    case "context": if (s) { const o = placeIn(e, 0, 0); asked = [nums[1] - o[0], nums[2] - o[1], words[0], words[1]]; } return;
+    case "closed": { const w = farWindows.get(words[0]); if (w) own.get(w).closed = true; return; }
+    case "storage": { const [url, ...l] = words, was = new Map(of(localStorage).map), now = new Map(); for (let i = 0; i < l.length; i += 2) now.set(l[i], l[i + 1]); of(localStorage).map = now;
+      const tell = (key, oldValue, newValue) => queueTask(() => fire(window, "storage", { key, oldValue, newValue, url, storageArea: localStorage }, StorageEvent));
+      if (was.size && !now.size) { tell(null, null, null); return; }
+      for (const [k, v] of was) if (!now.has(k)) tell(k, v, null); for (const [k, v] of now) if (was.get(k) !== v) tell(k, was.get(k) ?? null, v); return; }
+    case "channel": { const m = comeIn("", words[1], parts); for (const c of channels) if (c.name === words[0]) queueTask(() => { if (channels.has(c)) handOver(c, m, { origin: window.origin }); }); return; }
+    case "blur": if (focused) setFocus(null); return;
+  }
+};
+let farMenu = null, farChoice = 0;
 "## }
 
 pub fn messages_text() -> str { r##"// Messages: values that leave for another place, ports, and workers
@@ -4471,8 +4611,8 @@ const movedIn = (o) => { if (o === undefined || o === null) return []; if (!isOb
 const postTo = (w, v, to, moved, origin) => {
   let list = []; if (isObj(to)) { list = movedIn(to); to = to.targetOrigin; } else list = movedIn(moved);
   to = to === undefined ? "/" : str(to); let only = null;
-  if (to !== "*") { only = to === "/" ? location.origin : $.url(to)?.[10]; if (!only) oops("SyntaxError", `'${to}' is not an origin.`); }
-  const m = packUp(v, list); queueTask(() => { if (only !== null && origin() !== only) return; handOver(w, m, { origin: location.origin, source: window }); });
+  if (to !== "*") { only = to === "/" ? window.origin : $.url(to)?.[10]; if (!only) oops("SyntaxError", `'${to}' is not an origin.`); }
+  const m = packUp(v, list), source = $.caller(); queueTask(() => { if (only !== null && origin() !== only) return; handOver(w, m, { origin: window.origin, source }); });
 };
 /** Hands a packed message to a target as an event. */
 const handOver = (target, m, init = {}) => { let x; try { x = unpack(m); } catch { fire(target, "messageerror", { ...init, data: null }, MessageEvent); return; } const e = new MessageEvent("message", { ...init, ports: x.ports }); of(e).more.data = x.data; of(e).trusted = true; dispatch(target, e); };
@@ -4493,7 +4633,7 @@ const deliver = (core, m) => {
 };
 const readPort = (core) => { if (!core.on || core.over || !core.port || !core.queue.length) return; handOver(core.port, core.queue.shift()); };
 /** Sends a message to another process, leaving doors open for the ports in it. */
-const sendOut = (way, key, m) => {
+const sendOut = (way, key, m, to = "*") => {
   const cores = m.cores.map((c) => {
     const k = `${$.worker() ? "w" : "p"}${++doorId}`, far = { ...newCore(), away: way, key: k };
     if (c.away !== null) { doors.set(`${c.away}:${c.key}`, far); doors.set(`${way}:${k}`, c); }
@@ -4503,7 +4643,7 @@ const sendOut = (way, key, m) => {
   });
   const parts = [], notes = m.parts.map((x) => { if (!(x instanceof Blob) && !(x instanceof ArrayBuffer)) uncloned("This object can't go to another process."); parts.push(bytesIn(x)); return 0; });
   const out = [way, key, JSON.stringify([m.root, m.nodes, cores, m.ports, notes.length]), parts], early = way && workers.get(way)?.early;
-  if (early) early.push(out); else $.post(...out);
+  if (typeof way === "string") $.kin("post", [way, to, key, out[2]], [], parts); else if (early) early.push(out); else $.post(...out);
 };
 const comeIn = (way, text, parts) => { const [root, nodes, keys, ports] = JSON.parse(text); return { root, nodes, parts, ports, cores: keys.map((k) => { const c = newCore(); c.twin = { ...newCore(), away: way, key: k }; doors.set(`${way}:${k}`, c); return c; }) }; };
 
@@ -4525,7 +4665,7 @@ const channels = new Set();
 class BroadcastChannel extends EventTarget {
   constructor(n) { super(); need(arguments, 1, "BroadcastChannel"); of(this).name = str(n); channels.add(this); }
   get name() { return of(this).name; }
-  postMessage(v) { need(arguments, 1, "postMessage"); if (!channels.has(this)) oops("InvalidStateError", "The channel is closed."); const m = packUp(v); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => { if (channels.has(c)) handOver(c, { ...m, cores: [] }, { origin: here().origin }); }); }
+  postMessage(v) { need(arguments, 1, "postMessage"); if (!channels.has(this)) oops("InvalidStateError", "The channel is closed."); const m = packUp(v); $.kin("channel", [this.name, JSON.stringify([m.root, m.nodes, [], m.ports])], [], m.parts.map((x) => bytesIn(x))); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => { if (channels.has(c)) handOver(c, { ...m, cores: [] }, { origin: here().origin }); }); }
   close() { channels.delete(this); }
 }
 handlers(BroadcastChannel.prototype, ["message", "messageerror"]);
@@ -4555,7 +4695,7 @@ const hire = (url, options, shared, x) => {
   return id;
 };
 const askWhole = (method, url, headers, body_, f) => { const l = local(url); if (l) { queueTask(() => f(l)); return; } ask(method, url, headers, body_, f, true, false); };
-const workerUrl = (u) => { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); return p[0]; };
+const workerUrl = (u) => { const p = $.url(str(u), baseOf(docAtWork()), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); return p[0]; };
 class Worker extends EventTarget {
   constructor(url, options = {}) {
     super(); need(arguments, 1, "Worker"); const s = of(this); url = workerUrl(url); options ??= {};
@@ -6057,12 +6197,12 @@ const frameOf = (e) => {
   const s = of(e);
   if (s.frame) return s.frame;
   const w = Object.create(EventTarget.prototype), f = s.frame = { window: w, document: null, url: "about:blank" };
-  const place = { get href() { return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
-  ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
+  const place = { get href() { if (f.away) forbid(); return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
+  ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { if (f.away) forbid(); try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
-    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
+    get document() { if (f.away) forbid(); return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window.top; }, get frameElement() { if (f.away) forbid(); return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, get origin() { if (f.away) forbid(); return window.origin; }, opener: null,
     get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, get scrollX() { return $.call($.scrolled, e)[0]; }, get scrollY() { return $.call($.scrolled, e)[1]; }, get pageXOffset() { return $.call($.scrolled, e)[0]; }, get pageYOffset() { return $.call($.scrolled, e)[1]; },
-    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(v, to = undefined, moved = undefined) { postTo(w, v, to, moved, () => { try { return new URL(f.url).origin; } catch { return location.origin; } }); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
+    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); if (f.away) { postFar(f.away, v, to, moved); return; } postTo(w, v, to, moved, () => { try { return new URL(f.url).origin; } catch { return location.origin; } }); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
   }));
   for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
@@ -6097,25 +6237,37 @@ const goFrame = (e, url, method = "GET", body = "", type = "") => {
   const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); };
   url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
   if (/^javascript:/.test(url)) { frameOf(e); queueTask(done); return; }
-  if (/^about:/.test(url)) { const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
+  if (/^about:/.test(url) && $.far() && shutIn(e)) { frameOf(e); fetchFrame(e, "GET", url, "text/html", "", true, () => { }, done); return; }
+  if (/^about:/.test(url)) { if (s.farId) goneFar(s.farId); const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
-  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, (a) => {
+  const shown = (a) => {
     if (s.turn !== turn || !e.isConnected) return;
     const to = a.ok ? $.url(a.url) : null;
-    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), headerIn(a, "content-type") || "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const type = mimeAt(a), kind = type?.e ?? "", hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), type ? type.e + (type.charset ? "; charset=" + type.charset : "") : "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
     done();
-  }, false);
+  };
+  if ($.far()) {
+    const own_ = /^blob:/.test(url) ? local(url) : null, shut = shutIn(e);
+    if (own_ && !shut) { queueTask(() => shown(own_)); return; }
+    fetchFrame(e, method, url, own_ ? headerIn(own_, "content-type") : type, own_ ? own_.bytes : body, !!own_, shown, done); return;
+  }
+  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, shown, false);
 };
 /** Takes the page, or the frame that a target names, to an address. */
 const navigate = (from, target, url, method = "GET", body = "", type = "", policy = "") => {
   const view = viewOf(from), own_ = of(view).frameOf, name = lower(target ?? "");
   let frame = own_;
-  if (name === "_top") frame = undefined; else if (name === "_parent") frame = own_ && of(viewOf(own_)).frameOf;
+  if (name === "_top") { frame = undefined; if (family.top) { steerFar(family.top, url, method, body, type, policy); return; } } else if (name === "_parent") { frame = own_ && of(viewOf(own_)).frameOf; if (!own_ && family.parent) { steerFar(family.parent, url, method, body, type, policy); return; } }
   else if (target && name !== "_self" && name !== "_blank") frame = [...$.call($.queryAll, document, "iframe")].find((e) => e.name === target) ?? null;
+  if ((frame === null || name === "_blank") && !/^javascript:/i.test(url)) {
+    const rel = lower(from.getAttribute?.("rel") ?? "").split(/[\t\n\f\r ]+/), bare = rel.includes("noreferrer"), lone = bare || rel.includes("noopener") || name === "_blank" && !rel.includes("opener");
+    if (method === "GET") openWindow(url, target, bare ? "noreferrer" : lone ? "noopener" : "");
+    else { const w = openWindow("about:blank", name === "_blank" ? "" : target); if (w) steerFar(own.get(w).addr, url, method, body, type, policy); }
+    return;
+  }
   if (frame) { goFrame(frame, url, method, body, type); return; }
   if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
-  if (name === "_blank" || frame === null) { if (method === "GET") { $.go(url, "GET", "", "", false, true); return; } }
-  else if (method === "GET") { goTo(url, false, policy); return; }
+  if (method === "GET") { goTo(url, false, policy); return; }
   $.go(url, method, body, type, false);
 };
 /** Whether frames in a document are still on their way, and who wants to know when they aren't. */
@@ -6126,7 +6278,8 @@ const afterFrames = (d, f) => { if (framesPending(d)) frameWaiters.push({ d, f }
 const loadFrame = (e) => {
   const s = of(e);
   s.pending = true;
-  if (e.hasAttribute("srcdoc")) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => { fire(e, "load"); frameDone(e); }); }); return; }
+  if (e.hasAttribute("srcdoc") && $.far() && shutIn(e)) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); fetchFrame(e, "GET", "about:srcdoc", "text/html;charset=utf-8", e.getAttribute("srcdoc"), true, () => { }, () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); }); return; }
+  if (e.hasAttribute("srcdoc")) { if (s.farId) goneFar(s.farId); const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => { fire(e, "load"); frameDone(e); }); }); return; }
   frameOf(e);
   goFrame(e, e.getAttribute("src") ?? "");
 };
@@ -6299,8 +6452,8 @@ const functions = {
   matchMedia(q) { const m = Object.create(MediaQueryList.prototype); of(m).media = str(q).trim().toLowerCase(); of(m).was = m.matches; mediaLists.add(m); return m; },
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
   alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
-  postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postTo(window, v, to, moved, () => location.origin); },
-  open(u = "", name = "_blank") { if (u) navigate(document.documentElement, name || "_blank", $.url(str(u), baseOf(document))?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`)); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
+  postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postTo(window, v, to, moved, () => window.origin); },
+  open(u = "", name = undefined, features = undefined) { return openWindow(u, name, features); }, close() { if (family.opener || family.may.has("opened")) $.kin("close", [family.own], [], []); }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
 /** Scrolls as someone would: the innermost thing that can still go that way, then the page unless it says not to. */
 const scrollFrom = (t, dx, dy) => {
@@ -6335,7 +6488,7 @@ const customElements = new CustomElementRegistry();
 of(customElements).doc = () => document;
 const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-\uffff\w-]/g, (c, i) => c === "\0" ? "\ufffd" : c.length === 2 ? `-\\${c.charCodeAt(1).toString(16)} ` : /[\x01-\x1f\x7f\d]/.test(c) ? `\\${c.charCodeAt(0).toString(16)} ` : "\\" + c); }, supports(a, b = undefined) { if (b !== undefined) return (known.has(lower(str(a))) || str(a).startsWith("--")) && $.supports(str(a), str(b)); const m = /^\(?\s*([\w-]+)\s*:\s*([^)]*(?:\([^)]*\))?[^)]*)\)?$/.exec(str(a)); return m ? CSS.supports(m[1], m[2]) : false; }, registerProperty() { }, px: (v) => ({ value: v, unit: "px", toString: () => v + "px" }) };
 {
-  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, localStorage: storage($.stored(true), () => $.store(true, [...of_(0)].flat())), sessionStorage: storage($.stored(false), () => $.store(false, [...of_(1)].flat())), indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: location.origin, crossOriginIsolated: false, clientInformation: null, name: "", status: "", closed: false, opener: null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: window, parent: window, frames: window, event: undefined };
+  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, localStorage: storage($.stored(true), () => $.store(true, [...of_(0)].flat())), sessionStorage: storage($.stored(false), () => $.store(false, [...of_(1)].flat())), indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
   function of_(i) { return i === 0 ? own.get(kept[0]).map : own.get(kept[1]).map; }
   const kept = [fixed.localStorage, fixed.sessionStorage].map((p) => p);
   delete fixed.indexedDB;
@@ -6345,6 +6498,7 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
+  if (nobody) for (const k of ["localStorage", "sessionStorage"]) Object.defineProperty(window, k, { get() { return oops("SecurityError", "This page belongs to no site, so nothing can be kept for it."); }, set: undefined, enumerable: true, configurable: true });
   Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: $.worker() > 0 });
 }
 
@@ -6370,7 +6524,7 @@ const focusables = () => tabScope([...$.call($.nKids, document, false)], focused
 let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
 const hooks = {
-  tick, jobs() { $.jobs(); },
+  tick(...a) { if (farOf.size) sweepFar(); return tick(...a); }, jobs() { $.jobs(); },
   answer(id, ok, status, text, url, headers) { const x = asks.get(id); if (!ok) asks.delete(id); x?.head({ ok, status, text, url, headers }); },
   piece(id, b) { asks.get(id)?.piece(b); }, ended(id, why) { const x = asks.get(id); asks.delete(id); x?.over(why); },
   opened(id, name) { sockets.get(id)?.opened(name); }, said(id, v) { sockets.get(id)?.said(v); }, hungUp(id, code, why, clean) { const x = sockets.get(id); sockets.delete(id); x?.shut(code, why, clean); },
@@ -6446,7 +6600,11 @@ const hooks = {
     scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
+  kin,
   input(what, a) {
+    if (what === "down" || what === "key") touchedAt = $.clock();
+    if (what === "blur") { if (focused) setFocus(null); return true; }
+    if (passOn(what, a)) return true;
     const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
     Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
     const held = { ...keysHeld };
@@ -6460,6 +6618,7 @@ const hooks = {
   },
   cursor() {
     const e = mouse.over;
+    if (farOver?.isConnected && of(farOver).cursor_) return of(farOver).cursor_;
     if (!e?.isConnected) return "default";
     const c = $.call($.style, e, "cursor");
     if (c && c !== "auto") return c;
@@ -6508,8 +6667,8 @@ const hooks = {
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */
-  menu() { const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
-  choose(i) { const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
+  menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
+  choose(i) { if (farChoice) { $.kin("choose", [], [farChoice, i], []); farChoice = 0; return; } const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },

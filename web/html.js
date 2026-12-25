@@ -399,7 +399,7 @@ element("dir", class HTMLDirectoryElement extends HTMLElement { }, { flag: "comp
 element("marquee", class HTMLMarqueeElement extends HTMLElement { start() { } stop() { } }, { text: "behavior bgColor direction height width" });
 element("iframe", class HTMLIFrameElement extends HTMLElement {
   get contentWindow() { return frameOf(this)?.window ?? null; }
-  get contentDocument() { return frameOf(this)?.document ?? null; }
+  get contentDocument() { const f = frameOf(this); return f && !f.away ? f.document : null; }
   getSVGDocument() { return null; }
 }, { link: "src", text: "srcdoc name width height allow referrerPolicy loading align scrolling frameBorder marginHeight marginWidth", flag: "allowFullscreen", tokens: "sandbox" });
 element("canvas", class HTMLCanvasElement extends HTMLElement {
@@ -522,7 +522,7 @@ element("form", class HTMLFormElement extends HTMLElement {
   reset() { resetForm(this); }
   checkValidity() { return controlsOf(this).filter((e) => e.checkValidity && !e.checkValidity()).length === 0; }
   reportValidity() { return this.checkValidity(); }
-}, { text: "name target acceptCharset=accept-charset autocomplete rel", flag: "noValidate" });
+}, { tokens: "relList=rel", text: "rel name target acceptCharset=accept-charset autocomplete", flag: "noValidate" });
 const formTraps = { get(o, k) { if (typeof k === "string" && !(k in o)) { const i = indexOf(k); if (i >= 0) return o.elements[i]; return o.elements.namedItem(k) ?? undefined; } return Reflect.get(o, k, o); } };
 $.hide(HTMLFormElement.prototype, Symbol.iterator, function () { return [...this.elements][Symbol.iterator](); }, 5);
 
@@ -635,6 +635,7 @@ mix(HTMLInputElement, selection); mix(HTMLTextAreaElement, selection);
 for (const c of [HTMLProgressElement, HTMLMeterElement]) Object.defineProperty(c.prototype, "labels", Object.getOwnPropertyDescriptor(control, "labels"));
 
 /** The names and values a form sends. */
+const crumbUrl = (d) => d !== document && /^https?:/.test(of(d).url ?? "") ? of(d).url : undefined;
 const dirOf = (e) => e.matches(":dir(rtl)") ? "rtl" : "ltr";
 const entriesOf = (form, by) => {
   const out = [];
@@ -1037,7 +1038,7 @@ class Document extends Node {
   set title(v) { let t = $.call($.query, this, "title"); if (!t) { if (!this.head) return; t = this.createElement("title"); this.head.append(t); } t.textContent = v; }
   get dir() { return this.documentElement?.dir ?? ""; } set dir(v) { if (this.documentElement) this.documentElement.dir = v; }
   get lastModified() { const d = new Date(), p = (n) => str(n).padStart(2, "0"); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }
-  get cookie() { return this === document ? $.cookie() : ""; } set cookie(v) { if (this === document) $.cookie(str(v)); }
+  get cookie() { if (nobody) forbid(); if (!of(this).view && this !== document) return ""; return $.cookie(undefined, crumbUrl(this)); } set cookie(v) { if (nobody) forbid(); if (of(this).view || this === document) $.cookie(str(v), crumbUrl(this)); }
   get referrer() { return of(this).referrer ?? (this === document ? $.manners()[1] : ""); } get domain() { return location.hostname; } set domain(v) { }
   get readyState() { return this === document ? stage : of(this).stage ?? "complete"; } get hidden() { return false; } get visibilityState() { return "visible"; } get defaultView() { return this === document ? window : of(this).view ?? null; }
   get currentScript() { return this === document ? running : null; } get activeElement() { return (focused && seenFrom(this, focused)) ?? this.body ?? this.documentElement; } get scrollingElement() { return this.compatMode === "BackCompat" ? this.body : this.documentElement; }

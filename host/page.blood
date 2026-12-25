@@ -31,6 +31,7 @@ pub layer Caged(line: view std.sync.Mutex<Line>): float.page.Web needs { std.sys
     fn hire(id: u32, url: str, name: str, mode: u32, text: str, parts: Vec<Vec<u8>>) -> bool { let m = msg('H'); m.num(id.to_f64()); m.text(url); m.text(name); m.num(mode.to_f64()); m.text(text); m.num(parts.len().to_f64()); for p in parts { m.bytes(p) }; line.with { mut l => l.wire.say(move m) }; true }
     fn dismiss(id: u32) { let m = msg('V'); m.num(id.to_f64()); line.with { mut l => l.wire.say(move m) } }
     fn post(way: u32, key: str, text: str, parts: Vec<Vec<u8>>) { let m = msg('O'); m.num(way.to_f64()); m.text(key); m.text(text); m.num(parts.len().to_f64()); for p in parts { m.bytes(p) }; line.with { mut l => l.wire.say(move m) } }
+    fn kin(what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) { let m = kin(what, words, nums, parts); line.with { mut l => l.wire.say(move m) } }
     fn bake(lines: Vec<str>) -> str {
         let m = msg('C')
         m.texts(lines)
@@ -92,7 +93,8 @@ fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: s
     let before = g.whole()
     let state = g.text()
     let y = g.num()
-    let tab = float.tab.show(answer, float.tab.Setting { screen, faces: move faces, net: float.net.Net { far: true }, kept, session })
+    let family = g.texts()
+    let tab = float.tab.show(answer, float.tab.Setting { screen, faces: move faces, net: float.net.Net { far: true }, kept, session, family })
     tab.paced = true
     tab.place(before, state)
     tab.bake(true)
@@ -116,7 +118,7 @@ fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: s
 }
 
 /// Files that go along with a message.
-priv fn Got.parts(mut g: Got) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for _ in 0..g.whole() { if g.at >= g.b.len() { break }; out.push(g.bytes()) }; out }
+pub fn Got.parts(mut g: Got) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for _ in 0..g.whole() { if g.at >= g.b.len() { break }; out.push(g.bytes()) }; out }
 
 /// Runs a worker: a page that nobody sees, with another global object.
 fn toil(line: std.sync.Mutex<Line>, mut g: Got, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
@@ -173,6 +175,17 @@ fn handle(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told, mu
             m.text(tab.find(word, g.num()))
             line.with { mut l => l.wire.say(move m) }
         },
+        '>' => { let what = g.text(); let words = g.texts(); let nums = g.nums(); tab.kin(what, words, nums, g.parts()) },
+        'W' => {
+            // What a frame of the page looks like, whose own page is elsewhere.
+            let id = g.whole().to_u32()
+            let w = g.whole()
+            let h = g.whole()
+            let at: Vec<f64> = [id.to_f64(), g.num(), g.num(), g.num(), g.num(), w.to_f64(), h.to_f64()]
+            let px = g.bytes()
+            if w > 0 && h > 0 && w <= 16384 && h <= 16384 && px.len() == w * h * 4 { tab.vm.world[0].page.pictured(id, w, h, move px); tab.kin("view", [], at, []) }
+            line.with { mut l => l.wire.say(kin("shown", [], [id.to_f64()], [])) }
+        },
         'Q' => {
             tab.leave()
             told.lines = tab.vm.console.len()
@@ -218,6 +231,7 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
     if tab.take_going() is .Some(a) { let x = msg('G'); x.ask(a); x.flag(replacing); list.push(move x) }
     if told.ready {
         tab.refresh()
+        for x in tab.vm.world[0].page.resized_strangers() { list.push(kin("size", [], [x.0.to_f64(), x.1, x.2], [])) }
         let p = tab.page()
         let look = look_of(p)
         if look != told.look {

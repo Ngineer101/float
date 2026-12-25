@@ -190,7 +190,8 @@ fn head_bytes(a: float.page.Ask, u: float.url.Url) -> Vec<u8> {
         for c: u32 in h.1.chars() { if c is 10 | 13 | 0 { fine = false } }
         if !fine { continue }
         put(mut out, "${h.0}: ")
-        for c: u32 in h.1.chars() { out.push((c & 255).to_u8()) }
+        // Cookies are kept as text, other headers as the bytes they are made of.
+        if k == "cookie" { put(mut out, h.1) } else { for c: u32 in h.1.chars() { out.push((c & 255).to_u8()) } }
         put(mut out, "\r\n")
     }
     put(mut out, if ranged { "Accept-Encoding: identity\r\n" } else if u.scheme == "https" { "Accept-Encoding: gzip, deflate, br, zstd\r\n" } else { "Accept-Encoding: gzip, deflate\r\n" })
@@ -446,11 +447,40 @@ fn whole(p: std.sync.Shared<std.sync.Mutex<Lines>>, a: float.page.Ask) -> float.
     out
 }
 
+/// The kind that counts among those given: the last one that makes sense.
+fn kind_of(given: str) -> str {
+    let out = ""
+    let b: [u8] = given
+    let from: u64 = 0
+    let quoted = false
+    for i in 0..b.len() + 1 {
+        if i < b.len() {
+            if b[i] == 34 { quoted = !quoted }
+            if quoted || b[i] != 44 { continue }
+        }
+        let one = given[from..i].trim()
+        let kind = float.page.plain_kind(one)
+        if kind.contains("/") && kind != "*/*" {
+            // Naming the same kind again doesn't take back what it was said to be written in.
+            if !(one.contains(";") == false && float.page.plain_kind(out) == kind) { out = one.clone() }
+        }
+        from = i + 1
+    }
+    if out.is_empty() { given.clone() } else { out }
+}
+
+test "the kind among several" {
+    assert kind_of("application/json, text/html; charset=utf-8") == "text/html; charset=utf-8"
+    assert kind_of("text/html;charset=gbk, text/html") == "text/html;charset=gbk"
+    assert kind_of("text/html, */*") == "text/html"
+    assert kind_of("nonsense") == "nonsense"
+}
+
 /// An answer without its body.
 fn Reply.head(r: Reply, url: str) -> float.page.Answer {
     let out = float.page.Answer { url: url.clone(), status: r.status, headers: r.headers.clone() }
     out.headers.push(("float-text", r.text.clone()))
-    out.kind = out.header("content-type")
+    out.kind = kind_of(out.header("content-type"))
     out
 }
 

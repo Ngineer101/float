@@ -199,7 +199,7 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
         let now = now_ms()
         let next = o.desk.with { mut d => d.net.ready(mut t, now) }
         let .Some(a) = next else {
-            if t.done is .Some(d) { o.whole(room, id, d); return }
+            if t.done is .Some(d) { o.whole(room, id, t.marked(d)); return }
             continue
         }
         if !is_web(a.url) {
@@ -210,7 +210,8 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
         let r = open(o.pool, a) catch { e => { o.whole(room, id, float.page.failed(a.url, e.why)); return } }
         let got = r.head(a.url)
         o.desk.with { mut d => { d.net.arrived(mut t, a, got.clone(), now, false); if got.status is 301 | 302 | 303 | 307 | 308 && a.method == "GET" { d.net.keep(a, got, now) } } }
-        let .Some(d) = t.done else { o.rest(move r); continue }
+        let .Some(done) = t.done else { o.rest(move r); continue }
+        let d = t.marked(done)
         if d.status == 0 || is_blank(d) || (got.status == 304 && d.status != 304) { finished(o.pool, move r); o.whole(room, id, d); return }
         o.report(room, id, .Head { answer: d.clone() })
         let keep: Vec<u8> = []

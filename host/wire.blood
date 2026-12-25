@@ -30,6 +30,17 @@ pub fn Msg.answer(mut m: Msg, a: float.page.Answer) {
     m.text(a.url); m.num(a.status.to_f64()); m.text(a.kind); m.pairs(a.headers); m.bytes(a.body); m.text(a.why)
 }
 
+/// Something about a window: a word for what it is, then what belongs to it.
+pub fn kin(what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) -> Msg {
+    let m = msg('>')
+    m.text(what)
+    m.texts(words)
+    m.nums(nums)
+    m.num(parts.len().to_f64())
+    for p in parts { m.bytes(p) }
+    m
+}
+
 /// The message as it goes over the wire.
 fn Msg.done(move m: Msg) -> std.bytes.Bytes {
     let Msg { b } = move m

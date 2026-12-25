@@ -122,11 +122,11 @@ class Request {
     init ??= {}; if (!isObj(init)) throw new TypeError("The options are not an object");
     const s = of(this), from = input instanceof Request ? of(input) : null, o = {};
     for (const k of ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window"]) { const v = init[k]; if (v === undefined) continue; o[k] = CHOICES[k] ? str(v) : v; if (CHOICES[k] && !CHOICES[k].includes(o[k])) throw new TypeError(`'${o[k]}' is not a valid ${k}`); }
-    if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(document), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
+    if (from) s.url = from.url; else { const p = $.url(str(input).toWellFormed(), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`Failed to parse URL from ${input}`); if (p[2] || p[3]) throw new TypeError("The address holds a password"); s.url = p[0]; }
     if (o.window !== undefined && o.window !== null) throw new TypeError("The window can only be null");
     Object.assign(s, { mode: from?.mode ?? "cors", credentials: from?.credentials ?? "same-origin", cache: from?.cache ?? "default", redirect: from?.redirect ?? "follow", referrer: from?.referrer ?? "about:client", referrerPolicy: from?.referrerPolicy ?? "", integrity: from?.integrity ?? "", keepalive: from?.keepalive ?? false, method: from?.method ?? "GET" });
     if (Object.keys(o).length) { if (s.mode === "navigate") s.mode = "same-origin"; s.referrer = "about:client"; s.referrerPolicy = ""; }
-    if (o.referrer !== undefined) { const r = str(o.referrer); if (r === "") s.referrer = ""; else { const p = $.url(r, baseOf(document), "UTF-8"); if (!p) throw new TypeError(`'${r}' is not a valid address`); s.referrer = p[0] === "about:client" || p[10] !== here().origin ? "about:client" : p[0]; } }
+    if (o.referrer !== undefined) { const r = str(o.referrer); if (r === "") s.referrer = ""; else { const p = $.url(r, baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`'${r}' is not a valid address`); s.referrer = p[0] === "about:client" || p[10] !== here().origin ? "about:client" : p[0]; } }
     if (o.referrerPolicy !== undefined) s.referrerPolicy = o.referrerPolicy;
     if (o.mode === "navigate") throw new TypeError("Only the browser navigates"); if (o.mode !== undefined) s.mode = o.mode;
     if (o.credentials !== undefined) s.credentials = o.credentials; if (o.cache !== undefined) s.cache = o.cache; if (s.cache === "only-if-cached" && s.mode !== "same-origin") throw new TypeError("'only-if-cached' is only for the same origin");
@@ -162,7 +162,7 @@ class Response {
   clone() { const s = of(this); if (usedUp(s)) throw new TypeError("The body has already been read"); const r = answerFrom(of(s.headers).list.map((p) => [...p]), { status: s.status, statusText: s.statusText, type: s.type, url: s.url, redirected: s.redirected }, of(s.headers).guard); twice(s, of(r)); return r; }
   static error() { return answerFrom([], { status: 0, type: "error" }); }
   static json(v, init = {}) { need(arguments, 1, "json"); const t = JSON.stringify(v); if (t === undefined) throw new TypeError("The value can't be written as JSON"); return setUp(Object.create(Response.prototype), init, $.bytes(t.toWellFormed()), "application/json"); }
-  static redirect(u, n = 302) { need(arguments, 1, "redirect"); const p = $.url(str(u), baseOf(document), "UTF-8"); if (!p) throw new TypeError(`'${u}' is not a valid address`); n = Number(n) & 0xffff; if (![301, 302, 303, 307, 308].includes(n)) throw new RangeError("This status doesn't lead elsewhere"); return answerFrom([["location", p[0], "location"]], { status: n }); }
+  static redirect(u, n = 302) { need(arguments, 1, "redirect"); const p = $.url(str(u), baseOf(docAtWork()), "UTF-8"); if (!p) throw new TypeError(`'${u}' is not a valid address`); n = Number(n) & 0xffff; if (![301, 302, 303, 307, 308].includes(n)) throw new RangeError("This status doesn't lead elsewhere"); return answerFrom([["location", p[0], "location"]], { status: n }); }
 }
 for (const k of ["status", "statusText", "headers", "type", "url", "redirected"]) Object.defineProperty(Response.prototype, k, { get() { return of(this)[k]; }, enumerable: true, configurable: true });
 mix(Response, body);
@@ -177,7 +177,7 @@ const local = (url, method = "GET", range = null) => {
 };
 const requestParts = (method, url, headers, body_, x) => { let range = null; for (let i = 0; i < headers.length; i += 2) if (lower(headers[i]) === "range") range = headers[i + 1]; const l = local(url, method, range); if (l) { queueTask(() => { x.head(l); if (!l.ok) return; if (l.bytes.byteLength) x.piece(l.bytes); x.over(""); }); return 0; } return askParts(method, url, noSite() ? [...headers, "float-opaque", "1"] : headers, body_, x); };
 /** Whether what runs here belongs to no site, so that all others are strangers to it. */
-const noSite = () => { const u = here(); return u.origin === "null" && u.protocol === "data:"; };
+const noSite = () => { if (nobody) return true; const u = here(); return u.origin === "null" && u.protocol === "data:"; };
 const markIn = (l, k) => { for (let i = 0; i < l.length; i += 2) if (l[i] === k) return l[i + 1]; return ""; };
 let lasting = 0;
 const fetch = function fetch(input, init = undefined) {
@@ -228,7 +228,10 @@ const parseJson = JSON.parse;
 const mimeIn = (v) => { const e = essence(v); if (!e) return null; const m = { e, charset: null }; for (const x of v.matchAll(/;[\t\n\r ]*([^=;]+)=("(?:[^"\\]|\\.)*"?|[^;]*)/g)) if (lower(x[1]) === "charset" && m.charset === null) { let c = x[2]; c = c[0] === '"' ? c.replace(/^"|"$/g, "").replace(/\\(.)/g, "$1") : c.trimEnd(); if (c) m.charset = c; } return m; };
 const xmlType = (e) => e === "text/xml" || e === "application/xml" || e.endsWith("+xml");
 /** The type of an answer: the last one named that makes sense, with the character set that goes with it. */
-const mimeOf = (h) => { const v = headerOf(h, "content-type"); if (v === null) return null; let out = null; for (const p of v.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) { const m = mimeIn(p); if (!m || m.e === "*/*") continue; if (m.charset === null && out?.e === m.e) m.charset = out.charset; out = m; } return out; };
+const mimeOf = (h) => mimeFrom(headerOf(h, "content-type"));
+/** The kind in headers as they came. */
+const mimeAt = (a) => { const l = []; for (let i = 0; i < a.headers.length; i += 2) if (lower(a.headers[i]) === "content-type") l.push(a.headers[i + 1]); return mimeFrom(l.length ? l.join(", ") : null); };
+const mimeFrom = (v) => { if (v === null) return null; let out = null; for (const p of v.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) { const m = mimeIn(p); if (!m || m.e === "*/*") continue; if (m.charset === null && out?.e === m.e) m.charset = out.charset; out = m; } return out; };
 const stillAsks = (s) => s.state === 3 || s.state === 4;
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() { super(); Object.assign(of(this), { state: 0, headers: newHeaders("request"), got: null, kind: "", ms: 0, creds: false, over: true, list: [], mime: undefined, up: new XMLHttpRequestUpload(own) }); }
@@ -248,7 +251,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     need(arguments, 2, "open"); method = byteText(method); url = str(url);
     if (viewOf(document) !== window) oops("InvalidStateError", "The page is gone.");
     if (!TOKEN.test(method)) oops("SyntaxError", `'${method}' is not a valid method.`); if (/^(connect|trace|track)$/i.test(method)) oops("SecurityError", `'${method}' is not allowed.`);
-    const p = $.url(url.toWellFormed(), baseOf(document), document.characterSet), s = of(this), sync = arguments.length > 2 && !wait; if (!p) oops("SyntaxError", `'${url}' is not a valid address.`);
+    const p = $.url(url.toWellFormed(), baseOf(docAtWork()), document.characterSet), s = of(this), sync = arguments.length > 2 && !wait; if (!p) oops("SyntaxError", `'${url}' is not a valid address.`);
     let at = p[0]; if (user !== undefined && user !== null || pass !== undefined && pass !== null) { const u = new URL(at); if (u.host) { if (user !== undefined && user !== null) u.username = str(user); if (pass !== undefined && pass !== null) u.password = str(pass); at = u.href; } }
     if (sync && !$.worker() && (s.ms || s.kind)) oops("InvalidAccessError", "A page can't wait for a request like this.");
     dropAsk(s.id); s.clock = undefined;

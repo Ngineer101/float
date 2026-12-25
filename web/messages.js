@@ -121,8 +121,8 @@ const movedIn = (o) => { if (o === undefined || o === null) return []; if (!isOb
 const postTo = (w, v, to, moved, origin) => {
   let list = []; if (isObj(to)) { list = movedIn(to); to = to.targetOrigin; } else list = movedIn(moved);
   to = to === undefined ? "/" : str(to); let only = null;
-  if (to !== "*") { only = to === "/" ? location.origin : $.url(to)?.[10]; if (!only) oops("SyntaxError", `'${to}' is not an origin.`); }
-  const m = packUp(v, list); queueTask(() => { if (only !== null && origin() !== only) return; handOver(w, m, { origin: location.origin, source: window }); });
+  if (to !== "*") { only = to === "/" ? window.origin : $.url(to)?.[10]; if (!only) oops("SyntaxError", `'${to}' is not an origin.`); }
+  const m = packUp(v, list), source = $.caller(); queueTask(() => { if (only !== null && origin() !== only) return; handOver(w, m, { origin: window.origin, source }); });
 };
 /** Hands a packed message to a target as an event. */
 const handOver = (target, m, init = {}) => { let x; try { x = unpack(m); } catch { fire(target, "messageerror", { ...init, data: null }, MessageEvent); return; } const e = new MessageEvent("message", { ...init, ports: x.ports }); of(e).more.data = x.data; of(e).trusted = true; dispatch(target, e); };
@@ -143,7 +143,7 @@ const deliver = (core, m) => {
 };
 const readPort = (core) => { if (!core.on || core.over || !core.port || !core.queue.length) return; handOver(core.port, core.queue.shift()); };
 /** Sends a message to another process, leaving doors open for the ports in it. */
-const sendOut = (way, key, m) => {
+const sendOut = (way, key, m, to = "*") => {
   const cores = m.cores.map((c) => {
     const k = `${$.worker() ? "w" : "p"}${++doorId}`, far = { ...newCore(), away: way, key: k };
     if (c.away !== null) { doors.set(`${c.away}:${c.key}`, far); doors.set(`${way}:${k}`, c); }
@@ -153,7 +153,7 @@ const sendOut = (way, key, m) => {
   });
   const parts = [], notes = m.parts.map((x) => { if (!(x instanceof Blob) && !(x instanceof ArrayBuffer)) uncloned("This object can't go to another process."); parts.push(bytesIn(x)); return 0; });
   const out = [way, key, JSON.stringify([m.root, m.nodes, cores, m.ports, notes.length]), parts], early = way && workers.get(way)?.early;
-  if (early) early.push(out); else $.post(...out);
+  if (typeof way === "string") $.kin("post", [way, to, key, out[2]], [], parts); else if (early) early.push(out); else $.post(...out);
 };
 const comeIn = (way, text, parts) => { const [root, nodes, keys, ports] = JSON.parse(text); return { root, nodes, parts, ports, cores: keys.map((k) => { const c = newCore(); c.twin = { ...newCore(), away: way, key: k }; doors.set(`${way}:${k}`, c); return c; }) }; };
 
@@ -175,7 +175,7 @@ const channels = new Set();
 class BroadcastChannel extends EventTarget {
   constructor(n) { super(); need(arguments, 1, "BroadcastChannel"); of(this).name = str(n); channels.add(this); }
   get name() { return of(this).name; }
-  postMessage(v) { need(arguments, 1, "postMessage"); if (!channels.has(this)) oops("InvalidStateError", "The channel is closed."); const m = packUp(v); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => { if (channels.has(c)) handOver(c, { ...m, cores: [] }, { origin: here().origin }); }); }
+  postMessage(v) { need(arguments, 1, "postMessage"); if (!channels.has(this)) oops("InvalidStateError", "The channel is closed."); const m = packUp(v); $.kin("channel", [this.name, JSON.stringify([m.root, m.nodes, [], m.ports])], [], m.parts.map((x) => bytesIn(x))); for (const c of channels) if (c !== this && c.name === this.name) queueTask(() => { if (channels.has(c)) handOver(c, { ...m, cores: [] }, { origin: here().origin }); }); }
   close() { channels.delete(this); }
 }
 handlers(BroadcastChannel.prototype, ["message", "messageerror"]);
@@ -205,7 +205,7 @@ const hire = (url, options, shared, x) => {
   return id;
 };
 const askWhole = (method, url, headers, body_, f) => { const l = local(url); if (l) { queueTask(() => f(l)); return; } ask(method, url, headers, body_, f, true, false); };
-const workerUrl = (u) => { const p = $.url(str(u), baseOf(document), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); return p[0]; };
+const workerUrl = (u) => { const p = $.url(str(u), baseOf(docAtWork()), document.characterSet); if (!p) oops("SyntaxError", `'${u}' is not a valid address.`); return p[0]; };
 class Worker extends EventTarget {
   constructor(url, options = {}) {
     super(); need(arguments, 1, "Worker"); const s = of(this); url = workerUrl(url); options ??= {};

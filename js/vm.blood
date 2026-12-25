@@ -335,6 +335,17 @@ pub fn Vm.script_in(mut vm: Vm, source: str, name: str, global: u32) -> (Val, Va
     out?
 }
 
+/// The global object of the innermost function that isn't the browser's own.
+pub fn Vm.at_work(vm: Vm) -> u32 {
+    let i = vm.frames.len()
+    while i > 0 {
+        i -= 1
+        let s = vm.codes[vm.frames[i].code].source
+        if s != LIBRARY { return vm.realms[vm.source_realms[s]] }
+    }
+    vm.global
+}
+
 priv fn Vm.sample(mut vm: Vm) {
     let i = vm.frames.len()
     let out = ""

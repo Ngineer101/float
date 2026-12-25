@@ -65,6 +65,8 @@ pub service Web {
     fn hire(id: u32, url: str, name: str, mode: u32, text: str, parts: Vec<Vec<u8>>) -> bool { false }
     fn dismiss(id: u32) { }
     fn post(way: u32, key: str, text: str, parts: Vec<Vec<u8>>) { }
+    /// Something about a window in another process.
+    fn kin(what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) { }
     /// Sets cookies as a page's scripts may, and answers with those they may see, as a jar's lines.
     fn bake(lines: Vec<str>) -> str { "" }
 }
@@ -115,6 +117,54 @@ pub struct Want {
     pub what: What
 }
 
+/// A frame whose page is in another process: the page's number for it, and the size it has been told.
+pub struct Stranger {
+    pub id: u32
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+/// Has a frame show what another process draws.
+pub fn Page.meet(mut p: Page, node: u32, id: u32) { let _ = p.strangers.insert(node, Stranger { id }) }
+
+pub fn Page.part_with(mut p: Page, node: u32) {
+    let .Some(s) = p.strangers.remove(node) else { return }
+    let _ = p.pics.of.remove(node)
+    let _ = p.pics.by_url.remove("frame:${s.id}")
+    p.touch(STYLE)
+}
+
+/// Takes in a frame's new picture.
+pub fn Page.pictured(mut p: Page, id: u32, w: u64, h: u64, move px: Vec<u8>) {
+    for node in p.strangers.keys() {
+        if (p.strangers.lookup(node) ?? Stranger { id: 0 }).id != id { continue }
+        let key = "frame:$id"
+        let _ = p.pics.by_url.insert(key.clone(), float.paint.shot(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }))
+        let _ = p.pics.of.insert(node, key)
+        p.looks += 1
+        return
+    }
+}
+
+/// The frames elsewhere that now have another size, with their numbers.
+pub fn Page.resized_strangers(mut p: Page) -> Vec<(u32, f64, f64)> {
+    let out: Vec<(u32, f64, f64)> = []
+    if p.strangers.is_empty() { return out }
+    let .Some(e) = p.engine else { return out }
+    for node in p.strangers.keys() {
+        let k = e.box_of(node)
+        if k == float.layout.NIL { continue }
+        let b: view float.layout.Box = e.t.boxes[k]
+        let w = std.f64.round(b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3])
+        let h = std.f64.round(b.h - b.border[0] - b.border[2] - b.pad[0] - b.pad[2])
+        let s = p.strangers.lookup(node) ?? Stranger { id: 0 }
+        if s.w == w && s.h == h || w < 1.0 || h < 1.0 { continue }
+        let _ = p.strangers.insert(node, Stranger { id: s.id, w, h })
+        out.push((s.id, w, h))
+    }
+    out
+}
+
 priv struct Text {
     url: str
     text: str
@@ -132,6 +182,8 @@ pub struct Page {
     pub url: str
     /// The name of the encoding the page came in.
     pub charset: str = "UTF-8"
+    /// The frames whose pages are in other processes.
+    pub strangers: Map<u32, Stranger> = Map.new()
     /// How much to tell other sites, as the page's headers have it.
     pub policy: str = ""
     /// The page that led here.

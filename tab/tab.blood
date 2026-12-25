@@ -30,6 +30,8 @@ pub struct Tab {
     next: u32 = 0x4000_0000
     /// Whether an answer may have changed the cookies.
     crumbs: bool = false
+    /// How many messages have come from other windows.
+    heard: u64 = 0
     /// Whether a worker has done its work.
     pub quit: bool = false
 }
@@ -42,6 +44,8 @@ pub struct Setting {
     /// `localStorage`, for the origin of the page to open.
     pub kept: Vec<str> = []
     pub session: Vec<str> = []
+    /// Where the page stands among other windows.
+    pub family: Vec<str> = []
     /// Whether to note where scripts spend their time.
     pub sampling: bool = false
 }
@@ -61,7 +65,7 @@ pub fn open(ask: float.page.Ask, move how: Setting) -> Tab needs { float.page.We
 
 /// Opens a page that has already been fetched.
 pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.Web } {
-    let Setting { screen, faces, net, kept, session, sampling: how_loud } = move how
+    let Setting { screen, faces, net, kept, session, family, sampling: how_loud } = move how
     let vm = float.js.start()
     vm.sampling = how_loud
     let secret = float.page.Web.secret()
@@ -74,6 +78,7 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
     vm.world[0].secret = move secret
     vm.world[0].kept = move kept
     vm.world[0].session = move session
+    vm.world[0].family = move family
     vm.base_url = a.url.clone()
     let charset = if a.status == 0 { "UTF-8" } else { float.page.charset_of(a.body, a.kind, if float.page.plain_kind(a.kind).ends_with("html") { "windows-1252" } else { "UTF-8" }) }
     let markup = if a.status == 0 { error_page(a) } else { float.page.as_html(a, charset) }
@@ -148,7 +153,7 @@ fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val need
     loop {
         let .Some(ask) = t.vm.pause else { return out }
         let a = t.load([ask.clone()])[0].clone()
-        if t.vm.world[0].net.far { t.crumbs = true }
+        if a.header("float-baked") == "" { t.crumbs = true } else { t.bake(true) }
         if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
         let list: Vec<float.js.Val> = [.Bool(a.status != 0), .Num(a.status.to_f64())]
         list.push(t.vm.str(reason(a)))
@@ -349,7 +354,8 @@ pub fn Tab.begun(mut t: Tab, id: u32, a: float.page.Answer) needs { float.page.W
         if a.status == 0 { t.hand(f.0, a) } else { let _ = t.flying.insert(id, (f.0, a.clone())) }
         return
     }
-    t.crumbs = true
+    // A script that has waited for this may look at the cookies at once.
+    if a.header("float-baked") == "" { t.crumbs = true } else { t.bake(true) }
     if a.status == 0 { t.vm.console.push("${a.url}: ${a.why}") }
     let args: Vec<float.js.Val> = [.Num(id.to_f64()), .Bool(a.status != 0), .Num(a.status.to_f64())]
     args.push(t.vm.str(reason(a)))
@@ -410,6 +416,7 @@ priv fn Tab.grant(mut t: Tab, list: Vec<float.js.Wish>) needs { float.page.Web }
             .Dismiss { id } => float.page.Web.dismiss(id),
             .Post { way, key, text, parts } => float.page.Web.post(way, key, text, parts),
             .Quit => { t.quit = true },
+            .Kin { what, words, nums, parts } => float.page.Web.kin(what, words, nums, parts),
         }
     }
 }
@@ -527,6 +534,23 @@ pub fn Tab.tell(mut t: Tab, what: str, numbers: Vec<f64>, words: Vec<str>) -> bo
     for w in words { list.push(t.vm.str(w.clone())) }
     args.push(t.vm.array(move list))
     t.call("input", args) is .Bool(true)
+}
+
+/// Tells the page something about a window elsewhere.
+pub fn Tab.kin(mut t: Tab, what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>>) needs { float.page.Web } {
+    // Another window may have changed the cookies before it said this.
+    if what == "post" {
+        // The other window may have set cookies that a script here looks at next.
+        // A page that gets many messages and hasn't asked for its cookies so far isn't held up.
+        if t.vm.world[0].eats || t.heard < 50 { t.bake(true) }
+        t.heard += 1
+    }
+    let a = [t.vm.str(x.clone()) for x in words]
+    let b: Vec<float.js.Val> = [.Num(x) for x in nums]
+    let c = [t.vm.bytes(x.clone()) for x in parts]
+    let args: Vec<float.js.Val> = [t.vm.str(what.clone())]
+    args.push(t.vm.array(move a)); args.push(t.vm.array(move b)); args.push(t.vm.array(move c))
+    let _ = t.call("kin", args)
 }
 
 /// Asks the page for a word: its `title`, or the `cursor` it wants.

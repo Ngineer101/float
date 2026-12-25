@@ -88,48 +88,63 @@ priv fn covers(domain: str, host: str) -> bool { host == domain || (host.ends_wi
 priv fn path_covers(path: str, of: str) -> bool { of == path || (of.starts_with(path) && (path.ends_with("/") || of[path.len()..].starts_with("/"))) }
 
 /// Takes in a `Set-Cookie` header, or what a script gave to `document.cookie`.
-pub fn Jar.set(mut j: Jar, line: str, from: float.url.Url, now: f64, script: bool) {
+pub fn Jar.set(mut j: Jar, line: str, from: float.url.Url, now: f64, script: bool, cross: bool) {
+    let all: [u8] = line
+    for x in all { if (x < 32 && x != 9) || x == 127 { return } }
     let parts = [p.clone() for p in line.split(";")]
     let pair = parts[0].clone()
     let at = pair.find("=") catch { NotFound {} => pair.len() }
     let c = Cookie { name: if at == pair.len() { "" } else { pair[..at].trim().clone() }, value: if at == pair.len() { pair.trim().clone() } else { pair[at + 1..].trim().clone() }, domain: from.host.clone() }
-    if (c.name.is_empty() && c.value.is_empty()) || line.len() > 8192 { return }
+    if (c.name.is_empty() && c.value.is_empty()) || c.name.len() + c.value.len() > 4096 { return }
     let slash: u64 = 0
     let raw: [u8] = from.path
     for i in 0..raw.len() { if raw[i] == '/' { slash = i } }
     if slash > 0 { c.path = from.path[..slash].clone() }
+    let usual = c.path.clone()
     let lasting: Option<f64> = .None
     let any_site = false
+    let named = false
+    let pathed = false
+    let wanted = ""
     for p in parts[1..] {
         let i = p.find("=") catch { NotFound {} => p.len() }
         let key = std.text.ascii_lower_str(p[..i].trim())
         let v: str = if i == p.len() { "" } else { p[i + 1..].trim().clone() }
+        if v.len() > 1024 { continue }
         match key {
             "domain" => {
-                let d = std.text.ascii_lower_str(v)
-                if d.starts_with(".") { d = d[1..].clone() }
-                if d.is_empty() { continue }
-                if !covers(d, from.host) || (is_shared(d) && d != from.host) { return }
-                c.host_only = is_shared(d)
-                c.domain = move d
+                named = true
+                wanted = std.text.ascii_lower_str(v)
             },
-            "path" => { if v.starts_with("/") { c.path = move v } else { c.path = "/" } },
+            "path" => { pathed = v == "/"; c.path = if v.starts_with("/") { move v } else { usual.clone() } },
             "secure" => { c.secure = true },
             "httponly" => { if script { return }; c.http_only = true },
             "samesite" => match std.text.ascii_lower_str(v) { "strict" => { c.same_site = .Strict }, "none" => { any_site = true; c.same_site = .Any }, _ => { c.same_site = .Lax } },
-            "max-age" => { if (try std.num.parse_i64(v)).ok() is .Some(n) { lasting = .Some(if n <= 0 { 1.0 } else { now + n.to_f64() * 1000.0 }) } },
+            "max-age" => { if !v.starts_with("+") && (try std.num.parse_i64(v)).ok() is .Some(n) { lasting = .Some(if n <= 0 { 1.0 } else { now + n.to_f64() * 1000.0 }) } },
             "expires" => { if lasting is .None && read_date(v) is .Some(t) { c.expires = std.num.max(t, 1.0) } },
             _ => {},
         }
     }
     if lasting is .Some(t) { c.expires = t }
+    if named && !wanted.is_empty() {
+        let d = if wanted.starts_with(".") { wanted[1..].clone() } else { wanted.clone() }
+        if d.is_empty() || !covers(d, from.host) || (is_shared(d) && d != from.host) { return }
+        c.host_only = is_shared(d)
+        c.domain = move d
+    }
+    // What another site's page brings along may only be for all sites.
+    if cross && !(c.same_site is .Any) { return }
     if c.secure && !is_safe(from) || (any_site && !c.secure) { return }
-    if c.name.starts_with("__Secure-") && !c.secure { return }
-    if c.name.starts_with("__Host-") && !(c.secure && c.host_only && c.path == "/") { return }
-    for t in [c.name.clone(), c.value.clone(), c.path.clone()] { let raw: [u8] = t; for x in raw { if x < 32 || x == 127 { return } } }
+    // Some names promise how the cookie was set. One without a name must not look like it.
+    let name = std.text.ascii_lower_str(if c.name.is_empty() { c.value } else { c.name })
+    let held = c.secure && c.host_only && pathed && !named
+    if c.name.is_empty() && (name.starts_with("__secure-") || name.starts_with("__host-") || name.starts_with("__http-")) { return }
+    if name.starts_with("__secure-") && !c.secure { return }
+    if name.starts_with("__host-") && !held { return }
+    if (name.starts_with("__http-") || name.starts_with("__host-http-")) && !(c.secure && c.http_only) { return }
     let old = c.expires > 0.0 && c.expires <= now
     for i in 0..j.list.len() {
-        if j.list[i].name == c.name && j.list[i].domain == c.domain && j.list[i].path == c.path {
+        if j.list[i].name == c.name && j.list[i].domain == c.domain && j.list[i].path == c.path && j.list[i].host_only == c.host_only {
             // Neither a script nor an unsafe page may replace what is out of its reach.
             if (script && j.list[i].http_only) || (j.list[i].secure && !is_safe(from)) { return }
             j.fresh.push(c.clone())
@@ -170,7 +185,7 @@ pub fn Jar.save(j: Jar, now: f64) -> str {
     for c in j.list {
         if c.expires != 0.0 && c.expires <= now { continue }
         let how = match c.same_site { .Strict => "s", .Lax => "l", .Any => "a" }
-        out.push("${c.domain}\t${if c.host_only { "1" } else { "0" }}\t${c.path}\t${if c.secure { "1" } else { "0" }}\t${if c.http_only { "1" } else { "0" }}\t$how\t${c.expires}\t${c.name}\t${c.value}\n")
+        out.push("${c.domain}\t${if c.host_only { "1" } else { "0" }}\t${c.path}\t${if c.secure { "1" } else { "0" }}\t${if c.http_only { "1" } else { "0" }}\t$how\t${c.expires}\t${c.name.replace("\t", "\u{1f}")}\t${c.value.replace("\t", "\u{1f}")}\n")
     }
     out
 }
@@ -180,7 +195,7 @@ pub fn Jar.load(text: str) -> Jar {
     for line in text.split("\n") {
         let p = [x.clone() for x in line.split("\t")]
         if p.len() != 9 { continue }
-        j.list.push(Cookie { domain: p[0].clone(), host_only: p[1] == "1", path: p[2].clone(), secure: p[3] == "1", http_only: p[4] == "1", same_site: match p[5] { "s" => .Strict, "a" => .Any, _ => .Lax }, expires: std.num.parse_f64(p[6]) ?? 0.0, name: p[7].clone(), value: p[8].clone() })
+        j.list.push(Cookie { domain: p[0].clone(), host_only: p[1] == "1", path: p[2].clone(), secure: p[3] == "1", http_only: p[4] == "1", same_site: match p[5] { "s" => .Strict, "a" => .Any, _ => .Lax }, expires: std.num.parse_f64(p[6]) ?? 0.0, name: p[7].replace("\u{1f}", "\t"), value: p[8].replace("\u{1f}", "\t") })
     }
     j
 }
@@ -234,17 +249,17 @@ test "sites" {
 test "cookies" {
     let j = Jar {}
     let page = at("https://shop.example.com/a/b")
-    j.set("one=1; Path=/", page, 1000.0, false)
-    j.set("two=2; HttpOnly", page, 1000.0, false)
-    j.set("three=3; Domain=example.com; Path=/; SameSite=None; Secure", page, 1000.0, false)
-    j.set("bad=1; Domain=com", page, 1000.0, false)
-    j.set("bad=1; Domain=other.com", page, 1000.0, false)
+    j.set("one=1; Path=/", page, 1000.0, false, false)
+    j.set("two=2; HttpOnly", page, 1000.0, false, false)
+    j.set("three=3; Domain=example.com; Path=/; SameSite=None; Secure", page, 1000.0, false, false)
+    j.set("bad=1; Domain=com", page, 1000.0, false, false)
+    j.set("bad=1; Domain=other.com", page, 1000.0, false, false)
     assert j.get(page, 1000.0, false, false, true) == "two=2; one=1; three=3"
     assert j.get(page, 1000.0, true, false, true) == "one=1; three=3"
     assert j.get(at("https://example.com/"), 1000.0, false, true, false) == "three=3"
     assert j.get(at("http://shop.example.com/a/"), 1000.0, false, false, true) == "two=2; one=1"
-    j.set("one=; Max-Age=0; Path=/", page, 1000.0, true)
-    j.set("two=changed", page, 1000.0, true)
+    j.set("one=; Max-Age=0; Path=/", page, 1000.0, true, false)
+    j.set("two=changed", page, 1000.0, true, false)
     assert j.get(page, 1000.0, false, false, true) == "two=2; three=3"
 }
 
@@ -265,11 +280,11 @@ pub fn Jar.drop_passing(mut j: Jar) {
     for c in list { if c.expires != 0.0 { j.list.push(c.clone()) } }
 }
 
-/// The cookies a page's scripts may see.
-pub fn Jar.seen(j: Jar, u: float.url.Url, now: f64) -> Jar {
+/// The cookies a page's scripts may see. `cross` says that a page of another site is around it.
+pub fn Jar.seen(j: Jar, u: float.url.Url, now: f64, cross: bool) -> Jar {
     let out = Jar {}
     for c in j.list {
-        if c.http_only || (c.secure && !is_safe(u)) || (c.expires > 0.0 && c.expires <= now) { continue }
+        if c.http_only || (cross && !(c.same_site is .Any)) || (c.secure && !is_safe(u)) || (c.expires > 0.0 && c.expires <= now) { continue }
         if if c.host_only { c.domain == u.host } else { covers(c.domain, u.host) } { out.list.push(c.clone()) }
     }
     out

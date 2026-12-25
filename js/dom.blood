@@ -52,6 +52,11 @@ pub enum Dom {
     ParseDoc
     Charset
     Manners
+    Caller
+    Family
+    Kin
+    Far
+    Stranger
     Query
     QueryAll
     Matches
@@ -180,6 +185,8 @@ pub enum Wish {
     /// Something for a worker, or for whoever started this one, which is 0.
     Post { way: u32, key: str, text: str, parts: Vec<Vec<u8>> }
     Quit
+    /// Something about a window elsewhere: a word for what it is, then what belongs to it.
+    Kin { what: str, words: Vec<str>, nums: Vec<f64>, parts: Vec<Vec<u8>> }
 }
 
 /// What the page has asked of the browser around it.
@@ -194,6 +201,9 @@ pub struct World {
     /// 0 for a page, 1 for a shared worker and 2 for one of its own.
     pub worker: u32 = 0
     pub wishes: Vec<Wish> = []
+    /// Where this window stands among others: its address and those of its parent, its top and its
+    /// opener, its name, and some words on what it may do.
+    pub family: Vec<str> = []
     /// Where to go next, and whether that replaces this page in the history.
     pub going: Option<float.page.Ask> = .None
     pub replacing: bool = false
@@ -218,6 +228,8 @@ pub struct World {
     /// Real randomness, and how much was made of it.
     pub secret: Vec<u8> = []
     drawn: u64 = 0
+    /// Whether scripts have looked at the cookies.
+    pub eats: bool = false
     /// Cookies scripts have set that the keeper of the cookies hasn't heard of.
     pub baked: Vec<str> = []
     /// What fetches files, which also keeps the cookies.
@@ -232,13 +244,13 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("eParent", 0, .ParentElement), ("eFirst", 0, .FirstElement), ("eLast", 0, .LastElement), ("ePrev", 0, .PrevElement), ("eNext", 0, .NextElement),
         ("nRoot", 0, .Root), ("nOwner", 0, .Owner), ("nSetOwner", 1, .SetOwner), ("nInsert", 2, .Insert), ("nDetach", 0, .Detach), ("nContains", 1, .Contains), ("nOrder", 1, .Order),
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
-        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset), ("manners", 1, .Manners),
+        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset), ("manners", 1, .Manners), ("caller", 0, .Caller), ("family", 0, .Family), ("kin", 4, .Kin), ("far", 0, .Far), ("stranger", 1, .Stranger),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
         ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 7, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
-        ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
+        ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 2, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
@@ -624,6 +636,20 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let made: Option<Vec<u8>> = if vm.num_arg(a, 0) == 1.0 { .Some(pack(kind, b)) } else { unpack(kind, b) }
             return if made is .Some(out) { vm.bytes_value(out.clone()) } else { .Null }
         },
+        // The window whose script is at work, or was when it called this.
+        .Caller => return .Obj(vm.at_work()),
+        .Family => { let out = [vm.str(x.clone()) for x in w.family]; return vm.array(move out) },
+        .Far => return .Bool(w.net.far && w.worker == 0),
+        .Kin => {
+            let words: Vec<str> = []
+            for x in vm.list_of(vm.arg(a, 1))? { words.push(vm.to_text(x)?) }
+            let nums: Vec<f64> = []
+            for x in vm.list_of(vm.arg(a, 2))? { if x is .Num(n) { nums.push(n) } else { nums.push(0.0) } }
+            let parts: Vec<Vec<u8>> = []
+            for x in vm.list_of(vm.arg(a, 3))? { parts.push(vm.bytes_from(x)) }
+            w.wishes.push(.Kin { what: vm.str_arg(a, 0), words: move words, nums: move nums, parts: move parts })
+            return .Undef
+        },
         // The way a page goes about referrers, and the page it came from.
         .Manners => {
             if vm.arg(a, 0) is .Str(_) { w.page.policy = float.page.policy_in(vm.str_arg(a, 0)) }
@@ -719,10 +745,13 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return .Undef
         },
         .Cookie => {
-            let from = float.url.parse(w.page.url, .None) ?? float.url.Url {}
+            // A frame of the page's own site may be at another path.
+            let at = if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { w.page.url.clone() }
+            let from = float.url.parse(at, .None) ?? float.url.Url {}
+            w.eats = true
             if !(from.scheme is "http" | "https") { return vm.str("") }
             let now = vm.clock()
-            if v is .Str(_) { let s = vm.str_arg(a, 0); w.net.jar.set(s, from, now, true); if w.net.far { w.baked.push(s) }; return .Undef }
+            if v is .Str(_) { let s = vm.str_arg(a, 0); w.net.jar.set(s, from, now, true, false); if w.net.far { w.baked.push("$at\n$s") }; return .Undef }
             return vm.str(w.net.jar.get(from, now, true, false, true))
         },
         .Title => { if v is .Str(_) { w.page.url = vm.str_arg(a, 0) }; return vm.str(w.page.url.clone()) },
@@ -1106,6 +1135,11 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.page.touch(float.page.SHEETS)
             .Undef
         },
+        .Stranger => {
+            let n = vm.num_arg(a, 0).to_u32()
+            if n == 0 { w.page.part_with(id) } else { w.page.meet(id, n) }
+            .Undef
+        },
         .SetFrame => {
             let doc = vm.node_of(v)
             if w.page.doc.frames.lookup(id) is .Some(old) { let _ = w.page.doc.framed.remove(old) }
@@ -1151,7 +1185,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), kin_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

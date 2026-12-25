@@ -47,6 +47,10 @@ struct Trip {
     done: Option<float.page.Answer> = .None
     /// The name and password last sent.
     login: str = ""
+    /// Whether it has been to another site than the page's.
+    strayed: bool = false
+    /// Whether cookies were set on the way.
+    baked: bool = false
     /// Set when the cached copy only needs confirming.
     stale: bool = false
 }
@@ -67,6 +71,8 @@ struct How {
     policy: str = ""
     /// Whether its body can be sent only once.
     once: bool = false
+    /// Whether a page of another site is around the one that asks.
+    cross: bool = false
     /// Whether it goes on without the page that asked.
     lasting: bool = false
     /// Whether whoever asks is on no site at all, wherever the page is from.
@@ -88,6 +94,7 @@ priv fn how_of(a: float.page.Ask) -> How {
             "float-referrer" => { h.referrer = x.1.clone() },
             "float-policy" => { h.policy = x.1.clone() },
             "float-lasting" => { h.lasting = true },
+            "float-cross" => { h.cross = true },
             "float-opaque" => { h.opaque = true },
             "float-once" => { h.once = true },
             "float-heard" => { h.heard = true },
@@ -187,7 +194,7 @@ pub fn Net.load(mut n: Net, asks: Vec<float.page.Ask>) -> Vec<float.page.Answer>
 
 fn results(trips: Vec<Trip>) -> Vec<float.page.Answer> {
     let out: Vec<float.page.Answer> = []
-    for t in trips { if t.done is .Some(a) { out.push(a.clone()) } else { out.push(float.page.failed(t.ask.url, "nothing came")) } }
+    for t in trips { if t.done is .Some(a) { out.push(t.marked(a)) } else { out.push(float.page.failed(t.ask.url, "nothing came")) } }
     out
 }
 
@@ -204,6 +211,9 @@ fn start(a: float.page.Ask) -> Trip {
     if t.how.cache == "default" { for h in t.ask.headers { if low(h.0) is "if-modified-since" | "if-none-match" | "if-unmodified-since" | "if-match" | "if-range" | "range" { t.how.cache = "no-store" } } }
     t
 }
+
+/// The answer, with a mark on it when cookies came with it.
+fn Trip.marked(t: Trip, a: float.page.Answer) -> float.page.Answer { let out = a.clone(); if t.baked { out.headers.push(("float-baked", "1")) }; out }
 
 priv fn Trip.fail(mut t: Trip, why: str) { t.done = .Some(float.page.failed(t.ask.url, why)) }
 
@@ -309,7 +319,8 @@ fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     }
     if how.kind is "page" | "frame" { out.push(("Upgrade-Insecure-Requests", "1")) }
     if share {
-        let cross = known && !same_site(page, url)
+        if known && !same_site(page, url) { t.strayed = true }
+        let cross = how.cross || (known && !same_site(page, url)) || t.strayed
         let jar = n.jar.get(url, now, false, cross, how.kind == "page" && (a.method == "GET" || a.method == "HEAD"))
         if !jar.is_empty() { out.push(("Cookie", move jar)) }
         if !has(a, "authorization") {
@@ -397,7 +408,8 @@ fn Net.arrived(mut n: Net, mut t: Trip, a: float.page.Ask, move got: float.page.
     }
     let share = if t.ask.script { creds || (how.creds != "omit" && !t.crossed) } else { how.creds != "omit" }
     if share && url.scheme != "file" {
-        for h in got.headers { if low(h.0) == "set-cookie" { n.jar.set(h.1, url, now, false) } }
+        let foreign = how.kind != "page" && (how.cross || t.strayed || (page.scheme is "http" | "https" && !same_site(page, url)))
+        for h in got.headers { if low(h.0) == "set-cookie" { t.baked = true; n.jar.set(bytes_text(h.1), url, now, false, foreign) } }
     }
     if url.scheme == "https" && !got.header("strict-transport-security").is_empty() { n.strict.insert(url.host.clone(), now + max_age(got.header("strict-transport-security")) * 1000.0) }
     if got.status == 304 && t.stale {

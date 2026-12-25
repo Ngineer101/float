@@ -17,6 +17,10 @@ priv struct Pane {
     title: str = ""
     cursor: str = ""
     url: str = ""
+    /// What other tabs know it by, the window that opened it, and whether it wants to go.
+    name: str
+    opener: str
+    done: bool = false
     back: bool = false
     on: bool = false
     busy: bool = false
@@ -86,7 +90,7 @@ pub fn browse(url: str, w: u64, h: u64, home: str, saves: str) needs { float.pag
     let menu = own_page(menu_text(), float.css.Screen { width: 200.0, height: 200.0 })
     let program = std.sys.Process.self_path() ?? "float"
     let s = Shell { win: move win, bar: move bar, menu: move menu, listener: move listener, path: path.clone(), program, home: home.clone(), saves: saves.clone(), mouse: (0.0, 0.0) }
-    s.add(url)
+    s.add(url, [])
     if url == BLANK { s.edit("where") }
     while s.step() {}
     let Shell { win: x, panes, listener: l, .. } = move s
@@ -136,7 +140,7 @@ fn Shell.top(s: Shell) -> f64 { ROW + (if s.panes.len() > 1 { TABS } else { 0.0 
 fn Shell.below(s: Shell) -> f64 { std.num.max(s.win.h.to_f64() - s.top(), 1.0) }
 
 /// Opens an address in a tab of its own.
-fn Shell.add(mut s: Shell, url: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let c = std.sys.command(s.program)
     c.args = ["--tab-process", s.path.clone(), s.home.clone(), s.saves.clone()]
     let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { _ => return }
@@ -147,10 +151,11 @@ fn Shell.add(mut s: Shell, url: str) needs { float.page.Web, std.sys.Unix, std.s
     let w = float.host.wire(move fd)
     w.watch(mut s.win.poller, id, true)
     let i = std.num.min(s.at + 1, s.panes.len())
-    s.panes.push(Pane { id, wire: move w, child: move child })
+    s.panes.push(Pane { id, wire: move w, child: move child, name: if you.is_empty() { "$id" } else { you[0].clone() }, opener: if you.is_empty() { "" } else { you[1].clone() } })
     for k in 0..s.panes.len() - 1 - i { let a = s.panes.len() - 1 - k; s.panes.swap(a, a - 1) }
     s.at = i
     s.on_bar = false
+    s.say(float.host.kin("you", if you.is_empty() { ["$id", "", "", "", ""] } else { you }, [], []))
     s.fit()
     s.go(url, false)
 }
@@ -206,7 +211,7 @@ fn Shell.step(mut s: Shell) -> bool needs { float.page.Web, std.sys.Fs, std.sys.
         if s.panes.is_empty() { return false }
     }
     let i: u64 = 0
-    while i < s.panes.len() { if s.panes[i].wire.broken { s.shut(i) } else { i += 1 } }
+    while i < s.panes.len() { if s.panes[i].wire.broken || s.panes[i].done { s.shut(i) } else { i += 1 } }
     if s.panes.is_empty() { return false }
     if s.bar.take_copy() is .Some(text) { s.win.offer(text) }
     true
@@ -236,7 +241,8 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
         'N' => { if i == s.at { s.count = g.text() } },
         'S' => { s.note = g.text() },
         'Y' => { let t = g.text(); if i == s.at { s.win.offer(t) } },
-        'B' => { let url = g.text(); if s.panes.len() < 100 { s.add(url) } },
+        'B' => { let url = g.text(); if s.panes.len() < 100 { s.add(url, []) } },
+        '>' => s.passed(i, mut g),
         'U' if i == s.at => {
             let x = g.num()
             let y = g.num()
@@ -258,6 +264,27 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
             items.push("Reload")
             items.push("View source")
             s.pop(x, y + s.top(), 190.0, -1.0, items, move Use.Page { link, picture })
+        },
+        _ => {},
+    }
+}
+
+/// Passes on what tabs have to do with each other. The sender has no say in what it is called.
+fn Shell.passed(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let what = g.text()
+    let words = g.texts()
+    let nums = g.nums()
+    let parts = g.parts()
+    match what {
+        "open" if words.len() == 6 => {
+            for p in s.panes { if p.name == words[0] { return } }
+            if s.panes.len() >= 100 { return }
+            s.add(words[1], [words[0].clone(), words[2].clone(), words[3].clone(), words[4].clone(), words[5].clone()])
+        },
+        "shut" => { s.panes[i].done = true },
+        "storage" | "channel" => { for k in 0..s.panes.len() { if k != i { s.panes[k].wire.queue(float.host.kin(what, words, nums, parts)) } } },
+        "post" | "steer" | "close" if !words.is_empty() => {
+            for k in 0..s.panes.len() { if words[0].starts_with("${s.panes[k].name}/") { s.panes[k].wire.queue(float.host.kin(what, words, nums, parts)) } }
         },
         _ => {},
     }
@@ -395,10 +422,10 @@ fn Shell.shortcut(mut s: Shell, key: str, held: u32) -> bool needs { float.page.
     if !control { return false }
     match low {
         "l" => s.edit("where"),
-        "t" => { s.add(BLANK); s.edit("where") },
+        "t" => { s.add(BLANK, []); s.edit("where") },
         "w" => s.shut(s.at),
         "r" => s.again(),
-        "u" => { let url = "view-source:${s.panes[s.at].url}"; s.add(url) },
+        "u" => { let url = "view-source:${s.panes[s.at].url}"; s.add(url, []) },
         "f" => { s.finding = true; s.fit(); s.edit("word") },
         "v" => s.win.paste(),
         "tab" | "pagedown" => s.turn_to((s.at + (if held & 1 != 0 { s.panes.len() - 1 } else { 1 })) % s.panes.len()),
@@ -415,7 +442,8 @@ fn Shell.turn_to(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Net } { i
 fn Shell.shut(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if i >= s.panes.len() { return }
     let .Some(p) = (try s.panes.remove(i)).ok() else { return }
-    let Pane { wire, child, .. } = move p
+    let Pane { wire, child, name, .. } = move p
+    for k in 0..s.panes.len() { s.panes[k].wire.queue(float.host.kin("closed", [name.clone()], [], [])) }
     wire.forget(mut s.win.poller)
     finish(move wire, move child)
     if s.panes.is_empty() { return }
@@ -436,7 +464,7 @@ fn Shell.obey(mut s: Shell) needs { float.page.Web, std.sys.Fs, std.sys.Unix, st
         "on" => s.travel(1.0),
         "again" => s.again(),
         "stop" => s.say(float.host.msg('P')),
-        "tab" => { s.add(BLANK); s.edit("where") },
+        "tab" => { s.add(BLANK, []); s.edit("where") },
         "go" => { s.on_bar = false; s.go(meant(more), false) },
         "page" => { s.on_bar = false },
         "show" => s.turn_to(std.num.parse_u64(more) ?? 0),
@@ -469,13 +497,13 @@ fn Shell.pick(mut s: Shell, i: u64) needs { float.page.Web, std.sys.Fs, std.sys.
         .Choice => { let m = float.host.msg('D'); m.num(i.to_f64()); s.say(move m) },
         .Page { link, picture } => {
             let n = i
-            if !link.is_empty() { if n == 0 { s.add(link); return }; if n == 1 { s.win.offer(link); return }; n -= 2 }
+            if !link.is_empty() { if n == 0 { s.add(link, []); return }; if n == 1 { s.win.offer(link); return }; n -= 2 }
             if !picture.is_empty() {
                 if n == 0 { s.win.offer(picture); return }
                 if n == 1 { let m = float.host.msg('V'); m.text(picture); s.say(move m); return }
                 n -= 2
             }
-            match n { 0 => s.travel(-1.0), 1 => s.travel(1.0), 2 => s.again(), _ => { let url = "view-source:${s.panes[s.at].url}"; s.add(url) } }
+            match n { 0 => s.travel(-1.0), 1 => s.travel(1.0), 2 => s.again(), _ => { let url = "view-source:${s.panes[s.at].url}"; s.add(url, []) } }
         },
     }
 }

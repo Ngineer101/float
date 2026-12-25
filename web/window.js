@@ -325,12 +325,12 @@ const frameOf = (e) => {
   const s = of(e);
   if (s.frame) return s.frame;
   const w = Object.create(EventTarget.prototype), f = s.frame = { window: w, document: null, url: "about:blank" };
-  const place = { get href() { return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
-  ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
+  const place = { get href() { if (f.away) forbid(); return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
+  ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { if (f.away) forbid(); try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
-    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
+    get document() { if (f.away) forbid(); return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window.top; }, get frameElement() { if (f.away) forbid(); return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, get origin() { if (f.away) forbid(); return window.origin; }, opener: null,
     get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, get scrollX() { return $.call($.scrolled, e)[0]; }, get scrollY() { return $.call($.scrolled, e)[1]; }, get pageXOffset() { return $.call($.scrolled, e)[0]; }, get pageYOffset() { return $.call($.scrolled, e)[1]; },
-    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(v, to = undefined, moved = undefined) { postTo(w, v, to, moved, () => { try { return new URL(f.url).origin; } catch { return location.origin; } }); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
+    getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); if (f.away) { postFar(f.away, v, to, moved); return; } postTo(w, v, to, moved, () => { try { return new URL(f.url).origin; } catch { return location.origin; } }); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
   }));
   for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
@@ -365,25 +365,37 @@ const goFrame = (e, url, method = "GET", body = "", type = "") => {
   const s = of(e), turn = s.turn = (s.turn ?? 0) + 1, done = () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); };
   url = url === "" ? "about:blank" : $.url(str(url), document.baseURI)?.[0] ?? "about:blank";
   if (/^javascript:/.test(url)) { frameOf(e); queueTask(done); return; }
-  if (/^about:/.test(url)) { const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
+  if (/^about:/.test(url) && $.far() && shutIn(e)) { frameOf(e); fetchFrame(e, "GET", url, "text/html", "", true, () => { }, done); return; }
+  if (/^about:/.test(url)) { if (s.farId) goneFar(s.farId); const f = frameOf(e); if (f.url !== url && f.url !== "about:blank" || s.filled) { fillFrame(e, "", "text/html", url, done); return; } f.url = url; s.filled = true; done(); return; }
   if (s.frame && url.includes("#") && url.split("#")[0] === s.frame.url.split("#")[0]) { s.frame.url = url; of(s.frame.document).url = url; return; }
-  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, (a) => {
+  const shown = (a) => {
     if (s.turn !== turn || !e.isConnected) return;
     const to = a.ok ? $.url(a.url) : null;
-    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const kind = lower(headerIn(a, "content-type")).split(";")[0].trim(), hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), headerIn(a, "content-type") || "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
+    if (to && (to[10] === here().origin && here().origin !== "null" || /^(blob|data):/.test(url))) { const type = mimeAt(a), kind = type?.e ?? "", hash = url.indexOf("#"); s.cameFrom = markIn(a.headers, "float-referrer"); fillFrame(e, $.charset("decode", a.charset = $.charset("sniff", whole_(bytesOf(a.bytes)), type ? type.e + (type.charset ? "; charset=" + type.charset : "") : "text/html", "windows-1252"), whole_(bytesOf(a.bytes)), false)[0].replace(/^\ufeff/, ""), kind, a.url.includes("#") || hash < 0 ? a.url : a.url + url.slice(hash), done, a.charset); return; }
     done();
-  }, false);
+  };
+  if ($.far()) {
+    const own_ = /^blob:/.test(url) ? local(url) : null, shut = shutIn(e);
+    if (own_ && !shut) { queueTask(() => shown(own_)); return; }
+    fetchFrame(e, method, url, own_ ? headerIn(own_, "content-type") : type, own_ ? own_.bytes : body, !!own_, shown, done); return;
+  }
+  ask(method, url, ["float-kind", "frame", ...markFrom(e), ...(type ? ["content-type", type] : [])], body, shown, false);
 };
 /** Takes the page, or the frame that a target names, to an address. */
 const navigate = (from, target, url, method = "GET", body = "", type = "", policy = "") => {
   const view = viewOf(from), own_ = of(view).frameOf, name = lower(target ?? "");
   let frame = own_;
-  if (name === "_top") frame = undefined; else if (name === "_parent") frame = own_ && of(viewOf(own_)).frameOf;
+  if (name === "_top") { frame = undefined; if (family.top) { steerFar(family.top, url, method, body, type, policy); return; } } else if (name === "_parent") { frame = own_ && of(viewOf(own_)).frameOf; if (!own_ && family.parent) { steerFar(family.parent, url, method, body, type, policy); return; } }
   else if (target && name !== "_self" && name !== "_blank") frame = [...$.call($.queryAll, document, "iframe")].find((e) => e.name === target) ?? null;
+  if ((frame === null || name === "_blank") && !/^javascript:/i.test(url)) {
+    const rel = lower(from.getAttribute?.("rel") ?? "").split(/[\t\n\f\r ]+/), bare = rel.includes("noreferrer"), lone = bare || rel.includes("noopener") || name === "_blank" && !rel.includes("opener");
+    if (method === "GET") openWindow(url, target, bare ? "noreferrer" : lone ? "noopener" : "");
+    else { const w = openWindow("about:blank", name === "_blank" ? "" : target); if (w) steerFar(own.get(w).addr, url, method, body, type, policy); }
+    return;
+  }
   if (frame) { goFrame(frame, url, method, body, type); return; }
   if (/^javascript:/i.test(url)) { queueTask(() => { try { $.run(decodeURIComponent(url.slice(11)), url, view); } catch (x) { report(x, view); } $.jobs(); }); return; }
-  if (name === "_blank" || frame === null) { if (method === "GET") { $.go(url, "GET", "", "", false, true); return; } }
-  else if (method === "GET") { goTo(url, false, policy); return; }
+  if (method === "GET") { goTo(url, false, policy); return; }
   $.go(url, method, body, type, false);
 };
 /** Whether frames in a document are still on their way, and who wants to know when they aren't. */
@@ -394,7 +406,8 @@ const afterFrames = (d, f) => { if (framesPending(d)) frameWaiters.push({ d, f }
 const loadFrame = (e) => {
   const s = of(e);
   s.pending = true;
-  if (e.hasAttribute("srcdoc")) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => { fire(e, "load"); frameDone(e); }); }); return; }
+  if (e.hasAttribute("srcdoc") && $.far() && shutIn(e)) { const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); fetchFrame(e, "GET", "about:srcdoc", "text/html;charset=utf-8", e.getAttribute("srcdoc"), true, () => { }, () => { if (s.turn !== turn) return; if (e.isConnected) fire(e, "load"); frameDone(e); }); return; }
+  if (e.hasAttribute("srcdoc")) { if (s.farId) goneFar(s.farId); const turn = s.turn = (s.turn ?? 0) + 1; frameOf(e); queueTask(() => { if (s.turn !== turn || !e.isConnected) return; fillFrame(e, e.getAttribute("srcdoc"), "text/html", "about:srcdoc", () => { fire(e, "load"); frameDone(e); }); }); return; }
   frameOf(e);
   goFrame(e, e.getAttribute("src") ?? "");
 };
@@ -567,8 +580,8 @@ const functions = {
   matchMedia(q) { const m = Object.create(MediaQueryList.prototype); of(m).media = str(q).trim().toLowerCase(); of(m).was = m.matches; mediaLists.add(m); return m; },
   scrollTo(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? pageYOffset; x = x.left ?? pageXOffset; } const a = $.scroll(); $.scrollTo(+x || 0, +y || 0); const b = $.scroll(); if (a[0] !== b[0] || a[1] !== b[1]) scrolled(); }, scroll(x, y) { window.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } window.scrollTo(pageXOffset + (+x || 0), pageYOffset + (+y || 0)); },
   alert(v = "") { $.log("[alert] " + str(v)); }, confirm(v = "") { $.log("[confirm] " + str(v)); return true; }, prompt(v = "", other = null) { $.log("[prompt] " + str(v)); return other === null ? null : str(other); }, print() { },
-  postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postTo(window, v, to, moved, () => location.origin); },
-  open(u = "", name = "_blank") { if (u) navigate(document.documentElement, name || "_blank", $.url(str(u), baseOf(document))?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`)); return null; }, close() { }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
+  postMessage(v, to = undefined, moved = undefined) { need(arguments, 1, "postMessage"); postTo(window, v, to, moved, () => window.origin); },
+  open(u = "", name = undefined, features = undefined) { return openWindow(u, name, features); }, close() { if (family.opener || family.may.has("opened")) $.kin("close", [family.own], [], []); }, stop() { }, focus() { }, blur() { }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { },
 };
 /** Scrolls as someone would: the innermost thing that can still go that way, then the page unless it says not to. */
 const scrollFrom = (t, dx, dy) => {
@@ -603,7 +616,7 @@ const customElements = new CustomElementRegistry();
 of(customElements).doc = () => document;
 const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-\uffff\w-]/g, (c, i) => c === "\0" ? "\ufffd" : c.length === 2 ? `-\\${c.charCodeAt(1).toString(16)} ` : /[\x01-\x1f\x7f\d]/.test(c) ? `\\${c.charCodeAt(0).toString(16)} ` : "\\" + c); }, supports(a, b = undefined) { if (b !== undefined) return (known.has(lower(str(a))) || str(a).startsWith("--")) && $.supports(str(a), str(b)); const m = /^\(?\s*([\w-]+)\s*:\s*([^)]*(?:\([^)]*\))?[^)]*)\)?$/.exec(str(a)); return m ? CSS.supports(m[1], m[2]) : false; }, registerProperty() { }, px: (v) => ({ value: v, unit: "px", toString: () => v + "px" }) };
 {
-  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, localStorage: storage($.stored(true), () => $.store(true, [...of_(0)].flat())), sessionStorage: storage($.stored(false), () => $.store(false, [...of_(1)].flat())), indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: location.origin, crossOriginIsolated: false, clientInformation: null, name: "", status: "", closed: false, opener: null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: window, parent: window, frames: window, event: undefined };
+  const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, localStorage: storage($.stored(true), () => $.store(true, [...of_(0)].flat())), sessionStorage: storage($.stored(false), () => $.store(false, [...of_(1)].flat())), indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: nobody ? "null" : location.origin, crossOriginIsolated: false, clientInformation: null, name: family.name, status: "", closed: false, opener: family.opener ? farWindow(family.opener) : null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: family.top ? farWindow(family.top) : window, parent: family.parent ? farWindow(family.parent) : window, frames: window, event: undefined };
   function of_(i) { return i === 0 ? own.get(kept[0]).map : own.get(kept[1]).map; }
   const kept = [fixed.localStorage, fixed.sessionStorage].map((p) => p);
   delete fixed.indexedDB;
@@ -613,6 +626,7 @@ const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-
   const read = (k, get) => Object.defineProperty(window, k, { get, set(v) { Object.defineProperty(window, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   read("innerWidth", () => $.screen()[0]); read("innerHeight", () => $.screen()[1]); read("outerWidth", () => $.screen()[0]); read("outerHeight", () => $.screen()[1]);
   for (const k of ["scrollX", "pageXOffset"]) read(k, () => $.scroll()[0]); for (const k of ["scrollY", "pageYOffset"]) read(k, () => $.scroll()[1]);
+  if (nobody) for (const k of ["localStorage", "sessionStorage"]) Object.defineProperty(window, k, { get() { return oops("SecurityError", "This page belongs to no site, so nothing can be kept for it."); }, set: undefined, enumerable: true, configurable: true });
   Object.defineProperty(window, "location", { get: () => location, set: (v) => goTo(v, false), enumerable: true, configurable: $.worker() > 0 });
 }
 
@@ -638,7 +652,7 @@ const focusables = () => tabScope([...$.call($.nKids, document, false)], focused
 let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
 const hooks = {
-  tick, jobs() { $.jobs(); },
+  tick(...a) { if (farOf.size) sweepFar(); return tick(...a); }, jobs() { $.jobs(); },
   answer(id, ok, status, text, url, headers) { const x = asks.get(id); if (!ok) asks.delete(id); x?.head({ ok, status, text, url, headers }); },
   piece(id, b) { asks.get(id)?.piece(b); }, ended(id, why) { const x = asks.get(id); asks.delete(id); x?.over(why); },
   opened(id, name) { sockets.get(id)?.opened(name); }, said(id, v) { sockets.get(id)?.said(v); }, hungUp(id, code, why, clean) { const x = sockets.get(id); sockets.delete(id); x?.shut(code, why, clean); },
@@ -714,7 +728,11 @@ const hooks = {
     scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
+  kin,
   input(what, a) {
+    if (what === "down" || what === "key") touchedAt = $.clock();
+    if (what === "blur") { if (focused) setFocus(null); return true; }
+    if (passOn(what, a)) return true;
     const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
     Object.assign(keysHeld, bits(a[what === "wheel" ? 4 : what === "key" || what === "keyUp" ? 0 : 3]));
     const held = { ...keysHeld };
@@ -728,6 +746,7 @@ const hooks = {
   },
   cursor() {
     const e = mouse.over;
+    if (farOver?.isConnected && of(farOver).cursor_) return of(farOver).cursor_;
     if (!e?.isConnected) return "default";
     const c = $.call($.style, e, "cursor");
     if (c && c !== "auto") return c;
@@ -776,8 +795,8 @@ const hooks = {
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */
-  menu() { const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
-  choose(i) { const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
+  menu() { if (farMenu) { const m = farMenu; farMenu = null; farChoice = m.id; return m.list; } const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
+  choose(i) { if (farChoice) { $.kin("choose", [], [farChoice, i], []); farChoice = 0; return; } const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
