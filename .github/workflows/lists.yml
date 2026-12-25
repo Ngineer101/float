@@ -39,8 +39,9 @@ jobs:
           get hsts.json https://raw.githubusercontent.com/chromium/chromium/main/net/http/transport_security_state_static.json
           get logs.json https://www.gstatic.com/ct/log_list/v3/log_list.json
           get roots.pem https://curl.se/ca/cacert.pem
-          get danger-malware.txt https://urlhaus.abuse.ch/downloads/hostfile/
-          get danger-phishing.txt https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt
+          # One of these may be missing for a day; tools/lists.py sees to it that enough is left.
+          (get danger-malware.txt https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt) || { rm -f sources/danger-malware.txt; echo "::warning::no list of malware today"; }
+          (get danger-phishing.txt https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt) || { rm -f sources/danger-phishing.txt; echo "::warning::no list of phishing today"; }
           get popular.zip https://tranco-list.eu/top-1m.csv.zip
           unzip -p sources/popular.zip > sources/popular.csv
 
