@@ -1,4 +1,4 @@
-/// The fonts this machine has, as fontconfig tells of them.
+/// The fonts this machine has, as fontconfig tells of them, or `native/fonts.c` on macOS.
 namespace float.paint
 
 pub struct Local {
@@ -58,8 +58,17 @@ pub fn Shelf.family(s: Shelf, name: str) -> str {
     s.first(same)
 }
 
-/// Asks fontconfig what there is; "" when it isn't here to answer.
+/// Asks fontconfig what there is, or on macOS the system, by way of another Float; "" when nothing answers.
 pub fn survey() -> str needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command(std.sys.Process.self_path() ?? (return ""))
+        cmd.args = ["--list-fonts"]
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        cmd.timeout_ns = 20_000_000_000
+        let got = std.sys.Process.run(cmd) catch { _ => return "" }
+        return if got.stdout.starts_with("L\n") { got.stdout } else { "" }
+    }
     let out = "L\n"
     out.push(run_tool("fc-list", ["--format", "%{file}|%{index}|%{weight}|%{slant}|%{family}|%{fullname}|%{postscriptname}|%{charset}\n"]))
     if out.len() < 10 { return "" }
@@ -204,7 +213,7 @@ pub fn read_local(address: str, home: str) -> Vec<u8> needs { std.sys.Fs } {
     let low = std.text.ascii_lower_str(path)
     if path.contains("/../") || !(low.ends_with(".ttf") || low.ends_with(".otf") || low.ends_with(".ttc") || low.ends_with(".otc")) { return [] }
     let fine = false
-    for d in ["/usr/share/fonts/", "/usr/local/share/fonts/", "/usr/share/texmf/", "$home/.fonts/", "$home/.local/share/fonts/", "/nix/store/", "/run/current-system/sw/share/X11/fonts/"] { if path.starts_with(d) { fine = true } }
+    for d in ["/usr/share/fonts/", "/usr/local/share/fonts/", "/usr/share/texmf/", "$home/.fonts/", "$home/.local/share/fonts/", "/nix/store/", "/run/current-system/sw/share/X11/fonts/", "/System/Library/", "/Library/Fonts/", "$home/Library/Fonts/"] { if path.starts_with(d) { fine = true } }
     if !fine { return [] }
     std.sys.Fs.read(path) ?? []
 }

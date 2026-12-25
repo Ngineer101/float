@@ -88,6 +88,7 @@ priv fn keeper(base: str, port: str) -> Vec<str> needs { std.sys.Unix, std.sys.N
     if (try std.sys.Fs.read("/etc/hosts")).ok() is .None { bad.push("lost the names") }
     let c = std.sys.command(me)
     c.args = ["nothing"]
-    if (try std.sys.Process.run(c)).ok() is .None { bad.push("can't start pages") }
+    let ran = (try std.sys.Process.run(c)).ok() is .Some(_)
+    if float.host.on_mac() { if ran { bad.push("started a program") } } else if !ran { bad.push("can't start pages") }
     bad
 }
