@@ -1,0 +1,279 @@
+/// Fonts that hold every weight at once, and the kerning of OpenType fonts.
+namespace float.paint
+
+/// Where along each of its axes a font should stand, from -1 to 1, or nothing when it has no
+/// weights to choose from. Axes other than the weight stay where they are.
+fn axes_at(b: [u8], fvar: u64, avar: u64, weight: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if fvar == 0 { return out }
+    let first = fvar + u16_at(b, fvar + 4).to_u64()
+    let count = u16_at(b, fvar + 8).to_u64()
+    let size = u16_at(b, fvar + 10).to_u64()
+    let any = false
+    for i in 0..std.num.min(count, 64) {
+        let at = first + i * size
+        if u32_at(b, at) != 0x77676874 {
+            out.push(0.0)
+            continue
+        }
+        let low = i16_at(b, at + 4).to_f64()
+        let mid = i16_at(b, at + 8).to_f64()
+        let high = i16_at(b, at + 12).to_f64()
+        let v = std.num.clamp(weight, low, std.num.max(high, low))
+        any = true
+        out.push(if v < mid { (v - mid) / std.num.max(mid - low, 1.0) } else if v > mid { (v - mid) / std.num.max(high - mid, 1.0) } else { 0.0 })
+    }
+    if !any { return [] }
+    if avar == 0 { return out }
+    let p = avar + 8
+    for i in 0..std.num.min(u16_at(b, avar + 6).to_u64(), out.len()) {
+        let n = u16_at(b, p).to_u64()
+        p += 2
+        let v = out[i]
+        for k in 1..std.num.max(n, 1) {
+            let x0 = i16_at(b, p + 4 * (k - 1)).to_f64() / 16384.0
+            let x1 = i16_at(b, p + 4 * k).to_f64() / 16384.0
+            if v >= x0 && v <= x1 && x1 > x0 {
+                let y0 = i16_at(b, p + 4 * (k - 1) + 2).to_f64() / 16384.0
+                let y1 = i16_at(b, p + 4 * k + 2).to_f64() / 16384.0
+                out[i] = y0 + (y1 - y0) * (v - x0) / (x1 - x0)
+                break
+            }
+        }
+        p += 4 * n
+    }
+    out
+}
+
+/// Reads which points a set of changes is about. Nothing stands for all of them.
+priv fn read_points(b: [u8], mut p: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = number_at(b, p, 1)
+    p += 1
+    if n & 128 != 0 {
+        n = (n & 127) << 8 | number_at(b, p, 1)
+        p += 1
+    }
+    let at: u64 = 0
+    while out.len() < n && p < b.len() {
+        let c = b[p].to_u64()
+        p += 1
+        let wide: u64 = if c & 128 != 0 { 2 } else { 1 }
+        for _ in 0..(c & 127) + 1 {
+            at += number_at(b, p, wide)
+            p += wide
+            out.push(at)
+        }
+    }
+    out
+}
+
+priv fn read_changes(b: [u8], mut p: u64, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    while out.len() < n && p < b.len() {
+        let c = b[p].to_u64()
+        p += 1
+        for _ in 0..(c & 63) + 1 {
+            if c & 128 != 0 {
+                out.push(0.0)
+            } else if c & 64 != 0 {
+                out.push(i16_at(b, p).to_f64())
+                p += 2
+            } else {
+                let v = number_at(b, p, 1).to_i64()
+                out.push((if v > 127 { v - 256 } else { v }).to_f64())
+                p += 1
+            }
+        }
+    }
+    while out.len() < n { out.push(0.0) }
+    out
+}
+
+/// Moves a glyph's points to where they are at `axes`. The last four points are its margins.
+fn vary(b: [u8], gvar: u64, axes: Vec<f64>, glyph: u64, ends: Vec<u64>, mut xs: Vec<f64>, mut ys: Vec<f64>) {
+    let count = u16_at(b, gvar + 4).to_u64()
+    if glyph >= u16_at(b, gvar + 12).to_u64() || count != axes.len() { return }
+    let long = u16_at(b, gvar + 14) & 1 == 1
+    let base = gvar + u32_at(b, gvar + 16).to_u64()
+    let from = base + (if long { u32_at(b, gvar + 20 + 4 * glyph).to_u64() } else { u16_at(b, gvar + 20 + 2 * glyph).to_u64() * 2 })
+    let to = base + (if long { u32_at(b, gvar + 24 + 4 * glyph).to_u64() } else { u16_at(b, gvar + 22 + 2 * glyph).to_u64() * 2 })
+    if to <= from || to > b.len() { return }
+    let common = gvar + u32_at(b, gvar + 8).to_u64()
+    let sets = u16_at(b, from)
+    let data = from + u16_at(b, from + 2).to_u64()
+    let p = from + 4
+    let shared: Vec<u64> = []
+    if sets & 0x8000 != 0 { shared = read_points(b, mut data) }
+    let n = xs.len()
+    let ox = xs.clone()
+    let oy = ys.clone()
+    for _ in 0..(sets & 0xfff).to_u64() {
+        let size = u16_at(b, p).to_u64()
+        let flags = u16_at(b, p + 2)
+        p += 4
+        let peak = common + (flags & 0xfff).to_u64() * count * 2
+        if flags & 0x8000 != 0 {
+            peak = p
+            p += count * 2
+        }
+        let between = flags & 0x4000 != 0
+        let k: f64 = 1.0
+        for i in 0..count {
+            let top = i16_at(b, peak + 2 * i).to_f64() / 16384.0
+            let v = axes[i]
+            if top == 0.0 { continue }
+            let lo = if between { i16_at(b, p + 2 * i).to_f64() / 16384.0 } else { std.num.min(top, 0.0) }
+            let hi = if between { i16_at(b, p + 2 * (count + i)).to_f64() / 16384.0 } else { std.num.max(top, 0.0) }
+            k *= if v == top { 1.0 } else if v <= lo || v >= hi { 0.0 } else if v < top { (v - lo) / (top - lo) } else { (hi - v) / (hi - top) }
+        }
+        if between { p += count * 4 }
+        let at = data
+        data += size
+        if k == 0.0 { continue }
+        let points = if flags & 0x2000 != 0 { read_points(b, mut at) } else { shared.clone() }
+        if points.len() == 0 {
+            let dx = read_changes(b, mut at, n)
+            let dy = read_changes(b, mut at, n)
+            for i in 0..n {
+                xs[i] += dx[i] * k
+                ys[i] += dy[i] * k
+            }
+            continue
+        }
+        let dx = read_changes(b, mut at, points.len())
+        let dy = read_changes(b, mut at, points.len())
+        let mx = Vec.filled<f64>(n, 0.0)
+        let my = Vec.filled<f64>(n, 0.0)
+        let set = Vec.filled<bool>(n, false)
+        for i in 0..points.len() {
+            if points[i] >= n { continue }
+            mx[points[i]] = dx[i]
+            my[points[i]] = dy[i]
+            set[points[i]] = true
+        }
+        let first: u64 = 0
+        for end in ends {
+            if end >= n { break }
+            fill_between(ox, set, first, end, mut mx)
+            fill_between(oy, set, first, end, mut my)
+            first = end + 1
+        }
+        for i in 0..n {
+            xs[i] += mx[i] * k
+            ys[i] += my[i] * k
+        }
+    }
+}
+
+/// Gives the points of a contour that have no change of their own one from their neighbours.
+priv fn fill_between(o: Vec<f64>, set: Vec<bool>, first: u64, last: u64, mut d: Vec<f64>) {
+    let known: Vec<u64> = []
+    for i in first..last + 1 { if set[i] { known.push(i) } }
+    if known.len() == 0 || known.len() == last + 1 - first { return }
+    for i in first..last + 1 {
+        if set[i] { continue }
+        // The nearest known points before and after, going round.
+        let a = known[known.len() - 1]
+        let b = known[0]
+        for k in known { if k < i { a = k } }
+        let j = known.len()
+        while j > 0 { j -= 1; if known[j] > i { b = known[j] } }
+        let (lo, hi) = if o[a] <= o[b] { (a, b) } else { (b, a) }
+        d[i] = if o[lo] == o[hi] { if d[lo] == d[hi] { d[lo] } else { 0.0 } } else if o[i] <= o[lo] { d[lo] } else if o[i] >= o[hi] { d[hi] } else { d[lo] + (d[hi] - d[lo]) * (o[i] - o[lo]) / (o[hi] - o[lo]) }
+    }
+}
+
+/// Finds the subtables that kern pairs.
+fn kern_tables(b: [u8], gpos: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if gpos == 0 { return out }
+    let features = gpos + u16_at(b, gpos + 6).to_u64()
+    let lookups = gpos + u16_at(b, gpos + 8).to_u64()
+    let seen: Vec<u32> = []
+    for i in 0..u16_at(b, features).to_u64() {
+        let at = features + 2 + 6 * i
+        if u32_at(b, at) != 0x6b65726e { continue }
+        let f = features + u16_at(b, at + 4).to_u64()
+        for k in 0..u16_at(b, f + 2).to_u64() {
+            let id = u16_at(b, f + 4 + 2 * k)
+            if seen.contains(id) { continue }
+            seen.push(id)
+            let l = lookups + u16_at(b, lookups + 2 + 2 * id.to_u64()).to_u64()
+            let kind = u16_at(b, l)
+            for j in 0..u16_at(b, l + 4).to_u64() {
+                let sub = l + u16_at(b, l + 6 + 2 * j).to_u64()
+                if kind == 2 { out.push(sub) } else if kind == 9 && u16_at(b, sub + 2) == 2 { out.push(sub + u32_at(b, sub + 4).to_u64()) }
+            }
+        }
+    }
+    out
+}
+
+/// A glyph's place in a coverage table, or a negative number.
+priv fn covered(b: [u8], t: u64, glyph: u32) -> i64 {
+    let ranges = u16_at(b, t) == 2
+    let size: u64 = if ranges { 6 } else { 2 }
+    let lo: u64 = 0
+    let hi = u16_at(b, t + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = t + 4 + size * mid
+        let from = u16_at(b, at)
+        let to = if ranges { u16_at(b, at + 2) } else { from }
+        if glyph < from { hi = mid } else if glyph > to { lo = mid + 1 } else { return if ranges { (u16_at(b, at + 4) + glyph - from).to_i64() } else { mid.to_i64() } }
+    }
+    -1
+}
+
+priv fn class_of(b: [u8], t: u64, glyph: u32) -> u64 {
+    if u16_at(b, t) == 1 {
+        let first = u16_at(b, t + 2)
+        if glyph < first || glyph - first >= u16_at(b, t + 4) { return 0 }
+        return u16_at(b, t + 6 + 2 * (glyph - first).to_u64()).to_u64()
+    }
+    let lo: u64 = 0
+    let hi = u16_at(b, t + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = t + 4 + 6 * mid
+        if glyph < u16_at(b, at) { hi = mid } else if glyph > u16_at(b, at + 2) { lo = mid + 1 } else { return u16_at(b, at + 4).to_u64() }
+    }
+    0
+}
+
+priv fn bits(v: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..8u32 { if v >> i & 1 == 1 { n += 1 } }
+    n
+}
+
+/// How much closer two glyphs move, in the font's own units.
+fn pair_kern(b: [u8], tables: Vec<u64>, left: u32, right: u32) -> f64 {
+    for t in tables {
+        let at = covered(b, t + u16_at(b, t + 2).to_u64(), left)
+        if at < 0 { continue }
+        let one = u16_at(b, t + 4)
+        let two = u16_at(b, t + 6)
+        let size = 2 * (bits(one) + bits(two))
+        let skip = 2 * bits(one & 3)
+        if u16_at(b, t) == 1 {
+            let set = t + u16_at(b, t + 10 + 2 * at.to_u64()).to_u64()
+            let lo: u64 = 0
+            let hi = u16_at(b, set).to_u64()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let rec = set + 2 + (2 + size) * mid
+                let g = u16_at(b, rec)
+                if g == right { return if one & 4 != 0 { i16_at(b, rec + 2 + skip).to_f64() } else { 0.0 } }
+                if g < right { lo = mid + 1 } else { hi = mid }
+            }
+            continue
+        }
+        let c1 = class_of(b, t + u16_at(b, t + 8).to_u64(), left)
+        let c2 = class_of(b, t + u16_at(b, t + 10).to_u64(), right)
+        let wide = u16_at(b, t + 14).to_u64()
+        return if one & 4 != 0 { i16_at(b, t + 16 + size * (c1 * wide + c2) + skip).to_f64() } else { 0.0 }
+    }
+    0.0
+}

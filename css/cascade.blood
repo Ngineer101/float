@@ -227,6 +227,15 @@ priv fn Styles.define(mut s: Styles, from: u32, names: Vec<str>, values: Vec<Vec
     for i in 0..names.len() {
         let at = env.names.len()
         for k in 0..env.names.len() { if env.names[k] == names[i] { at = k } }
+        match keyword(values[i]) {
+            "inherit" | "unset" | "revert" | "revert-layer" => { continue },
+            // `initial` is no value at all, which leaves `var()` its fallback.
+            "initial" => {
+                if at < env.names.len() { env.names[at] = "" }
+                continue
+            },
+            _ => {},
+        }
         if at < env.names.len() {
             env.values[at] = values[i].clone()
         } else {

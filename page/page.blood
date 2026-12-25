@@ -417,7 +417,8 @@ pub fn picture(a: Answer) -> Option<float.paint.Shot> {
 /// An SVG file, drawn larger than it says when it is small, since backgrounds stretch them.
 priv fn svg_shot(data: Vec<u8>) -> Option<float.paint.Shot> {
     let d = float.html.parse(std.text.from_utf8_lossy(data), false)
-    let at = d.find("svg")
+    let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
+    while at != float.dom.NIL && !(d.nodes[at].ns is .Svg) { at = d.next_in(at, float.dom.ROOT) }
     let w: f64 = 0.0
     let h: f64 = 0.0
     let ratio: f64 = 0.0

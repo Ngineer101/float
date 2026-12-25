@@ -14,6 +14,15 @@ pub struct Font {
     /// The kerning pairs and how many there are.
     priv kern: u64
     priv pairs: u64
+    /// OpenType's kerning tables, in place of those pairs.
+    priv kerns: Vec<u64>
+    /// Outlines that aren't in `glyf`.
+    priv curves: Option<Curves>
+    priv fvar: u64
+    priv avar: u64
+    priv gvar: u64
+    /// Where along its axes a font with many weights stands.
+    priv axes: Vec<f64> = []
     pub units: f64
     pub ascent: f64
     pub descent: f64
@@ -52,32 +61,41 @@ pub fn Font.read(move data: Vec<u8>) -> Font fails { NotAFont } {
         let at = base + 12 + 16 * i
         found.insert(u32_at(data, at), u32_at(data, at + 8).to_u64())
     }
-    let table = [0x676c7966u32, 0x6c6f6361, 0x686d7478, 0x636d6170, 0x68656164, 0x68686561, 0x6d617870]
+    let curves = if found.lookup(0x43464620) is .Some(at) { read_curves(data, at) } else { Option<Curves>.None }
+    let table = [0x686d7478u32, 0x636d6170, 0x68656164, 0x68686561, 0x6d617870]
     let off: Vec<u64> = []
     for t in table {
         let v = found.get(t) catch { NotFound {} => fail NotAFont {} }
         off.push(v)
     }
+    let glyf = found.get(0x676c7966) ?? 0
+    if glyf == 0 && curves is .None { fail NotAFont {} }
+    let kerns = kern_tables(data, found.get(0x47504f53) ?? 0)
     let kern = found.get(0x6b65726e) ?? 0
     let has_kern = kern != 0 && u16_at(data, kern + 2) > 0 && u16_at(data, kern + 8) >> 8 == 0
-    let (sub, kind) = pick_cmap(data, off[3])
-    let units = u16_at(data, off[4] + 18).to_f64()
+    let (sub, kind) = pick_cmap(data, off[1])
+    let units = u16_at(data, off[2] + 18).to_f64()
     if units == 0.0 { fail NotAFont {} }
     Font {
-        glyf: off[0]
-        loca: off[1]
-        hmtx: off[2]
+        glyf
+        loca: found.get(0x6c6f6361) ?? 0
+        hmtx: off[0]
+        kerns: move kerns
+        curves: move curves
+        fvar: found.get(0x66766172) ?? 0
+        avar: found.get(0x61766172) ?? 0
+        gvar: found.get(0x67766172) ?? 0
         cmap: sub
         cmap_kind: kind
-        long_loca: u16_at(data, off[4] + 50) == 1
-        metrics: u16_at(data, off[5] + 34).to_u64()
-        glyphs: u16_at(data, off[6] + 4).to_u64()
+        long_loca: u16_at(data, off[2] + 50) == 1
+        metrics: u16_at(data, off[3] + 34).to_u64()
+        glyphs: u16_at(data, off[4] + 4).to_u64()
         kern: if has_kern { kern + 18 } else { 0 }
         pairs: if has_kern { u16_at(data, kern + 10).to_u64() } else { 0 }
         units
-        ascent: i16_at(data, off[5] + 4).to_f64() / units
-        descent: -i16_at(data, off[5] + 6).to_f64() / units
-        gap: i16_at(data, off[5] + 8).to_f64() / units
+        ascent: i16_at(data, off[3] + 4).to_f64() / units
+        descent: -i16_at(data, off[3] + 6).to_f64() / units
+        gap: i16_at(data, off[3] + 8).to_f64() / units
         data: move data
     }
 }
@@ -137,11 +155,65 @@ pub fn Font.glyph(f: Font, c: u32) -> u32 {
 pub fn Font.advance(f: Font, glyph: u32) -> f64 {
     if f.metrics == 0 { return 0.0 }
     let i = std.num.min(glyph.to_u64(), f.metrics - 1)
-    u16_at(f.data, f.hmtx + 4 * i).to_f64() / f.units
+    let w = u16_at(f.data, f.hmtx + 4 * i).to_f64()
+    if f.axes.len() > 0 && f.gvar != 0 { w += f.widening(glyph) }
+    w / f.units
+}
+
+/// The same font at another weight, or `.None` when it has just the one.
+pub fn Font.at_weight(f: Font, weight: f64) -> Option<Font> {
+    let axes = axes_at(f.data, f.fvar, f.avar, weight)
+    if axes.len() == 0 || f.gvar == 0 { return .None }
+    let made = Font.read(f.data.clone()) catch { _ => return .None }
+    made.axes = move axes
+    .Some(made)
+}
+
+/// How much a glyph's advance grows with the font's weight.
+priv fn Font.widening(f: Font, glyph: u32) -> f64 {
+    let n: u64 = 0
+    let ends: Vec<u64> = []
+    let at = f.start_of(glyph)
+    if at != 0 {
+        let contours = i16_at(f.data, at)
+        if contours >= 0 {
+            for i in 0..contours.to_u64() { ends.push(u16_at(f.data, at + 10 + 2 * i).to_u64()) }
+            if ends.len() > 0 { n = ends[ends.len() - 1] + 1 }
+        } else {
+            n = f.count_parts(at + 10)
+        }
+    }
+    let xs = Vec.filled<f64>(n + 4, 0.0)
+    let ys = Vec.filled<f64>(n + 4, 0.0)
+    vary(f.data, f.gvar, f.axes, glyph.to_u64(), ends, mut xs, mut ys)
+    xs[n + 1] - xs[n]
+}
+
+priv fn Font.count_parts(f: Font, from: u64) -> u64 {
+    let b: [u8] = f.data
+    let p = from
+    let n: u64 = 0
+    loop {
+        let flags = u16_at(b, p)
+        n += 1
+        p += 4 + (if flags & 1 != 0 { 4 } else { 2 }) + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
+        if flags & 0x20 == 0 || p >= b.len() { return n }
+    }
+}
+
+/// Where a glyph's outline starts, or zero when it has none.
+priv fn Font.start_of(f: Font, glyph: u32) -> u64 {
+    let b: [u8] = f.data
+    let g = glyph.to_u64()
+    if g >= f.glyphs || f.loca == 0 { return 0 }
+    let from = if f.long_loca { u32_at(b, f.loca + 4 * g).to_u64() } else { u16_at(b, f.loca + 2 * g).to_u64() * 2 }
+    let to = if f.long_loca { u32_at(b, f.loca + 4 * g + 4).to_u64() } else { u16_at(b, f.loca + 2 * g + 2).to_u64() * 2 }
+    if to <= from { 0 } else { f.glyf + from }
 }
 
 /// How much closer two glyphs sit than their advances say, in ems.
 pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
+    if f.kerns.len() > 0 { return pair_kern(f.data, f.kerns, a, b) / f.units }
     let want = (a << 16) | b
     let lo: u64 = 0
     let hi = f.pairs
@@ -158,21 +230,19 @@ pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
 pub fn Font.outline(f: Font, glyph: u32, scale: f64) -> Vec<Vec<Point>> {
     let out: Vec<Vec<Point>> = []
     let k = scale / f.units
+    if f.curves is .Some(c) { return c.outline(f.data, glyph, [k, 0.0, 0.0, -k, 0.0, 0.0]) }
     f.trace(glyph, [k, 0.0, 0.0, -k, 0.0, 0.0], 0, mut out)
     out
 }
 
 priv fn Font.trace(f: Font, glyph: u32, m: [f64; 6], depth: u64, mut out: Vec<Vec<Point>>) {
     let b: [u8] = f.data
-    let g = glyph.to_u64()
-    if g >= f.glyphs || depth > 6 { return }
-    let from = if f.long_loca { u32_at(b, f.loca + 4 * g).to_u64() } else { u16_at(b, f.loca + 2 * g).to_u64() * 2 }
-    let to = if f.long_loca { u32_at(b, f.loca + 4 * g + 4).to_u64() } else { u16_at(b, f.loca + 2 * g + 2).to_u64() * 2 }
-    if to <= from { return }
-    let at = f.glyf + from
+    if depth > 6 { return }
+    let at = f.start_of(glyph)
+    if at == 0 { return }
     let contours = i16_at(b, at)
     if contours < 0 {
-        f.trace_parts(at + 10, m, depth, mut out)
+        f.trace_parts(glyph, at + 10, m, depth, mut out)
         return
     }
     let n = contours.to_u64()
@@ -193,10 +263,14 @@ priv fn Font.trace(f: Font, glyph: u32, m: [f64; 6], depth: u64, mut out: Vec<Ve
         }
     }
     if flags.len() < total { return }
-    let xs: Vec<i64> = []
-    let ys: Vec<i64> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
     p = read_axis(b, p, flags, total, 2, 16, mut xs)
     let _ = read_axis(b, p, flags, total, 4, 32, mut ys)
+    if f.axes.len() > 0 && f.gvar != 0 {
+        for _ in 0..4u64 { xs.push(0.0); ys.push(0.0) }
+        vary(b, f.gvar, f.axes, glyph.to_u64(), ends, mut xs, mut ys)
+    }
     let first: u64 = 0
     for end in ends {
         if end >= total || end < first { break }
@@ -204,8 +278,8 @@ priv fn Font.trace(f: Font, glyph: u32, m: [f64; 6], depth: u64, mut out: Vec<Ve
         let pts: Vec<Point> = []
         let on: Vec<bool> = []
         for i in first..end + 1 {
-            let x = xs[i].to_f64()
-            let y = ys[i].to_f64()
+            let x = xs[i]
+            let y = ys[i]
             pts.push(Point { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] })
             on.push(flags[i] & 1 != 0)
         }
@@ -214,7 +288,7 @@ priv fn Font.trace(f: Font, glyph: u32, m: [f64; 6], depth: u64, mut out: Vec<Ve
     }
 }
 
-priv fn read_axis(b: [u8], from: u64, flags: Vec<u8>, total: u64, short: u8, same: u8, mut out: Vec<i64>) -> u64 {
+priv fn read_axis(b: [u8], from: u64, flags: Vec<u8>, total: u64, short: u8, same: u8, mut out: Vec<f64>) -> u64 {
     let p = from
     let v: i64 = 0
     for i in 0..total {
@@ -226,15 +300,25 @@ priv fn read_axis(b: [u8], from: u64, flags: Vec<u8>, total: u64, short: u8, sam
             v += i16_at(b, p)
             p += 2
         }
-        out.push(v)
+        out.push(v.to_f64())
     }
     p
 }
 
 /// Follows a composite glyph's components.
-priv fn Font.trace_parts(f: Font, from: u64, m: [f64; 6], depth: u64, mut out: Vec<Vec<Point>>) {
+priv fn Font.trace_parts(f: Font, whole: u32, from: u64, m: [f64; 6], depth: u64, mut out: Vec<Vec<Point>>) {
     let b: [u8] = f.data
     let p = from
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    if f.axes.len() > 0 && f.gvar != 0 {
+        let n = f.count_parts(from)
+        let ends = [i for i in 0..n]
+        xs = Vec.filled<f64>(n + 4, 0.0)
+        ys = Vec.filled<f64>(n + 4, 0.0)
+        vary(b, f.gvar, f.axes, whole.to_u64(), ends, mut xs, mut ys)
+    }
+    let turn: u64 = 0
     loop {
         if p + 4 > b.len() { break }
         let flags = u16_at(b, p)
@@ -253,6 +337,11 @@ priv fn Font.trace_parts(f: Font, from: u64, m: [f64; 6], depth: u64, mut out: V
             dy = (if y > 127 { y.to_i64() - 256 } else { y.to_i64() }).to_f64()
             p += 2
         }
+        if turn < xs.len() {
+            dx += xs[turn]
+            dy += ys[turn]
+        }
+        turn += 1
         let t: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
         if flags & 8 != 0 {
             t[0] = i16_at(b, p).to_f64() / 16384.0

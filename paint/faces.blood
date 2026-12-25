@@ -41,7 +41,12 @@ priv struct Web {
     turn: u64 = 0
     asked: bool = false
     font: u32 = NO_FACE
+    /// The weights made from it so far, and where each went in `fonts`.
+    weights: Map<u32, u32> = Map.new()
 }
+
+/// Which of the fonts a web font draws a weight with.
+priv fn Web.at(w: Web, weight: u32) -> u32 { w.weights.lookup(weight) ?? w.font }
 
 /// Faces from here on stand for a list of names, a weight and a slant.
 priv const NAMED: u32 = 12
@@ -54,7 +59,7 @@ pub fn Faces.declare(mut f: Faces, list: Vec<float.css.FontFace>) {
     let old = std.mem.replace(mut f.web, [])
     for x in list {
         let w = Web { face: x.clone() }
-        for o in old { if o.face == x { w.turn = o.turn; w.asked = o.asked; w.font = o.font } }
+        for o in old { if o.face == x { w.turn = o.turn; w.asked = o.asked; w.font = o.font; w.weights = o.weights.clone() } }
         f.web.push(move w)
     }
     f.names = []
@@ -195,7 +200,10 @@ priv fn Faces.search(f: Faces, face: u32, c: u32) -> Pick {
         let w: view Web = f.web[i]
         if w.font == NO_FACE || !covers(w.face, c) { continue }
         let g = f.fonts[w.font.to_u64()].glyph(c)
-        if g != 0 { return Pick { face: w.font, glyph: g, advance: f.fonts[w.font.to_u64()].advance(g) } }
+        if g != 0 {
+            let at = w.at((face - NAMED) % 1024)
+            return Pick { face: at, glyph: g, advance: f.fonts[at.to_u64()].advance(g) }
+        }
     }
     let own = f.slot[f.base(face).to_u64()]
     let g = f.fonts[own.to_u64()].glyph(c)
@@ -221,7 +229,20 @@ priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
     for i in f.tries(face) {
         let at = i.to_u64()
         if !covers(f.web[at].face, c) { continue }
-        if f.web[at].font != NO_FACE { if f.fonts[f.web[at].font.to_u64()].glyph(c) != 0 { return } else { continue } }
+        if f.web[at].font != NO_FACE {
+            let weight = (face - NAMED) % 1024
+            if !f.web[at].weights.contains(weight) {
+                let made = f.web[at].font
+                let want = std.num.clamp(weight.to_f64(), f.web[at].face.light, f.web[at].face.heavy)
+                if f.fonts[made.to_u64()].at_weight(want) is .Some(font) {
+                    made = f.fonts.len().to_u32()
+                    f.fonts.push(font)
+                }
+                let _ = f.web[at].weights.insert(weight, made)
+            }
+            if f.fonts[f.web[at].font.to_u64()].glyph(c) != 0 { return }
+            continue
+        }
         if f.web[at].asked { return }
         if f.web[at].turn < f.web[at].face.urls.len() {
             f.web[at].asked = true

@@ -1,0 +1,321 @@
+/// The outlines of OpenType fonts drawn with cubic curves.
+namespace float.paint
+
+/// A list of byte strings inside a font.
+@derive(Copy)
+priv struct Index {
+    count: u64 = 0
+    /// Where the offsets start, and how long each is.
+    at: u64 = 0
+    wide: u64 = 1
+}
+
+pub struct Curves {
+    glyphs: Index
+    shared: Index
+    /// Each part of the font has subroutines of its own.
+    own: Vec<Index>
+    /// Where the table is that says which part a glyph belongs to, or zero.
+    parts: u64
+    scale: f64
+}
+
+priv fn number_at(b: [u8], at: u64, wide: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..wide { v = v << 8 | (if at + i < b.len() { b[at + i].to_u64() } else { 0 }) }
+    v
+}
+
+priv fn read_index(b: [u8], at: u64) -> Index {
+    let count = u16_at(b, at).to_u64()
+    if count == 0 || at + 3 > b.len() { return Index { at } }
+    Index { count, at: at + 3, wide: std.num.clamp(b[at + 2].to_u64(), 1, 4) }
+}
+
+priv fn Index.item(x: Index, b: [u8], i: u64) -> (u64, u64) {
+    if i >= x.count { return (0, 0) }
+    let base = x.at + (x.count + 1) * x.wide - 1
+    let from = base + number_at(b, x.at + i * x.wide, x.wide)
+    let to = base + number_at(b, x.at + (i + 1) * x.wide, x.wide)
+    if to < from || to > b.len() { (0, 0) } else { (from, to) }
+}
+
+/// Where the next thing after a list starts.
+priv fn Index.end(x: Index, b: [u8]) -> u64 {
+    if x.count == 0 { return x.at + 2 }
+    x.at + (x.count + 1) * x.wide - 1 + number_at(b, x.at + x.count * x.wide, x.wide)
+}
+
+/// The operands of an operator in a dictionary. Two-byte operators count from 0x0c00.
+priv fn dict_entry(b: [u8], from: u64, to: u64, want: u32) -> Vec<f64> {
+    let args: Vec<f64> = []
+    let p = from
+    while p < to && p < b.len() {
+        let c = b[p].to_u32()
+        p += 1
+        if c <= 21 {
+            let op = c
+            if c == 12 && p < b.len() {
+                op = 0x0c00 + b[p].to_u32()
+                p += 1
+            }
+            if op == want { return args }
+            args = []
+        } else if c == 28 {
+            args.push(i16_at(b, p).to_f64())
+            p += 2
+        } else if c == 29 {
+            let v = u32_at(b, p).to_i64()
+            args.push((if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_f64())
+            p += 4
+        } else if c == 30 {
+            let text = ""
+            loop {
+                if p >= b.len() { break }
+                let two = b[p]
+                p += 1
+                let over = false
+                for n in [two >> 4, two & 15] {
+                    if over { break }
+                    match n { 10 => { text.push(".") }, 11 => { text.push("e") }, 12 => { text.push("e-") }, 14 => { text.push("-") }, 13 | 15 => { over = true }, _ => { text.push("$n") } }
+                }
+                if over { break }
+            }
+            args.push(std.num.parse_f64(text) ?? 0.0)
+        } else if c >= 32 && c <= 246 {
+            args.push(c.to_f64() - 139.0)
+        } else if c >= 247 && c <= 254 && p < b.len() {
+            let d = b[p].to_f64()
+            p += 1
+            args.push(if c < 251 { (c - 247).to_f64() * 256.0 + d + 108.0 } else { 0.0 - (c - 251).to_f64() * 256.0 - d - 108.0 })
+        }
+    }
+    []
+}
+
+/// The subroutines a private dictionary points to.
+priv fn own_index(b: [u8], base: u64, from: u64, to: u64) -> Index {
+    let v = dict_entry(b, from, to, 18)
+    if v.len() < 2 { return Index {} }
+    let at = base + std.num.max(v[1], 0.0).to_u64()
+    let subs = dict_entry(b, at, at + std.num.max(v[0], 0.0).to_u64(), 19)
+    if subs.len() == 0 { Index {} } else { read_index(b, at + std.num.max(subs[0], 0.0).to_u64()) }
+}
+
+fn read_curves(b: [u8], base: u64) -> Option<Curves> {
+    if base + 4 > b.len() { return .None }
+    let names = read_index(b, base + b[base + 2].to_u64())
+    let tops = read_index(b, names.end(b))
+    let strings = read_index(b, tops.end(b))
+    let shared = read_index(b, strings.end(b))
+    let (from, to) = tops.item(b, 0)
+    let chars = dict_entry(b, from, to, 17)
+    if chars.len() == 0 || chars[0] <= 0.0 { return .None }
+    let out = Curves { glyphs: read_index(b, base + chars[0].to_u64()), shared, own: [], parts: 0, scale: 1.0 }
+    let list = dict_entry(b, from, to, 0x0c24)
+    let pick = dict_entry(b, from, to, 0x0c25)
+    if list.len() > 0 && pick.len() > 0 && list[0] > 0.0 && pick[0] > 0.0 {
+        out.parts = base + pick[0].to_u64()
+        let parts = read_index(b, base + list[0].to_u64())
+        for i in 0..parts.count {
+            let (f, t) = parts.item(b, i)
+            out.own.push(own_index(b, base, f, t))
+        }
+    } else {
+        out.own.push(own_index(b, base, from, to))
+    }
+    .Some(out)
+}
+
+priv fn Curves.part_of(c: Curves, b: [u8], glyph: u64) -> u64 {
+    if c.parts == 0 || c.parts >= b.len() { return 0 }
+    if b[c.parts] == 0 { return number_at(b, c.parts + 1 + glyph, 1) }
+    let part: u64 = 0
+    for i in 0..u16_at(b, c.parts + 1).to_u64() {
+        let at = c.parts + 3 + 3 * i
+        if u16_at(b, at).to_u64() > glyph { break }
+        part = number_at(b, at + 2, 1)
+    }
+    part
+}
+
+/// Draws a glyph as its program runs.
+priv struct Pen {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    m: [f64; 6]
+    line: Vec<Point> = []
+    out: Vec<Vec<Point>> = []
+    stack: Vec<f64> = []
+    hints: u64 = 0
+    started: bool = false
+    done: bool = false
+    /// Guards against programs that never end.
+    steps: u64 = 0
+}
+
+priv fn Pen.spot(p: Pen) -> Point { Point { x: p.m[0] * p.x + p.m[2] * p.y + p.m[4], y: p.m[1] * p.x + p.m[3] * p.y + p.m[5] } }
+
+priv fn Pen.close(mut p: Pen) { if p.line.len() > 2 { p.out.push(std.mem.replace(mut p.line, [])) } else { p.line = [] } }
+
+priv fn Pen.go(mut p: Pen, dx: f64, dy: f64) {
+    p.close()
+    p.x += dx
+    p.y += dy
+    let at = p.spot()
+    p.line.push(at)
+}
+
+priv fn Pen.to(mut p: Pen, dx: f64, dy: f64) {
+    p.x += dx
+    p.y += dy
+    let at = p.spot()
+    p.line.push(at)
+}
+
+priv fn Pen.curve(mut p: Pen, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) {
+    let a = p.spot()
+    p.x += ax
+    p.y += ay
+    let b = p.spot()
+    p.x += bx
+    p.y += by
+    let c = p.spot()
+    p.x += cx
+    p.y += cy
+    let d = p.spot()
+    let bend = std.f64.abs(a.x - 2.0 * b.x + c.x) + std.f64.abs(a.y - 2.0 * b.y + c.y) + std.f64.abs(b.x - 2.0 * c.x + d.x) + std.f64.abs(b.y - 2.0 * c.y + d.y)
+    let steps = std.num.clamp(std.f64.ceil(std.f64.sqrt(bend * 2.0)), 1.0, 20.0)
+    let k: f64 = 1.0
+    while k <= steps {
+        let t = k / steps
+        let s = 1.0 - t
+        p.line.push(Point {
+            x: s * s * s * a.x + 3.0 * s * s * t * b.x + 3.0 * s * t * t * c.x + t * t * t * d.x
+            y: s * s * s * a.y + 3.0 * s * s * t * b.y + 3.0 * s * t * t * c.y + t * t * t * d.y
+        })
+        k += 1.0
+    }
+}
+
+/// Drops the glyph's width, which may stand before the first operator's own operands.
+priv fn Pen.width(mut p: Pen, own: u64, even: bool) {
+    if !p.started && (if even { p.stack.len() % 2 == 1 } else { p.stack.len() > own }) { let _ = p.stack.remove(0) ?? 0.0 }
+    p.started = true
+}
+
+fn Curves.outline(c: Curves, b: [u8], glyph: u32, m: [f64; 6]) -> Vec<Vec<Point>> {
+    let (from, to) = c.glyphs.item(b, glyph.to_u64())
+    let p = Pen { m }
+    let part = c.part_of(b, glyph.to_u64())
+    let own = if part < c.own.len() { c.own[part] } else { Index {} }
+    run(b, from, to, c.shared, own, 0, mut p)
+    p.close()
+    p.out
+}
+
+priv fn run(b: [u8], from: u64, to: u64, shared: Index, own: Index, depth: u64, mut p: Pen) {
+    let i = from
+    while i < to && !p.done {
+        p.steps += 1
+        if p.steps > 200000 || p.stack.len() > 512 { p.done = true; return }
+        let c = b[i].to_u32()
+        i += 1
+        if c >= 32 || c == 28 {
+            if c == 28 {
+                p.stack.push(i16_at(b, i).to_f64())
+                i += 2
+            } else if c <= 246 {
+                p.stack.push(c.to_f64() - 139.0)
+            } else if c == 255 {
+                p.stack.push(i16_at(b, i).to_f64() + u16_at(b, i + 2).to_f64() / 65536.0)
+                i += 4
+            } else {
+                let d = number_at(b, i, 1).to_f64()
+                i += 1
+                p.stack.push(if c < 251 { (c - 247).to_f64() * 256.0 + d + 108.0 } else { 0.0 - (c - 251).to_f64() * 256.0 - d - 108.0 })
+            }
+            continue
+        }
+        if c == 10 || c == 29 {
+            let list = if c == 10 { own } else { shared }
+            let bias: f64 = if list.count < 1240 { 107.0 } else if list.count < 33900 { 1131.0 } else { 32768.0 }
+            let n = (p.stack.pop() ?? 0.0) + bias
+            if n < 0.0 || depth > 10 { return }
+            let (f, t) = list.item(b, n.to_u64())
+            run(b, f, t, shared, own, depth + 1, mut p)
+            continue
+        }
+        if c == 11 { return }
+        if c == 1 || c == 3 || c == 18 || c == 23 || c == 19 || c == 20 {
+            p.width(0, true)
+            p.hints += p.stack.len() / 2
+            if c == 19 || c == 20 { i += (p.hints + 7) / 8 }
+            p.stack = []
+            continue
+        }
+        match c {
+            21 => p.width(2, false),
+            4 | 22 => p.width(1, false),
+            14 => p.width(0, false),
+            _ => {},
+        }
+        let s = std.mem.replace(mut p.stack, [])
+        let n = s.len()
+        let k: u64 = 0
+        match c {
+            21 => { if n >= 2 { p.go(s[n - 2], s[n - 1]) } },
+            22 => { if n >= 1 { p.go(s[n - 1], 0.0) } },
+            4 => { if n >= 1 { p.go(0.0, s[n - 1]) } },
+            5 => { while k + 1 < n { p.to(s[k], s[k + 1]); k += 2 } },
+            6 | 7 => { while k < n { if (k % 2 == 0) == (c == 6) { p.to(s[k], 0.0) } else { p.to(0.0, s[k]) }; k += 1 } },
+            8 | 24 => {
+                while k + 5 < n { p.curve(s[k], s[k + 1], s[k + 2], s[k + 3], s[k + 4], s[k + 5]); k += 6 }
+                if c == 24 && k + 1 < n { p.to(s[k], s[k + 1]) }
+            },
+            25 => {
+                while k + 7 < n { p.to(s[k], s[k + 1]); k += 2 }
+                if k + 5 < n { p.curve(s[k], s[k + 1], s[k + 2], s[k + 3], s[k + 4], s[k + 5]) }
+            },
+            26 | 27 => {
+                let side: f64 = 0.0
+                if n % 4 == 1 { side = s[0]; k = 1 }
+                while k + 3 < n {
+                    if c == 26 { p.curve(side, s[k], s[k + 1], s[k + 2], 0.0, s[k + 3]) } else { p.curve(s[k], side, s[k + 1], s[k + 2], s[k + 3], 0.0) }
+                    side = 0.0
+                    k += 4
+                }
+            },
+            30 | 31 => {
+                let flat = c == 31
+                while k + 3 < n {
+                    let last = if n - k == 5 { s[k + 4] } else { 0.0 }
+                    if flat { p.curve(s[k], 0.0, s[k + 1], s[k + 2], last, s[k + 3]) } else { p.curve(0.0, s[k], s[k + 1], s[k + 2], s[k + 3], last) }
+                    flat = !flat
+                    k += 4
+                }
+            },
+            12 => {
+                let op = number_at(b, i, 1)
+                i += 1
+                if op == 35 && n >= 12 {
+                    p.curve(s[0], s[1], s[2], s[3], s[4], s[5])
+                    p.curve(s[6], s[7], s[8], s[9], s[10], s[11])
+                } else if op == 34 && n >= 7 {
+                    p.curve(s[0], 0.0, s[1], s[2], s[3], 0.0)
+                    p.curve(s[4], 0.0, s[5], 0.0 - s[2], s[6], 0.0)
+                } else if op == 36 && n >= 9 {
+                    p.curve(s[0], s[1], s[2], s[3], s[4], 0.0)
+                    p.curve(s[5], 0.0, s[6], s[7], s[8], 0.0 - s[1] - s[3] - s[7])
+                } else if op == 37 && n >= 11 {
+                    let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+                    let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+                    p.curve(s[0], s[1], s[2], s[3], s[4], s[5])
+                    if std.f64.abs(dx) > std.f64.abs(dy) { p.curve(s[6], s[7], s[8], s[9], s[10], 0.0 - dy) } else { p.curve(s[6], s[7], s[8], s[9], 0.0 - dx, s[10]) }
+                }
+            },
+            14 => { p.done = true },
+            _ => {},
+        }
+    }
+}
