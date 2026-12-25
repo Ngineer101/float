@@ -19,7 +19,7 @@ const packUp = (value, moved = [], kept = false) => {
   const nodes = [], parts = [], cores = [], seen = new Map(), gone = new Map();
   for (const x of moved) {
     if (gone.has(x)) uncloned("Something is to be moved twice.");
-    if (x instanceof ArrayBuffer) { if (x.detached) uncloned("The buffer has been moved already."); } else if (x instanceof MessagePort) { if (!of(x).core) uncloned("The port has been moved already."); } else if (typeof ReadableStream === "function" && x instanceof ReadableStream) { if (x.locked) uncloned("The stream is locked."); } else uncloned("This object can't be moved.");
+    if (x instanceof ArrayBuffer) { if (x.detached) uncloned("The buffer has been moved already."); } else if (x instanceof MessagePort) { if (!of(x).core) uncloned("The port has been moved already."); } else if (typeof ReadableStream === "function" && x instanceof ReadableStream) { if (x.locked) uncloned("The stream is locked."); } else if (window.OffscreenCanvas && x instanceof OffscreenCanvas) { if (of(x).paint) oops("InvalidStateError", "The canvas is in use."); if (of(x).left) uncloned("The canvas has been moved already."); } else if (!(window.ImageBitmap && x instanceof ImageBitmap)) uncloned("This object can't be moved."); else if (!of(x).board) uncloned("The picture is closed.");
     gone.set(x, -1);
   }
   const add = (v) => { const i = nodes.length; nodes.push(null); seen.set(v, i); return i; };
@@ -36,6 +36,10 @@ const packUp = (value, moved = [], kept = false) => {
       const i = add(v);
       if (v instanceof MessagePort) { cores.push(null); gone.set(v, cores.length - 1); nodes[i] = ["port", cores.length - 1]; }
       else if (v instanceof ArrayBuffer) { parts.push(null); gone.set(v, parts.length - 1); nodes[i] = ["b", parts.length - 1, v.resizable ? v.maxByteLength : -1]; }
+      else if (window.OffscreenCanvas && v instanceof OffscreenCanvas) {
+        const s = of(v); let at = -1; if (s.far) { cores.push(coreOf(s.far)); at = cores.length - 1; } else if (s.shownBy) { const c = new MessageChannel(); showFar(s.shownBy, c.port1); cores.push(coreOf(c.port2)); at = cores.length - 1; }
+        nodes[i] = ["off", s.w, s.h, at]; s.left = true; s.w = s.h = 0;
+      } else if (window.ImageBitmap && v instanceof ImageBitmap) { nodes[i] = pixelsOf(v, part); v.close(); }
       else { const c = new MessageChannel(); pourInto(v, c.port1); cores.push(coreOf(c.port2)); nodes[i] = ["stream", cores.length - 1]; }
       return [i];
     }
@@ -57,6 +61,7 @@ const packUp = (value, moved = [], kept = false) => {
     else if (v instanceof Error || kind === "Error") { const d = Object.getOwnPropertyDescriptor(v, "message"), name = str(v.name ?? "Error"), c = Object.getOwnPropertyDescriptor(v, "cause"); nodes[i] = ["e", Object.hasOwn(ERRORS, name) ? name : "Error", d && "value" in d ? str(d.value) : ["u"], typeof v.stack === "string" ? v.stack : "", c && "value" in c ? [go(c.value)] : null]; }
     else if (v instanceof File) nodes[i] = ["f", part(v), v.name, v.lastModified, v.type]; else if (v instanceof Blob) nodes[i] = ["B", part(v), v.type];
     else if (v instanceof FileList) nodes[i] = ["F", ...Array.from(v, go)];
+    else if (window.ImageBitmap && v instanceof ImageBitmap) nodes[i] = pixelsOf(v, part);
     else if (window.ImageData && v instanceof window.ImageData) nodes[i] = ["I", go(v.data), v.width, v.height];
     else {
       const k = Object.keys(COPIED).find((k) => COPIED[k][0](v));
@@ -73,6 +78,7 @@ const packUp = (value, moved = [], kept = false) => {
   // Which of the ports the receiver sees as `ports`, in the order they were given.
   return { root, nodes, parts, cores, ports: moved.filter((x) => x instanceof MessagePort).map((x) => gone.get(x)) };
 };
+const pixelsOf = (v, part) => { const b = of(v).board; if (!b) uncloned("The picture is closed."); if (b.tainted) uncloned("The picture is of another site."); return ["bmp", part($.board("get", b.key, 0, 0, b.w, b.h)), b.w, b.h]; };
 const coreOf = (p) => { const c = of(p).core; of(p).core = null; c.port = null; c.on = false; return c; };
 /** Reads a stream for someone at the other end of a port, piece by piece as they ask for more. */
 const pourInto = (stream, port) => {
@@ -107,6 +113,8 @@ const unpack = (m) => {
       case "e": { const o = put(Object.create((ERRORS[a] ?? Error).prototype)); const e = new (ERRORS[a] ?? Error)(); made[i] = e; if (typeof b === "string") $.hide(e, "message", b, 5); $.hide(e, "stack", c, 5); if (d) $.hide(e, "cause", value(d[0]), 5); return o && e; }
       case "f": { const o = new File([], b, { type: d, lastModified: c }); of(o).bytes = bytesIn(m.parts[a]); of(o).type = d; return put(o); } case "B": { const o = new Blob([]); of(o).bytes = bytesIn(m.parts[a]); of(o).type = b; return put(o); }
       case "F": { const o = Object.create(FileList.prototype); l.slice(1).forEach((x, j) => { o[j] = value(x); }); $.hide(o, "length", l.length - 1, 1); return put(o); }
+      case "off": { const o = new OffscreenCanvas(a, b); if (c >= 0) of(o).far = ports[c]; return put(o); }
+      case "bmp": { const o = new Board(b, c); if (b && c) $.board("put", o.key, m.parts[a], b, 0, 0, [0, 0, b, c]); return put(newBitmap(o)); }
       case "I": return put(new window.ImageData(value(a), b, c));
       default: return put(COPIED[k][2](a));
     }

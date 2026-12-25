@@ -1421,7 +1421,7 @@ priv fn Stylist.trace(c: Stylist, mut m: Motion, custom: bool, st: Style, parent
         s.extras.begin()
         let made = st
         for x in ready { let _ = made.apply_font(x.prop, x.value, parent, u, mut s.extras) }
-        for x in ready { match x.prop { "font-size" | "font" | "color" => {}, _ => made.apply(x.prop, x.value, parent, u, mut s.extras) } }
+        for x in ready { match x.prop { "font-size" | "font" | "color" | "direction" => {}, _ => made.apply(x.prop, x.value, parent, u, mut s.extras) } }
         for what in names {
             if firm.contains(what) { continue }
             let worth: Worth = .Word([])

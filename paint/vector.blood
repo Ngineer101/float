@@ -711,18 +711,14 @@ priv fn Artist.text(mut a: Artist, mut c: Canvas, d: float.dom.Doc, st: float.cs
         } else { x += bits[i].x }
         let drop = if look.vector == float.css.NONE { 0.0 } else { s.extras.vectors[look.vector].drop }
         let y = bits[i].y + drop * look.font_size
-        let b: [u8] = bits[i].words
         let list: Vec<Trail> = []
-        let at: u64 = 0
-        let face = faces.face_of(look)
-        while at < b.len() {
-            let (ch, n) = decode(b, at)
-            at += n
-            let g = faces.look(face, ch)
+        let (signs, wide) = faces.line_signs(look, bits[i].words, 2)
+        for g in signs {
+            if g.code <= 32 { continue }
             // Outlines come finer than the size asks for, since the view may enlarge them.
-            for ring in faces.fonts[g.face.to_u64()].outline(g.glyph, look.font_size * 4.0) { list.push(Trail { dots: [Point { x: x + p.x / 4.0, y: y + p.y / 4.0 } for p in ring], closed: true }) }
-            x += g.advance * look.font_size + look.letter_spacing
+            for ring in faces.fonts[g.face.to_u64()].outline(g.glyph, look.font_size * 4.0) { list.push(Trail { dots: [Point { x: x + g.x + p.x / 4.0, y: y - g.y + p.y / 4.0 } for p in ring], closed: true }) }
         }
+        x += wide
         if list.len() > 0 && look.visible { a.shape_with(mut c, d, st, mut s, faces, pics, list, look, m) }
     }
 }

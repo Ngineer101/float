@@ -35,11 +35,16 @@ pub struct Faces {
     pub wanted: Vec<str> = []
     /// The fonts of this machine, and where those that stood in for others went in `fonts`.
     priv shelf: Shelf = Shelf {}
+    ways: Option<float.text.Ways> = .None
+    /// How letters and accents make one character.
+    forms: Option<float.text.Forms> = .None
     priv spare: Map<u32, u32> = Map.new()
 }
 
 priv struct Web {
     face: float.css.FontFace
+    /// Where it can be had, with this machine's fonts for the names among those.
+    urls: Vec<str>
     /// Which of its addresses is up, and whether that has been asked for.
     turn: u64 = 0
     asked: bool = false
@@ -68,8 +73,8 @@ pub fn Faces.declare(mut f: Faces, list: Vec<float.css.FontFace>) {
     if same && n == list.len() { return }
     let old = std.mem.replace(mut f.web, [])
     for x in list {
-        let w = Web { face: x.clone() }
-        for o in old { if !o.own && o.face == x { w.turn = o.turn; w.asked = o.asked; w.font = o.font; w.weights = o.weights.clone() } }
+        let w = Web { face: x.clone(), urls: x.urls.clone() }
+        for o in old { if !o.own && o.face == x { w.urls = o.urls.clone(); w.turn = o.turn; w.asked = o.asked; w.font = o.font; w.weights = o.weights.clone() } }
         f.web.push(move w)
     }
     for o in move old { if o.own { f.web.push(move o) } }
@@ -108,7 +113,7 @@ priv fn Faces.installed(mut f: Faces, name: str) -> Vec<u32> {
     for l in f.shelf.list {
         if l.names[0] != family && !l.names.contains(family) { continue }
         out.push(f.web.len().to_u32())
-        f.web.push(Web { face: float.css.FontFace { family: mark.clone(), urls: [l.address()], light: l.light, heavy: l.heavy, italic: l.italic }, own: true })
+        f.web.push(Web { urls: [l.address()], face: float.css.FontFace { family: mark.clone(), urls: [l.address()], light: l.light, heavy: l.heavy, italic: l.italic }, own: true })
     }
     out
 }
@@ -127,7 +132,7 @@ pub fn Faces.give(mut f: Faces, url: str, file: Option<Vec<u8>>) {
     for i in 0..f.shelf.list.len() { if f.spare.lookup(i.to_u32()) == .Some(NO_FACE) && f.shelf.list[i].address() == url { let _ = f.spare.insert(i.to_u32(), if at == NO_FACE { LOST } else { at }) } }
     for i in 0..f.web.len() {
         let w: view Web = f.web[i]
-        if w.font != NO_FACE || w.turn >= w.face.urls.len() || w.face.urls[w.turn] != url { continue }
+        if w.font != NO_FACE || w.turn >= w.urls.len() || w.urls[w.turn] != url { continue }
         f.web[i].font = f.fitted(at, f.web[i].face.clone())
         if at == NO_FACE {
             f.web[i].turn += 1
@@ -156,8 +161,8 @@ pub fn Faces.has_local(f: Faces, url: str) -> bool { f.shelf.called(url) is .Som
 
 /// Passes over the names this machine has no font for.
 priv fn Faces.adopt(mut f: Faces, i: u64) {
-    while f.web[i].font == NO_FACE && f.web[i].turn < f.web[i].face.urls.len() && f.web[i].face.urls[f.web[i].turn].starts_with("local:") {
-        if f.shelf.called(f.web[i].face.urls[f.web[i].turn]) is .Some(address) { f.web[i].face.urls[f.web[i].turn] = address; return }
+    while f.web[i].font == NO_FACE && f.web[i].turn < f.web[i].urls.len() && f.web[i].urls[f.web[i].turn].starts_with("local:") {
+        if f.shelf.called(f.web[i].urls[f.web[i].turn]) is .Some(address) { f.web[i].urls[f.web[i].turn] = address; return }
         f.web[i].turn += 1
     }
 }
@@ -332,9 +337,9 @@ priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
             continue
         }
         if f.web[at].asked { return }
-        if f.web[at].turn < f.web[at].face.urls.len() {
+        if f.web[at].turn < f.web[at].urls.len() {
             f.web[at].asked = true
-            f.wanted.push(f.web[at].face.urls[f.web[at].turn].clone())
+            f.wanted.push(f.web[at].urls[f.web[at].turn].clone())
             return
         }
     }
@@ -351,7 +356,7 @@ priv fn Faces.need(mut f: Faces, face: u32, c: u32) {
 }
 
 /// Characters that take no room and draw nothing.
-priv fn is_invisible(c: u32) -> bool {
+fn is_invisible(c: u32) -> bool {
     c < 32 || c == 0xad || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || c == 0x2060 || c == 0xfeff || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x300 && c < 0x370)
 }
 
@@ -381,6 +386,34 @@ pub fn Faces.metrics(f: Faces, face: u32, size: f64) -> Metrics {
     Metrics { ascent, descent, line: ascent + descent + std.f64.round(font.gap * size) }
 }
 
+/// The room above and below the line that other fonts want, for the letters of some words that aren't in the first.
+pub fn Faces.lent(f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -> (f64, f64) {
+    let (up, down): (f64, f64) = (0.0, 0.0)
+    let b: [u8] = text
+    if f.fonts.len() == 0 { return (up, down) }
+    let i = from
+    while i < to && b[i] < 0x80 { i += 1 }
+    if i >= to { return (up, down) }
+    let face = f.face_of(s)
+    let own = f.look(face, 32).face
+    let last = own
+    while i < to {
+        let (c, n) = decode(b, i)
+        i += n
+        let p = f.look(face, c)
+        if p.face == last || p.face == own || p.glyph == 0 { continue }
+        last = p.face
+        let font: view Font = f.fonts[p.face.to_u64()]
+        let ascent = std.f64.round(font.ascent * s.font_size)
+        let descent = std.f64.round(font.descent * s.font_size)
+        let gap = std.f64.round(font.gap * s.font_size)
+        let above = ascent + std.f64.floor(gap / 2.0)
+        up = std.num.max(up, above)
+        down = std.num.max(down, ascent + descent + gap - above)
+    }
+    (up, down)
+}
+
 /// Shares of the font size: the top of the em square, and the hanging and ideographic baselines.
 pub fn Faces.lines(f: Faces, face: u32) -> [f64; 3] {
     if f.fonts.len() == 0 { return [0.8, 0.64, -0.2] }
@@ -405,7 +438,10 @@ fn Faces.kerning(f: Faces, a: Pick, b: Pick) -> f64 {
 }
 
 /// The width of `text[from..to]` in pixels.
-pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -> f64 {
+pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64) -> f64 { f.width_of(s, text, from, to, false) }
+
+/// The same for words that may run from right to left.
+pub fn Faces.width_of(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u64, rtl: bool) -> f64 {
     let face = f.face_of(s)
     let b: [u8] = text
     let w: f64 = 0.0
@@ -421,7 +457,9 @@ pub fn Faces.width(mut f: Faces, s: float.css.Style, text: str, from: u64, to: u
         if c == 32 || c == 0xa0 { w += s.word_spacing }
         i += n
     }
-    w
+    if f.fonts.len() == 0 || !rtl && !f.is_busy(face, b, from, to) { return w }
+    if f.forms is .None { for i in from..to { if b[i] == 0xcc || b[i] == 0xcd { f.forms = .Some(float.text.Forms.new()); break } } }
+    f.signs(s, text, from, to, rtl).1
 }
 
 /// The code point at `i` and its length in bytes.
@@ -442,14 +480,4 @@ pub fn Faces.look(f: Faces, face: u32, c: u32) -> Pick {
 }
 
 /// The width of a whole string without remembering the characters in it.
-pub fn Faces.measure(f: Faces, s: float.css.Style, text: str) -> f64 {
-    let b: [u8] = text
-    let w: f64 = 0.0
-    let i: u64 = 0
-    while i < b.len() {
-        let (c, n) = decode(b, i)
-        w += f.look(f.face_of(s), c).advance * s.font_size
-        i += n
-    }
-    w
-}
+pub fn Faces.measure(f: Faces, s: float.css.Style, text: str) -> f64 { f.signs(s, text, 0, text.len(), false).1 }

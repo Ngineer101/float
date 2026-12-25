@@ -73,6 +73,23 @@ pub fn Engine.parts_of(e: Engine, node: u32, raw: [u8], from: u64, to: u64) -> V
     out
 }
 
+/// How far from its left a stretch of a fragment's text is, and how wide.
+pub fn Engine.within(e: Engine, f: Frag, a: u64, z: u64) -> (f64, f64) {
+    let s = e.t.style(f.box)
+    let text: view str = e.t.boxes[f.box].text
+    let from = if a <= f.from { if f.rtl { f.w } else { 0.0 } } else if a >= f.to { if f.rtl { 0.0 } else { f.w } } else { e.faces.along(s, text, f.from, f.to, f.rtl, a) }
+    let to = if z == a { from } else if z >= f.to { if f.rtl { 0.0 } else { f.w } } else { e.faces.along(s, text, f.from, f.to, f.rtl, z) }
+    if to < from { (to, from - to) } else { (from, to - from) }
+}
+
+/// The place in the text of a fragment closest to a point `x` from its left.
+pub fn Engine.place_in(e: Engine, f: Frag, x: f64) -> u64 {
+    let raw: [u8] = e.t.boxes[f.box].text
+    // A space may have been stretched.
+    if f.to > f.from && f.from + float.paint.decode(raw, f.from).1 == f.to { return if (x > f.w / 2.0) != f.rtl { f.to } else { f.from } }
+    e.faces.place_at(e.t.style(f.box), e.t.boxes[f.box].text, f.from, f.to, f.rtl, x)
+}
+
 /// Where a stretch of a text box is on the page, line by line. For an empty one that is where a caret
 /// goes: where a line turns both at its end and where the next one starts.
 pub fn Engine.stretch_rects(e: Engine, box: u32, from: u64, to: u64) -> Vec<float.paint.Rect> {
@@ -87,8 +104,7 @@ pub fn Engine.stretch_rects(e: Engine, box: u32, from: u64, to: u64) -> Vec<floa
         let a = std.num.max(from, f.from)
         let z = std.num.min(to, f.to)
         if a > z || (a == z && from != to) { continue }
-        let left = if a == f.from { 0.0 } else if a == f.to { f.w } else { e.faces.measure(s, text[f.from..a]) }
-        let w = if a == z { 0.0 } else if z == f.to { f.w - left } else { e.faces.measure(s, text[a..z]) }
+        let (left, w) = e.within(f, a, z)
         out.push(float.paint.Rect { x: x + nx + f.x + left, y: y + ny + f.y, w, h: f.h })
     }
     out
@@ -156,7 +172,7 @@ pub fn Engine.caret_alone(e: Engine, node: u32) -> Option<float.paint.Rect> {
     let h = m.ascent + m.descent
     if b.kind is .Inline | .Break { return .Some(float.paint.Rect { x: l[0].x, y: l[0].y, w: 0.0, h: std.num.max(l[0].h, h) }) }
     let wide = b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3]
-    let along = match s.align { .Center => wide / 2.0, .Right | .End => wide, _ => 0.0 }
+    let along = match s.side() { .Center => wide / 2.0, .End => wide, _ => 0.0 }
     .Some(float.paint.Rect { x: l[0].x + b.border[3] + b.pad[3] + along, y: l[0].y + b.border[0] + b.pad[0] + (e.line_height(s) - h) / 2.0, w: 0.0, h })
 }
 
@@ -209,19 +225,7 @@ pub fn Engine.text_near(e: Engine, node: u32, x: f64, y: f64, chosen: bool) -> O
         at = e.t.boxes[at].parent
     }
     if best.box == NIL { return .None }
-    let s = e.t.style(best.box)
-    let raw: [u8] = e.t.boxes[best.box].text
-    let i = best.frag.from
-    let pen: f64 = 0.0
-    while i < best.frag.to {
-        let (c, size) = float.paint.decode(raw, i)
-        let wide = e.faces.look(e.faces.face_of(s), c).advance * s.font_size + s.letter_spacing + (if c == ' ' { s.word_spacing } else { 0.0 })
-        if best.frag.to - best.frag.from == size { wide = best.frag.w }
-        if pen + wide / 2.0 > best.left { break }
-        pen += wide
-        i += size
-    }
-    .Some((best.box, i))
+    .Some((best.box, e.place_in(best.frag, best.left)))
 }
 
 /// The place in a node's own text that a place in one of its boxes came from.

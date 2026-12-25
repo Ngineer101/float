@@ -12,8 +12,11 @@ priv const DEFAULTS: str = """
     body { margin: 8px }
     p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
     blockquote, figure { margin: 1em 40px }
-    dd { margin-left: 40px }
-    ul, ol, menu, dir { padding-left: 40px }
+    dd { margin-inline-start: 40px }
+    ul, ol, menu, dir { padding-inline-start: 40px }
+    [dir], bdi, output { unicode-bidi: isolate }
+    bdo, bdo[dir] { unicode-bidi: isolate-override }
+    :is(input, textarea, pre)[dir=auto] { unicode-bidi: plaintext }
     :is(ul, ol, menu, dir) :is(ul, ol, menu, dir) { margin: 0 }
     li { display: list-item }
     ol { list-style-type: decimal }
@@ -52,7 +55,7 @@ priv const DEFAULTS: str = """
     col, colgroup { display: table-column }
     img, svg, video, canvas, iframe, object, embed, audio { display: inline-block }
     audio:not([controls]) { display: none }
-    input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-align: left; text-shadow: none; text-indent: 0; text-transform: none; letter-spacing: 0 }
+    input, button, select, textarea { display: inline-block; font: 13.333px sans-serif; color: black; margin: 0; text-align: start; text-shadow: none; text-indent: 0; text-transform: none; letter-spacing: 0 }
     input, textarea, select { background: white; border: 2px -float-native #767676; padding: 1px 2px }
     select { box-sizing: border-box; background: #efefef; border-width: 1px; padding: 0 }
     select:is([multiple], [size]:not([size="0"], [size="1"])) { background: white; overflow: hidden auto; vertical-align: text-bottom }
@@ -1082,7 +1085,7 @@ fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s:
     let own = if gauged { s.gauge(st, u) } else { u }
     for x in ready {
         match x.prop {
-            "font-size" | "font" | "color" => {},
+            "font-size" | "font" | "color" | "direction" => {},
             _ => st.apply(x.prop, x.value, parent, own, mut s.extras),
         }
     }
@@ -1475,7 +1478,7 @@ priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
                     if !v.is_empty() { add_hint(mut out, "list-style-type", v) }
                 }
             },
-            "dir" => { let way = std.text.ascii_lower_str(a.value); if way == "rtl" { add_hint(mut out, "direction", "rtl"); add_hint(mut out, "text-align", "right") } else if way == "ltr" { add_hint(mut out, "direction", "ltr") } },
+            "dir" => { let way = std.text.ascii_lower_str(a.value); if way == "rtl" { add_hint(mut out, "direction", "rtl") } else if way == "auto" { add_hint(mut out, "direction", if way_text_runs(d, id) == .Some(true) { "rtl" } else { "ltr" }) } else if way == "ltr" { add_hint(mut out, "direction", "ltr") } },
             _ => {},
         }
     }

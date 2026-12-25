@@ -93,6 +93,10 @@ pub struct Style {
     pub plain_mono: bool = false
     /// Whether the page names no kind of font to fall back on.
     pub open_end: bool = false
+    /// Whether text and what is laid out along with it runs from right to left.
+    pub rtl: bool = false
+    /// `unicode-bidi`: 0 normal, 1 embed, 2 isolate, 3 override, 4 override and isolate, 5 plaintext.
+    pub bidi: u8 = 0
     pub weight: f64 = 400.0
     pub italic: bool = false
     pub family: Family = .Serif
@@ -225,6 +229,7 @@ pub fn Style.inherit(p: Style) -> Style {
         size_word: p.size_word
         plain_mono: p.plain_mono
         open_end: p.open_end
+        rtl: p.rtl
         weight: p.weight
         italic: p.italic
         family: p.family
@@ -269,6 +274,9 @@ pub fn knows(p: str) -> bool {
         _ => true,
     }
 }
+
+/// The side a property's name ends in, where text runs from right to left if `rtl` says so.
+priv fn flow_side(name: str, rtl: bool) -> Option<u64> { if rtl { match name { "inline-start" => return .Some(RIGHT), "inline-end" => return .Some(LEFT), _ => {} } }; side_of(name) }
 
 priv fn side_of(name: str) -> Option<u64> {
     match name {
@@ -640,6 +648,11 @@ fn add_tracks(t: Vec<Tok>, u: Units, mut x: Extras) -> u32 {
     x.tracks.len().to_u32() - 1
 }
 
+/// Which side lines keep to: `.Start` for the left, `.End` for the right, `.Center` or `.Justify`.
+pub fn Style.side(s: Style) -> Align {
+    match s.align { .Center => .Center, .Justify => .Justify, .Left => .Start, .Right => .End, .End => if s.rtl { .Start } else { .End }, _ => if s.rtl { .End } else { .Start } }
+}
+
 /// Sets the properties other units depend on, so they have to come first.
 pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: Units, mut x: Extras) -> bool {
     let k = keyword(t)
@@ -654,6 +667,7 @@ pub fn Style.apply_font(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, u: 
                 s.note_size(t, parent)
             }
         },
+        "direction" => { if k == "inherit" || k == "unset" { s.rtl = parent.rtl } else if k == "rtl" { s.rtl = true } else if k == "ltr" || k == "initial" { s.rtl = false } },
         "font" => { if k == "inherit" { s.copy_font(parent) } else { s.set_font(t, parent, u, mut x) } },
         "color" => {
             if k == "inherit" || k == "unset" { s.color = parent.color } else if k == "initial" { s.color = BLACK } else if parse_color(t, parent.color) is .Some(c) { s.color = c }
@@ -784,8 +798,8 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             "sticky" | "-webkit-sticky" => { s.position = .Sticky },
             _ => {},
         },
-        "float" => match k { "left" | "inline-start" => { s.float = .Left }, "right" | "inline-end" => { s.float = .Right }, "none" => { s.float = .None }, _ => {} },
-        "clear" => match k { "left" | "inline-start" => { s.clear = .Left }, "right" | "inline-end" => { s.clear = .Right }, "both" => { s.clear = .Both }, "none" => { s.clear = .None }, _ => {} },
+        "float" => match k { "left" => { s.float = .Left }, "right" => { s.float = .Right }, "inline-start" => { s.float = if s.rtl { .Right } else { .Left } }, "inline-end" => { s.float = if s.rtl { .Left } else { .Right } }, "none" => { s.float = .None }, _ => {} },
+        "clear" => match k { "left" => { s.clear = .Left }, "right" => { s.clear = .Right }, "inline-start" => { s.clear = if s.rtl { .Right } else { .Left } }, "inline-end" => { s.clear = if s.rtl { .Left } else { .Right } }, "both" => { s.clear = .Both }, "none" => { s.clear = .None }, _ => {} },
         "box-sizing" | "-webkit-box-sizing" => { s.border_box = k == "border-box" },
         "width" | "inline-size" => { if positive(t, u) is .Some(v) { s.width = v } },
         "height" | "block-size" => { if positive(t, u) is .Some(v) { s.height = v } },
@@ -814,8 +828,8 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
             if v.len() == 0 || v.len() > 2 { return }
             let .Some(a) = parse_size(v[0], u) else { return }
             let .Some(b) = parse_size(v[v.len() - 1], u) else { return }
-            let i = if prop.ends_with("inline") { LEFT } else { TOP }
-            let j = if prop.ends_with("inline") { RIGHT } else { BOTTOM }
+            let i = if prop.ends_with("inline") { if s.rtl { RIGHT } else { LEFT } } else { TOP }
+            let j = if prop.ends_with("inline") { if s.rtl { LEFT } else { RIGHT } } else { BOTTOM }
             if prop.starts_with("margin") {
                 s.margin[i] = a
                 s.margin[j] = b
@@ -894,11 +908,12 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
                 _ => { if parse_number(t, u) is .Some(n) { s.weight = n } },
             }
         },
+        "unicode-bidi" => { s.bidi = match k { "embed" => 1, "isolate" => 2, "bidi-override" => 3, "isolate-override" => 4, "plaintext" => 5, _ => 0 } },
         "font-style" => { s.italic = k == "italic" || k == "oblique" },
         "font-family" => s.set_family(t, mut x),
         "line-height" => s.set_line_height(t, u),
         "text-align" => {
-            if align_of(k) is .Some(a) { s.align = match a { .Left => .Start, .Right => .End, _ => a } }
+            if align_of(k) is .Some(a) { s.align = a }
         },
         "text-decoration" | "text-decoration-line" => s.set_decoration(t),
         "text-transform" => match k { "uppercase" => { s.transform = .Upper }, "lowercase" => { s.transform = .Lower }, "capitalize" => { s.transform = .Capital }, "none" => { s.transform = .None }, _ => {} },
@@ -1092,25 +1107,25 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
 /// `margin-left`, `border-top-color` and the other single-side longhands.
 priv fn Style.apply_side(mut s: Style, prop: str, t: Vec<Tok>, u: Units) {
     if prop.starts_with("margin-") {
-        if side_of(prop[7..]) is .Some(i) && parse_size(t, u) is .Some(v) { s.margin[i] = v }
+        if flow_side(prop[7..], s.rtl) is .Some(i) && parse_size(t, u) is .Some(v) { s.margin[i] = v }
     } else if prop.starts_with("padding-") {
-        if side_of(prop[8..]) is .Some(i) && parse_length(t, u) is .Some(v) { s.padding[i] = v }
+        if flow_side(prop[8..], s.rtl) is .Some(i) && parse_length(t, u) is .Some(v) { s.padding[i] = v }
     } else if prop.starts_with("inset-") {
-        if side_of(prop[6..]) is .Some(i) && parse_size(t, u) is .Some(v) { s.inset[i] = v }
+        if flow_side(prop[6..], s.rtl) is .Some(i) && parse_size(t, u) is .Some(v) { s.inset[i] = v }
     } else if prop.starts_with("border-") {
         let rest = prop[7..].clone()
-        if side_of(rest) is .Some(i) {
+        if flow_side(rest, s.rtl) is .Some(i) {
             s.set_border(t, i, i + 1, u)
         } else if rest == "block" || rest == "inline" {
             let a = if rest == "block" { TOP } else { RIGHT }
             s.set_border(t, a, a + 1, u)
             s.set_border(t, a + 2, a + 3, u)
         } else if rest.ends_with("-width") {
-            if side_of(rest[..rest.len() - 6]) is .Some(i) && line_width(t, u) is .Some(v) { s.border[i] = v }
+            if flow_side(rest[..rest.len() - 6], s.rtl) is .Some(i) && line_width(t, u) is .Some(v) { s.border[i] = v }
         } else if rest.ends_with("-style") {
-            if side_of(rest[..rest.len() - 6]) is .Some(i) && line_style(keyword(t)) is .Some(v) { s.border_line[i] = v }
+            if flow_side(rest[..rest.len() - 6], s.rtl) is .Some(i) && line_style(keyword(t)) is .Some(v) { s.border_line[i] = v }
         } else if rest.ends_with("-color") {
-            if side_of(rest[..rest.len() - 6]) is .Some(i) && parse_color(t, s.color) is .Some(v) { s.border_color[i] = .Some(v) }
+            if flow_side(rest[..rest.len() - 6], s.rtl) is .Some(i) && parse_color(t, s.color) is .Some(v) { s.border_color[i] = .Some(v) }
         }
     }
 }

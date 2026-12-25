@@ -1,0 +1,752 @@
+/// Turning characters into glyphs and placing those, the way a font's own tables say: OpenType's GSUB and GPOS.
+namespace float.paint
+
+/// One glyph of some words, in the order of the text until they are placed.
+@derive(Copy, Show)
+pub struct Sign {
+    pub face: u32 = 0
+    pub glyph: u32 = 0
+    /// The character it came from and where in the text that is.
+    pub code: u32 = 0
+    pub at: u64 = 0
+    /// Which features touch it.
+    mask: u32 = ALWAYS
+    /// For a mark on a ligature, which part of that it belongs to, and for a ligature how many it has.
+    part: u32 = 0
+    /// Where it goes, seen from the pen, and how far the pen moves. In the font's units, and later in pixels.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub wide: f64 = 0.0
+    /// The glyph it hangs on, counted back from here, and how.
+    tie: u64 = 0
+    hangs: bool = false
+}
+
+priv const ALWAYS: u32 = 1
+const ISOLATED: u32 = 2
+const FINAL: u32 = 4
+const MEDIAL: u32 = 8
+const INITIAL: u32 = 16
+const LIGATED: u32 = 32
+
+/// What a font does for one script: its lookups in order, with the features each is for.
+struct Script {
+    tag: u32
+    subs: Vec<(u32, u32)>
+    moves: Vec<(u32, u32)>
+}
+
+/// A font's tables for shaping.
+struct Shaping {
+    gsub: u64 = 0
+    gpos: u64 = 0
+    classes: u64 = 0
+    attached: u64 = 0
+    sets: u64 = 0
+    scripts: Vec<Script> = []
+    /// A bit for each glyph something may begin with, and for each mark.
+    busy: Vec<u64> = []
+}
+
+/// The number that stands for a tag of four letters.
+priv fn tag(s: str) -> u32 { let b: [u8] = s; (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32() }
+
+/// Which text a feature is for when nobody asks for it, or 0 for one that has to be asked for.
+priv fn mask_of(name: u32) -> u32 {
+    if name == tag("isol") { return ISOLATED }
+    if name == tag("fina") { return FINAL }
+    if name == tag("medi") { return MEDIAL }
+    if name == tag("init") { return INITIAL }
+    if name == tag("liga") || name == tag("clig") { return LIGATED }
+    for n in ["ccmp", "locl", "rlig", "calt", "rclt", "mark", "mkmk", "curs", "kern", "dist", "mset"] { if name == tag(n) { return ALWAYS } }
+    0
+}
+
+/// The lookups that the default language of a script uses, in the order they go in.
+priv fn lookups_of(b: [u8], table: u64, script: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if table == 0 { return out }
+    let scripts = table + u16_at(b, table + 4).to_u64()
+    let features = table + u16_at(b, table + 6).to_u64()
+    for i in 0..u16_at(b, scripts).to_u64() {
+        if u32_at(b, scripts + 2 + 6 * i) != script { continue }
+        let s = scripts + u16_at(b, scripts + 6 + 6 * i).to_u64()
+        let l = u16_at(b, s).to_u64()
+        if l == 0 { continue }
+        let lang = s + l
+        let list: Vec<u32> = [u16_at(b, lang + 6 + 2 * k) for k in 0..u16_at(b, lang + 4).to_u64()]
+        let must = u16_at(b, lang + 2)
+        if must != 0xffff { list.push(must) }
+        for f in list {
+            let at = features + 2 + 6 * f.to_u64()
+            let mask = if f == must { ALWAYS } else { mask_of(u32_at(b, at)) }
+            if mask == 0 { continue }
+            let feature = features + u16_at(b, at + 4).to_u64()
+            for k in 0..u16_at(b, feature + 2).to_u64() {
+                let id = u16_at(b, feature + 4 + 2 * k)
+                let known = false
+                for j in 0..out.len() { if out[j].0 == id { out[j].1 |= mask; known = true } }
+                if !known { out.push((id, mask)) }
+            }
+        }
+    }
+    out.sort_by { x, y => x.0.cmp(y.0) }
+    out
+}
+
+fn read_shaping(b: [u8], gsub: u64, gpos: u64, gdef: u64, glyphs: u64) -> Shaping {
+    let s = Shaping { gsub, gpos }
+    if gdef != 0 {
+        let c = u16_at(b, gdef + 4).to_u64()
+        let a = u16_at(b, gdef + 10).to_u64()
+        if c != 0 { s.classes = gdef + c }
+        if a != 0 { s.attached = gdef + a }
+        if u16_at(b, gdef + 2) >= 2 { let m = u16_at(b, gdef + 12).to_u64(); if m != 0 { s.sets = gdef + m } }
+    }
+    let tags: Vec<u32> = []
+    for table in [gsub, gpos] {
+        if table == 0 { continue }
+        let scripts = table + u16_at(b, table + 4).to_u64()
+        for i in 0..std.num.min(u16_at(b, scripts).to_u64(), 200) { let t = u32_at(b, scripts + 2 + 6 * i); if !tags.contains(t) { tags.push(t) } }
+    }
+    for t in tags { s.scripts.push(Script { tag: t, subs: lookups_of(b, gsub, t), moves: lookups_of(b, gpos, t) }) }
+    s.busy = Vec.filled<u64>(glyphs / 64 + 1, 0)
+    let seen: Vec<u32> = []
+    for x in s.scripts { for l in x.subs { if !seen.contains(l.0) { seen.push(l.0) } } }
+    for l in seen {
+        let at = lookup_at(b, gsub, l)
+        let kind = u16_at(b, at)
+        for k in 0..u16_at(b, at + 4).to_u64() {
+            let (sub, own) = real_part(b, at + u16_at(b, at + 6 + 2 * k).to_u64(), kind, 7)
+            let form = u16_at(b, sub)
+            let cover = if form == 3 && own == 5 { u16_at(b, sub + 6) } else if form == 3 && own == 6 {
+                let i = sub + 4 + 2 * u16_at(b, sub + 2).to_u64()
+                u16_at(b, i + 2)
+            } else { u16_at(b, sub + 2) }
+            s.mark_all(b, sub + cover.to_u64())
+        }
+    }
+    if s.classes != 0 { for g in 0..glyphs { if class_of(b, s.classes, g.to_u32()) == 3 { s.busy[g / 64] |= 1u64 << (g % 64) } } }
+    s
+}
+
+/// Notes the glyphs of a coverage table.
+priv fn Shaping.mark_all(mut s: Shaping, b: [u8], t: u64) {
+    let ranges = u16_at(b, t) == 2
+    for i in 0..u16_at(b, t + 2).to_u64() {
+        let from = u16_at(b, t + 4 + (if ranges { 6 } else { 2 }) * i).to_u64()
+        let to = if ranges { u16_at(b, t + 6 + 6 * i).to_u64() } else { from }
+        if to < from { continue }
+        for g in from..to + 1 { if g / 64 < s.busy.len() { s.busy[g / 64] |= 1u64 << (g % 64) } }
+    }
+}
+
+/// Whether a glyph may turn into another, or hangs on one.
+fn Shaping.is_busy(s: Shaping, glyph: u32) -> bool { let g = glyph.to_u64(); g / 64 < s.busy.len() && s.busy[g / 64] >> (g % 64) & 1 == 1 }
+
+priv fn lookup_at(b: [u8], table: u64, id: u32) -> u64 { let l = table + u16_at(b, table + 8).to_u64(); l + u16_at(b, l + 2 + 2 * id.to_u64()).to_u64() }
+
+/// A subtable and its kind, where it may stand elsewhere because the font is large.
+priv fn real_part(b: [u8], sub: u64, kind: u32, far: u32) -> (u64, u32) { if kind == far { (sub + u32_at(b, sub + 4).to_u64(), u16_at(b, sub + 2)) } else { (sub, kind) } }
+
+/// What a lookup passes over.
+@derive(Copy)
+priv struct Pass { flag: u32, set: u64 }
+
+/// How the values in a rule are to be read: 0 for glyphs, 1 for classes in the table at `base`, 2 for coverage from there.
+@derive(Copy)
+priv struct How { mode: u8, base: u64 }
+
+priv fn fits(b: [u8], h: How, v: u32, glyph: u32) -> bool {
+    match h.mode { 0 => v == glyph, 1 => class_of(b, h.base, glyph) == v.to_u64(), _ => covered(b, h.base + v.to_u64(), glyph) >= 0 }
+}
+
+priv fn Shaping.kind_of(s: Shaping, b: [u8], glyph: u32) -> u64 { if s.classes == 0 { 0 } else { class_of(b, s.classes, glyph) } }
+
+priv fn Shaping.passes(s: Shaping, b: [u8], p: Pass, glyph: u32) -> bool {
+    if p.flag & 0xff1e == 0 { return false }
+    let kind = s.kind_of(b, glyph)
+    if kind == 1 && p.flag & 2 != 0 || kind == 2 && p.flag & 4 != 0 { return true }
+    if kind != 3 { return false }
+    if p.flag & 8 != 0 { return true }
+    if p.flag & 16 != 0 { return s.sets == 0 || covered(b, s.sets + u32_at(b, s.sets + 4 + 4 * p.set).to_u64(), glyph) < 0 }
+    p.flag >> 8 != 0 && (s.attached == 0 || class_of(b, s.attached, glyph) != (p.flag >> 8).to_u64())
+}
+
+/// Finds the glyphs after `i` that `n` values from `at` ask for.
+priv fn Shaping.ahead(s: Shaping, b: [u8], l: Vec<Sign>, i: u64, at: u64, n: u64, h: How, p: Pass, mut out: Vec<u64>) -> bool {
+    let j = i
+    for k in 0..n {
+        j += 1
+        while j < l.len() && s.passes(b, p, l[j].glyph) { j += 1 }
+        if j >= l.len() || !fits(b, h, u16_at(b, at + 2 * k), l[j].glyph) { return false }
+        out.push(j)
+    }
+    true
+}
+
+priv fn Shaping.behind(s: Shaping, b: [u8], l: Vec<Sign>, i: u64, at: u64, n: u64, h: How, p: Pass) -> bool {
+    let j = i
+    for k in 0..n {
+        loop {
+            if j == 0 { return false }
+            j -= 1
+            if !s.passes(b, p, l[j].glyph) { break }
+        }
+        if !fits(b, h, u16_at(b, at + 2 * k), l[j].glyph) { return false }
+    }
+    true
+}
+
+/// Applies the lookups a rule names to the glyphs it found.
+priv fn Shaping.nested(s: Shaping, b: [u8], mut l: Vec<Sign>, spots: Vec<u64>, at: u64, n: u64, moving: bool, rtl: bool, depth: u64) -> u64 {
+    let places = spots.clone()
+    let end = places[places.len() - 1] + 1
+    for k in 0..n {
+        let i = u16_at(b, at + 4 * k).to_u64()
+        if i >= places.len() || places[i] >= l.len() { continue }
+        let was = l.len()
+        let _ = s.apply(b, mut l, u16_at(b, at + 4 * k + 2), places[i], moving, rtl, depth + 1)
+        if l.len() > was { let more = l.len() - was; for j in i + 1..places.len() { places[j] += more }; end += more }
+        if l.len() < was { let less = was - l.len(); for j in i + 1..places.len() { places[j] = std.num.max(places[j], places[i] + less) - less }; end = std.num.max(end, less) - less }
+    }
+    end
+}
+
+/// Applies a lookup at a place, answering where to go on when it did something.
+priv fn Shaping.apply(s: Shaping, b: [u8], mut l: Vec<Sign>, id: u32, i: u64, moving: bool, rtl: bool, depth: u64) -> Option<u64> {
+    if depth > 8 || l.len() > 4096 { return .None }
+    let at = lookup_at(b, if moving { s.gpos } else { s.gsub }, id)
+    let count = u16_at(b, at + 4).to_u64()
+    let p = Pass { flag: u16_at(b, at + 2), set: u16_at(b, at + 6 + 2 * count).to_u64() }
+    if s.passes(b, p, l[i].glyph) { return .None }
+    for k in 0..count {
+        let (sub, kind) = real_part(b, at + u16_at(b, at + 6 + 2 * k).to_u64(), u16_at(b, at), if moving { 9 } else { 7 })
+        let done = if kind == (if moving { 7 } else { 5 }) || kind == (if moving { 8 } else { 6 }) { s.in_context(b, mut l, sub, i, p, kind == (if moving { 8 } else { 6 }), moving, rtl, depth) } else if moving { s.shift(b, mut l, sub, kind, i, p, rtl) } else { s.turn(b, mut l, sub, kind, i, p) }
+        if done is .Some(_) { return done }
+    }
+    .None
+}
+
+/// Swaps glyphs.
+priv fn Shaping.turn(s: Shaping, b: [u8], mut l: Vec<Sign>, sub: u64, kind: u32, i: u64, p: Pass) -> Option<u64> {
+    let at = covered(b, sub + u16_at(b, sub + 2).to_u64(), l[i].glyph)
+    if at < 0 { return .None }
+    let k = at.to_u64()
+    match kind {
+        1 => {
+            l[i].glyph = if u16_at(b, sub) == 1 { l[i].glyph + u16_at(b, sub + 4) & 0xffff } else { u16_at(b, sub + 6 + 2 * k) }
+            return .Some(i + 1)
+        },
+        2 => {
+            let set = sub + u16_at(b, sub + 6 + 2 * k).to_u64()
+            let n = u16_at(b, set).to_u64()
+            if n == 0 { let _ = try l.remove(i); return .Some(i) }
+            let one = l[i]
+            l[i].glyph = u16_at(b, set + 2)
+            for j in 1..n { l.insert(i + j, Sign { glyph: u16_at(b, set + 2 + 2 * j), ..one }) ?? () }
+            return .Some(i + n)
+        },
+        3 => {
+            let set = sub + u16_at(b, sub + 6 + 2 * k).to_u64()
+            if u16_at(b, set) == 0 { return .None }
+            l[i].glyph = u16_at(b, set + 2)
+            return .Some(i + 1)
+        },
+        4 => {
+            let set = sub + u16_at(b, sub + 6 + 2 * k).to_u64()
+            for j in 0..u16_at(b, set).to_u64() {
+                let lig = set + u16_at(b, set + 2 + 2 * j).to_u64()
+                let n = u16_at(b, lig + 2).to_u64()
+                if n == 0 { continue }
+                let spots: Vec<u64> = [i]
+                if !s.ahead(b, l, i, lig + 4, n - 1, How { mode: 0, base: 0 }, p, mut spots) { continue }
+                // Marks between the parts stay, and remember whose they are.
+                for m in 0..spots.len() {
+                    let to = if m + 1 < spots.len() { spots[m + 1] } else { l.len() }
+                    for x in spots[m] + 1..to { if s.kind_of(b, l[x].glyph) != 3 { break }; if l[x].part == 0 { l[x].part = m.to_u32() + 1 } }
+                }
+                l[i].glyph = u16_at(b, lig)
+                l[i].part = n.to_u32()
+                let m = spots.len()
+                while m > 1 { m -= 1; let _ = try l.remove(spots[m]) }
+                return .Some(i + 1)
+            }
+            return .None
+        },
+        _ => .None,
+    }
+}
+
+/// Tries the rules of a subtable that only holds next to certain glyphs.
+priv fn Shaping.in_context(s: Shaping, b: [u8], mut l: Vec<Sign>, sub: u64, i: u64, p: Pass, chained: bool, moving: bool, rtl: bool, depth: u64) -> Option<u64> {
+    let form = u16_at(b, sub)
+    let g = l[i].glyph
+    if form == 3 {
+        let h = How { mode: 2, base: sub }
+        let at = sub + 2
+        let spots: Vec<u64> = [i]
+        if !chained {
+            let n = u16_at(b, at).to_u64()
+            if n == 0 || !fits(b, h, u16_at(b, at + 4), g) || !s.ahead(b, l, i, at + 6, n - 1, h, p, mut spots) { return .None }
+            return .Some(s.nested(b, mut l, spots, at + 4 + 2 * n, u16_at(b, at + 2).to_u64(), moving, rtl, depth))
+        }
+        let back = u16_at(b, at).to_u64()
+        let mid = at + 2 + 2 * back
+        let n = u16_at(b, mid).to_u64()
+        let past = mid + 2 + 2 * n
+        let more = u16_at(b, past).to_u64()
+        if n == 0 || !fits(b, h, u16_at(b, mid + 2), g) || !s.ahead(b, l, i, mid + 4, n - 1, h, p, mut spots) || !s.behind(b, l, i, at + 2, back, h, p) { return .None }
+        let extra: Vec<u64> = []
+        if !s.ahead(b, l, spots[spots.len() - 1], past + 2, more, h, p, mut extra) { return .None }
+        return .Some(s.nested(b, mut l, spots, past + 4 + 2 * more, u16_at(b, past + 2 + 2 * more).to_u64(), moving, rtl, depth))
+    }
+    let k = covered(b, sub + u16_at(b, sub + 2).to_u64(), g)
+    if k < 0 { return .None }
+    let own = How { mode: 1, base: sub + u16_at(b, sub + (if chained { 6 } else { 4 })).to_u64() }
+    let plain = How { mode: 0, base: 0 }
+    let list = if form == 1 { sub + 4 } else if chained { sub + 10 } else { sub + 6 }
+    let which = if form == 1 { k.to_u64() } else { class_of(b, own.base, g) }
+    if which >= u16_at(b, list).to_u64() { return .None }
+    let off = u16_at(b, list + 2 + 2 * which).to_u64()
+    if off == 0 { return .None }
+    let set = sub + off
+    for r in 0..u16_at(b, set).to_u64() {
+        let rule = set + u16_at(b, set + 2 + 2 * r).to_u64()
+        let spots: Vec<u64> = [i]
+        if !chained {
+            let n = u16_at(b, rule).to_u64()
+            if n == 0 || !s.ahead(b, l, i, rule + 4, n - 1, if form == 1 { plain } else { own }, p, mut spots) { continue }
+            return .Some(s.nested(b, mut l, spots, rule + 2 + 2 * n, u16_at(b, rule + 2).to_u64(), moving, rtl, depth))
+        }
+        let back = u16_at(b, rule).to_u64()
+        let mid = rule + 2 + 2 * back
+        let n = u16_at(b, mid).to_u64()
+        if n == 0 { continue }
+        let past = mid + 2 * n
+        let more = u16_at(b, past).to_u64()
+        let before = if form == 1 { plain } else { How { mode: 1, base: sub + u16_at(b, sub + 4).to_u64() } }
+        let after = if form == 1 { plain } else { How { mode: 1, base: sub + u16_at(b, sub + 8).to_u64() } }
+        if !s.ahead(b, l, i, mid + 2, n - 1, if form == 1 { plain } else { own }, p, mut spots) || !s.behind(b, l, i, rule + 2, back, before, p) { continue }
+        let extra: Vec<u64> = []
+        if !s.ahead(b, l, spots[spots.len() - 1], past + 2, more, after, p, mut extra) { continue }
+        return .Some(s.nested(b, mut l, spots, past + 4 + 2 * more, u16_at(b, past + 2 + 2 * more).to_u64(), moving, rtl, depth))
+    }
+    .None
+}
+
+/// Reads what a value record moves by: sideways, up, and the pen.
+priv fn value_at(b: [u8], at: u64, form: u32) -> (f64, f64, f64) {
+    let i = at
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3u64 { if form >> k.to_u32() & 1 == 1 { v[k] = i16_at(b, i).to_f64(); i += 2 } }
+    (v[0], v[1], v[2])
+}
+
+priv fn anchor(b: [u8], at: u64) -> (f64, f64) { (i16_at(b, at + 2).to_f64(), i16_at(b, at + 4).to_f64()) }
+
+/// Moves glyphs.
+priv fn Shaping.shift(s: Shaping, b: [u8], mut l: Vec<Sign>, sub: u64, kind: u32, i: u64, p: Pass, rtl: bool) -> Option<u64> {
+    let at = covered(b, sub + u16_at(b, sub + 2).to_u64(), l[i].glyph)
+    if at < 0 { return .None }
+    let k = at.to_u64()
+    let form = u16_at(b, sub)
+    match kind {
+        1 => {
+            let v = u16_at(b, sub + 4)
+            let (x, y, wide) = value_at(b, if form == 1 { sub + 6 } else { sub + 8 + 2 * bits(v) * k }, v)
+            l[i].x += x
+            l[i].y += y
+            l[i].wide += wide
+            return .Some(i + 1)
+        },
+        2 => {
+            let j = i + 1
+            while j < l.len() && s.passes(b, p, l[j].glyph) { j += 1 }
+            if j >= l.len() { return .None }
+            let (one, two) = (u16_at(b, sub + 4), u16_at(b, sub + 6))
+            let size = 2 * (bits(one) + bits(two))
+            let rec: u64 = 0
+            if form == 1 {
+                let set = sub + u16_at(b, sub + 10 + 2 * k).to_u64()
+                let lo: u64 = 0
+                let hi = u16_at(b, set).to_u64()
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let r = set + 2 + (2 + size) * mid
+                    let g = u16_at(b, r)
+                    if g == l[j].glyph { rec = r + 2; break }
+                    if g < l[j].glyph { lo = mid + 1 } else { hi = mid }
+                }
+                if rec == 0 { return .None }
+            } else {
+                let c1 = class_of(b, sub + u16_at(b, sub + 8).to_u64(), l[i].glyph)
+                let c2 = class_of(b, sub + u16_at(b, sub + 10).to_u64(), l[j].glyph)
+                rec = sub + 16 + size * (c1 * u16_at(b, sub + 14).to_u64() + c2)
+            }
+            let (x, y, wide) = value_at(b, rec, one)
+            l[i].x += x
+            l[i].y += y
+            l[i].wide += wide
+            let (x2, y2, wide2) = value_at(b, rec + 2 * bits(one), two)
+            l[j].x += x2
+            l[j].y += y2
+            l[j].wide += wide2
+            return .Some(if two != 0 { j + 1 } else { j })
+        },
+        3 => {
+            let j = i + 1
+            while j < l.len() && s.passes(b, p, l[j].glyph) { j += 1 }
+            if j >= l.len() { return .None }
+            let next = covered(b, sub + u16_at(b, sub + 2).to_u64(), l[j].glyph)
+            if next < 0 { return .None }
+            let (out, into) = (u16_at(b, sub + 8 + 4 * k).to_u64(), u16_at(b, sub + 6 + 4 * next.to_u64()).to_u64())
+            if out == 0 || into == 0 { return .None }
+            let (ex, ey) = anchor(b, sub + out)
+            let (nx, ny) = anchor(b, sub + into)
+            if rtl {
+                let d = ex + l[i].x
+                l[i].wide -= d
+                l[i].x -= d
+                l[j].wide = nx + l[j].x
+            } else {
+                l[i].wide = ex + l[i].x
+                let d = nx + l[j].x
+                l[j].wide -= d
+                l[j].x -= d
+            }
+            // One of the two keeps to the line, and the other goes along with it.
+            if p.flag & 1 == 1 { for m in 0..i + 1 { if m == i || l[m].tie == 0 && !l[m].hangs { l[m].y += (ny - ey) } } } else { l[j].y = l[i].y + ey - ny }
+            return .Some(j)
+        },
+        4 | 5 | 6 => {
+            // A mark, on a letter, a ligature or another mark before it.
+            let j = i
+            loop {
+                if j == 0 { return .None }
+                j -= 1
+                let mark = s.kind_of(b, l[j].glyph) == 3
+                if kind == 6 { if s.passes(b, p, l[j].glyph) { continue }; if !mark || l[j].part != l[i].part { return .None }; break }
+                if !mark { break }
+            }
+            let to = covered(b, sub + u16_at(b, sub + 4).to_u64(), l[j].glyph)
+            if to < 0 { return .None }
+            let classes = u16_at(b, sub + 6).to_u64()
+            let marks = sub + u16_at(b, sub + 8).to_u64()
+            let class = u16_at(b, marks + 2 + 4 * k).to_u64()
+            let (mx, my) = anchor(b, marks + u16_at(b, marks + 4 + 4 * k).to_u64())
+            let bases = sub + u16_at(b, sub + 10).to_u64()
+            let (from, row) = if kind == 5 {
+                let lig = bases + u16_at(b, bases + 2 + 2 * to.to_u64()).to_u64()
+                let n = u16_at(b, lig).to_u64()
+                if n == 0 { return .None }
+                (lig, (if l[i].part > 0 && l[i].part.to_u64() <= n { l[i].part.to_u64() } else { n }) - 1)
+            } else { (bases, to.to_u64()) }
+            let off = u16_at(b, from + 2 + 2 * (row * classes + class)).to_u64()
+            if off == 0 { return .None }
+            let (bx, by) = anchor(b, from + off)
+            l[i].x = bx - mx
+            l[i].y = by - my
+            l[i].tie = i - j
+            l[i].hangs = true
+            return .Some(i + 1)
+        },
+        _ => .None,
+    }
+}
+
+/// A lookup that goes from the end of the words to their start.
+priv fn Shaping.turn_back(s: Shaping, b: [u8], mut l: Vec<Sign>, at: u64, mask: u32) {
+    let count = u16_at(b, at + 4).to_u64()
+    let p = Pass { flag: u16_at(b, at + 2), set: u16_at(b, at + 6 + 2 * count).to_u64() }
+    let i = l.len()
+    while i > 0 {
+        i -= 1
+        if l[i].mask & mask == 0 || s.passes(b, p, l[i].glyph) { continue }
+        for k in 0..count {
+            let (sub, _) = real_part(b, at + u16_at(b, at + 6 + 2 * k).to_u64(), u16_at(b, at), 7)
+            let own = covered(b, sub + u16_at(b, sub + 2).to_u64(), l[i].glyph)
+            if own < 0 { continue }
+            let h = How { mode: 2, base: sub }
+            let back = u16_at(b, sub + 4).to_u64()
+            let past = sub + 6 + 2 * back
+            let more = u16_at(b, past).to_u64()
+            let extra: Vec<u64> = []
+            if !s.behind(b, l, i, sub + 6, back, h, p) || !s.ahead(b, l, i, past + 2, more, h, p, mut extra) { continue }
+            l[i].glyph = u16_at(b, past + 4 + 2 * more + 2 * own.to_u64())
+            break
+        }
+    }
+}
+
+/// The tables of a font for a script, or those it has for any.
+priv fn Shaping.script(s: Shaping, script: u32) -> Option<u64> {
+    for want in [script, tag("DFLT"), tag("dflt"), tag("latn")] { for i in 0..s.scripts.len() { if s.scripts[i].tag == want { return .Some(i) } } }
+    .None
+}
+
+/// Swaps and places the glyphs of one run of text in one font. The pen has moved by `wide` for each of them, in the
+/// font's units, once this is done, and marks know where they go.
+fn Font.arrange(f: Font, mut l: Vec<Sign>, script: u32, rtl: bool) {
+    let b: [u8] = f.data
+    let s: view Shaping = f.shaping
+    let known = s.script(script)
+    if known is .Some(n) {
+        for (id, mask) in s.scripts[n].subs {
+            let at = lookup_at(b, s.gsub, id)
+            let count = u16_at(b, at + 4).to_u64()
+            if count == 0 { continue }
+            let (_, kind) = real_part(b, at + u16_at(b, at + 6).to_u64(), u16_at(b, at), 7)
+            if kind == 8 { s.turn_back(b, mut l, at, mask); continue }
+            let i: u64 = 0
+            while i < l.len() {
+                if l[i].mask & mask == 0 { i += 1; continue }
+                i = std.num.max(s.apply(b, mut l, id, i, false, rtl, 0) ?? i + 1, i)
+                if l.len() == 0 { return }
+            }
+        }
+    }
+    for i in 0..l.len() { l[i].wide = if s.kind_of(b, l[i].glyph) == 3 { 0.0 } else { f.advance(l[i].glyph) * f.units } }
+    let kerned = false
+    if known is .Some(n) {
+        for (id, mask) in s.scripts[n].moves {
+            let at = lookup_at(b, s.gpos, id)
+            if u16_at(b, at + 4) > 0 && real_part(b, at + u16_at(b, at + 6).to_u64(), u16_at(b, at), 9).1 == 2 { kerned = true }
+            let i: u64 = 0
+            while i < l.len() {
+                if l[i].mask & mask == 0 { i += 1; continue }
+                i = std.num.max(s.apply(b, mut l, id, i, true, rtl, 0) ?? i + 1, i + 1)
+            }
+        }
+    }
+    if !kerned && l.len() > 1 { for i in 1..l.len() { l[i - 1].wide += f.kerning(l[i - 1].glyph, l[i].glyph) * f.units } }
+    // What hangs on something goes to where that is, which the pen has left behind.
+    for i in 0..l.len() {
+        if !l[i].hangs || l[i].tie == 0 || l[i].tie > i { continue }
+        let j = i - l[i].tie
+        l[i].x += l[j].x
+        l[i].y += l[j].y
+        if rtl { for k in j + 1..i + 1 { l[i].x += l[k].wide } } else { for k in j..i { l[i].x -= l[k].wide } }
+    }
+}
+
+/// The script of a character as fonts name it, or 0 for what goes with any.
+fn script_of(c: u32) -> u32 {
+    if c < 0x41 { return 0 }
+    if c < 0x250 { return tag("latn") }
+    if c < 0x370 { return 0 }
+    if c < 0x400 { return tag("grek") }
+    if c < 0x530 { return tag("cyrl") }
+    if c < 0x590 { return tag("armn") }
+    if c < 0x600 { return tag("hebr") }
+    if c < 0x700 || c >= 0x750 && c < 0x780 || c >= 0x870 && c < 0x900 || c >= 0xfb50 && c < 0xfe00 || c >= 0xfe70 && c < 0xff00 { return tag("arab") }
+    if c < 0x750 { return tag("syrc") }
+    if c >= 0xfb1d && c < 0xfb50 { return tag("hebr") }
+    if c >= 0xe00 && c < 0xe80 { return tag("thai") }
+    if c >= 0x1e00 && c < 0x1f00 { return tag("latn") }
+    if c >= 0x1f00 && c < 0x2000 { return tag("grek") }
+    0
+}
+
+/// Whether a character draws nothing by itself, however a font may show it.
+priv fn is_silent(c: u32) -> bool { c == 0xad || c == 0x34f || c == 0x61c || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0xfeff || c >= 0xfe00 && c <= 0xfe0f || c >= 0xe0000 && c < 0xe1000 }
+
+/// Learns which way characters run and how they join, for words that need it.
+pub fn Faces.learn(mut f: Faces) { if f.ways is .None { f.ways = .Some(float.text.Ways.new()) } }
+
+/// How deeply the characters of a text are embedded, as `Ways.levels` tells it.
+pub fn Faces.levels(f: Faces, codes: [u32], base: u8) -> (Vec<u8>, u8) { if f.ways is .Some(w) { w.levels(codes, base) } else { (Vec.filled<u8>(codes.len(), base & 1), base & 1) } }
+
+/// The characters of `text[from..to]` with the forms they take next to each other.
+priv fn Faces.first_signs(f: Faces, face: u32, text: str, from: u64, to: u64, rtl: bool, loose: bool) -> Vec<Sign> {
+    let b: [u8] = text
+    let out: Vec<Sign> = []
+    let i = from
+    while i < to {
+        let (c, n) = decode(b, i)
+        if c >= 0x300 && c < 0x370 && out.len() > 0 && f.forms is .Some(w) {
+            let k = out.len() - 1
+            if w.join(out[k].code, c) is .Some(one) {
+                let g = f.fonts[out[k].face.to_u64()].glyph(one)
+                if g != 0 { out[k].code = one; out[k].glyph = g; i += n; continue }
+            }
+        }
+        let shown = if rtl && c < 0xffff { if f.ways is .Some(w) { w.twin(c) } else { c } } else { c }
+        let p = f.look(face, shown)
+        out.push(Sign { face: p.face, glyph: p.glyph, code: c, at: i, mask: if loose { 1 } else { 1 | LIGATED }, wide: p.advance })
+        // What has no picture of its own stays with the font before it.
+        if out.len() > 1 && (is_silent(c) || p.glyph == 0) { let last = out[out.len() - 2].face; out[out.len() - 1].face = last; if is_silent(c) { out[out.len() - 1].glyph = f.fonts[last.to_u64()].glyph(c) } }
+        i += n
+    }
+    let joined = false
+    for s in out { if s.code >= 0x600 && s.code < 0x900 || s.code >= 0x1800 && s.code < 0x18b0 || s.code >= 0x10ac0 && s.code < 0x10f70 || s.code >= 0x1e900 && s.code < 0x1e960 { joined = true; break } }
+    if !joined { return out }
+    let .Some(w) = f.ways else { return out }
+    // Whether the letter before, which may stand outside of what is asked for, reaches on to this one.
+    let reaches = false
+    let k = from
+    while k > 0 {
+        k -= 1
+        while k > 0 && b[k] & 0xc0 == 0x80 { k -= 1 }
+        let j = w.joining_of(decode(b, k).0)
+        if j == 'T' { continue }
+        reaches = j is 'D' | 'L' | 'C'
+        break
+    }
+    for n in 0..out.len() {
+        let j = w.joining_of(out[n].code)
+        if j == 'T' || j == 'U' && !is_silent(out[n].code) { if j == 'U' { reaches = false }; continue }
+        if j == 'U' { reaches = false; continue }
+        let before = reaches && j is 'D' | 'R' | 'C'
+        let after = false
+        if j is 'D' | 'L' | 'C' {
+            let next = out[n].at + decode(b, out[n].at).1
+            while next < b.len() {
+                let (c, size) = decode(b, next)
+                let t = w.joining_of(c)
+                next += size
+                if t == 'T' { continue }
+                after = t is 'D' | 'R' | 'C'
+                break
+            }
+        }
+        out[n].mask |= if before && after { MEDIAL } else if before { FINAL } else if after { INITIAL } else { ISOLATED }
+        reaches = j is 'D' | 'L' | 'C'
+    }
+    out
+}
+
+/// The glyphs of `text[from..to]` from left to right, each with where it goes in pixels, and how wide they all are.
+pub fn Faces.signs(f: Faces, s: float.css.Style, text: str, from: u64, to: u64, rtl: bool) -> (Vec<Sign>, f64) {
+    let face = f.face_of(s)
+    if f.fonts.len() == 0 {
+        let out: Vec<Sign> = []
+        let b: [u8] = text
+        let i = from
+        let pen: f64 = 0.0
+        while i < to { let (c, n) = decode(b, i); let wide = f.look(face, c).advance * s.font_size; out.push(Sign { code: c, at: i, x: pen, wide }); pen += wide; i += n }
+        return (move out, pen)
+    }
+    let all = f.first_signs(face, text, from, to, rtl, s.letter_spacing != 0.0)
+    let done: Vec<Sign> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let z = i + 1
+        while z < all.len() && all[z].face == all[i].face { z += 1 }
+        let run: Vec<Sign> = all[i..z].to_vec()
+        let font: view Font = f.fonts[all[i].face.to_u64()]
+        let script: u32 = 0
+        for x in run { script = script_of(x.code); if script != 0 { break } }
+        font.arrange(mut run, script, rtl)
+        let k = s.font_size / font.units
+        for x in run {
+            let quiet = is_silent(x.code)
+            let y = Sign { x: x.x * k, y: x.y * k, wide: if quiet || is_invisible(x.code) { 0.0 } else { x.wide * k }, ..x }
+            if quiet { y.code = 10 }
+            done.push(y)
+        }
+        i = z
+    }
+    // Room between letters and words, after the last glyph of each character.
+    for n in 0..done.len() {
+        let c = done[n].code
+        if n + 1 < done.len() && done[n + 1].at == done[n].at { continue }
+        if s.letter_spacing != 0.0 && !is_invisible(c) && !is_silent(c) { done[n].wide += s.letter_spacing }
+        if c == 32 || c == 0xa0 { done[n].wide += s.word_spacing }
+    }
+    if rtl { let k = done.len(); for n in 0..k / 2 { let t = done[n]; done[n] = done[k - 1 - n]; done[k - 1 - n] = t } }
+    let pen: f64 = 0.0
+    for n in 0..done.len() { done[n].x += pen; pen += done[n].wide }
+    (move done, pen)
+}
+
+/// Whether some words need more than one glyph after another.
+fn Faces.is_busy(f: Faces, face: u32, b: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let (c, n) = decode(b, i)
+        i += n
+        if c == 32 || c == 0xa0 { continue }
+        let p = f.look(face, c)
+        if c >= 0x300 && (c < 0x370 || c >= 0x590 && c < 0x2000 || is_silent(c)) || f.fonts[p.face.to_u64()].shaping.is_busy(p.glyph) { return true }
+    }
+    false
+}
+
+/// How far into some words from their left a place in the text is.
+pub fn Faces.along(f: Faces, s: float.css.Style, text: str, from: u64, to: u64, rtl: bool, at: u64) -> f64 {
+    let (list, all) = f.signs(s, text, from, to, rtl)
+    let before: f64 = 0.0
+    for (a, z, wide) in clusters(list, to, rtl) {
+        if z <= at { before += wide } else if a < at {
+            // Inside of what several characters became, each of them has a share.
+            let b: [u8] = text
+            let (n, k): (f64, f64) = (0.0, 0.0)
+            for i in a..z { if b[i] & 0xc0 != 0x80 { n += 1.0; if i < at { k += 1.0 } } }
+            before += wide * k / std.num.max(n, 1.0)
+        }
+    }
+    if rtl { all - before } else { before }
+}
+
+/// The stretches of the text that glyphs stand for in its order: where each starts and ends, and how wide it is.
+priv fn clusters(list: Vec<Sign>, to: u64, rtl: bool) -> Vec<(u64, u64, f64)> {
+    let out: Vec<(u64, u64, f64)> = []
+    for n in 0..list.len() {
+        let x = list[if rtl { list.len() - 1 - n } else { n }]
+        let k = out.len()
+        if k > 0 && x.at <= out[k - 1].0 { out[k - 1].2 += x.wide; continue }
+        if k > 0 { out[k - 1].1 = x.at }
+        out.push((x.at, to, x.wide))
+    }
+    out
+}
+
+/// The place in the text closest to a point `x` from the left of some words.
+pub fn Faces.place_at(f: Faces, s: float.css.Style, text: str, from: u64, to: u64, rtl: bool, x: f64) -> u64 {
+    let b: [u8] = text
+    let best = from
+    let near: f64 = 1.0e18
+    let (list, all) = f.signs(s, text, from, to, rtl)
+    let pen: f64 = 0.0
+    for (a, z, wide) in clusters(list, to, rtl) {
+        let n: f64 = 0.0
+        for i in a..z { if b[i] & 0xc0 != 0x80 { n += 1.0 } }
+        let k: f64 = 0.0
+        for i in a..z {
+            if b[i] & 0xc0 == 0x80 { continue }
+            let at = pen + wide * k / std.num.max(n, 1.0)
+            let far = std.f64.abs((if rtl { all - at } else { at }) - x)
+            if far < near { near = far; best = i }
+            k += 1.0
+        }
+        pen += wide
+    }
+    if std.f64.abs((if rtl { 0.0 } else { all }) - x) < near { best = to }
+    best
+}
+
+/// A whole line of words that may run both ways, seen from the left. `base` is 0 or 1 for the way the line runs,
+/// and 2 where the text decides.
+pub fn Faces.line_signs(f: Faces, s: float.css.Style, text: str, base: u8) -> (Vec<Sign>, f64) {
+    if f.ways is .None { return f.signs(s, text, 0, text.len(), false) }
+    let codes = float.text.points(text)
+    let (levels, _) = f.levels(codes, base)
+    let runs: Vec<(u64, u64)> = []
+    let deep: Vec<u8> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    for l in levels {
+        let z = i + decode(b, i).1
+        if deep.len() > 0 && deep[deep.len() - 1] == l { runs[runs.len() - 1].1 = z } else { deep.push(l); runs.push((i, z)) }
+        i = z
+    }
+    let out: Vec<Sign> = []
+    let pen: f64 = 0.0
+    for k in float.text.visual(deep) {
+        let (list, wide) = f.signs(s, text, runs[k].0, runs[k].1, deep[k] & 1 == 1)
+        for x in list { out.push(Sign { x: x.x + pen, ..x }) }
+        pen += wide
+    }
+    (move out, pen)
+}

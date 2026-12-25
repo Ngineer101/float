@@ -22,6 +22,8 @@ struct Bit {
     w: f64 = 0.0
     /// Whether a line may end just before this.
     brk: bool = false
+    /// How deeply it is embedded: odd for what runs from right to left.
+    level: u8 = 0
 }
 
 @derive(Copy)
@@ -97,6 +99,7 @@ fn Engine.bits(mut e: Engine, id: u32) -> Vec<Bit> {
     let out: Vec<Bit> = []
     let brk = false
     e.bits_in(id, mut out, mut brk)
+    e.embed(id, mut out)
     out
 }
 
@@ -430,7 +433,7 @@ priv fn Engine.note_break(mut e: Engine, id: u32, box: u32, from: u64, y: f64, x
     let s = e.t.style(id)
     let m = e.faces.metrics(e.faces.face_of(s), s.font_size)
     let h = m.ascent + m.descent
-    let along = match s.align { .Center => w / 2.0, .Right | .End => w, _ => 0.0 }
+    let along = match s.side() { .Center => w / 2.0, .End => w, _ => 0.0 }
     e.t.boxes[id].frags.push(out ?? Frag { part: .Break, box, x: x + along, y: y + (e.line_height(s) - h) / 2.0, h })
 }
 
@@ -580,6 +583,15 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
                     down = std.num.max(down, h - above + base)
                 }
             },
+            .Text => {
+                // Letters another font lends ask for that font's room.
+                let st = e.t.style(bit.box)
+                if solid && st.line_height < 0.0 && !st.line_px {
+                    let text: view str = e.t.boxes[bit.box].text
+                    let (a, d) = e.faces.lent(st, text, bit.from, bit.to)
+                    if a + d > 0.0 { up = std.num.max(up, a - base); down = std.num.max(down, d + base) }
+                }
+            },
             _ => {},
         }
         shifts.push(base)
@@ -590,19 +602,19 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
     let x = l - at.ox
     let room = r - l
     if !at.any && solid {
-        x += s.indent.or_zero(at.w)
+        if !s.rtl { x += s.indent.or_zero(at.w) }
         room -= s.indent.or_zero(at.w)
     }
     let extra = room - used
     let stretch: f64 = 0.0
     if extra > 0.0 {
-        match s.align {
+        match s.side() {
             .Center => { x += extra / 2.0 },
             .End => { x += extra },
-            .Justify => { if !last && gaps > 0 { stretch = extra / gaps.to_f64() } },
+            .Justify => { if !last && gaps > 0 { stretch = extra / gaps.to_f64() } else if s.rtl { x += extra } },
             _ => {},
         }
-    }
+    } else if s.rtl { x += extra }
     let base_y = at.y + up
     let limit = x + room
     let dotted = false
@@ -611,6 +623,45 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
         dotted = e.quota == 0 && (!last || forced || e.has_after(at.id))
     }
     let cut = s.ellipsis && s.overflow_hidden && used > room + 0.5 || dotted
+    let both = s.rtl
+    for b in line { if b.level > 0 { both = true; break } }
+    if both {
+        let dots: Option<Frag> = .None
+        if cut {
+            // What doesn't fit goes from the end of the text, whichever side that is on.
+            let sum: f64 = 0.0
+            for i in 0..end {
+                let bit = line[i]
+                let st = e.t.style(bit.box)
+                let wide = e.faces.width(st, "\u{2026}", 0, 3)
+                if bit.kind is .Text | .Space && (sum + bit.w > room - wide || dotted && i + 1 >= k) {
+                    let to = if bit.kind is .Space { bit.from } else { e.fit(bit, room - sum - wide) }
+                    let text = e.t.boxes[bit.box].text.clone()
+                    let w = e.faces.width_of(st, text, bit.from, to, bit.level & 1 == 1)
+                    if sum + w + wide > room && sum > 0.0 { to = bit.from; w = 0.0 }
+                    line[i] = Bit { to, w, ..bit }
+                    line.truncate(i + 1)
+                    sum += w
+                    let m = e.faces.metrics(e.faces.face_of(st), st.font_size)
+                    let base = base_y + shifts[i]
+                    dots = .Some(Frag { part: .Ellipsis, box: bit.box, x: if s.rtl { limit - sum - wide } else { x + sum }, y: base - m.ascent, w: wide, h: m.ascent + m.descent, baseline: base })
+                    break
+                }
+                sum += bit.w
+            }
+            if s.rtl { x = limit - sum }
+        }
+        e.place_both_ways(mut at, line, shifts, std.num.min(k, line.len()), x, base_y, height, stretch)
+        if dots is .Some(d) { e.t.boxes[at.id].frags.push(d) }
+        if solid {
+            if e.t.boxes[at.id].baseline is .None { e.t.boxes[at.id].baseline = .Some(base_y) }
+            e.t.boxes[at.id].end_baseline = .Some(base_y)
+            at.any = true
+        }
+        at.y += height
+        line.clear()
+        return
+    }
     // Spans open on earlier lines carry on from the start of this one.
     let spans: Vec<u64> = []
     let raise: f64 = 0.0
@@ -667,15 +718,7 @@ fn Engine.finish(mut e: Engine, mut at: Lines, mut line: Vec<Bit>, f: Floats, la
                 e.abs.push(bit.box)
             },
             .Atom => {
-                let st = e.t.style(bit.box)
-                let h = e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[0] + e.t.boxes[bit.box].margin[2]
-                let mt = e.t.boxes[bit.box].margin[0]
-                let above = if st.overflow_hidden && !(e.t.boxes[bit.box].kind is .Replaced) && !e.t.boxes[bit.box].control { h } else { mt + (e.t.boxes[bit.box].end_baseline ?? (e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[2])) }
-                let y = match st.vertical { .Top => at.y, .Bottom => at.y + height - h, _ => base - above }
-                e.t.boxes[bit.box].x = x + e.t.boxes[bit.box].margin[3]
-                e.t.boxes[bit.box].y = y + mt
-                let b = Frag { part: .Atom, box: bit.box, x: e.t.boxes[bit.box].x, y: y + mt, w: e.t.boxes[bit.box].w, h: e.t.boxes[bit.box].h, baseline: base }
-                e.t.boxes[at.id].frags.push(b)
+                e.put_atom(at.id, bit, x, base, at.y, height)
                 x += bit.w
             },
             _ => {},
@@ -711,6 +754,19 @@ fn Engine.open_span(mut e: Engine, id: u32, b: u32, x: f64, base: f64, starts: b
     let top = e.t.boxes[b].border[0] + e.t.boxes[b].pad[0]
     let bottom = e.t.boxes[b].border[2] + e.t.boxes[b].pad[2]
     e.t.boxes[id].frags.push(Frag { part: .Span, box: b, x, y: base - m.ascent - top, w: 0.0, h: m.ascent + m.descent + top + bottom, baseline: base, starts })
+}
+
+/// Puts a box in the line that has lines or other boxes of its own.
+fn Engine.put_atom(mut e: Engine, id: u32, bit: Bit, x: f64, base: f64, y0: f64, height: f64) {
+    let st = e.t.style(bit.box)
+    let h = e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[0] + e.t.boxes[bit.box].margin[2]
+    let mt = e.t.boxes[bit.box].margin[0]
+    let above = if st.overflow_hidden && !(e.t.boxes[bit.box].kind is .Replaced) && !e.t.boxes[bit.box].control { h } else { mt + (e.t.boxes[bit.box].end_baseline ?? (e.t.boxes[bit.box].h + e.t.boxes[bit.box].margin[2])) }
+    let y = match st.vertical { .Top => y0, .Bottom => y0 + height - h, _ => base - above }
+    e.t.boxes[bit.box].x = x + e.t.boxes[bit.box].margin[3]
+    e.t.boxes[bit.box].y = y + mt
+    let b = Frag { part: .Atom, box: bit.box, x: e.t.boxes[bit.box].x, y: y + mt, w: e.t.boxes[bit.box].w, h: e.t.boxes[bit.box].h, baseline: base }
+    e.t.boxes[id].frags.push(b)
 }
 
 /// Adds text to the line, extending the fragment before it when they touch.

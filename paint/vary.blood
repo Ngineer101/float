@@ -211,7 +211,7 @@ fn kern_tables(b: [u8], gpos: u64) -> Vec<u64> {
 }
 
 /// A glyph's place in a coverage table, or a negative number.
-priv fn covered(b: [u8], t: u64, glyph: u32) -> i64 {
+fn covered(b: [u8], t: u64, glyph: u32) -> i64 {
     let ranges = u16_at(b, t) == 2
     let size: u64 = if ranges { 6 } else { 2 }
     let lo: u64 = 0
@@ -226,7 +226,7 @@ priv fn covered(b: [u8], t: u64, glyph: u32) -> i64 {
     -1
 }
 
-priv fn class_of(b: [u8], t: u64, glyph: u32) -> u64 {
+fn class_of(b: [u8], t: u64, glyph: u32) -> u64 {
     if u16_at(b, t) == 1 {
         let first = u16_at(b, t + 2)
         if glyph < first || glyph - first >= u16_at(b, t + 4) { return 0 }
@@ -242,7 +242,7 @@ priv fn class_of(b: [u8], t: u64, glyph: u32) -> u64 {
     0
 }
 
-priv fn bits(v: u32) -> u64 {
+fn bits(v: u32) -> u64 {
     let n: u64 = 0
     for i in 0..8u32 { if v >> i & 1 == 1 { n += 1 } }
     n

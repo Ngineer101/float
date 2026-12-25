@@ -97,7 +97,7 @@ pub fn Pencil.along(p: Pencil, list: Vec<Trail>, m: [f64; 6]) -> Vec<Vec<Point>>
 }
 
 /// The outlines of a line of words that starts at `x`, `y`, and where it ends.
-pub fn word_shapes(mut faces: Faces, s: float.css.Style, text: str, x: f64, y: f64, squeeze: f64, scale: f64, kern: bool) -> (Vec<Vec<Point>>, f64) {
+pub fn word_shapes(mut faces: Faces, s: float.css.Style, text: str, x: f64, y: f64, squeeze: f64, scale: f64, kern: bool, rtl: bool) -> (Vec<Vec<Point>>, f64) {
     let face = faces.face_of(s)
     let b: [u8] = text
     let out: Vec<Vec<Point>> = []
@@ -105,6 +105,16 @@ pub fn word_shapes(mut faces: Faces, s: float.css.Style, text: str, x: f64, y: f
     let last = Pick { face: 0, glyph: 0, advance: 0.0 }
     let i: u64 = 0
     let k = std.num.clamp(scale, 0.25, 64.0)
+    for j in 0..std.num.max(b.len(), 1) { if j < b.len() && b[j] & 0xc0 != 0x80 { let _ = faces.pick(face, decode(b, j).0) } }
+    if kern && faces.fonts.len() > 0 {
+        if float.text.turns(b) || rtl { faces.learn() }
+        let (signs, wide) = faces.line_signs(s, text, if rtl { 1 } else { 0 })
+        for g in signs {
+            if g.code <= 32 || g.code == 0xa0 { continue }
+            for ring in faces.fonts[g.face.to_u64()].outline(g.glyph, s.font_size * k) { out.push([Point { x: x + (g.x + p.x / k) * squeeze, y: y - g.y + p.y / k } for p in ring]) }
+        }
+        return (move out, wide)
+    }
     while i < b.len() {
         let (code, n) = decode(b, i)
         let g = faces.pick(face, code)

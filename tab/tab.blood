@@ -115,14 +115,14 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
 }
 
 /// A tab for a worker's script, with a blank document that no script can see.
-pub fn helper(url: str, name: str, mode: u32, text: str, parts: Vec<Vec<u8>>) -> Tab needs { float.page.Web } {
+pub fn helper(url: str, name: str, mode: u32, text: str, parts: Vec<Vec<u8>>, move faces: float.paint.Faces) -> Tab needs { float.page.Web } {
     let vm = float.js.start()
     let secret = float.page.Web.secret()
     vm.seed = 1
     if secret.len() >= 8 { for i in 0..8u64 { vm.seed = ((vm.seed & 0x00ff_ffff_ffff_ffff) << 8) | secret[i].to_u64() } }
     if vm.seed == 0 { vm.seed = 1 }
     vm.set_clock(float.page.Web.now())
-    vm.open_page(float.page.Page.new(url, float.dom.Doc.new(), float.css.Screen { width: 0.0, height: 0.0 }, float.paint.Faces.fixed()))
+    vm.open_page(float.page.Page.new(url, float.dom.Doc.new(), float.css.Screen { width: 0.0, height: 0.0 }, move faces))
     vm.world[0].net = float.net.Net { far: true }
     vm.world[0].secret = move secret
     vm.world[0].worker = if mode & 1 == 1 { 1 } else { 2 }
@@ -175,6 +175,12 @@ fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val need
             list.push(t.vm.str(text))
             let v = t.vm.array(move list)
             out = t.vm.unpause(t.hooks, v)
+            continue
+        }
+        if ask.method == "FONT" {
+            for url in std.mem.take(mut t.vm.world[0].page.fonts_here) { t.vm.world[0].page.put_here(url, float.page.Web.font(url)) }
+            t.vm.budget = t.vm.steps_run + TURN
+            out = t.vm.unpause(t.hooks, .Bool(true))
             continue
         }
         let a = t.load([ask.clone()])[0].clone()

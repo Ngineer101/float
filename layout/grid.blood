@@ -758,14 +758,16 @@ fn Engine.grid(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> f64 {
         }
         let sx = aw - e.t.boxes[k].w - m[1] - m[3]
         let sy = ah - e.t.boxes[k].h - m[0] - m[2]
-        let dx = if st.margin[3] is .Auto && st.margin[1] is .Auto { sx / 2.0 } else if st.margin[3] is .Auto { sx } else {
-            match own_align(st.justify_self, s.justify_items) { .Center => sx / 2.0, .End => sx, _ => 0.0 }
+        let (near, far): (u64, u64) = if s.rtl { (1, 3) } else { (3, 1) }
+        let dx = if st.margin[near] is .Auto && st.margin[far] is .Auto { sx / 2.0 } else if st.margin[near] is .Auto { sx } else {
+            match directed(own_align(st.justify_self, s.justify_items), s.rtl) { .Center => sx / 2.0, .End => sx, _ => 0.0 }
         }
         let dy = if auto_y { sy / 2.0 } else {
             match align { .Center => sy / 2.0, .End => sy, .Baseline => e.based(s, cells, c.row).0 - m[0] - (e.t.boxes[k].baseline ?? e.t.boxes[k].h), _ => 0.0 }
         }
         if c.col >= xs.len() || c.row >= ys.len() { continue }
-        e.t.boxes[k].x = xs[c.col] + m[3] + dx
+        e.t.boxes[k].x = xs[c.col] + m[near] + dx
+        if s.rtl { e.t.boxes[k].x = 2.0 * (e.t.boxes[id].border[3] + e.t.boxes[id].pad[3]) + cw - e.t.boxes[k].x - e.t.boxes[k].w }
         e.t.boxes[k].y = ys[c.row] + m[0] + dy
     }
     e.take_baseline(id, kids)

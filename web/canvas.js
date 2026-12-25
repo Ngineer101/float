@@ -132,6 +132,11 @@ class Board {
   reset(w, h) { this.w = w; this.h = h; this.tainted = false; this.make(); }
 }
 const mostPixels = 1 << 28;
+/** The canvas something is about to be drawn on. One that a page elsewhere shows is sent there once the script is done. */
+const inked = (s) => { const c = s.canvas && own.get(s.canvas); if (c?.far && !c.due) { c.due = true; if (!c.waits) setTimeout(() => sendFar(c, s), 0); } return s.board.key; };
+const sendFar = (c, s) => { c.due = false; c.waits = true; const { w, h, key, tainted } = s.board, d = new Uint8Array($.board("get", key, 0, 0, w, h)); c.far.onmessage = () => { c.waits = false; if (c.due) sendFar(c, s); }; c.far.postMessage([w, h, tainted, d], [d.buffer]); };
+/** Has a page's canvas show what is drawn elsewhere. */
+const showFar = (e, port) => { const s = of(e); let b = null; port.onmessage = ({ data: [w, h, tainted, d] }) => { if (!b) b = s.farBoard = new Board(w, h); else b.reset(w, h); b.tainted = tainted; if (w && h) $.board("put", b.key, whole_(d), w, 0, 0, [0, 0, w, h]); $.board("show", b.key, e); port.postMessage(0); }; };
 /** Larger canvases than this have no pixels at all. */
 const mostBoard = 1 << 26;
 /** A copy of part of a picture, stretched to a size. */
@@ -224,7 +229,7 @@ const freshLook = () => ({ m: upright, fill: { shown: "#000000", dye: [0, 0, 0, 
 const lookOf = (n, op = n.op) => [...n.m, n.alpha, op, n.clip, ...n.shade.dye.slice(1), n.sx, n.sy, n.blur, n.font.size];
 const filterOf = (n) => n.filter === "none" ? "" : n.filter;
 const pencilOf = (n) => [n.wide, ["butt", "round", "square"].indexOf(n.cap), ["miter", "round", "bevel"].indexOf(n.join), n.miter, n.from, ...n.dash];
-const layRoad = (o, p, even, pencil, paint) => { const s = of(o), n = s.now, [dye, key] = dyeOf(paint, n.smooth); if (paint instanceof CanvasPattern && of(paint).board.tainted) s.board.tainted = true; $.board("lay", s.board.key, p, even, pencil, dye, key, lookOf(n), filterOf(n)); };
+const layRoad = (o, p, even, pencil, paint) => { const s = of(o), n = s.now, [dye, key] = dyeOf(paint, n.smooth); if (paint instanceof CanvasPattern && of(paint).board.tainted) s.board.tainted = true; $.board("lay", inked(s), p, even, pencil, dye, key, lookOf(n), filterOf(n)); };
 const ruleOf = (v) => { if (v === undefined) return false; v = str(v); if (v !== "nonzero" && v !== "evenodd") throw new TypeError(`'${v}' is not a fill rule.`); return v === "evenodd"; };
 /** A path and a rule, of which the path may be left out. */
 const pathAndRule = (o, a, b) => a instanceof Path2D ? [turnedRoad(a, of(o).now.m), ruleOf(b)] : [roadOf(o).p, ruleOf(a)];
@@ -233,17 +238,19 @@ const boxRoad = (m, x, y, w, h) => { const r = newRoad(); roadBox(r, m, x, y, w,
 const setTurn = (o, m) => { of(o).now.m = m; };
 const wayOf = (o) => { const n = of(o).now, e = of(o).canvas; return n.way !== "inherit" ? n.way : e instanceof HTMLElement && e.isConnected ? $.call($.style, e, "direction") || "ltr" : e instanceof HTMLElement ? "ltr" : "ltr"; };
 const restoreAll = (o) => { const s = of(o); for (const n of [...s.saved, s.now]) if (n?.clip) $.board("unclip", "", n.clip); s.saved = []; s.now = freshLook(); s.road = newRoad(); };
+/** Measures words, waiting for the fonts of this machine that they need. */
+const measureWords = (...l) => { let m; for (let i = 0; i < 9; i++) { m = $.board("words", "", ...l, [], [], "", []); if (!m[10] || !$.askNow("FONT", "", [], "")) break; } return m; };
 /** Where words go: their numbers, and how far they reach. */
 const placeWords = (o, text, x, y, most) => {
-  const n = of(o).now, f = n.font, em = f.size, kern = +(n.kern !== "none"), num = (squeeze, X, Y) => [f.size, f.weight, f.italic, n.letters.px(em), n.words.px(em), squeeze, X, Y, kern];
-  text = text.toWellFormed().replace(/[\t\n\f\r\v]/g, " "); const [wide, up, down, x0, y0, x1, y1, top, hang, stand] = $.board("words", "", text, f.family, num(1, 0, 0), [], [], "", []);
+  const n = of(o).now, f = n.font, em = f.size, kern = +(n.kern !== "none"), num = (squeeze, X, Y) => [f.size, f.weight, f.italic, n.letters.px(em), n.words.px(em), squeeze, X, Y, kern, +(wayOf(o) === "rtl")];
+  text = text.toWellFormed().replace(/[\t\n\f\r\v]/g, " "); const [wide, up, down, x0, y0, x1, y1, top, hang, stand] = measureWords(text, f.family, num(1, 0, 0));
   const squeeze = most !== undefined && wide > most ? most / wide : 1, w = wide * squeeze, rtl = wayOf(o) === "rtl", side = n.align === "center" ? 0.5 : n.align === "left" || n.align === (rtl ? "end" : "start") ? 0 : 1;
   const emUp = top * em, emDown = em - emUp, drop = { top: emUp, hanging: hang * em, middle: (emUp - emDown) / 2, alphabetic: 0, ideographic: stand * em, bottom: -emDown }[n.base];
   return { text, family: f.family, numbers: num(squeeze, x - w * side, y + drop), wide, side, squeeze, drop, up, down, emUp, emDown, hang: hang * em, stand: stand * em, box: [x0, y0, x1, y1] };
 };
 const drawWords = (o, text, x, y, most, paint, pencil) => {
   text = str(text); x = +x; y = +y; if (most !== undefined) { most = +most; if (Number.isNaN(most) || most <= 0) return; if (!Number.isFinite(most)) return; } if (!allFinite(x, y)) return;
-  const s = of(o), n = s.now, t = placeWords(o, text, x, y, most), [dye, key] = dyeOf(paint, n.smooth); $.board("words", s.board.key, t.text, t.family, t.numbers, pencil, dye, key, lookOf(n), filterOf(n));
+  const s = of(o), n = s.now, t = placeWords(o, text, x, y, most), [dye, key] = dyeOf(paint, n.smooth); $.board("words", inked(s), t.text, t.family, t.numbers, pencil, dye, key, lookOf(n), filterOf(n));
 };
 const enforceLong = (v, what) => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError(`${what} is not a number.`); v = Math.trunc(v); if (v < -2147483648 || v > 2147483647) throw new TypeError(`${what} is out of range.`); return v + 0; };
 const cleanBoard = (o) => { if (of(o).board.tainted) oops("SecurityError", "The canvas holds pictures of another site."); };
@@ -270,7 +277,7 @@ const contextMembers = {
     if (!["", "repeat", "repeat-x", "repeat-y", "no-repeat"].includes(repeat)) oops("SyntaxError", `'${repeat}' is not a way to repeat.`); if (!src) return null;
     const p = new CanvasPattern(own), s = of(p); s.board = copyBoard(src, 0, 0, src.w, src.h, Math.max(1, Math.round(src.w)), Math.max(1, Math.round(src.h))); s.w = s.board.w; s.h = s.board.h; s.m = upright; s.across = repeat === "" || repeat === "repeat" || repeat === "repeat-x"; s.down = repeat === "" || repeat === "repeat" || repeat === "repeat-y"; return p;
   },
-  clearRect(x, y, w, h) { need(arguments, 4, "clearRect"); if (!allFinite(x = +x, y = +y, w = +w, h = +h) || !w || !h) return; const s = of(this), n = s.now; $.board("lay", s.board.key, boxRoad(n.m, x, y, w, h), false, [], [0, 0, 0, 0, 255], "", lookOf(n, 26), ""); if (s.solid) fillSolid(s); },
+  clearRect(x, y, w, h) { need(arguments, 4, "clearRect"); if (!allFinite(x = +x, y = +y, w = +w, h = +h) || !w || !h) return; const s = of(this), n = s.now; $.board("lay", inked(s), boxRoad(n.m, x, y, w, h), false, [], [0, 0, 0, 0, 255], "", lookOf(n, 26), ""); if (s.solid) fillSolid(s); },
   fillRect(x, y, w, h) { need(arguments, 4, "fillRect"); if (!allFinite(x = +x, y = +y, w = +w, h = +h) || !w || !h) return; const n = of(this).now; layRoad(this, boxRoad(n.m, x, y, w, h), false, [], n.fill); },
   strokeRect(x, y, w, h) { need(arguments, 4, "strokeRect"); if (!allFinite(x = +x, y = +y, w = +w, h = +h) || !w && !h) return; const n = of(this).now; layRoad(this, boxRoad(n.m, x, y, w, h), false, pencilOf(n), n.stroke); },
   beginPath() { of(this).road = newRoad(); },
@@ -291,7 +298,7 @@ const contextMembers = {
     const a = Math.max(x, 0), b = Math.max(y, 0), c = Math.min(x + w, src.w), d = Math.min(y + h, src.h); if (c <= a || d <= b) return;
     if (W < 0) { X += W; W = -W; } if (H < 0) { Y += H; H = -H; } X += (a - x) * W / w; Y += (b - y) * H / h; W *= (c - a) / w; H *= (d - b) / h;
     if (src.tainted) s.board.tainted = true; if (!src.key) { if (s.now.op === 0) return; }
-    $.board("picture", s.board.key, boxRoad(s.now.m, X, Y, W, H), [a * src.kx, b * src.ky, (c - a) * src.kx, (d - b) * src.ky, X, Y, W, H, +s.now.smooth], src.key, lookOf(s.now), filterOf(s.now));
+    $.board("picture", inked(s), boxRoad(s.now.m, X, Y, W, H), [a * src.kx, b * src.ky, (c - a) * src.kx, (d - b) * src.ky, X, Y, W, H, +s.now.smooth], src.key, lookOf(s.now), filterOf(s.now));
   },
   createImageData(a, b, how) { if (a instanceof ImageData) return new ImageData(a.width, a.height, { colorSpace: a.colorSpace, pixelFormat: a.pixelFormat }); need(arguments, 2, "createImageData"); a = enforceLong(a, "The width"); b = enforceLong(b, "The height"); if (!a || !b) oops("IndexSizeError", "A picture without pixels can't be made."); if (Math.abs(a) * Math.abs(b) > mostPixels) throw new RangeError("That is too large."); return new ImageData(Math.abs(a), Math.abs(b), how); },
   getImageData(x, y, w, h, how) {
@@ -303,14 +310,14 @@ const contextMembers = {
     need(arguments, 3, "putImageData"); if (!(d instanceof ImageData)) throw new TypeError("putImageData takes an ImageData."); x = enforceLong(x, "x"); y = enforceLong(y, "y"); if (part.length && part.length < 4) throw new TypeError("putImageData takes 3 or 7 arguments.");
     let [a, b, w, h] = part.length ? part.map((v) => enforceLong(v, "The part")) : [0, 0, d.width, d.height]; const px = plainPixels(d); if (!px.length) oops("InvalidStateError", "The pixels have gone elsewhere.");
     if (w < 0) { a += w; w = -w; } if (h < 0) { b += h; h = -h; } if (a < 0) { w += a; a = 0; } if (b < 0) { h += b; b = 0; } w = Math.min(w, d.width - a); h = Math.min(h, d.height - b); if (w <= 0 || h <= 0) return;
-    const s = of(this); $.board("put", s.board.key, whole_(bytesOf(px)), d.width, x, y, [a, b, w, h]); if (s.solid) fillSolid(s);
+    const s = of(this); $.board("put", inked(s), whole_(bytesOf(px)), d.width, x, y, [a, b, w, h]); if (s.solid) fillSolid(s);
   },
   setLineDash(list) { need(arguments, 1, "setLineDash"); if (list === null || typeof list !== "object") throw new TypeError("setLineDash takes a list."); const l = [...list].map(Number); if (l.some((v) => !Number.isFinite(v) || v < 0)) return; of(this).now.dash = l.length % 2 ? [...l, ...l] : l; },
   getLineDash() { return [...of(this).now.dash]; },
   getContextAttributes() { const s = of(this); return { alpha: !s.solid, colorSpace: s.how.colorSpace ?? "srgb", colorType: s.how.colorType ?? "unorm8", desynchronized: !!s.how.desynchronized, willReadFrequently: !!s.how.willReadFrequently, toneMapping: { mode: "standard" } }; },
 };
 /** Gives a canvas that shows nothing through its opaque black back. */
-const fillSolid = (s) => $.board("lay", s.board.key, boxRoad(upright, 0, 0, s.board.w, s.board.h), false, [], [0, 0, 0, 0, 255], "", [...upright, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 10], "");
+const fillSolid = (s) => $.board("lay", inked(s), boxRoad(upright, 0, 0, s.board.w, s.board.h), false, [], [0, 0, 0, 0, 255], "", [...upright, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 10], "");
 const clearBoard = (s) => { s.board.reset(s.board.w, s.board.h); if (s.solid) fillSolid(s); };
 const contextDials = {
   globalAlpha: numberDial("alpha", (v) => v >= 0 && v <= 1), globalCompositeOperation: { get() { return blendings[of(this).now.op]; }, set(v) { const i = blendings.indexOf(str(v)); if (i >= 0 && i !== 26) of(this).now.op = i; }, enumerable: true, configurable: true },

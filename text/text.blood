@@ -20,7 +20,7 @@ pub enum Form {
 priv fn digit(c: u8) -> u32 { if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 10 } else { 99 } }
 
 /// Reads a number in base 36 and moves past it.
-priv fn number(b: [u8], mut i: u64) -> u32 {
+fn number(b: [u8], mut i: u64) -> u32 {
     let v: u32 = 0
     while i < b.len() && digit(b[i]) < 36 {
         v = v * 36 + digit(b[i])
@@ -113,7 +113,7 @@ pub fn Forms.write(f: Forms, text: [u32], form: Form) -> Vec<u32> {
     out
 }
 
-priv fn Forms.join(f: Forms, a: u32, b: u32) -> Option<u32> {
+pub fn Forms.join(f: Forms, a: u32, b: u32) -> Option<u32> {
     if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return .Some(0xac00 + (a - 0x1100) * 588 + (b - 0x1161) * 28) }
     if a >= 0xac00 && a < 0xd7a4 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 { return .Some(a + b - 0x11a7) }
     f.pairs.lookup(a.to_u64() << 32 | b.to_u64())
@@ -139,13 +139,13 @@ pub fn text_of(list: [u32]) -> str {
 }
 
 /// What a table of runs says about characters.
-priv struct Runs {
+struct Runs {
     ends: Vec<u32> = []
     says: Vec<u8> = []
     more: Map<u64, Vec<u32>> = Map.new()
 }
 
-priv fn read_runs(table: str) -> Runs {
+fn read_runs(table: str) -> Runs {
     let b: [u8] = table
     let r = Runs {}
     let i: u64 = 0
@@ -178,7 +178,7 @@ priv fn Runs.at(r: Runs, c: u32) -> u64 {
     low
 }
 
-priv fn Runs.of(r: Runs, c: u32) -> u8 { r.says[r.at(c)] }
+fn Runs.of(r: Runs, c: u32) -> u8 { r.says[r.at(c)] }
 
 /// A site's name the way the network knows it, or nothing when it isn't one.
 pub fn ascii_name(name: str) -> Option<str> {
@@ -258,7 +258,7 @@ priv fn joins(f: Forms, joining: Runs, l: [u32]) -> bool {
 priv fn one_way(ways: Runs, l: [u32]) -> bool {
     if l.len() == 0 { return true }
     let kinds: Vec<u8> = []
-    for c in l { kinds.push(ways.of(c)) }
+    for c in l { let k = ways.of(c); kinds.push(match k { 'S' | 'T' | 'C' | 'B' => 'O', 'P' | 'H' | 'W' => 'X', _ => k }) }
     let end = kinds.len()
     while end > 0 && kinds[end - 1] == 'N' { end -= 1 }
     if end == 0 { return false }

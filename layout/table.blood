@@ -280,7 +280,7 @@ fn Engine.table(mut e: Engine, id: u32, cw: f64, ch: Option<f64>) -> f64 {
         if dy > 0.0 { e.lower(c.box, dy) }
         e.t.boxes[c.box].h = h
         let (px, py) = e.offset(e.t.boxes[c.box].parent, id)
-        e.t.boxes[c.box].x = xs[c.col] - px
+        e.t.boxes[c.box].x = (if s.rtl { 2.0 * x0 + cw - xs[c.col] - e.t.boxes[c.box].w } else { xs[c.col] }) - px
         e.t.boxes[c.box].y = ys[c.row] - py
     }
     if t.cells.len() > 0 && e.t.boxes[t.cells[0].box].baseline is .Some(v) {

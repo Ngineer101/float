@@ -42,6 +42,7 @@ pub struct Pen {
     pub words: f64
     pub squeeze: f64
     pub kern: bool
+    pub rtl: bool
 }
 
 /// The outlines of a line of words, how long it is, and how far its font reaches up and down.
@@ -53,8 +54,9 @@ pub fn Page.words(mut p: Page, text: str, x: f64, y: f64, pen: Pen, scale: f64) 
     st.apply("font-family", float.css.trimmed(float.css.tokenize(pen.family)), plain, u, mut p.styles.extras)
     let .Some(engine) = std.mem.take(mut p.engine) else { return ([], 0.0, 0.0, 0.0, [0.8, 0.64, -0.2]) }
     let e = move engine
+    for f in std.mem.replace(mut p.fonts, []) { e.faces.give(f.0, f.1) }
     e.faces.use_stacks(p.styles.extras.stacks)
-    let (shape, wide) = float.paint.word_shapes(mut e.faces, st, text, x, y, pen.squeeze, scale, pen.kern)
+    let (shape, wide) = float.paint.word_shapes(mut e.faces, st, text, x, y, pen.squeeze, scale, pen.kern, pen.rtl)
     let m = e.faces.metrics(e.faces.face_of(st), pen.size)
     let lines = e.faces.lines(e.faces.face_of(st))
     let wanted = std.mem.replace(mut e.faces.wanted, [])

@@ -1,0 +1,200 @@
+/// Lines whose words run both ways.
+namespace float.layout
+
+/// Notes how deeply each piece of a block's lines is embedded, cutting those apart that run both ways.
+/// Does nothing when all of it runs from left to right.
+fn Engine.embed(mut e: Engine, id: u32, mut list: Vec<Bit>) {
+    let s = e.t.style(id)
+    let needed = s.rtl || s.bidi == PLAINTEXT
+    if !needed { for x in list {
+        match x.kind {
+            .Text => { let b: [u8] = e.t.boxes[x.box].text; if float.text.turns(b[x.from..x.to]) { needed = true; break } },
+            .Open => { let st = e.t.style(x.box); if st.rtl || st.bidi is OVERRIDE | BOTH { needed = true; break } },
+            _ => {},
+        }
+    } }
+    if !needed { return }
+    e.faces.learn()
+    let out: Vec<Bit> = []
+    let codes: Vec<u32> = []
+    // For each character, which piece it is of and where it starts there. Marks have no piece.
+    let owners: Vec<(u64, u64)> = []
+    let open: Vec<u32> = []
+    let from: u64 = 0
+    for i in 0..list.len() + 1 {
+        let ends = i == list.len() || list[i].kind is .Break
+        if !ends {
+            let x = list[i]
+            match x.kind {
+                .Text | .Space => {
+                    let b: [u8] = e.t.boxes[x.box].text
+                    let k = x.from
+                    while k < x.to {
+                        let (c, n) = float.paint.decode(b, k)
+                        codes.push(c)
+                        owners.push((i, k))
+                        k += n
+                    }
+                },
+                .Atom => { codes.push(0xfffc); owners.push((i, 0)) },
+                .Open => { open.push(x.box); begin(e.t.style(x.box), mut codes, mut owners) },
+                .Close => { if open.len() > 0 { open.truncate(open.len() - 1) }; end(e.t.style(x.box), mut codes, mut owners) },
+                _ => {},
+            }
+            continue
+        }
+        let (levels, own) = e.faces.levels(codes, if s.bidi == PLAINTEXT { 2 } else if s.rtl { 1 } else { 0 })
+        let k: u64 = 0
+        for n in from..i {
+            let x = list[n]
+            x.level = if out.len() > 0 && n > from { out[out.len() - 1].level } else { own }
+            if !(x.kind is .Text | .Space | .Atom) { x.level = own; out.push(x); continue }
+            while k < owners.len() && owners[k].0 != n { k += 1 }
+            if k == owners.len() { out.push(x); continue }
+            x.level = levels[k]
+            let start = k
+            let cut = false
+            while k < owners.len() && owners[k].0 == n {
+                if levels[k] != x.level {
+                    let at = owners[k].1
+                    out.push(e.again(Bit { to: at, brk: x.brk && !cut, ..x }))
+                    x = Bit { from: at, level: levels[k], ..x }
+                    cut = true
+                }
+                k += 1
+            }
+            out.push(if cut { e.again(Bit { brk: false, ..x }) } else if x.level & 1 == 1 && x.kind is .Text { e.again(x) } else { x })
+        }
+        if i < list.len() { out.push(Bit { level: own, ..list[i] }) }
+        from = i + 1
+        codes.clear()
+        owners.clear()
+        for b in open { begin(e.t.style(b), mut codes, mut owners) }
+    }
+    std.mem.swap(mut list, mut out)
+}
+
+const PLAINTEXT: u8 = 5
+const OVERRIDE: u8 = 3
+const BOTH: u8 = 4
+
+/// The characters that say what an element asks for.
+priv fn begin(s: float.css.Style, mut codes: Vec<u32>, mut owners: Vec<(u64, u64)>) {
+    let list: Vec<u32> = match s.bidi {
+        1 => [if s.rtl { 0x202b } else { 0x202a }],
+        2 => [if s.rtl { 0x2067 } else { 0x2066 }],
+        3 => [if s.rtl { 0x202e } else { 0x202d }],
+        4 => [0x2068, if s.rtl { 0x202e } else { 0x202d }],
+        5 => [0x2068],
+        _ => return,
+    }
+    for c in list { codes.push(c); owners.push((1 << 60, 0)) }
+}
+
+priv fn end(s: float.css.Style, mut codes: Vec<u32>, mut owners: Vec<(u64, u64)>) {
+    let list: Vec<u32> = match s.bidi { 1 | 3 => [0x202c], 2 | 5 => [0x2069], 4 => [0x202c, 0x2069], _ => return }
+    for c in list { codes.push(c); owners.push((1 << 60, 0)) }
+}
+
+/// A piece with its width measured the way it runs.
+priv fn Engine.again(mut e: Engine, x: Bit) -> Bit {
+    let text = e.t.boxes[x.box].text.clone()
+    Bit { w: e.faces.width_of(e.t.style(x.box), text, x.from, x.to, x.level & 1 == 1), ..x }
+}
+
+/// A piece of a line and the inline boxes around it.
+priv struct Leaf {
+    bit: Bit
+    shift: f64
+    around: Vec<u32>
+}
+
+/// Places the pieces of a line that runs both ways, from its left. The first and last piece of each inline box carry
+/// its edges.
+fn Engine.place_both_ways(mut e: Engine, mut at: Lines, line: Vec<Bit>, shifts: Vec<f64>, kept: u64, start: f64, base_y: f64, height: f64, stretch: f64) {
+    let own: u8 = if e.t.style(at.id).rtl { 1 } else { 0 }
+    let leaves: Vec<Leaf> = []
+    let rises: Map<u32, f64> = Map.new()
+    let first: Map<u32, u64> = Map.new()
+    let last: Map<u32, u64> = Map.new()
+    let raise: f64 = 0.0
+    for b in at.open {
+        raise = e.raise(e.t.style(b), e.t.style(e.t.boxes[b].parent), raise)
+        let _ = rises.insert(b, raise)
+    }
+    for i in 0..line.len() {
+        let x = line[i]
+        match x.kind {
+            .Open => {
+                at.open.push(x.box)
+                let _ = rises.insert(x.box, shifts[i])
+                let _ = first.insert(x.box, leaves.len())
+            },
+            .Close => {
+                // One with nothing in it still has edges.
+                if first.lookup(x.box) == .Some(leaves.len()) { leaves.push(Leaf { bit: Bit { kind: .Open, box: x.box, level: x.level }, shift: shifts[i], around: at.open.clone() }) }
+                let _ = last.insert(x.box, std.num.max(leaves.len(), 1) - 1)
+                at.open.truncate(std.num.max(at.open.len(), 1) - 1)
+            },
+            _ => { leaves.push(Leaf { bit: if x.kind is .Space && i >= kept { Bit { level: own, ..x } } else { x }, shift: shifts[i], around: at.open.clone() }) },
+        }
+    }
+    let levels: Vec<u8> = [l.bit.level for l in leaves]
+    let order = float.text.visual(levels)
+    let x = start
+    // The boxes around the last piece, and for each its fragment and whether its right edge comes with it.
+    let active: Vec<(u32, u64, bool)> = []
+    for n in 0..order.len() {
+        let l = order[n]
+        let same: u64 = 0
+        while same < active.len() && same < leaves[l].around.len() && active[same].0 == leaves[l].around[same] { same += 1 }
+        while active.len() > same { x = e.end_span(at.id, active[active.len() - 1], x); active.truncate(active.len() - 1) }
+        for d in same..leaves[l].around.len() {
+            let b = leaves[l].around[d]
+            // The left edge is where the box starts, or where it ends when it runs from right to left.
+            let (left, right) = if e.t.style(b).rtl { (last.lookup(b), first.lookup(b)) } else { (first.lookup(b), last.lookup(b)) }
+            let (has_left, has_right) = (false, false)
+            for m in n..order.len() {
+                if !leaves[order[m]].around.contains(b) { break }
+                if left is .Some(k) && k == order[m] { has_left = true }
+                if right is .Some(k) && k == order[m] { has_right = true }
+            }
+            let v: view Box = e.t.boxes[b]
+            let (margin, inner) = (v.margin[3], v.border[3] + v.pad[3])
+            if has_left { x += margin }
+            active.push((b, e.t.boxes[at.id].frags.len(), has_right))
+            e.open_span(at.id, b, x, base_y + (rises.lookup(b) ?? 0.0), has_left)
+            if has_left { x += inner }
+        }
+        let bit = leaves[l].bit
+        let base = base_y + leaves[l].shift
+        match bit.kind {
+            .Text | .Space => {
+                let st = e.t.style(bit.box)
+                let w = if bit.kind is .Space && bit.w > 0.0 { bit.w + stretch } else { bit.w }
+                if w > 0.0 {
+                    let m = e.faces.metrics(e.faces.face_of(st), st.font_size)
+                    e.t.boxes[at.id].frags.push(Frag { part: .Text, box: bit.box, from: bit.from, to: bit.to, x, y: base - m.ascent, w, h: m.ascent + m.descent, baseline: base, rtl: bit.level & 1 == 1 })
+                }
+                x += w
+            },
+            .Abs => {
+                e.t.boxes[bit.box].x = x
+                e.t.boxes[bit.box].y = at.y
+                e.abs.push(bit.box)
+            },
+            .Atom => { e.put_atom(at.id, bit, x, base, at.y, height); x += bit.w },
+            _ => {},
+        }
+    }
+    while active.len() > 0 { x = e.end_span(at.id, active[active.len() - 1], x); active.truncate(active.len() - 1) }
+}
+
+priv fn Engine.end_span(mut e: Engine, id: u32, a: (u32, u64, bool), x: f64) -> f64 {
+    let b: view Box = e.t.boxes[a.0]
+    let to = if a.2 { x + b.border[1] + b.pad[1] } else { x }
+    let on = if a.2 { to + b.margin[1] } else { to }
+    e.t.boxes[id].frags[a.1].w = to - e.t.boxes[id].frags[a.1].x
+    e.t.boxes[id].frags[a.1].ends = a.2
+    on
+}

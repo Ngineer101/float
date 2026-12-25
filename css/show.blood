@@ -227,7 +227,8 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 14]>) -> 
         },
         "cursor" => if st.hand { "pointer" } else { "auto" },
         "pointer-events" => if st.no_pointer { "none" } else { "auto" },
-        "direction" => "ltr",
+        "direction" => if st.rtl { "rtl" } else { "ltr" },
+        "unicode-bidi" => match st.bidi { 1 => "embed", 2 => "isolate", 3 => "bidi-override", 4 => "isolate-override", 5 => "plaintext", _ => "normal" },
         "content" => if st.generated == NONE { "normal" } else { "\"${s.texts[st.generated]}\"" },
         _ => "",
     }

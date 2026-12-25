@@ -1,0 +1,288 @@
+/// Text that runs both ways, by Unicode's bidirectional algorithm (UAX 9).
+namespace float.text
+
+/// What the algorithm knows about characters.
+pub struct Ways {
+    priv kinds: Runs
+    priv joining: Runs
+    /// Mirror images, and whether they open or close a pair.
+    priv twins: Map<u32, (u32, u8)>
+}
+
+pub fn Ways.new() -> Ways {
+    let twins: Map<u32, (u32, u8)> = Map.new()
+    let b: [u8] = TWINS
+    let i: u64 = 0
+    let c: u32 = 0
+    while i < b.len() {
+        c += number(b, mut i)
+        let how = b[i]
+        i += 1
+        let to = number(b, mut i)
+        let _ = twins.insert(c, (to, how))
+        i += 1
+    }
+    Ways { kinds: read_runs(DIRECTIONS), joining: read_runs(JOINING), twins: move twins }
+}
+
+/// The character to draw where text runs from right to left.
+pub fn Ways.twin(w: Ways, c: u32) -> u32 { if w.twins.lookup(c) is .Some(t) { t.0 } else { c } }
+
+/// How a character joins its neighbours: `D` on both sides, `R` and `L` on one, `C` by itself, `T` not at all but
+/// without standing between others, and `U` not at all.
+pub fn Ways.joining_of(w: Ways, c: u32) -> u8 { w.joining.of(c) }
+
+/// Whether text with these characters may need the algorithm even where it starts from the left.
+pub fn turns(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 0xd6 { continue }
+        if c < 0xe0 { return true }
+        if c == 0xe0 && i + 1 < b.len() && b[i + 1] < 0xa4 { return true }
+        if c == 0xe2 && i + 2 < b.len() && (b[i + 1] == 0x80 && (b[i + 2] == 0x8f || b[i + 2] >= 0xaa && b[i + 2] <= 0xae) || b[i + 1] == 0x81 && b[i + 2] >= 0xa6 && b[i + 2] <= 0xa9) { return true }
+        if c == 0xef && i + 1 < b.len() && b[i + 1] >= 0xac { return true }
+        if c == 0xf0 && i + 1 < b.len() && (b[i + 1] == 0x90 && i + 2 < b.len() && b[i + 2] >= 0xa0 || b[i + 1] == 0x9e) { return true }
+    }
+    false
+}
+
+priv const DEEPEST: u8 = 125
+
+@derive(Copy)
+priv struct Deep { level: u8, way: u8, isolates: bool }
+
+/// Which way the first strong character runs, leaving out what is isolated: 0, 1, or 2 when there is none.
+priv fn first_way(kinds: Vec<u8>, codes: [u32], from: u64, to: u64) -> u8 {
+    let deep: u64 = 0
+    for i in from..to {
+        let c = codes[i]
+        if c >= 0x2066 && c <= 0x2068 { deep += 1; continue }
+        if c == 0x2069 { if deep > 0 { deep -= 1 }; continue }
+        if deep > 0 { continue }
+        match kinds[i] { 'L' => return 0, 'R' | 'A' => return 1, _ => {} }
+    }
+    2
+}
+
+/// How deeply each character is embedded: even numbers run from left to right, odd ones from right to left.
+/// `base` is 0 or 1, or 2 to go by the text. The second answer is the level of the whole.
+pub fn Ways.levels(w: Ways, codes: [u32], base: u8) -> (Vec<u8>, u8) {
+    let n = codes.len()
+    let kinds: Vec<u8> = [w.kinds.of(c) for c in codes]
+    let own: u8 = if base < 2 { base } else { let f = first_way(kinds, codes, 0, n); if f == 1 { 1 } else { 0 } }
+    let levels = Vec.filled<u8>(n, own)
+    let gone = Vec.filled<bool>(n, false)
+    // X1 to X8: what the marks in the text ask for.
+    let stack: Vec<Deep> = [Deep { level: own, way: 'O', isolates: false }]
+    let (over_isolates, over_embeds, isolates): (u64, u64, u64) = (0, 0, 0)
+    // The mark that closes each isolate.
+    let ends = Vec.filled<u64>(n, n)
+    let open: Vec<u64> = []
+    for i in 0..n {
+        if codes[i] >= 0x2066 && codes[i] <= 0x2068 { open.push(i) }
+        if codes[i] == 0x2069 && open.len() > 0 { ends[open[open.len() - 1]] = i; open.truncate(open.len() - 1) }
+    }
+    for i in 0..n {
+        let c = codes[i]
+        let top = stack[stack.len() - 1]
+        if c == 0x202a || c == 0x202b || c == 0x202d || c == 0x202e {
+            gone[i] = true
+            levels[i] = top.level
+            let rtl = c == 0x202b || c == 0x202e
+            let to = if rtl { top.level + 1 | 1 } else { top.level + 2 & 0xfe }
+            if to <= DEEPEST && over_isolates == 0 && over_embeds == 0 {
+                stack.push(Deep { level: to, way: if c == 0x202d { 'L' } else if c == 0x202e { 'R' } else { 'O' }, isolates: false })
+            } else if over_isolates == 0 { over_embeds += 1 }
+        } else if c >= 0x2066 && c <= 0x2068 {
+            levels[i] = top.level
+            if top.way != 'O' { kinds[i] = top.way } else { kinds[i] = 'O' }
+            let rtl = if c == 0x2068 { first_way(kinds, codes, i + 1, ends[i]) == 1 } else { c == 0x2067 }
+            let to = if rtl { top.level + 1 | 1 } else { top.level + 2 & 0xfe }
+            if to <= DEEPEST && over_isolates == 0 && over_embeds == 0 {
+                isolates += 1
+                stack.push(Deep { level: to, way: 'O', isolates: true })
+            } else { over_isolates += 1 }
+        } else if c == 0x2069 {
+            if over_isolates > 0 { over_isolates -= 1 } else if isolates > 0 {
+                over_embeds = 0
+                while stack.len() > 1 && !stack[stack.len() - 1].isolates { stack.truncate(stack.len() - 1) }
+                if stack.len() > 1 { stack.truncate(stack.len() - 1) }
+                isolates -= 1
+            }
+            let now = stack[stack.len() - 1]
+            levels[i] = now.level
+            kinds[i] = if now.way != 'O' { now.way } else { 'O' }
+        } else if c == 0x202c {
+            gone[i] = true
+            if over_isolates > 0 {} else if over_embeds > 0 { over_embeds -= 1 } else if !top.isolates && stack.len() > 1 { stack.truncate(stack.len() - 1) }
+            levels[i] = stack[stack.len() - 1].level
+        } else if kinds[i] == 'P' {
+            levels[i] = own
+        } else if kinds[i] == 'B' {
+            gone[i] = true
+            levels[i] = top.level
+        } else {
+            levels[i] = top.level
+            if top.way != 'O' { kinds[i] = top.way }
+        }
+    }
+    let out = levels.clone()
+    // X10: the runs of one level, chained over what they have isolated.
+    let kept: Vec<u64> = [i for i in 0..n if !gone[i]]
+    let taken = Vec.filled<bool>(kept.len(), false)
+    let place = Vec.filled<u64>(n, kept.len())
+    for k in 0..kept.len() { place[kept[k]] = k }
+    for k in 0..kept.len() {
+        if taken[k] { continue }
+        let level = levels[kept[k]]
+        let run: Vec<u64> = []
+        let at = k
+        loop {
+            while at < kept.len() && levels[kept[at]] == level && !taken[at] {
+                run.push(kept[at])
+                taken[at] = true
+                at += 1
+                let last = kept[at - 1]
+                if codes[last] >= 0x2066 && codes[last] <= 0x2068 { break }
+            }
+            let last = run[run.len() - 1]
+            if !(codes[last] >= 0x2066 && codes[last] <= 0x2068) || ends[last] >= n { break }
+            let next = place[ends[last]]
+            if next >= kept.len() || taken[next] || levels[kept[next]] != level { break }
+            at = next
+        }
+        // Its neighbours say how it starts and ends.
+        let from = place[run[0]]
+        let before = if from == 0 { own } else { levels[kept[from - 1]] }
+        let last = run[run.len() - 1]
+        let past = place[last] + 1
+        let after = if past >= kept.len() || codes[last] >= 0x2066 && codes[last] <= 0x2068 { own } else { levels[kept[past]] }
+        w.settle_run(run, level, if std.num.max(before, level) & 1 == 1 { 'R' } else { 'L' }, if std.num.max(after, level) & 1 == 1 { 'R' } else { 'L' }, codes, mut kinds, mut out)
+    }
+    // What was left out goes along with what is before it.
+    for i in 0..n { if gone[i] { out[i] = if i > 0 { out[i - 1] } else { own } } }
+    (move out, own)
+}
+
+/// Rules W1 to I2 for one run of characters on the same level.
+priv fn Ways.settle_run(w: Ways, run: Vec<u64>, level: u8, start: u8, end: u8, codes: [u32], mut kinds: Vec<u8>, mut levels: Vec<u8>) {
+    let n = run.len()
+    let was: Vec<u8> = [kinds[i] for i in run]
+    let k: Vec<u8> = was.clone()
+    let last = start
+    for i in 0..n {
+        let c = codes[run[i]]
+        if k[i] == 'N' { k[i] = if i == 0 { start } else if codes[run[i - 1]] >= 0x2066 && codes[run[i - 1]] <= 0x2069 { 'O' } else { k[i - 1] } }
+        if c >= 0x2066 && c <= 0x2069 && !(k[i] is 'L' | 'R') { k[i] = 'O' }
+    }
+    for i in 0..n {
+        if k[i] is 'L' | 'R' | 'A' { last = k[i] } else if k[i] == 'E' && last == 'A' { k[i] = 'D' }
+    }
+    for i in 0..n { if k[i] == 'A' { k[i] = 'R' } }
+    if n > 2 { for i in 1..n - 1 {
+        if k[i] == 'S' && k[i - 1] == 'E' && k[i + 1] == 'E' { k[i] = 'E' }
+        if k[i] == 'C' && k[i - 1] == k[i + 1] && k[i - 1] is 'E' | 'D' { k[i] = k[i - 1] }
+    } }
+    let i: u64 = 0
+    while i < n {
+        if k[i] != 'T' { i += 1; continue }
+        let z = i
+        while z < n && k[z] == 'T' { z += 1 }
+        if i > 0 && k[i - 1] == 'E' || z < n && k[z] == 'E' { for j in i..z { k[j] = 'E' } }
+        i = z
+    }
+    for i in 0..n { if k[i] is 'S' | 'T' | 'C' { k[i] = 'O' } }
+    last = start
+    for i in 0..n { if k[i] is 'L' | 'R' { last = k[i] } else if k[i] == 'E' && last == 'L' { k[i] = 'L' } }
+    // N0: brackets go with what is inside them.
+    let inner: u8 = if level & 1 == 1 { 'R' } else { 'L' }
+    let open: Vec<(u32, u64)> = []
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..n {
+        if k[i] != 'O' { continue }
+        let c = match codes[run[i]] { 0x2329 => 0x3008, 0x232a => 0x3009, _ => codes[run[i]] }
+        let .Some(t) = w.twins.lookup(c) else { continue }
+        if t.1 == '(' { if open.len() == 63 { break }; open.push((t.0, i)) } else if t.1 == ')' {
+            let j = open.len()
+            while j > 0 { j -= 1; if open[j].0 == c { pairs.push((open[j].1, i)); open.truncate(j); break } }
+        }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    for (a, z) in pairs {
+        let (same, other) = (false, false)
+        for i in a + 1..z { let s = strong(k[i]); if s == inner { same = true } else if s != 0 { other = true } }
+        let to: u8 = if same { inner } else if other {
+            let before = start
+            let j = a
+            while j > 0 { j -= 1; let s = strong(k[j]); if s != 0 { before = s; break } }
+            if before != inner { before } else { inner }
+        } else { 0 }
+        if to == 0 { continue }
+        for x in [a, z] {
+            k[x] = to
+            let j = x + 1
+            while j < n && was[j] == 'N' { k[j] = to; j += 1 }
+        }
+    }
+    // N1 and N2: what has no way of its own goes with both its neighbours, or else with the level.
+    i = 0
+    while i < n {
+        if strong(k[i]) != 0 { i += 1; continue }
+        let z = i
+        while z < n && strong(k[z]) == 0 { z += 1 }
+        let before = if i == 0 { start } else { strong(k[i - 1]) }
+        let after = if z == n { end } else { strong(k[z]) }
+        for j in i..z { k[j] = if before == after { before } else { inner } }
+        i = z
+    }
+    for i in 0..n {
+        let up: u8 = if level & 1 == 0 { if k[i] == 'R' { 1 } else if k[i] is 'D' | 'E' { 2 } else { 0 } } else if k[i] is 'L' | 'D' | 'E' { 1 } else { 0 }
+        levels[run[i]] = level + up
+        kinds[run[i]] = k[i]
+    }
+}
+
+/// The way a kind runs once numbers are settled, or 0.
+priv fn strong(k: u8) -> u8 { if k == 'L' { 'L' } else if k is 'R' | 'D' | 'E' { 'R' } else { 0 } }
+
+/// The order in which things with these levels stand on a line from the left (rule L2).
+pub fn visual(levels: Vec<u8>) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..levels.len()]
+    let top: u8 = 0
+    for l in levels { top = std.num.max(top, l) }
+    while top > 0 {
+        let i: u64 = 0
+        while i < out.len() {
+            if levels[out[i]] < top { i += 1; continue }
+            let z = i
+            while z < out.len() && levels[out[z]] >= top { z += 1 }
+            let (a, b) = (i, z)
+            while a + 1 < b { b -= 1; let t = out[a]; out[a] = out[b]; out[b] = t; a += 1 }
+            i = z
+        }
+        top -= 1
+    }
+    out
+}
+
+priv fn shown_levels(s: str, base: u8) -> str {
+    let w = Ways.new()
+    let c = points(s)
+    let out = ""
+    for l in w.levels(c, base).0 { out.push("$l") }
+    out
+}
+
+test "text that runs both ways" {
+    assert shown_levels("abc", 2) == "000"
+    assert shown_levels("abc אבג def", 2) == "00001110000"
+    assert shown_levels("אבג abc 123", 2) == "11112222222"
+    assert shown_levels("אב 12", 2) == "11122"
+    assert shown_levels("a (אב) c", 0) == "00011000"
+    assert shown_levels("אב (cd) גד", 1) == "1111221111"
+    assert shown_levels("עברית $$5.00 c", 2) == "1111112222212"
+    assert shown_levels("ש\u{2066}a b\u{2069}ש", 1) == "1122211"
+    assert visual([1, 1, 1, 0]) == [2, 1, 0, 3]
+    assert visual([1, 1, 2, 2, 1]) == [4, 2, 3, 1, 0]
+    assert turns("a א") && !turns("a é 中")
+}

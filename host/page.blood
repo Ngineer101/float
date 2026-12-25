@@ -110,7 +110,7 @@ pub fn page_main(path: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.
 fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
     let first = line.with { mut l => l.wire.hear() }
     let .Some(g) = first else { return }
-    if g.kind == 'U' { toil(line, mut g, mut poller); return }
+    if g.kind == 'U' { toil(line, mut g, move faces, mut poller); return }
     if g.kind != 'O' { return }
     let answer = g.answer()
     let screen = float.css.Screen { width: g.num(), height: g.num(), zoom: g.num(), dark: g.flag() }
@@ -147,12 +147,12 @@ fn live(line: std.sync.Mutex<Line>, move faces: float.paint.Faces, mut poller: s
 pub fn Got.parts(mut g: Got) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for _ in 0..g.whole() { if g.at >= g.b.len() { break }; out.push(g.bytes()) }; out }
 
 /// Runs a worker: a page that nobody sees, with another global object.
-fn toil(line: std.sync.Mutex<Line>, mut g: Got, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
+fn toil(line: std.sync.Mutex<Line>, mut g: Got, move faces: float.paint.Faces, mut poller: std.sys.Poller) needs { float.page.Web, std.sys.Net, std.sys.Poll } {
     let url = g.text()
     let name = g.text()
     let mode = g.whole().to_u32()
     let text = g.text()
-    let tab = float.tab.helper(url, name, mode, text, g.parts())
+    let tab = float.tab.helper(url, name, mode, text, g.parts(), move faces)
     let told = Told {}
     loop {
         let wait = tab.turn()

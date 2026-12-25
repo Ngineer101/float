@@ -782,7 +782,7 @@ priv fn is_control(name: str) -> bool {
 }
 
 /// Which way the first letter with a direction in an element or a field runs: true for right to left.
-priv fn way_text_runs(d: float.dom.Doc, id: u32) -> Option<bool> {
+fn way_text_runs(d: float.dom.Doc, id: u32) -> Option<bool> {
     let text = if d.is_html(id, "input") || d.is_html(id, "textarea") { d.value_of(id) } else { d.text_content(id) }
     let b: [u8] = text
     let i: u64 = 0

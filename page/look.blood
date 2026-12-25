@@ -97,21 +97,11 @@ pub fn Page.caret_at(p: Page, node: u32, x: f64, y: f64) -> u64 {
     let left = p.rects[node].x + nx
     let top = p.rects[node].y + ny
     let raw: [u8] = e.t.boxes[id].text
-    let s = e.t.style(id)
     let place: u64 = 0
     for f in e.t.boxes[own].frags {
         if !(f.part is .Text) || f.box != id { continue }
         if top + f.y > y && place > 0 { break }
-        let i = f.from
-        let pen = left + f.x
-        while i < f.to {
-            let (c, size) = float.paint.decode(raw, i)
-            let wide = e.faces.look(e.faces.face_of(s), c).advance * s.font_size + s.letter_spacing
-            if pen + wide / 2.0 > x { break }
-            pen += wide
-            i += size
-        }
-        place = i
+        place = e.place_in(f, x - left - f.x)
     }
     let i: u64 = 0
     let n: u64 = 0
@@ -133,12 +123,11 @@ priv fn Page.place_of(p: Page, e: float.layout.Engine, node: u32, units: u64) ->
     let top = p.rects[node].y + ny
     let text: view str = e.t.boxes[id].text
     let at = byte_place(text, units)
-    let s = e.t.style(id)
     let out = float.paint.Rect {}
     for f in e.t.boxes[own].frags {
         if !(f.part is .Text) || f.box != id || (f.from > at && out.h > 0.0) { continue }
         let to = std.num.clamp(at, f.from, f.to)
-        out = float.paint.Rect { x: left + f.x + e.faces.measure(s, text[f.from..to]), y: top + f.y, w: 1.0, h: f.h }
+        out = float.paint.Rect { x: left + f.x + e.within(f, to, to).0, y: top + f.y, w: 1.0, h: f.h }
         // Past a line break that ends the text there is an empty line without a piece.
         if at > f.to && text[f.to..at].contains("\n") { out = float.paint.Rect { x: left + f.x, y: top + f.y + f.h, w: 1.0, h: f.h } }
     }

@@ -91,7 +91,7 @@ fn Engine.items(mut e: Engine, id: u32) -> Vec<u32> {
 }
 
 /// Turns physical ends into flow ends, which trade places in a reversed container.
-priv fn directed(a: float.css.Align, reverse: bool) -> float.css.Align {
+fn directed(a: float.css.Align, reverse: bool) -> float.css.Align {
     match a {
         .Left => if reverse { .End } else { .Start },
         .Right => if reverse { .Start } else { .End },
@@ -151,6 +151,9 @@ priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Opt
         let margin = e.t.boxes[k].margin[1] + e.t.boxes[k].margin[3]
         items.push(Item { box: k, base, min, max, main: 0.0, margin, grow: st.grow, shrink: st.shrink })
     }
+    // From right to left, the first item is on the right.
+    let flip = s.reverse != s.rtl
+    let (near, far): (u64, u64) = if flip { (1, 3) } else { (3, 1) }
     let ends: Vec<u64> = []
     let used: f64 = 0.0
     for i in 0..items.len() {
@@ -222,13 +225,13 @@ priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Opt
             if st.margin[1] is .Auto { autos += 1 }
         }
         let share = if autos > 0 && free > 0.0 { free / autos.to_f64() } else { 0.0 }
-        let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(directed(s.justify, s.reverse), free, to - from) }
+        let (a, b) = if share > 0.0 { spread(float.css.Align.Start, free, 1) } else { spread(directed(s.justify, flip), free, to - from) }
         let x = a
         for i in from..to {
             let k = items[i].box
             let st = e.t.style(k)
             let m = e.t.boxes[k].margin
-            if st.margin[3] is .Auto { x += share }
+            if st.margin[near] is .Auto { x += share }
             let align = own_align(st.self_align, s.items)
             let auto_top = st.margin[0] is .Auto
             let auto_bottom = st.margin[2] is .Auto
@@ -241,11 +244,11 @@ priv fn Engine.flex_row(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: Opt
             } else {
                 match align { .Center => spare / 2.0, .End => spare, .Baseline => ascents[n] - m[0] - (e.t.boxes[k].baseline ?? e.t.boxes[k].h), _ => 0.0 }
             })
-            let left = x + m[3]
-            e.t.boxes[k].x = x0 + (if s.reverse { cw - left - items[i].main } else { left })
+            let left = x + m[near]
+            e.t.boxes[k].x = x0 + (if flip { cw - left - items[i].main } else { left })
             e.t.boxes[k].y = if s.wrap_back { 2.0 * top + full - y - dy - e.t.boxes[k].h } else { y + dy }
             x += items[i].main + items[i].margin + gap + b
-            if st.margin[1] is .Auto { x += share }
+            if st.margin[far] is .Auto { x += share }
         }
         y += crosses[n] + row_gap + between
         from = to
@@ -368,11 +371,13 @@ priv fn Engine.flex_column(mut e: Engine, id: u32, kids: Vec<u32>, cw: f64, ch: 
             e.reheight(k, cw, ch, items[i].main)
             if st.margin[0] is .Auto { y += share }
             let spare = widths[l] - e.t.boxes[k].w - m[1] - m[3]
-            let dx = if st.margin[3] is .Auto && st.margin[1] is .Auto { spare / 2.0 } else if st.margin[3] is .Auto { spare } else {
+            let flip = s.wrap_back != s.rtl
+            let (near, far): (u64, u64) = if flip { (1, 3) } else { (3, 1) }
+            let dx = if st.margin[near] is .Auto && st.margin[far] is .Auto { spare / 2.0 } else if st.margin[near] is .Auto { spare } else {
                 match own_align(st.self_align, s.items) { .Center => spare / 2.0, .End => spare, _ => 0.0 }
             }
-            let left = x + m[3] + dx
-            e.t.boxes[k].x = x0 + (if s.wrap_back { cw - left - e.t.boxes[k].w } else { left })
+            let left = x + m[near] + dx
+            e.t.boxes[k].x = x0 + (if flip { cw - left - e.t.boxes[k].w } else { left })
             e.t.boxes[k].y = top + (if s.reverse { full - y - m[0] - items[i].main } else { y + m[0] })
             y += items[i].main + items[i].margin + gap + b
             if st.margin[2] is .Auto { y += share }

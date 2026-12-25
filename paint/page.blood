@@ -60,6 +60,8 @@ priv struct Place {
     y: f64
     clip: Rect
     alpha: f64
+    /// Whether the words at hand run from right to left.
+    rtl: bool = false
 }
 
 priv fn fade(c: float.css.Rgba, alpha: f64) -> float.css.Rgba {
@@ -493,7 +495,7 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
                 if st.visible && fy < at.clip.y + at.clip.h && fy + f.h > at.clip.y {
                     let mark = if p.shape || e.marks.len() == 0 { Option<float.layout.Mark>.None } else { e.marks.lookup(f.box) }
                     if mark is .Some(m) && m.from < f.to && m.to > f.from { p.marked(mut c, e, x, st, f, m, fx, fy, at) } else {
-                        p.words(mut c, e.faces, x, st, e.t.boxes[f.box].text, f.from, f.to, fx, fy + f.baseline - f.y, f.w, at)
+                        p.words(mut c, e.faces, x, st, e.t.boxes[f.box].text, f.from, f.to, fx, fy + f.baseline - f.y, f.w, Place { rtl: f.rtl, ..at })
                     }
                 }
             },
@@ -602,8 +604,9 @@ priv fn Painter.marker(p: Painter, mut c: Canvas, e: float.layout.Engine, id: u3
     if !(own.display is .ListItem) { return }
     let base = at.y + (b.baseline ?? ((e.line_height(own) + (m.ascent - m.descent)) / 2.0))
     if own.marker is .Disc | .Circle | .Square && s.generated == float.css.NONE {
-        let size = std.f64.round(s.font_size * 0.35)
-        let r = Rect { x: at.x - size - s.font_size * 0.5, y: std.f64.round(base - s.font_size * 0.3 - size / 2.0), w: size, h: size }
+        let third = std.f64.floor(m.ascent * 2.0 / 3.0)
+        let size = std.f64.floor((third + 1.0) / 2.0)
+        let r = Rect { x: if own.rtl { at.x + b.w + third + 8.0 - size } else { at.x - third - 8.0 }, y: std.f64.round(base - m.ascent + std.f64.floor(3.0 * (m.ascent - third) / 2.0)), w: size, h: size }
         let col = fade(s.color, at.alpha)
         if own.marker is .Square { c.fill(r, at.clip, col) } else {
             let shape = rounded(r, [size / 2.0, size / 2.0, size / 2.0, size / 2.0])
@@ -612,8 +615,9 @@ priv fn Painter.marker(p: Painter, mut c: Canvas, e: float.layout.Engine, id: u3
         }
         return
     }
-    let w = e.faces.measure(s, b.marker)
-    p.text(mut c, e.faces, s, b.marker, 0, b.marker.len(), at.x - w - (if s.generated == float.css.NONE { s.font_size * 0.35 } else { 0.0 }), base, w, at)
+    let (signs, w) = e.faces.line_signs(s, b.marker, if own.rtl { 1 } else { 0 })
+    let room = if s.generated == float.css.NONE { e.faces.measure(s, " ") } else { 0.0 }
+    p.signs(mut c, e.faces, s, signs, if own.rtl { at.x + b.w + room } else { at.x - w - room }, base, w, at)
 }
 
 /// Fits a picture into its box.
@@ -643,19 +647,20 @@ priv fn Painter.replaced(p: Painter, mut c: Canvas, s: float.css.Style, shot: Sh
 /// Text of which some is selected.
 priv fn Painter.marked(p: Painter, mut c: Canvas, e: float.layout.Engine, x: float.css.Extras, st: float.css.Style, f: float.layout.Frag, m: float.layout.Mark, fx: f64, fy: f64, at: Place) {
     let text: view str = e.t.boxes[f.box].text
-    let left = fx + (if m.from <= f.from { 0.0 } else { e.faces.measure(st, text[f.from..m.from]) })
-    let right = if m.to >= f.to { fx + f.w } else { fx + e.faces.measure(st, text[f.from..m.to]) }
+    let (off, wide) = e.within(f, std.num.max(m.from, f.from), std.num.min(m.to, f.to))
+    let left = fx + off
+    let right = left + wide
     let base = fy + f.baseline - f.y
     let all = at.clip
-    let before = Place { clip: all.meet(Rect { x: all.x, y: all.y, w: left - all.x, h: all.h }), ..at }
-    let after = Place { clip: all.meet(Rect { x: right, y: all.y, w: all.x + all.w - right, h: all.h }), ..at }
-    if m.from > f.from { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, before) }
-    if m.to < f.to { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, after) }
+    let before = Place { clip: all.meet(Rect { x: all.x, y: all.y, w: left - all.x, h: all.h }), rtl: f.rtl, ..at }
+    let after = Place { clip: all.meet(Rect { x: right, y: all.y, w: all.x + all.w - right, h: all.h }), rtl: f.rtl, ..at }
+    if left > fx + 0.01 { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, before) }
+    if right < fx + f.w - 0.01 { p.words(mut c, e.faces, x, st, text, f.from, f.to, fx, base, f.w, after) }
     let over = Rect { x: left, y: fy, w: right - left, h: f.h }
     c.fill(over, all, m.back)
     let look = st
     if m.ink is .Some(ink) { look.ink = .Some(ink); look.text_shadow = float.css.NONE }
-    p.words(mut c, e.faces, x, look, text, f.from, f.to, fx, base, f.w, Place { clip: all.meet(Rect { x: left, y: all.y, w: right - left, h: all.h }), ..at })
+    p.words(mut c, e.faces, x, look, text, f.from, f.to, fx, base, f.w, Place { clip: all.meet(Rect { x: left, y: all.y, w: right - left, h: all.h }), rtl: f.rtl, ..at })
 }
 
 /// Text with its shadows.
@@ -684,22 +689,12 @@ priv fn Painter.words(p: Painter, mut c: Canvas, faces: Faces, extras: float.css
     p.text(mut c, faces, s, text, from, to, x, y, w, at)
 }
 
-priv fn Painter.text(p: Painter, mut c: Canvas, faces: Faces, s: float.css.Style, text: str, from: u64, to: u64, x: f64, y: f64, w: f64, at: Place) {
+priv fn Painter.text(p: Painter, mut c: Canvas, faces: Faces, s: float.css.Style, text: str, from: u64, to: u64, x: f64, y: f64, w: f64, at: Place) { p.signs(mut c, faces, s, faces.signs(s, text, from, to, at.rtl).0, x, y, w, at) }
+
+priv fn Painter.signs(p: Painter, mut c: Canvas, faces: Faces, s: float.css.Style, list: Vec<Sign>, x: f64, y: f64, w: f64, at: Place) {
     let col = if p.shape { float.css.BLACK } else { fade(s.ink ?? s.color, at.alpha) }
-    let face = faces.face_of(s)
-    let b: [u8] = text
-    let pen = x
-    let last = Pick { face: 0, glyph: 0, advance: 0.0 }
-    let i = from
-    while i < to {
-        let (code, n) = decode(b, i)
-        let g = faces.look(face, code)
-        if i > from { pen += faces.kerning(last, g) * s.font_size }
-        last = g
-        if code > 32 && code != 0xa0 && pen < at.clip.x + at.clip.w { c.glyph(faces, g.face, g.glyph, s.font_size, pen, y, at.clip, col) }
-        pen += g.advance * s.font_size + s.letter_spacing
-        if code == 32 || code == 0xa0 { pen += s.word_spacing }
-        i += n
+    for g in list {
+        if g.code > 32 && g.code != 0xa0 && x + g.x < at.clip.x + at.clip.w { c.glyph(faces, g.face, g.glyph, s.font_size, x + g.x, y - g.y, at.clip, col) }
     }
     let thick = std.num.max(std.f64.round(s.font_size / 16.0 * c.zoom), 1.0) / c.zoom
     if s.underline { c.fill(Rect { x, y: c.round(y + s.font_size * 0.1), w, h: thick }, at.clip, col) }
@@ -781,7 +776,7 @@ priv fn Painter.box(p: Painter, mut c: Canvas, e: float.layout.Engine, s: float.
                     if !(f.part is .Text) { continue }
                     let up = f.box
                     while up != own && up != block && up != float.layout.NIL { up = e.t.boxes[up].parent }
-                    if up == own { q.text(mut m, e.faces, e.t.style(f.box), e.t.boxes[f.box].text, f.from, f.to, there.x + f.x, there.y + f.baseline, f.w, there) }
+                    if up == own { q.text(mut m, e.faces, e.t.style(f.box), e.t.boxes[f.box].text, f.from, f.to, there.x + f.x, there.y + f.baseline, f.w, Place { rtl: f.rtl, ..there }) }
                 }
             }
             g.keep(m.opacity())

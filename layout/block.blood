@@ -577,8 +577,12 @@ fn Engine.slack(e: Engine, id: u32, room: f64, w: f64) -> f64 {
     let right = s.margin[1] is .Auto
     if left && right { return ml + spare / 2.0 }
     if left { return ml + spare }
+    if !right && e.runs_back(id) { return room - w - e.t.boxes[id].margin[1] }
     ml
 }
+
+/// Whether what a box is in runs from right to left.
+fn Engine.runs_back(e: Engine, id: u32) -> bool { let up = e.t.boxes[id].parent; up != NIL && e.t.style(up).rtl }
 
 /// Where a box's border box is within an ancestor's.
 fn Engine.offset(e: Engine, id: u32, up: u32) -> (f64, f64) {
@@ -664,6 +668,13 @@ fn Engine.absolute(mut e: Engine, id: u32) {
     let mr = e.t.boxes[id].margin[1]
     let mt = e.t.boxes[id].margin[0]
     let mb = e.t.boxes[id].margin[2]
+    let back = e.runs_back(id)
+    if back && l is .None && r is .None && !s.inline_once && !(e.t.style(e.t.boxes[id].parent).display is .Flex | .InlineFlex | .Grid | .InlineGrid) {
+        // Where it would stand starts from the right.
+        let home: view Box = e.t.boxes[e.t.boxes[id].parent]
+        let edge = px + home.w - home.border[1] - home.pad[1] - bx
+        r = .Some(cw - edge)
+    }
     let avail = cw - (l ?? (if r is .None { sx } else { 0.0 })) - (r ?? 0.0)
     if s.width is .Auto && !(l is .None) && !(r is .None) && (s.ratio == 0.0 || s.height is .Auto) && !(e.t.boxes[id].kind is .Replaced) && !(s.display is .Table) {
         let w = e.clamp_w(id, std.num.max(avail - ml - mr, 0.0), cw)
@@ -682,7 +693,7 @@ fn Engine.absolute(mut e: Engine, id: u32) {
         x = v + ml
         if r is .Some(q) {
             let spare = cw - v - q - w - ml - mr
-            if s.margin[3] is .Auto && spare > 0.0 { x += if s.margin[1] is .Auto { spare / 2.0 } else { spare } }
+            if s.margin[3] is .Auto && spare > 0.0 { x += if s.margin[1] is .Auto { spare / 2.0 } else { spare } } else if back && !(s.margin[1] is .Auto && spare > 0.0) { x += spare }
         }
     } else if r is .Some(v) {
         x = cw - v - mr - w

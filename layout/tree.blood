@@ -38,7 +38,9 @@ pub struct Frag {
     pub w: f64 = 0.0
     pub h: f64 = 0.0
     pub baseline: f64 = 0.0
-    /// Whether the element starts and ends in this fragment.
+    /// Whether its words run from right to left.
+    pub rtl: bool = false
+    /// Whether the element has its left and its right edge in this fragment.
     pub starts: bool = true
     pub ends: bool = true
 }

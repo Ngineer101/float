@@ -101,7 +101,7 @@ fn Vm.board(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown 
             let look = vm.nums(vm.arg(a, 8))
             let pencil = vm.nums(vm.arg(a, 5))
             let m = if look.len() < 6 { STILL } else { turn_of(look, 0) }
-            let pen = float.page.Pen { family: vm.str_arg(a, 3), size: n[0], weight: n[1], italic: n[2] == 1.0, letters: n[3], words: n[4], squeeze: n[5], kern: n[8] == 1.0 }
+            let pen = float.page.Pen { family: vm.str_arg(a, 3), size: n[0], weight: n[1], italic: n[2] == 1.0, letters: n[3], words: n[4], squeeze: n[5], kern: n[8] == 1.0, rtl: n[9] == 1.0 }
             let k = std.f64.sqrt(std.f64.abs(m[0] * m[3] - m[1] * m[2]))
             let (shape, wide, up, down, lines) = w.page.words(text, n[6], n[7], pen, k)
             if key.is_empty() {
@@ -114,7 +114,7 @@ fn Vm.board(mut vm: Vm, mut w: World, what: str, a: Args) -> Val fails { Thrown 
                     y0 = std.num.min(y0, p.y)
                     y1 = std.num.max(y1, p.y)
                 } }
-                return vm.array([.Num(wide), .Num(up), .Num(down), .Num(x0), .Num(y0), .Num(x1), .Num(y1), .Num(lines[0]), .Num(lines[1]), .Num(lines[2])])
+                return vm.array([.Num(wide), .Num(up), .Num(down), .Num(x0), .Num(y0), .Num(x1), .Num(y1), .Num(lines[0]), .Num(lines[1]), .Num(lines[2]), .Bool(w.page.fonts_here.len() > 0)])
             }
             let rings = if pencil.len() < 5 { [[float.paint.Point { x: m[0] * p.x + m[2] * p.y + m[4], y: m[1] * p.x + m[3] * p.y + m[5] } for p in ring] for ring in shape] } else {
                 pencil_of(pencil).along([float.paint.Trail { dots: ring.clone(), closed: true } for ring in shape], m)
