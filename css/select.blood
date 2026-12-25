@@ -766,6 +766,7 @@ priv fn from_host(s: Selector, k: u64, d: float.dom.Doc, scene: Scene, id: u32) 
 priv fn has_match(s: Selector, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
     let sideways = s.steps[0].join is .Next | .Later
     let top = if sideways { d.nodes[id].parent } else { id }
+    if top == float.dom.NIL { return false }
     let at = d.next_in(top, top)
     while at != float.dom.NIL {
         if d.nodes[at].kind is .Element && matches_from(s, s.steps.len() - 1, d, scene, at, id) { return true }

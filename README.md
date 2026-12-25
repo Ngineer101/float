@@ -1,1 +1,109 @@
-# float
+# Float
+
+A small web browser written from scratch in [Blood](https://github.com/anomalyco/blood): its own
+HTML and CSS engines, layout, painting, JavaScript and WebAssembly, networking and window. No other
+browser's code is inside.
+
+It is an experiment. It shows many real pages well, but it has not been audited, and it lacks
+things listed below. Don't trust it with anything that matters.
+
+## Build and run
+
+With Blood 0.0.22, on Linux with X11:
+
+    blood build -o float
+    ./float https://example.com
+    ./float --private
+    ./float --png page.png --full https://example.com
+
+`./float --help` lists the rest. What it remembers is in `~/.local/share/float`.
+
+| Keys | |
+| --- | --- |
+| Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+Shift+T | address, new tab, close it, bring it back |
+| Ctrl+1 … Ctrl+9 | go to a tab |
+| Alt+Left, Alt+Right, Ctrl+R | back, forward, reload |
+| Ctrl+F, Ctrl+G | find, next |
+| Ctrl++, Ctrl+-, Ctrl+0 | zoom |
+| Ctrl+D, Ctrl+H, Ctrl+U | bookmark, history, source |
+| Ctrl+Shift+N, Ctrl+Q | private window, quit |
+
+## How it is put together
+
+A window, a keeper for every tab, and a process of its own for every page, for every worker and for
+frames from other sites:
+
+    window (ui) ── keeper (host, net) ──┬── page (tab, page, js, …)
+                                        ├── worker
+                                        └── frame of another site
+
+Pages run in a sandbox: the kernel lets them compute and talk to their keeper, and nothing else. The
+keeper alone reaches the network and the disk. It knows which site each process belongs to, and goes
+by that instead of by what the page claims.
+
+| | |
+| --- | --- |
+| `url`, `charset`, `text` | addresses, encodings, line breaks, text direction, letter forms |
+| `html`, `dom`, `css` | parsers, the document, styles |
+| `layout`, `paint` | where things go; fonts, shaping, SVG, canvas |
+| `js`, `wasm` | JavaScript's parser, compiler and machine; WebAssembly |
+| `web` | the web's interfaces, in JavaScript over a few natives in `js/dom.blood` |
+| `page`, `tab` | a page with all it needs, and one being run |
+| `net`, `host`, `ui` | loading and cookies, processes and the sandbox, the window |
+
+After a change to `web/*.js` or `ui/*.html`, run `tools/embed.sh`.
+
+## Tests
+
+`blood test` runs the project's own. `tools/wpt.blood` and `tools/test262.blood` run files of
+[web-platform-tests](https://github.com/web-platform-tests/wpt) and
+[test262](https://github.com/tc39/test262), which aren't part of this repository. The latest results
+that were taken:
+
+| | passed | of |
+| --- | ---: | ---: |
+| JavaScript (test262) | 35,423 | 37,420 |
+| Encodings | 253,883 | 253,944 |
+| Addresses | 10,304 | 10,793 |
+| Streams | 1,442 | 1,494 |
+| Fetch and CORS | 2,821 | 3,011 |
+| Cookies | 618 | 658 |
+| IndexedDB | 1,592 | 1,633 |
+| WebAssembly's JavaScript side | 1,042 | 1,171 |
+| DOM | 4,211 | 4,753 |
+| Selection | 33,879 | 34,089 |
+| Editing commands (`editing/run`) | 95,482 | 96,758 |
+| Forms | 5,178 | 5,594 |
+| CSS colors | 12,283 | 12,802 |
+| CSS cascade | 1,553 | 1,659 |
+| CSS selectors | 5,400 | 6,043 |
+| CSS animations | 932 | 1,129 |
+| CSS positioning | 1,228 | 1,569 |
+| CSS sizing | 4,257 | 6,476 |
+| Pointer and UI events | 650 | 992 |
+| CSS values | 5,730 | 9,695 |
+| CSSOM View | 1,002 | 2,224 |
+| CSS overflow | 504 | 1,204 |
+| DOM parsing | 438 | 2,878 |
+
+These are only the groups that were run, with files left out that need a person or another protocol,
+and tests that stop early count only what they reported. It is no score for all of the web.
+
+## What is missing
+
+- **Security**: Blood's own TLS is used, which has not been audited, and only version 1.3 works.
+- **Media**: no audio, video, AVIF or WebGL.
+- **Network**: HTTP/1.1 only; no service workers or WebRTC.
+- **Layout**: no vertical writing, 3D transforms or printing; tables and some of grid differ from
+  other browsers in places.
+- **JavaScript**: compiled to its own instructions, not to the processor's, so heavy pages are slow.
+- **Window**: X11 only; no extensions, drag and drop, developer tools or screen reader support.
+
+## Taken from elsewhere
+
+- `css/table.blood`: names, values and defaults of properties, from W3C's
+  [webref](https://github.com/w3c/webref) (MIT).
+- `text/breaks_table.blood` and other tables of characters: from Unicode's data, in part by way of
+  [node-unicode-data](https://github.com/node-unicode/node-unicode-data) (MIT).
+- `web/editor.js`: from web-platform-tests (3-Clause BSD; its text is in the file).
+- `testdata`: see `testdata/README.md`.

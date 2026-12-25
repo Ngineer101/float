@@ -361,28 +361,45 @@ priv fn outward(d: float.dom.Doc, id: u32) -> u32 {
 
 /// The roots of an `@scope` that an element is in, the closest first, and how far away they are.
 priv fn Scope.roots_of(c: Scope, k: u32, d: float.dom.Doc, scene: Scene, id: u32) -> Vec<(u32, u64)> {
-    let out: Vec<(u32, u64)> = []
-    let l: view Limit = c.limits[k]
+    // The element and those around it.
+    let line: Vec<u32> = []
     let at = id
-    let far: u64 = 0
-    while at != float.dom.NIL {
-        let begins = false
-        if l.start.len() == 0 {
-            begins = if c.owners[k] == float.dom.NIL { parent_element(d, at) == float.dom.NIL } else { at == c.owners[k] }
-            if begins && l.up != NONE { begins = c.roots_of(l.up, d, scene, at).len() > 0 }
-        } else if l.up != NONE {
-            for o in c.roots_of(l.up, d, scene, at) { if matches_any(l.start, d, scene.about(o.0), at) { begins = true; break } }
-        } else { begins = matches_any(l.start, d, scene, at) }
-        if begins && l.end.len() > 0 {
-            let inner = scene.about(at)
-            let m = id
-            loop { if matches_any(l.end, d, inner, m) { begins = false; break }; if m == at { break }; m = outward(d, m) }
+    while at != float.dom.NIL { line.push(at); at = outward(d, at) }
+    // The scope and those it is in, which are worked out from the outermost, each once for every element.
+    let nest: Vec<u32> = [k]
+    while c.limits[nest[nest.len() - 1]].up != NONE { nest.push(c.limits[nest[nest.len() - 1]].up) }
+    let above: Vec<bool> = []
+    for j in 0..nest.len() {
+        let k = nest[nest.len() - 1 - j]
+        let l: view Limit = c.limits[k]
+        let begins: Vec<bool> = []
+        for i in 0..line.len() {
+            let at = line[i]
+            begins.push(if l.start.len() == 0 {
+                let own = if c.owners[k] == float.dom.NIL { i + 1 == line.len() || parent_element(d, at) == float.dom.NIL } else { at == c.owners[k] }
+                own && (l.up == NONE || c.within_some(l.up, d, scene, line, i, above, []))
+            } else if l.up == NONE { matches_any(l.start, d, scene, at) } else { c.within_some(l.up, d, scene, line, i, above, l.start) })
         }
-        if begins { out.push((at, far)) }
-        far += 1
-        at = outward(d, at)
+        above = move begins
     }
+    let out: Vec<(u32, u64)> = []
+    for i in 0..line.len() { if above[i] && !c.ended(k, d, scene, line, 0, i) { out.push((line[i], i)) } }
     out
+}
+
+/// Whether the element at `i` is in a scope of which `begins` tells the roots, and matches `start` as seen from there.
+priv fn Scope.within_some(c: Scope, k: u32, d: float.dom.Doc, scene: Scene, line: Vec<u32>, i: u64, begins: Vec<bool>, start: Vec<Selector>) -> bool {
+    for r in i..line.len() { if begins[r] && (start.len() == 0 || matches_any(start, d, scene.about(line[r]), line[i])) && !c.ended(k, d, scene, line, i, r) { return true } }
+    false
+}
+
+/// Whether a scope with its root at `r` ends before it gets to the element at `i`.
+priv fn Scope.ended(c: Scope, k: u32, d: float.dom.Doc, scene: Scene, line: Vec<u32>, i: u64, r: u64) -> bool {
+    let l: view Limit = c.limits[k]
+    if l.end.len() == 0 { return false }
+    let inner = scene.about(line[r])
+    for m in i..r + 1 { if matches_any(l.end, d, inner, line[m]) { return true } }
+    false
 }
 
 /// A match packs a rule number and a selector number.

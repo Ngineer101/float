@@ -1,5 +1,7 @@
 /// Runs tests from https://github.com/tc39/test262 and prints the ones that fail.
 ///
+/// Build it with `blood build float.tools.test262.main -o test262`.
+///
 ///     test262 <checkout> <file with test paths> <shard> <shards> [--parse|<first test>]
 namespace float.tools.test262
 
