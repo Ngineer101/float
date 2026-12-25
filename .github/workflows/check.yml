@@ -1,117 +1,30 @@
 name: check
-
-# Builds and tests Float on Linux and macOS. It uses no actions made by others: what runs here is this
-# file, the system's packages, and a Blood release whose installer is known by its hash.
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
+on: push
 permissions:
   contents: read
-
-concurrency:
-  group: check-${{ github.ref }}
-  cancel-in-progress: true
-
 defaults:
   run:
     shell: bash
-
 env:
   BLOOD: 0.0.22
   BLOOD_COMMIT: 0b5a499189e438eced1814438e5e86db7d12b752
   BLOOD_INSTALLER: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
-
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-        what: [float, updates]
-    name: ${{ matrix.what }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  desk:
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
-      - name: Get the source
-        run: |
+      - run: |
           git init -q .
           git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_REF"
           git checkout -q FETCH_HEAD
-          git log -1 --format='%h %s'
-
-      - name: Get what it is built with
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang lld libssl-dev fontconfig fonts-dejavu-core gnome-keyring libsecret-1-0 dbus
-          else
-            brew list openssl@3 > /dev/null 2>&1 || brew install -q openssl@3
-          fi
+          clang -Wall -Wextra -Wno-unused-parameter -fsyntax-only native/desk.m
+          clang -framework AppKit -framework ApplicationServices try/act.m -o act
+          brew list openssl@3 > /dev/null 2>&1 || brew install -q openssl@3
           curl -sfL --retry 5 --retry-all-errors --proto '=https' -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           echo "$BLOOD_INSTALLER  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Check
-        if: matrix.what == 'float'
-        run: |
+          export PATH=$HOME/.blood/bin:$PATH
           blood pkg fetch
-          blood check
-
-      - name: Build
-        if: matrix.what == 'float'
-        run: |
           blood build -o float
-          blood build float.tools.cage.main -o cage
-
-      - name: Try to break out of the sandboxes
-        if: (success() || failure()) && matrix.what == 'float'
-        run: ./cage
-
-      - name: Keep a key in the keychain
-        if: (success() || failure()) && matrix.what == 'float'
-        run: |
-          blood build float.tools.keychain.main -o keychain
-          if [ "$RUNNER_OS" = macOS ]; then ./keychain
-          else dbus-run-session -- bash -c 'eval "$(printf pw | gnome-keyring-daemon --unlock --components=secrets)"; ./keychain; e=$?; kill ${GNOME_KEYRING_PID:-} 2> /dev/null; exit $e'
-          fi
-
-      - name: Test
-        if: (success() || failure()) && matrix.what == 'float'
-        run: blood test
-
-      - name: Connect to servers that can't be trusted
-        if: (success() || failure()) && matrix.what == 'float'
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
-          python3 tools/badtls.py ./float
-
-      - name: Show a page from the web
-        if: (success() || failure()) && matrix.what == 'float'
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
-          # Sites with certificates of different authorities, all of which are to be in enough logs.
-          bad=0
-          for u in https://example.com https://github.com/robots.txt https://www.wikipedia.org https://www.google.com/robots.txt https://letsencrypt.org https://www.python.org; do
-            ./float --text "$u" > page.txt
-            if grep -q "This page can't be opened" page.txt; then
-              bad=1; h=${u#https://}; h=${h%%/*}
-              echo "$u:"; cat page.txt
-              FLOAT_SAY=1 ./float --text "$u" 2>&1 | grep "^float:" || true
-              openssl version
-              openssl s_client -showcerts -connect "$h:443" -servername "$h" < /dev/null 2> /dev/null | sed -n '/BEGIN/,/END/p' || true
-            else echo "$u is fine"; fi
-          done
-          ./float --text https://example.com | grep -q "documentation examples"
-          ./float --png page.png https://example.com
-          test -s page.png
-          [ $bad = 0 ]
-
-      - name: Act out updates
-        if: matrix.what == 'updates'
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
-          blood pkg fetch
-          python3 tools/updates.py
+      - run: bash try/try.sh

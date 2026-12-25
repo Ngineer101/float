@@ -51,8 +51,8 @@ Package {
             "ERR_get_error",
         ]
         common: Link { c_sources: ["native/cage.c", "native/trust.c", "native/lists.c", "native/vault.c"], include_dirs: ["native"] }
-        linux: Link { libs: ["ssl", "crypto"] }
-        macos: Link { c_flags: ["-I/opt/homebrew/include"], libs: ["ssl", "crypto", "sandbox"], ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"], frameworks: ["CoreFoundation", "Security"] }
+        linux: Link { c_sources: ["native/nodesk.c"], libs: ["ssl", "crypto"] }
+        macos: Link { c_sources: ["native/desk.m"], c_flags: ["-I/opt/homebrew/include"], libs: ["ssl", "crypto", "sandbox"], ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"], frameworks: ["CoreFoundation", "Security", "AppKit", "QuartzCore"] }
     }
     toolchain: "0.0.22"
     deps: [
