@@ -114,6 +114,11 @@ pub fn main() fails { std.sys.IoError } {
         return
     }
     if args.len() == 1 && args[0] == "--version" { provide { std.sys.Host } { std.sys.Stdio.write_out("float ${float.net.VERSION}\n")? }; return }
+    if args.len() == 4 && args[0] == "--desk-process" {
+        provide { std.sys.Host, float.host.Cage } { float.host.hide_memory() }
+        provide { float.ui.Desk } { float.ui.desk_main(args[1], args[2], args[3]) }
+        return
+    }
     if args.len() == 2 && args[0] == "--update-process" {
         provide { std.sys.Host, float.host.Cage } {
             let user = std.sys.Env.var("HOME") ?? "/"

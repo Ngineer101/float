@@ -1,4 +1,4 @@
-/// A window on an X11 display, talked to directly over its socket.
+/// A window: on an X11 display, talked to directly over its socket, or on macOS: see `ui/desk.blood`.
 namespace float.ui
 
 /// What the keyboard's modifier keys were doing: 1 shift, 4 control, 8 alt, 64 the system key.
@@ -50,6 +50,10 @@ pub struct Window {
     /// Tokens of other things the window's poller was asked to look out for, and that are ready.
     pub ready: Vec<u64> = []
     gone: bool = false
+    /// On macOS, the process that has the window.
+    desk: Option<std.sys.IoChild> = .None
+    /// How many of the screen's pixels go into one of the window's, where the system says so.
+    pub dense: f64 = 0.0
 }
 
 priv const NAMES: [str; 11] = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "FLOAT_PASTE", "WM_CLASS", "_NET_WM_PID", "ATOM_PAIR", "_NET_WM_ICON_NAME"]
@@ -93,8 +97,16 @@ priv fn cookie(number: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
     []
 }
 
+/// Opens a window. On macOS its process calls at `listener`, which is at `path`.
+pub fn open(w: u64, h: u64, title: str, listener: std.os.Fd, path: str, program: str) -> Window needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { NoDisplay } {
+    if !on_mac() { return open_x11(w, h, title)? }
+    let win = open_desk(listener, path, program, w, h)?
+    win.title(title)
+    win
+}
+
 /// Opens a window on the display `DISPLAY` names.
-pub fn open(w: u64, h: u64, title: str) -> Window needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { NoDisplay } {
+fn open_x11(w: u64, h: u64, title: str) -> Window needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { NoDisplay } {
     let name = std.sys.Env.var("DISPLAY") ?? ""
     if name.is_empty() { fail NoDisplay { why: "DISPLAY isn't set" } }
     let .Some(colon) = (try name.find(":")).ok() else { fail NoDisplay { why: "DISPLAY is '$name', which names no display" } }
@@ -224,6 +236,7 @@ fn Window.answer(mut w: Window) -> Vec<u8> needs { std.sys.Net } {
 /// How many of the screen's pixels go into one of the window's, going by what the desktop says of
 /// its letters.
 pub fn Window.density(mut w: Window) -> f64 needs { std.sys.Net } {
+    if w.dense > 0.0 { return w.dense }
     let ask: Vec<u8> = []
     // The root window's RESOURCE_MANAGER, up to 256 KB of it.
     for v in [w.root, 23u32, 0u32, 0u32, 65536u32] { put32(mut ask, v.to_u64()) }
@@ -239,14 +252,17 @@ pub fn Window.density(mut w: Window) -> f64 needs { std.sys.Net } {
     1.0
 }
 
-pub fn Window.close(move w: Window) needs { std.sys.Net, std.sys.Poll } {
-    let Window { fd, poller, .. } = move w
+pub fn Window.close(move w: Window) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Window { fd, poller, desk, .. } = move w
     std.sys.Poll.close(mut poller) ?? ()
     std.sys.Net.close(move fd) ?? ()
+    // The window's process ends when its line does.
+    if move desk is .Some(child) { let _ = child.wait_within(400_000_000) ?? .None; child.abort() }
 }
 
 pub fn Window.title(mut w: Window, text: str) needs { std.sys.Net } {
     let raw = std.bytes.of_str(text)
+    if w.desk is .Some(_) { w.tell(1, 0, 0, 0, 0, raw); return }
     if raw.len() > 1000 { raw = raw[..1000].to_vec() }
     w.property(w.atoms[TITLE], w.atoms[UTF8], 8, raw)
     w.property(39, 31, 8, raw)
@@ -278,6 +294,7 @@ pub fn Window.point(mut w: Window, p: Pointer) needs { std.sys.Net } {
     let i: u64 = match p { .Arrow => 0, .Hand => 1, .Text => 2, .Wait => 3, .Cross => 4, .Move => 5, .AcrossSize => 6, .DownSize => 7 }
     if w.pointer == i { return }
     w.pointer = i
+    if w.desk is .Some(_) { w.tell(2, 0, 0, i, 0, []); return }
     let b = le32(w.id)
     put32(mut b, 0x4000)
     put32(mut b, w.pointers[i].to_u64())
@@ -287,6 +304,7 @@ pub fn Window.point(mut w: Window, p: Pointer) needs { std.sys.Net } {
 /// Puts a picture into the window, its upper left corner at `x`, `y`.
 pub fn Window.show(mut w: Window, c: float.paint.Canvas, x: u64, y: u64) needs { std.sys.Net } {
     if c.w == 0 { return }
+    if w.desk is .Some(_) { w.tell(3, x, y, c.w, c.h, c.px); return }
     // A request holds no more than 256 KiB.
     let rows = std.num.max(1, 260_000 / (c.w * 4))
     let from: u64 = 0
@@ -320,10 +338,15 @@ pub fn Window.show(mut w: Window, c: float.paint.Canvas, x: u64, y: u64) needs {
 /// Everything that has happened, after waiting up to `ms` milliseconds for something to. A
 /// negative number waits for as long as it takes.
 pub fn Window.next(mut w: Window, ms: f64) -> Vec<Event> needs { std.sys.Net, std.sys.Poll } {
-    if w.seen.is_empty() && w.buf.len() < 32 {
+    if w.seen.is_empty() && (w.buf.len() < 32 || w.desk is .Some(_)) {
         let out: Vec<std.sys.PollEvent> = []
         let _ = std.sys.Poll.wait(mut w.poller, mut out, if ms < 0.0 { .None } else { .Some((ms * 1.0e6).to_u64()) }) ?? 0
         for e in out { if e.token.raw == 1 { let _ = w.fill(w.buf.len() + 1) } else { w.ready.push(e.token.raw) } }
+    }
+    if w.desk is .Some(_) {
+        w.hear_all()
+        if w.gone { w.seen.push(.Close) }
+        return std.mem.take(mut w.seen)
     }
     while w.buf.len() >= 32 {
         let n: u64 = if w.buf[0] == 1 { 32 + get32(w.buf, 4).to_u64() * 4 } else { 32 }
@@ -422,6 +445,7 @@ fn Window.lend(mut w: Window, b: Vec<u8>) needs { std.sys.Net } {
 
 /// Keeps text for other programs to paste.
 pub fn Window.offer(mut w: Window, text: str) needs { std.sys.Net } {
+    if w.desk is .Some(_) { w.tell(4, 0, 0, 0, 0, std.bytes.of_str(text)); return }
     // What one property can carry.
     w.clip = if text.len() > 200_000 { std.text.from_utf8_lossy(text[..text.floor_char_boundary(200_000)]) } else { text.clone() }
     w.owner = true
@@ -433,6 +457,7 @@ pub fn Window.offer(mut w: Window, text: str) needs { std.sys.Net } {
 
 /// Asks for the copied text, which comes as a `Paste`.
 pub fn Window.paste(mut w: Window) needs { std.sys.Net } {
+    if w.desk is .Some(_) { w.tell(5, 0, 0, 0, 0, []); return }
     if w.owner { w.seen.push(.Paste { text: w.clip.clone() }); return }
     let b = le32(w.id)
     for v in [w.atoms[CLIPBOARD], w.atoms[UTF8], w.atoms[PASTE], 0u32] { put32(mut b, v.to_u64()) }
