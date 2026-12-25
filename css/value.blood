@@ -56,6 +56,7 @@ pub struct Units {
     pub vw: f64 = 1024.0
     pub vh: f64 = 768.0
     pub ch: f64 = 0.0
+    pub ex: f64 = 0.0
     pub line: f64 = 0.0
     pub root_line: f64 = 0.0
     /// The size of the containers around, or negative for the window.
@@ -70,7 +71,7 @@ fn unit_px(n: f64, unit: str, u: Units) -> Option<f64> {
     let k = match unit {
         "em" => u.em,
         "rem" => u.rem,
-        "ex" => u.em * 0.5,
+        "ex" => if u.ex > 0.0 { u.ex } else { u.em * 0.5 },
         "rex" => u.rem * 0.5,
         "ch" => if u.ch > 0.0 { u.ch } else { u.em * 0.5 },
         "rch" => u.rem * 0.5,

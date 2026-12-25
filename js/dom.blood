@@ -174,6 +174,9 @@ pub enum Dom {
     ScrollBox
     Caret
     CaretAt
+    Spot
+    SetSpot
+    More
     TextRects
     TextAt
     TextShown
@@ -284,7 +287,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("chosen", 0, .Chosen), ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
-        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("textRects", 3, .TextRects), ("textAt", 4, .TextAt), ("textShown", 3, .TextShown), ("pieces", 1, .Pieces), ("choose", 4, .Choose), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
+        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("spot", 3, .Spot), ("setSpot", 3, .SetSpot), ("more", 1, .More), ("textRects", 3, .TextRects), ("textAt", 4, .TextAt), ("textShown", 3, .TextShown), ("pieces", 1, .Pieces), ("choose", 4, .Choose), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
         ("ease", 1, .Ease), ("place", 4, .Place), ("advance", 1, .Advance), ("motionWait", 0, .MotionWait), ("motions", 2, .Motions), ("motion", 1, .Motion), ("motionKeys", 1, .MotionKeys), ("motionPut", 5, .MotionPut), ("motionTime", 4, .MotionTime), ("motionDrop", 1, .MotionDrop),
     ]
 }
@@ -1053,6 +1056,12 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             w.page.chosen = if v is .Null { .None } else { .Some(float.page.Chosen { from: vm.node_of(v), start: vm.num_arg(a, 1).to_u64(), to: vm.node_of(vm.arg(a, 2)), end: vm.num_arg(a, 3).to_u64() }) }
             return .Undef
         },
+        .Spot => {
+            w.page.refresh()
+            return if w.page.spot_rect(vm.node_of(v), vm.num_arg(a, 1).to_u64(), vm.arg(a, 2) is .Bool(true)) is .Some(r) { vm.rect_value(float.paint.Rect { x: r.x - w.page.scroll_x, y: r.y - w.page.scroll_y, ..r }) } else { .Null }
+        },
+        .SetSpot => { w.page.spot = if v is .Null { .None } else { .Some((vm.node_of(v), vm.num_arg(a, 1).to_u64(), vm.arg(a, 2) is .Bool(true))) }; return .Undef },
+        .More => { let global = vm.global; return vm.evaluate_in(editor_text(), "editor", global)? },
         .CaretAt => {
             w.page.refresh()
             let n = vm.node_of(v)
@@ -1453,7 +1462,7 @@ fn Vm.outlines(mut vm: Vm, l: Vec<float.css.Outline>) -> Val {
 
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
     vm.web_from = vm.codes.len().to_u32()
-    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), forms_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), fonts_text(), pictures_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), typing_text(), forms_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), fonts_text(), pictures_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.web_to = vm.codes.len().to_u32()
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {

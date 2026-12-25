@@ -342,7 +342,9 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
                 i += 1
             },
             .Break => {
+                let (from, up) = (e.t.boxes[id].frags.len(), at.y)
                 e.finish(mut at, mut line, f, true, true)
+                e.note_break(id, bit.box, from, up, edge, cw)
                 used = 0.0
                 solid = false
                 i += 1
@@ -389,6 +391,7 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
                     let st = e.t.style(part.box)
                     if part.kind is .Text && st.break_words && !(st.space is .Nowrap | .Pre) {
                         let cut = if k > i && room - before < 1.0 { part.from } else { e.fit(part, room - before) }
+                        if k > i && cut > part.from && e.faces.width(st, e.t.boxes[part.box].text, part.from, cut) > room - before + 0.01 { cut = part.from }
                         if cut < part.to && (cut > part.from || k > i) {
                             for j in i..k { line.push(bits[j]) }
                             let text = e.t.boxes[part.box].text.clone()
@@ -411,6 +414,18 @@ fn Engine.inline(mut e: Engine, id: u32, cw: f64, ch: Option<f64>, mut f: Floats
     }
     if line.len() > 0 { e.finish(mut at, mut line, f, true, false) }
     at.y - top
+}
+
+/// Notes where a `<br>` is: after the last text of its line, or where text on an empty line would begin.
+priv fn Engine.note_break(mut e: Engine, id: u32, box: u32, from: u64, y: f64, x: f64, w: f64) {
+    if e.t.boxes[box].node == NIL { return }
+    let out: Option<Frag> = .None
+    for f in e.t.boxes[id].frags[from..] { if f.part is .Text | .Atom { out = .Some(Frag { part: .Break, box, x: f.x + f.w, y: f.y, h: f.h, baseline: f.baseline }) } }
+    let s = e.t.style(id)
+    let m = e.faces.metrics(e.faces.face_of(s), s.font_size)
+    let h = m.ascent + m.descent
+    let along = match s.align { .Center => w / 2.0, .Right | .End => w, _ => 0.0 }
+    e.t.boxes[id].frags.push(out ?? Frag { part: .Break, box, x: x + along, y: y + (e.line_height(s) - h) / 2.0, h })
 }
 
 /// The narrowest width that takes no more lines than `cw` does.

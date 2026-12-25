@@ -167,6 +167,41 @@ priv fn Page.follow_caret(mut p: Page) {
     if std.f64.abs(to.w - now.w) > 0.5 || std.f64.abs(to.h - now.h) > 0.5 { p.scroll_box(at.node, std.num.max(to.w, 0.0), std.num.max(to.h, 0.0)) }
 }
 
+/// Where a caret goes at a place in the document.
+pub fn Page.spot_rect(p: Page, node: u32, at: u64, up: bool) -> Option<float.paint.Rect> {
+    let .Some(e) = p.engine else { return .None }
+    if p.doc.nodes[node].kind is .Text { let raw: view str = p.doc.nodes[node].data; return e.caret_of(node, raw, byte_place(raw, at), up) }
+    if !(p.doc.nodes[node].kind is .Element) { return .None }
+    let kid = p.doc.nodes[node].first
+    let before = float.dom.NIL
+    let i: u64 = 0
+    while kid != float.dom.NIL && i < at { before = kid; kid = p.doc.nodes[kid].next; i += 1 }
+    if kid != float.dom.NIL && p.beside(e, kid, false) is .Some(r) { return .Some(r) }
+    if before != float.dom.NIL && p.beside(e, before, true) is .Some(r) { return .Some(r) }
+    e.caret_alone(node)
+}
+
+/// Where a caret goes just before or after something.
+priv fn Page.beside(p: Page, e: float.layout.Engine, node: u32, after: bool) -> Option<float.paint.Rect> {
+    if p.doc.nodes[node].kind is .Text { let raw: view str = p.doc.nodes[node].data; return e.caret_of(node, raw, if after { raw.len() } else { 0 }, after) }
+    if !(p.doc.nodes[node].kind is .Element) { return .None }
+    let l = e.pieces(node)
+    if p.doc.is_html(node, "br") { return if l.len() == 0 { .None } else { let r = l[0]; .Some(float.paint.Rect { y: if after { r.y + r.h } else { r.y }, ..r }) } }
+    let inner = if after { p.doc.nodes[node].last } else { p.doc.nodes[node].first }
+    if inner != float.dom.NIL && p.beside(e, inner, after) is .Some(r) { return .Some(r) }
+    if l.len() == 0 { return .None }
+    let r = if after { l[l.len() - 1] } else { l[0] }
+    .Some(float.paint.Rect { x: if after { r.x + r.w } else { r.x }, y: r.y, w: 0.0, h: r.h })
+}
+
+/// The colour of the text of a node.
+priv fn ink_of(p: Page, node: u32) -> float.css.Rgba {
+    let .Some(e) = p.engine else { return float.css.Rgba { r: 0, g: 0, b: 0 } }
+    let at = node
+    while at != float.dom.NIL && !(p.doc.nodes[at].kind is .Element && e.box_of(at) != float.layout.NIL) { at = p.doc.nodes[at].parent }
+    if at == float.dom.NIL { float.css.Rgba { r: 0, g: 0, b: 0 } } else { e.t.style(e.box_of(at)).color }
+}
+
 /// Paints the part of the page that starts at `x`, `y`.
 pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
     p.refresh()
@@ -174,6 +209,10 @@ pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
     p.mark_chosen()
     let .Some(e) = p.engine else { return }
     float.paint.draw(mut c, e, p.styles.extras, p.pics, x, y, p.watched)
+    if p.spot is .Some(s) && s.0.to_u64() < p.doc.nodes.len() && p.spot_rect(s.0, s.1, s.2) is .Some(r) {
+        let all = float.paint.Rect { x: 0.0, y: 0.0, w: 1.0e6, h: 1.0e6 }
+        c.fill(float.paint.Rect { x: std.f64.round(r.x - x), y: r.y - y, w: 1.0, h: r.h }, all, ink_of(p, s.0))
+    }
     let .Some(at) = p.caret else { return }
     if p.scene.focus != at.node || at.node == float.dom.NIL || p.rects[at.node].is_empty() { return }
     let r = p.rects[at.node]
@@ -181,7 +220,7 @@ pub fn Page.draw(mut p: Page, mut c: float.paint.Canvas, x: f64, y: f64) {
     let a = p.place_of(e, at.node, at.from)
     let b = p.place_of(e, at.node, at.to)
     if at.from == at.to {
-        c.fill(float.paint.Rect { x: std.f64.round(a.x - x), y: a.y - y, w: 1.0, h: a.h }, clip, float.css.Rgba { r: 0, g: 0, b: 0 })
+        c.fill(float.paint.Rect { x: std.f64.round(a.x - x), y: a.y - y, w: 1.0, h: a.h }, clip, ink_of(p, at.node))
         return
     }
     let ink = float.css.Rgba { r: 60, g: 130, b: 240, a: 90 }
@@ -210,7 +249,8 @@ pub fn Page.text_rects(p: Page, node: u32, from: u64, to: u64) -> Vec<float.pain
     let raw: view str = p.doc.nodes[node].data
     for (box, a, z) in e.parts_of(node, raw, byte_place(raw, from), byte_place(raw, to)) {
         if a == z && from != to { continue }
-        for r in e.stretch_rects(box, a, z) { out.push(r) }
+        let l = e.stretch_rects(box, a, z)
+        if from == to { if l.len() > 0 { out.push(l[l.len() - 1]) } } else { for r in l { out.push(r) } }
         if from == to && out.len() > 0 { break }
     }
     out

@@ -22,6 +22,8 @@ pub enum Part {
     /// An inline-level box that lays itself out.
     Atom
     Ellipsis
+    /// Where a `<br>` ends a line, which only a caret needs to know.
+    Break
 }
 
 /// A piece of a line, placed relative to the border box of the block that owns the line.
@@ -129,6 +131,8 @@ pub struct Tree {
     pub styles: Vec<float.css.Style> = []
     /// Styles made here, by the one they come from.
     derived: Vec<(u32, u32)> = []
+    /// Boxes of elements whose text is edited in place.
+    edited: Set<u32> = Set.new()
     pub tracks: Vec<float.css.Tracks> = []
     pub areas: Vec<Vec<Vec<str>>> = []
     pub names: Vec<str> = []
@@ -371,6 +375,11 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
         t.styles[style].overline = s.overline || up.overline
     }
     if d.is_html(node, "br") { return t.add(parent, Box { kind: .Break, node, style }) }
+    if d.is_html(node, "wbr") {
+        let id = t.add(parent, Box { kind: .Inline, node, style })
+        let _ = t.add(id, Box { kind: .Text, style, text: "\u{200b}", made: true })
+        return id
+    }
     let replaced = match name { "img" | "svg" | "video" | "canvas" | "iframe" | "object" | "embed" | "audio" => true, _ => false }
     if name == "iframe" && d.frames.lookup(node) is .Some(inner) {
         let id = t.add(parent, Box { kind: .Block, node, style })
@@ -396,6 +405,7 @@ fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map
     }
     let kind: Kind = if s.display is .Inline { .Inline } else { .Block }
     let id = t.add(parent, Box { kind, node, style })
+    if d.attr(node, "contenteditable") is .Some(v) && d.nodes[node].ns is .Html && v != "false" { t.edited.insert(id) }
     t.boxes[id].colspan = std.num.clamp(whole(attr_or(d, node, "colspan", "1"), 1), 1, 1000)
     t.boxes[id].rowspan = std.num.clamp(whole(attr_or(d, node, "rowspan", "1"), 1), 1, 1000)
     t.boxes[id].control = match name { "input" | "button" | "select" => true, _ => false }
@@ -730,6 +740,12 @@ fn Tree.settle(mut t: Tree, id: u32) {
         t.styles[t.boxes[id].style].display = .Block
     }
     if !(t.boxes[id].kind is .Block) { return }
+    if t.edited.contains(id) {
+        // Text to edit in place has a line to start on when it has no other.
+        let bare = true
+        for k in kids { if t.in_flow(k) && !(t.boxes[k].kind is .Text && t.boxes[k].text.trim().is_empty()) { bare = false } }
+        if bare { let _ = t.add(id, Box { kind: .Break, style: t.boxes[id].style, made: true }); kids = t.kids(id) }
+    }
     match s.display {
         .Table | .InlineTable | .TableGroup | .TableRow => {
             t.wrap_cells(id, kids, s.display is .TableRow)

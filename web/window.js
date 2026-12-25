@@ -694,7 +694,7 @@ of(customElements).doc = () => document;
 
 // What the browser calls
 
-const mouse = { over: null, down: null, button: 0, last: 0, count: 0, at: [0, 0] };
+const mouse = { over: null, down: null, on: null, button: 0, last: 0, count: 0, at: [0, 0] };
 const point = (type, target, x, y, init = {}, from = originOf(docOf(target))) => fire(target, type, { bubbles: true, cancelable: true, composed: true, view: viewOf(target), clientX: x - from[0], clientY: y - from[1], screenX: x, screenY: y, movementX: x - mouse.at[0], movementY: y - mouse.at[1], ...init }, type.startsWith("pointer") || type === "click" || type === "auxclick" || type === "contextmenu" ? PointerEvent : MouseEvent);
 /** What is at a point of the window. In a picture with a map, that is one of the map's areas. */
 const hitAt = (x, y) => {
@@ -713,13 +713,14 @@ const hitAt = (x, y) => {
 };
 const typing = (e) => e && (e.localName === "textarea" || e.localName === "input" && valueMode(e.type) === "value") && !disabledNow(e) && !e.hasAttribute("readonly");
 /** Puts text in place of what is selected in a field, as typing does. */
-const type = (e, text, how) => {
+const type = (e, text, how, ask = true) => {
   let [a, b] = caret(e);
   if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(shownOf(e)[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(shownOf(e).length, b + 1); else if (how === "deleteWordBackward" && a === b) a = shownOf(e).slice(0, a).replace(/\S*\s*$/, "").length;
   const v = shownOf(e), max = e.localName === "textarea" || /^(text|search|url|tel|email|password)$/.test(e.type) ? e.maxLength : -1;
   if (text && max >= 0) text = text.slice(0, Math.max(0, max - (v.length - (b - a))));
-  if (!fire(e, "beforeinput", { bubbles: true, cancelable: true, composed: true, data: text || null, inputType: how }, InputEvent)) return;
+  if (ask && !fire(e, "beforeinput", { bubbles: true, cancelable: true, composed: true, data: text || null, inputType: how }, InputEvent)) return;
   if (!text && a === b) return;
+  { const s = of(e), l = s.back_ ??= [], last = l.at(-1), now = $.clock(); s.on_ = []; if (last && last[3] === how && now - last[4] < 1500 && s.caretWas === a) last[4] = now; else l.push([v, ...caret(e), how, now]); if (l.length > 200) l.shift(); s.caretWas = a + text.length; }
   setShown(e, v.slice(0, a) + text + v.slice(b));
   if (!of(e).typed) { of(e).typed = true; of(e).before = v; } of(e).edited = true; fault = null;
   putCaret(e, a + text.length, a + text.length);
@@ -758,6 +759,7 @@ const pickFrom = (t, field, x, y, held) => {
   picking = null;
   if (field) { const sel = selectionOf(document); if (!sel.isCollapsed) sel.removeAllRanges(); const at = $.caretAt(field, x, y), v = shownOf(field), [a, b] = mouse.count === 1 ? [at, at] : mouse.count === 2 ? wordAt(v, at) : [v.lastIndexOf("\n", at - 1) + 1, (v.indexOf("\n", at) + v.length + 1) % (v.length + 1)]; const from = held.shiftKey ? caret(field)[0] : a; field.setSelectionRange(Math.min(from, a), Math.max(from, b)); picking = { field, a: from, b: held.shiftKey ? from : b }; return; }
   const sel = selectionOf(document);
+  const host = hostFor(t); if (host && !(t.closest?.("button, select, input"))) { const p = placeAt(host, x, y); if (!fire(t, "selectstart", { bubbles: true, cancelable: true })) return; const s = selectionOf(docOf(host)); if (held.shiftKey && s.rangeCount) { picking = { from: [s.anchorNode, s.anchorOffset, s.anchorNode, s.anchorOffset], count: 1, host }; s.extend(...p); return; } const u = unitAt(p, mouse.count); picking = { from: u, count: mouse.count, host }; hung = p[2] && mouse.count === 1 ? p : null; of(host).goalAt = null; s.setBaseAndExtent(...u); return; }
   if (t.closest?.("a[href], img, button, select, input, [draggable=true]")) return;
   const p = $.textAt(x, y, 2);
   if (!p || typing(p[0]) || !fire(p[0].parentElement ?? t, "selectstart", { bubbles: true, cancelable: true })) { if (!sel.isCollapsed) sel.removeAllRanges(); return; }
@@ -769,7 +771,8 @@ const pickFrom = (t, field, x, y, held) => {
 const pickOn = (x, y) => {
   if (y < 0 || y > innerHeight) { if (picking.field) scrollFrom(picking.field, 0, y < 0 ? -20 : 20); else window.scrollBy(0, y < 0 ? y : y - innerHeight); }
   if (picking.field) { const f = picking.field, at = $.caretAt(f, x, y); f.setSelectionRange(Math.min(picking.a, at), Math.max(picking.b, at), at < picking.a ? "backward" : "forward"); return; }
-  const p = $.textAt(x, y, 1), a = picking.from;
+  const p = picking.host ? placeAt(picking.host, x, y) : $.textAt(x, y, 1), a = picking.from;
+  if (picking.host) { const b = unitAt(p, picking.count), back = comparePoints(b[0], b[1], a[0], a[1]) < 0; selectionOf(docOf(picking.host)).setBaseAndExtent(back ? a[2] : a[0], back ? a[3] : a[1], back ? b[0] : b[2], back ? b[1] : b[3]); return; }
   if (!p || typing(p[0]) || rootOf(p[0]) !== document || !$.call($.nContains, document, a[0])) return;
   const b = unitAt(p, picking.count), back = comparePoints(b[0], b[1], a[0], a[1]) < 0;
   selectionOf(document).setBaseAndExtent(back ? a[2] : a[0], back ? a[3] : a[1], back ? b[0] : b[2], back ? b[1] : b[3]);
@@ -838,7 +841,7 @@ const hooks = {
   },
   down(x, y, button, held) {
     const t = hitAt(x, y) ?? document.documentElement, now = $.clock();
-    mouse.count = now - mouse.last < 400 && mouse.down === t ? mouse.count + 1 : 1; mouse.last = now; mouse.down = t; mouse.button = button;
+    mouse.count = now - mouse.last < 400 && mouse.on === t ? mouse.count + 1 : 1; mouse.last = now; mouse.down = mouse.on = t; mouse.button = button;
     $.press(t);
     const init = { button, buttons: 1 << button, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
     point("pointerdown", t, x, y, init);
@@ -894,7 +897,7 @@ const hooks = {
     if (!e?.isConnected) return "default";
     const c = $.call($.style, e, "cursor");
     if (c && c !== "auto") return c;
-    return e.closest("a[href], area[href], label, summary, button, select") ? (e.closest("a[href], area[href]") ? "pointer" : "default") : typing(e) ? "text" : "default";
+    return e.closest("a[href], area[href], label, summary, button, select") ? (e.closest("a[href], area[href]") ? "pointer" : "default") : typing(e) || canEdit(e) ? "text" : "default";
   },
   /** Scrolls to the next place where the page says `word`, and tells how many there are. */
   find(word, step) {
@@ -922,10 +925,11 @@ const hooks = {
         case "ArrowUp": case "ArrowDown": if (held.altKey && opens(e)) { openFor(e); return true; } if (steps(e)) { stepUser(e, key === "ArrowUp" ? 1 : -1); return true; } if (key === "ArrowDown" && e.list) { openFor(e); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
         case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { tellChange(e); const f = formOf(e); if (f) enterForm(f); return true; }
       }
-      if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
+      if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (/^[zy]$/i.test(key)) { fieldBack(e, lower(key) === "y" || held.shiftKey); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
       if (text) { type(e, text, "insertText"); return true; }
       return false;
     }
+    const text_ = editing(); if (text_ && editKey(text_, key, text, held)) return true;
     const sel = selectionOf(document);
     if (held.ctrlKey || held.metaKey) {
       if (lower(key) === "a") { const b = document.body ?? document.documentElement; if ($.call($.style, b, "user-select") !== "none") sel.selectAllChildren(b); return true; }
@@ -963,7 +967,7 @@ const hooks = {
     return false;
   },
   keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; const go = !t || fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); if (key === " " && keyed) { const e = keyed; keyed = null; $.press(null); if (go && e === focused && e.isConnected) e.click(); } },
-  paste(text) { const t = focused ?? document.body ?? document.documentElement; if (t && clipboard("paste", t, text) === null && typing(focused)) type(focused, focused.localName === "textarea" ? text : text.replace(/[\r\n]+/g, " "), "insertFromPaste"); },
+  paste(text) { const h = editing(); if (h) { pasteInto(h, text); return; } const t = focused ?? document.body ?? document.documentElement; if (t && clipboard("paste", t, text) === null && typing(focused)) type(focused, focused.localName === "textarea" ? text : text.replace(/[\r\n]+/g, " "), "insertFromPaste"); },
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */

@@ -42,9 +42,9 @@ class HTMLElement extends Element {
   set hidden(v) { this.toggleAttribute("hidden", !!v); }
   get tabIndex() { const v = parseInt(this.getAttribute("tabindex")); return Number.isNaN(v) ? (canFocus(this) ? 0 : -1) : v; }
   set tabIndex(v) { this.setAttribute("tabindex", v | 0); }
-  get contentEditable() { const v = this.getAttribute("contenteditable"); return v === null ? "inherit" : v === "" ? "true" : lower(v); }
+  get contentEditable() { const v = this.getAttribute("contenteditable"); return v === null ? "inherit" : v === "" ? "true" : /^(true|false|plaintext-only)$/i.test(v) ? lower(v) : "inherit"; }
   set contentEditable(v) { v = lower(str(v)); if (v === "inherit") this.removeAttribute("contenteditable"); else if (v === "true" || v === "false" || v === "plaintext-only") this.setAttribute("contenteditable", v); else oops("SyntaxError", "Not a value for contentEditable."); }
-  get isContentEditable() { for (let e = this; e?.getAttribute; e = e.parentElement) { const v = e.getAttribute("contenteditable"); if (v !== null) return lower(v) !== "false"; } return document.designMode === "on"; }
+  get isContentEditable() { return canEdit(this); }
   get draggable() { const v = this.getAttribute("draggable"); return v === "true" || v !== "false" && (this.localName === "img" || this.localName === "a" && this.hasAttribute("href")); }
   set draggable(v) { this.setAttribute("draggable", !!v); }
   get spellcheck() { return this.getAttribute("spellcheck") !== "false"; }
@@ -390,6 +390,7 @@ const filesPicked = (words, times, parts) => {
   $.call($.setValue, e, e.files.length > 1 ? `${e.files.length} files` : e.files[0].name); fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true });
 };
 const follow = (a, ev) => {
+  if (canEdit(a)) return;
   const p = partsOf(a);
   if (!p) return;
   if (p[1] === "javascript:") { navigate(a, a.getAttribute("target") ?? "", p[0]); return; }
@@ -442,6 +443,7 @@ const setFocus = (e, o = undefined) => {
   $.focus(e);
   if (e.setSelectionRange && valueMode(e.type) === "value") showCaret(e);
   if (!o?.preventScroll) { const r = rectOf(e); if (r.top < 0 || r.bottom > innerHeight) reveal(e, "nearest"); }
+  if (!e.setSelectionRange) enterText(e);
   fire(e, "focus", { relatedTarget: old, composed: true }, FocusEvent);
   fire(e, "focusin", { relatedTarget: old, bubbles: true, composed: true }, FocusEvent);
 };
@@ -709,9 +711,13 @@ class Selection {
 const selectionOf = (doc) => { if (doc !== document && !of(doc).view) return null; const s = of(doc); if (!s.selection) { s.selection = new Selection(own); of(s.selection).doc = doc; } return s.selection; };
 const selectionMoved = (sel) => { const s = of(sel); if (s.told) return; s.told = true; queueTask(() => { s.told = false; fire(s.doc, "selectionchange"); }); };
 /** What the page paints as selected follows the range, however that came to change. */
-let painted = null;
+let painted = null, spotted = null;
+/** The place where a line turns that the caret is at the upper end of. */
+let hung = null;
 const showChosen = () => {
   const s = own.get(document)?.selection, r = s && chosenIn(s), e = r && !r.collapsed ? of(r) : null;
+  const d = docNow(), h = editing(), at = h && selectionOf(d), spot = at?.isCollapsed ? [at.focusNode, at.focusOffset, hung !== null && hung[0] === at.focusNode && hung[1] === at.focusOffset] : null;
+  if (spot?.[0] !== spotted?.[0] || spot?.[1] !== spotted?.[1] || spot?.[2] !== spotted?.[2]) { spotted = spot; $.setSpot(...(spot ?? [null, 0])); }
   if (!e) { if (painted) { painted = null; $.choose(null); } return; }
   if (painted && painted[0] === e.start && painted[1] === e.startAt && painted[2] === e.end && painted[3] === e.endAt) return;
   painted = [e.start, e.startAt, e.end, e.endAt]; $.choose(...painted);
@@ -890,7 +896,10 @@ class Document extends Node {
   write(...list) { writeInto(this, list.map(str).join("")); }
   writeln(...list) { writeInto(this, list.map(str).join("") + "\n"); }
   open(...list) { if (list.length > 2) return viewOf(this).open(...list); return openDocument(this); } close() { closeDocument(this); }
-  execCommand() { return false; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ""; }
+  execCommand(name, ui = false, v = "") { need(arguments, 1, "execCommand"); return runCommand(this, name, v); }
+  queryCommandSupported(name) { need(arguments, 1, "queryCommandSupported"); name = lower(str(name)); return name in editorOf(this).commands || /^(undo|redo|cut|copy)$/.test(name); }
+  queryCommandEnabled(name) { need(arguments, 1, "queryCommandEnabled"); if (this.contentType !== "text/html") oops("InvalidStateError", "Only HTML documents have commands."); return commandOn(this, lower(str(name))); }
+  queryCommandIndeterm(name) { need(arguments, 1, "queryCommandIndeterm"); return askCommand(this, name, "indeterm"); } queryCommandState(name) { need(arguments, 1, "queryCommandState"); return askCommand(this, name, "state"); } queryCommandValue(name) { need(arguments, 1, "queryCommandValue"); return str(askCommand(this, name, "value")); }
   startViewTransition(f) { const done = Promise.resolve().then(() => (typeof f === "function" ? f : f?.update)?.()); return { ready: done, finished: done, updateCallbackDone: done, skipTransition() { } }; }
   exitFullscreen() { return Promise.resolve(); } hasStorageAccess() { return Promise.resolve(true); } requestStorageAccess() { return Promise.resolve(); } getAnimations() { return motionsOn(this, true); } get timeline() { return timeline; }
 }

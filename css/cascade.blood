@@ -160,6 +160,10 @@ pub struct Styles {
     /// The sizes of containers when they were last laid out, and whether anything asked for them.
     pub rooms: Map<u32, Room> = Map.new()
     pub asked: bool = false
+    /// How wide "0" is and how tall "x" is in the fonts that lengths go by, as shares of their size,
+    /// and those that nobody has measured yet.
+    pub gauges: Map<str, (f64, f64)> = Map.new()
+    pub unsure: Map<str, Style> = Map.new()
     /// `style` attributes that have been read.
     priv inline: Map<str, Vec<Decl>> = Map.new()
     past: Past = Past {}
@@ -887,8 +891,8 @@ pub fn Stylist.touched_by(c: Stylist, name: str) -> u8 {
 /// Works out every style, given those from before, which changes set out from. `steady` promises
 /// that the same rules still apply, except in the trees of `stale`.
 pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene, move old: Styles, steady: bool, stale: Vec<u32>) -> Styles {
-    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, vars, worn, parts, .. } = move old
-    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras, vars: move vars, worn: move worn, parts: move parts }, steady }
+    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, vars, worn, parts, gauges, .. } = move old
+    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, gauges: move gauges, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras, vars: move vars, worn: move worn, parts: move parts }, steady }
     if s.grammar.list.len() == 0 { s.grammar = Grammar.new() }
     if s.inline.len() > 5000 { s.inline = Map.new() }
     if s.steady {
@@ -1041,6 +1045,21 @@ fn Stylist.units(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, em: f64, r
     u
 }
 
+/// Whether some length goes by the shapes in the font.
+fn by_font(list: Vec<Decl>) -> bool {
+    for x in list { for t in x.value { if t is .Dim { unit, .. } && unit.len() == 2 && (unit == "ch" || unit == "ex") { return true } } }
+    false
+}
+
+/// Units with the sizes of a style's font, noting it when it has yet to be measured.
+fn Styles.gauge(mut s: Styles, st: Style, u: Units) -> Units {
+    let key = "${match st.family { .Serif => "s", .Sans => "n", .Mono => "m" }} ${st.weight} ${st.italic}"
+    if st.stack != NONE && st.stack.to_u64() < s.extras.stacks.len() { for n in s.extras.stacks[st.stack] { key.push(","); key.push(n) } }
+    if s.gauges.lookup(key) is .Some(g) { return Units { ch: g.0 * st.font_size, ex: g.1 * st.font_size, ..u } }
+    let _ = s.unsure.insert(key, st)
+    u
+}
+
 fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style, scope: u64, d: float.dom.Doc, id: u32, part: Pseudo) -> Style {
     let u = c.units(d, id, part, parent.font_size, rem, mut s)
     let from = st.vars
@@ -1048,17 +1067,21 @@ fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s:
     st.vars = c.define(from, decls, d, id, Place { u }, mut s)
     let ready = s.ready(decls, st.vars, d, id)
     s.extras.begin()
-    for x in ready { let _ = st.apply_font(x.prop, x.value, parent, u, mut s.extras) }
+    let gauged = by_font(ready)
+    let above = if gauged { s.gauge(parent, u) } else { u }
+    for x in ready { let _ = st.apply_font(x.prop, x.value, parent, above, mut s.extras) }
     if c.known.len() > 0 && st.vars != from && st.font_size != parent.font_size {
         // Lengths in registered properties go by the element's own font.
         s.vars.truncate(marks)
         st.vars = c.define(from, decls, d, id, Place { u: Units { em: st.font_size, ..u } }, mut s)
         ready = s.ready(decls, st.vars, d, id)
     }
+    if gauged { for x in ready { if x.prop == "font-family" || x.prop == "font-weight" || x.prop == "font-style" { st.apply(x.prop, x.value, parent, u, mut s.extras) } } }
+    let own = if gauged { s.gauge(st, u) } else { u }
     for x in ready {
         match x.prop {
             "font-size" | "font" | "color" => {},
-            _ => st.apply(x.prop, x.value, parent, u, mut s.extras),
+            _ => st.apply(x.prop, x.value, parent, own, mut s.extras),
         }
     }
     st

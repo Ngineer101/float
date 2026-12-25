@@ -321,6 +321,15 @@ pub fn Faces.lines(f: Faces, face: u32) -> [f64; 3] {
     [f.fonts[at.to_u64()].em_top, f.fonts[at.to_u64()].hanging, f.fonts[at.to_u64()].standing]
 }
 
+/// How wide "0" is and how tall "x" is, as shares of the font size.
+pub fn Faces.gauge(mut f: Faces, face: u32) -> (f64, f64) {
+    let zero = f.pick(face, 48)
+    let x = f.pick(face, 120)
+    let top = 0.0
+    if x.face.to_u64() < f.fonts.len() { for line in f.fonts[x.face.to_u64()].outline(x.glyph, 1.0) { for q in line { top = std.num.max(top, std.f64.abs(q.y)) } } }
+    (if zero.advance > 0.0 { zero.advance } else { 0.5 }, if top > 0.0 { top } else { 0.5 })
+}
+
 /// Kerning between two picks, which only applies within a face.
 fn Faces.kerning(f: Faces, a: Pick, b: Pick) -> f64 {
     if a.face != b.face || f.fonts.len() == 0 { return 0.0 }

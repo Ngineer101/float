@@ -73,7 +73,8 @@ pub fn Engine.parts_of(e: Engine, node: u32, raw: [u8], from: u64, to: u64) -> V
     out
 }
 
-/// Where a stretch of a text box is on the page, line by line. For an empty one that is where a caret goes.
+/// Where a stretch of a text box is on the page, line by line. For an empty one that is where a caret
+/// goes: where a line turns both at its end and where the next one starts.
 pub fn Engine.stretch_rects(e: Engine, box: u32, from: u64, to: u64) -> Vec<float.paint.Rect> {
     let out: Vec<float.paint.Rect> = []
     let own = e.block_of(box)
@@ -89,7 +90,6 @@ pub fn Engine.stretch_rects(e: Engine, box: u32, from: u64, to: u64) -> Vec<floa
         let left = if a == f.from { 0.0 } else if a == f.to { f.w } else { e.faces.measure(s, text[f.from..a]) }
         let w = if a == z { 0.0 } else if z == f.to { f.w - left } else { e.faces.measure(s, text[a..z]) }
         out.push(float.paint.Rect { x: x + nx + f.x + left, y: y + ny + f.y, w, h: f.h })
-        if from == to { break }
     }
     out
 }
@@ -99,7 +99,7 @@ pub fn Engine.pieces(e: Engine, node: u32) -> Vec<float.paint.Rect> {
     let out: Vec<float.paint.Rect> = []
     let id = e.box_of(node)
     if id == NIL { return out }
-    if !(e.t.boxes[id].kind is .Inline) {
+    if !(e.t.boxes[id].kind is .Inline | .Break) {
         let (x, y) = e.origin(id)
         out.push(float.paint.Rect { x, y, w: e.t.boxes[id].w, h: e.t.boxes[id].h })
         return out
@@ -107,8 +107,57 @@ pub fn Engine.pieces(e: Engine, node: u32) -> Vec<float.paint.Rect> {
     let own = e.block_of(id)
     let (x, y) = e.origin(own)
     let (nx, ny) = e.t.nudge(id, own)
-    for f in e.t.boxes[own].frags { if f.box == id && f.part is .Span { out.push(float.paint.Rect { x: x + nx + f.x, y: y + ny + f.y, w: f.w, h: f.h }) } }
+    for f in e.t.boxes[own].frags { if f.box == id && f.part is .Span | .Break { out.push(float.paint.Rect { x: x + nx + f.x, y: y + ny + f.y, w: f.w, h: f.h }) } }
     out
+}
+
+/// Where a caret goes at a place in a text box, also when that is on an empty line after a line break.
+priv fn Engine.caret_in(e: Engine, box: u32, at: u64, up: bool) -> Option<float.paint.Rect> {
+    let l = e.stretch_rects(box, at, at)
+    let made: view str = e.t.boxes[box].text
+    let raw: [u8] = made
+    if at == 0 || at > raw.len() || raw[at - 1] != '\n' { if l.len() > 0 { return .Some(l[if up { 0 } else { l.len() - 1 }]) } } else {
+        let own = e.block_of(box)
+        let (x, y) = e.origin(own)
+        let b: view Box = e.t.boxes[own]
+        let last: Option<Frag> = .None
+        for f in b.frags {
+            if f.box != box || !(f.part is .Text) { continue }
+            if f.from == at { return .Some(float.paint.Rect { x: x + f.x, y: y + f.y, w: 0.0, h: f.h }) }
+            if f.to < at { last = .Some(f) }
+        }
+        let s = e.t.style(own)
+        let line = e.line_height(s)
+        let breaks: u64 = 0
+        let from: u64 = if last is .Some(f) { f.to } else { 0 }
+        for i in from..at { if raw[i] == '\n' { breaks += 1 } }
+        let m = e.faces.metrics(e.faces.face_of(s), s.font_size)
+        let top = if last is .Some(f) { f.y } else { b.border[0] + b.pad[0] + (line - m.ascent - m.descent) / 2.0 }
+        return .Some(float.paint.Rect { x: x + b.border[3] + b.pad[3], y: y + top + line * breaks.to_f64(), w: 0.0, h: m.ascent + m.descent })
+    }
+    .None
+}
+
+/// Where a caret goes in a text node: where a line turns, at its end with `up` and else on the next one.
+pub fn Engine.caret_of(e: Engine, node: u32, raw: [u8], at: u64, up: bool) -> Option<float.paint.Rect> {
+    for (box, a, _) in e.parts_of(node, raw, at, at) { if e.caret_in(box, a, up) is .Some(r) { return .Some(r) } }
+    .None
+}
+
+/// Where a caret goes in a block without anything in it.
+pub fn Engine.caret_alone(e: Engine, node: u32) -> Option<float.paint.Rect> {
+    let id = e.box_of(node)
+    if id == NIL { return .None }
+    let l = e.pieces(node)
+    if l.len() == 0 { return .None }
+    let b: view Box = e.t.boxes[id]
+    let s = e.t.style(id)
+    let m = e.faces.metrics(e.faces.face_of(s), s.font_size)
+    let h = m.ascent + m.descent
+    if b.kind is .Inline | .Break { return .Some(float.paint.Rect { x: l[0].x, y: l[0].y, w: 0.0, h: std.num.max(l[0].h, h) }) }
+    let wide = b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3]
+    let along = match s.align { .Center => wide / 2.0, .Right | .End => wide, _ => 0.0 }
+    .Some(float.paint.Rect { x: l[0].x + b.border[3] + b.pad[3] + along, y: l[0].y + b.border[0] + b.pad[0] + (e.line_height(s) - h) / 2.0, w: 0.0, h })
 }
 
 priv struct Near {

@@ -496,6 +496,7 @@ priv fn Painter.content(p: Painter, mut c: Canvas, e: float.layout.Engine, x: fl
                     }
                 }
             },
+            .Break => {},
             .Ellipsis => { if st.visible { p.words(mut c, e.faces, x, st, "\u{2026}", 0, 3, fx, fy + f.baseline - f.y, f.w, at) } },
         }
     }

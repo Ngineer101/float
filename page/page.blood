@@ -242,6 +242,8 @@ pub struct Page {
     pub scrolls: Map<u32, float.layout.Extent> = Map.new()
     /// Where text is being typed.
     pub caret: Option<Caret> = .None
+    /// The caret in text that is edited in place: a node, and how many units or children in.
+    pub spot: Option<(u32, u64, bool)> = .None
     /// Whether the field has yet to be scrolled to its caret.
     pub follow: bool = false
     /// What is selected of the page's own text.
@@ -513,6 +515,11 @@ priv fn Page.settle(mut p: Page) {
     faces.declare(all)
     for f in std.mem.replace(mut p.fonts, []) { faces.give(f.0, f.1) }
     faces.use_stacks(p.styles.extras.stacks)
+    if p.styles.unsure.len() > 0 {
+        for k in p.styles.unsure.keys() { if p.styles.unsure.lookup(k) is .Some(st) { let _ = p.styles.gauges.insert(k.clone(), faces.gauge(faces.face_of(st))) } }
+        p.styles = p.stylist.compute(p.doc, p.scene, std.mem.replace(mut p.styles, float.css.Styles.empty()), false, [])
+        faces.use_stacks(p.styles.extras.stacks)
+    }
     let e = float.layout.Engine.new(float.layout.build(p.doc, p.styles, p.sizes), move faces, p.screen.width, p.screen.height)
     p.tall = e.run()
     let again = false
@@ -616,6 +623,7 @@ pub fn Page.give(mut p: Page, w: Want, got: Answer) -> bool {
         let fine = got.ok() && float.paint.is_font(got.body)
         p.fonts.push((w.url.clone(), if fine { .Some(got.body.clone()) } else { .None }))
         let _ = p.font_files.insert(w.url.clone(), if fine { .Some(got.body.clone()) } else { .None })
+        if p.styles.gauges.len() > 0 { p.styles.gauges = Map.new(); p.touch(STYLE) }
         p.touch(LAYOUT)
         return fine
     }
