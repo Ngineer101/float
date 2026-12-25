@@ -9,20 +9,23 @@ pub fn main() fails { std.sys.IoError } {
     let bad: Vec<str> = []
     provide { std.sys.Host, float.host.Cage } {
         match what {
-            "page" => { bad = page()? },
-            "keeper" => { bad = keeper(args[1])? },
+            "page" => { bad = page(args[1], args[2])? },
+            "keeper" => { bad = keeper(args[1], args[2])? },
             "nothing" => return,
             _ => {
                 let me = std.sys.Process.self_path()?
                 let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/float-cage-${std.sys.Process.pid()}"
                 for d in [base.clone(), "$base/own"] { std.sys.Fs.create_dir_mode(d, 0o700)? }
                 std.sys.Fs.write("$base/secret", [1])?
+                let there = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+                let port = std.sys.Net.local_port(there)?
                 for role in ["page", "keeper"] {
                     let c = std.sys.command(me)
-                    c.args = [role.clone(), base.clone()]
+                    c.args = [role.clone(), base.clone(), "$port"]
                     c.stderr = .Inherit
                     if (try std.sys.Process.run(c)).ok() is .None { bad.push("($role) isn't held") }
                 }
+                std.sys.Net.close(move there) ?? ()
                 std.sys.Fs.remove_tree(base) ?? ()
             },
         }
@@ -32,22 +35,28 @@ pub fn main() fails { std.sys.IoError } {
 }
 
 /// What neither may do.
-priv fn common() -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn common(base: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let bad: Vec<str> = []
     if (try std.sys.Unix.connect("/tmp/.X11-unix/X0")).ok() is .Some(fd) { bad.push("reached the display"); std.sys.Net.close(move fd) ?? () }
     if (try std.sys.Fs.write("/tmp/float-cage", [1])).ok() is .Some(_) { bad.push("wrote a file") }
-    if (try std.sys.Fs.list("/")).ok() is .Some(_) { bad.push("listed a folder") }
+    if (try std.sys.Fs.list(base)).ok() is .Some(_) { bad.push("listed the user's folder") }
     if (try std.sys.Process.run_status(std.sys.command("/bin/ls"))).ok() is .Some(_) { bad.push("started a program") }
     bad
 }
 
-priv fn page() -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, float.host.Cage } fails { std.sys.IoError } {
+/// Whether a program that waits for connections can be reached.
+priv fn calls(port: str) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(std.num.parse_u16(port) ?? 0)
+    match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) { .Ok(fd) => { std.sys.Net.close(move fd) ?? (); true }, .Err(_) => false }
+}
+
+priv fn page(base: str, port: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, float.host.Cage } fails { std.sys.IoError } {
     let (a, b) = std.sys.Unix.pair()?
     let why = float.host.lock()
-    let bad = common()
+    let bad = common(base)
     if !why.is_empty() { bad.push("has no sandbox: $why") }
     if (try std.sys.Fs.read("/etc/passwd")).ok() is .Some(_) { bad.push("read a file") }
-    if (try std.sys.Net.socket(.V4, .Stream)).ok() is .Some(fd) { bad.push("made a socket"); std.sys.Net.close(move fd) ?? () }
+    if calls(port) { bad.push("reached the network") }
     if (try std.sys.Process.kill(1, 0)).ok() is .Some(_) { bad.push("signalled another process") }
     // What a page needs must still work.
     std.sys.Net.send(a, [1, 2, 3]) ?? ()
@@ -63,17 +72,17 @@ priv fn page() -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sy
     bad
 }
 
-priv fn keeper(base: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, float.host.Cage } fails { std.sys.IoError } {
+priv fn keeper(base: str, port: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, float.host.Cage } fails { std.sys.IoError } {
     let me = std.sys.Process.self_path()?
     let why = float.host.lock_keeper(["$base/own"], [], me)
-    let bad = common()
+    let bad = common(base)
     if !why.is_empty() { bad.push("has no sandbox: $why") }
     if (try std.sys.Fs.read("$base/secret")).ok() is .Some(_) { bad.push("read the user's file") }
     if (try std.sys.Fs.write("$base/new", [1])).ok() is .Some(_) { bad.push("wrote outside its folder") }
     if (try std.sys.Fs.rename("$base/secret", "$base/own/secret")).ok() is .Some(_) { bad.push("took the user's file") }
     // Its own work must go on.
     if (try std.sys.Fs.write("$base/own/x", [1])).ok() is .None || (try std.sys.Fs.read("$base/own/x")).ok() is .None { bad.push("lost its folder") }
-    if (try std.sys.Net.socket(.V4, .Stream)).ok() is .Some(fd) { std.sys.Net.close(move fd) ?? () } else { bad.push("lost the network") }
+    if !calls(port) { bad.push("lost the network") }
     if (try std.sys.Fs.read("/etc/hosts")).ok() is .None { bad.push("lost the names") }
     let c = std.sys.command(me)
     c.args = ["nothing"]

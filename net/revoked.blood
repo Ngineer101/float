@@ -1,0 +1,93 @@
+/// Certificates that were taken back before their time, because a key was stolen or a site has changed
+/// hands. What a site sends along about its own is asked first; then the lists that the authorities
+/// publish, which don't tell them where the user goes. If neither can be had, the certificate counts:
+/// too many networks would show nothing otherwise.
+namespace float.net
+
+/// The time there is to fetch lists before a page is waited for no longer.
+priv const PATIENCE: u64 = 4_000_000_000
+
+/// What a list can measure. The largest there are take about ten.
+priv const LONGEST_LIST: u64 = 48 * 1024 * 1024
+
+/// How long nobody looks again at a chain that was fine.
+priv const FINE_FOR: u64 = 3_600_000_000_000
+
+/// What is known about chains of certificates, and which lists are being fetched.
+pub struct Vetted {
+    fine: Map<str, u64> = Map.new()
+    asked: Map<str, bool> = Map.new()
+}
+
+priv const TAKEN_BACK: str = "The site's certificate was taken back by those who gave it out"
+
+/// Makes sure that nobody has taken back a certificate that the other side has shown.
+fn vet(p: std.sync.Shared<std.sync.Mutex<Lines>>, made: Pipe) needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
+    let raw = [0u8; 32]
+    if Ssl.mark(made.ssl, mut raw) != 1 { fail tell("The site's certificate is no good") }
+    let name = ""
+    for b in raw { name.push("$b.") }
+    let now = std.sys.Clock.now()
+    if std.sync.Shared.with_mutex<Lines, bool>(p, |mut l: Lines| (l.vetted.fine.lookup(name) ?? 0) > now) { return }
+    let word = Ssl.stapled(made.ssl)
+    if word < 0 { fail tell(TAKEN_BACK) }
+    if word == 0 && Ssl.must_staple(made.ssl) == 1 { fail tell("The site doesn't prove that its certificate still holds, though it has promised to") }
+    let sure = true
+    let until = now + PATIENCE
+    for i in (if word > 0 { 1i32 } else { 0i32 })..Ssl.links(made.ssl) {
+        let url = [0u8; 1024]
+        let says = Ssl.list_kept(made.ssl, i, mut url, 1024)
+        if says < 0 { fail tell(TAKEN_BACK) }
+        let from = text_in(url)
+        if from.is_empty() { continue }
+        let got = fetch_list(p, from, until)
+        if got.is_empty() {
+            // Somebody else may have fetched it in the meantime.
+            says = Ssl.list_kept(made.ssl, i, mut url, 1024)
+        } else {
+            let new = Ssl.list_new(made.ssl, i, "$from\0", got, got.len().to_i64())
+            if new != 0 { says = new }
+        }
+        if says < 0 { fail tell(TAKEN_BACK) }
+        if says == 0 { sure = false }
+    }
+    // What couldn't be found out is tried again soon, but not for every picture.
+    let good = std.sys.Clock.now() + if sure { FINE_FOR } else { 60_000_000_000 }
+    std.sync.Shared.with_mutex<Lines, ()>(p, |mut l: Lines| { l.vetted.fine.insert(name.clone(), good) })
+}
+
+priv fn text_in(b: [u8]) -> str { let n = 0u64; while n < b.len() && b[n] != 0 { n += 1 }; std.text.from_utf8_lossy(b[..n].to_vec()) }
+
+/// Fetches a list, or waits until another has. Nothing means that there is no new one from here.
+priv fn fetch_list(p: std.sync.Shared<std.sync.Mutex<Lines>>, url: str, until: u64) -> Vec<u8> needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let first = std.sync.Shared.with_mutex<Lines, bool>(p, |mut l: Lines| { let new = l.vetted.asked.lookup(url) is .None; if new { l.vetted.asked.insert(url.clone(), true) }; new })
+    if !first {
+        while std.sys.Clock.now() < until && std.sync.Shared.with_mutex<Lines, bool>(p, |mut l: Lines| l.vetted.asked.lookup(url) is .Some(_)) { std.sys.Clock.sleep(std.time.millis(20)) }
+        return []
+    }
+    let got = read_list(p, url, until)
+    std.sync.Shared.with_mutex<Lines, ()>(p, |mut l: Lines| { let _ = l.vetted.asked.remove(url) })
+    got
+}
+
+priv fn read_list(p: std.sync.Shared<std.sync.Mutex<Lines>>, url: str, until: u64) -> Vec<u8> needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // It is signed, so that it needn't come over a safe connection; asking for one would never end.
+    if !url.starts_with("http://") { return [] }
+    let out: Vec<u8> = []
+    let fine = false
+    let r = open(p, float.page.Ask { url: url.clone(), headers: [("float-brief", "1")] }) catch { _ => return [] }
+    if r.status == 200 {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until || out.len() > LONGEST_LIST { break }
+            let m = r.more((until - now) / 1_000_000 + 1) catch { _ => break }
+            match move m {
+                .Piece { data } => out.push_bytes(data),
+                .End => { fine = true; break },
+                .Wait => break,
+            }
+        }
+    }
+    finished(p, move r)
+    if fine { out } else { [] }
+}

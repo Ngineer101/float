@@ -20,6 +20,7 @@ pub struct Lines {
     /// Where hosts were found to be, and until when that holds.
     priv found: Map<str, (Vec<str>, u64)> = Map.new()
     priv roots: Trusting = Trusting {}
+    vetted: Vetted = Vetted {}
 }
 
 
@@ -155,6 +156,7 @@ fn dial(p: std.sync.Shared<std.sync.Mutex<Lines>>, u: float.url.Url, brief: bool
                 _ => fail tell("The site hung up"),
             }
         } }
+        vet(p, made) catch { e => { made.close(0); fail e } }
         return made
     }
     fail tell("The site can't be reached")

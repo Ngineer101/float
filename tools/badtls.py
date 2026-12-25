@@ -3,7 +3,7 @@
 
 usage: tools/badtls.py <the float program>
 """
-import atexit, concurrent.futures, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, warnings
+import atexit, concurrent.futures, http.server, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, warnings
 
 warnings.simplefilter("ignore")
 
@@ -60,6 +60,92 @@ for name, a, b in (("old", "20200101000000Z", "20210101000000Z"), ("early", "209
     run("ca", "-batch", "-config", "ca.cnf", "-cert", "root.crt", "-keyfile", "root.key", "-in", f"{name}.csr", "-startdate", a, "-enddate", b, "-out", f"{name}.crt")
 for name, by in (("fake", "good"), ("beyond", "inner")):
     open(f"{D}/{name}.crt", "a").write(open(f"{D}/{by}.crt").read())
+
+
+# Certificates that were taken back. The lists of them are at an address of ours.
+ASKED = []
+
+
+class Lists(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        ASKED.append(self.path)
+        try:
+            body = open(f"{D}{self.path}", "rb").read()
+        except OSError:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+lists = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Lists)
+threading.Thread(target=lists.serve_forever, daemon=True).start()
+AT = f"http://127.0.0.1:{lists.server_address[1]}"
+
+
+def serial(name):
+    return subprocess.run(["openssl", "x509", "-in", f"{D}/{name}.crt", "-noout", "-serial"], capture_output=True, text=True).stdout.strip().split("=")[1]
+
+
+def write_db(taken):
+    open(f"{D}/db", "w").write("".join(f"{'R' if back else 'V'}\t491231235959Z\t{'240101000000Z' if back else ''}\t{serial(n)}\tunknown\t/O=x\n" for n, back in taken))
+    open(f"{D}/db.attr", "w").write("unique_subject = no\n")
+
+
+def make_list(file, by, taken, about=None, when=("-crldays", "7")):
+    """The list `by` signs, for certificates that point at `about`."""
+    write_db([(n, True) for n in taken])
+    open(f"{D}/crl.cnf", "w").write(f"[ca]\ndefault_ca=c\n[c]\ndatabase=db\ndefault_md=sha256\ncrl_extensions=e\n[e]\nissuingDistributionPoint=critical,@i\n[i]\nfullname=URI:{AT}/{about or file}\n")
+    run("ca", "-gencrl", "-config", "crl.cnf", "-cert", f"{by}.crt", "-keyfile", f"{by}.key", *when, "-out", "list.pem")
+    run("crl", "-in", "list.pem", "-outform", "DER", "-out", file)
+
+
+def make_word(name, by, back):
+    """What a site sends along about its certificate."""
+    write_db([(name, back)])
+    run("ocsp", "-index", "db", "-rsigner", f"{by}.crt", "-rkey", f"{by}.key", "-CA", "root.crt", "-issuer", "root.crt", "-cert", f"{name}.crt", "-ndays", "5", "-respout", f"{name}.word", "-noverify")
+
+
+POINT = "crlDistributionPoints=URI:" + AT + "/{}\n"
+STAPLE = "tlsfeature=status_request\n"
+for n, file in (("taken", "a.crl"), ("kept", "a.crl"), ("gone", "none.crl"), ("lied", "lie.crl"), ("late", "late.crl"), ("shard", "shard.crl")):
+    make(n, "root", HERE + POINT.format(file))
+make("middle", "root", CA + POINT.format("roots.crl"), "/CN=Middle")
+make("under", "middle", HERE)
+open(f"{D}/under.crt", "a").write(open(f"{D}/middle.crt").read())
+make_list("a.crl", "root", ["taken"])
+make_list("lie.crl", "other", ["lied"])
+make_list("roots.crl", "root", ["middle"])
+make_list("late.crl", "root", ["late"], when=("-crl_lastupdate", "20240101000000Z", "-crl_nextupdate", "20240108000000Z"))
+make_list("shard.crl", "root", [], about="another.crl")
+for n in ("promise", "promised", "forged"):
+    make(n, "root", HERE + STAPLE)
+make("told", "root", HERE)
+make_word("told", "root", True)
+make_word("promised", "root", False)
+make_word("forged", "other", False)
+
+
+def serve_word(name):
+    """OpenSSL's own server, since Python's can't send such words."""
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    open(f"{D}/page.html", "wb").write(PAGE)
+    p = subprocess.Popen(["openssl", "s_server", "-accept", f"127.0.0.1:{port}", "-cert", f"{name}.crt", "-key", f"{name}.key", "-status_file", f"{name}.word", "-WWW", "-quiet"],
+                         cwd=D, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    atexit.register(p.kill)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            break
+        except OSError:
+            threading.Event().wait(0.05)
+    return port
 
 
 def serve(cert, tweak, heard):
@@ -128,6 +214,17 @@ CASES = [
     ("an issuer that is none", "fake", none, False, "localhost"),
     ("an issuer for other names", "beyond", none, False, "localhost"),
     ("a demand nobody understands", "odd", none, False, "localhost"),
+    ("one taken back, says a list", "taken", none, False, "localhost"),
+    ("one that isn't on that list", "kept", none, True, "localhost"),
+    ("one whose issuer was taken back", "under", none, False, "localhost"),
+    ("a list that can't be had", "gone", none, True, "localhost"),
+    ("a list by somebody else", "lied", none, True, "localhost"),
+    ("a list that is out of date", "late", none, True, "localhost"),
+    ("a list about other certificates", "shard", none, True, "localhost"),
+    ("one taken back, says the site itself", "told", serve_word, False, "localhost"),
+    ("a promise that was kept", "promised", serve_word, True, "localhost"),
+    ("a promise that wasn't", "promise", none, False, "localhost"),
+    ("a promise kept with a forgery", "forged", serve_word, False, "localhost"),
 ]
 
 
@@ -135,13 +232,14 @@ def attempt(case):
     what, cert, tweak, fine, host = case
     heard = []
     try:
-        port = serve(cert, tweak, heard)
+        worded = tweak is serve_word
+        port = serve_word(cert) if worded else serve(cert, tweak, heard)
     except (ssl.SSLError, ValueError) as e:
         return what, None, f"this OpenSSL can't act it: {e}"
     env = {**os.environ, "SSL_CERT_FILE": f"{D}/root.crt", "no_proxy": "*"}
-    r = subprocess.run([FLOAT, "--text", f"https://{host}:{port}/"], capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run([FLOAT, "--text", f"https://{host}:{port}/page.html"], capture_output=True, text=True, env=env, timeout=60)
     # Not even the request may reach a server that isn't who it should be.
-    ok = ("LOADED" in r.stdout and bool(heard)) if fine else ("LOADED" not in r.stdout and not heard)
+    ok = ("LOADED" in r.stdout and (worded or bool(heard))) if fine else ("LOADED" not in r.stdout and not heard)
     return what, ok, " ".join(r.stdout.split())[:110]
 
 
@@ -150,5 +248,9 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for what, ok, said in pool.map(attempt, CASES):
         bad += ok is False
         print({True: "ok     ", False: "WRONG  ", None: "skipped"}[ok], what, f"({said})" if said else "")
+for path in ("/a.crl", "/none.crl", "/lie.crl", "/late.crl", "/shard.crl", "/roots.crl"):
+    if path not in ASKED:
+        bad += 1
+        print("WRONG   nobody asked for", path)
 print("all as it should be" if not bad else f"{bad} wrong")
 sys.exit(bad > 0)

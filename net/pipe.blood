@@ -44,6 +44,15 @@ pub shareable extern service Ssl {
     fn bio_read(bio: u64, @ptr mut out: [u8], n: i32) -> i32 = "BIO_read"
     fn bio_write(bio: u64, @ptr data: [u8], n: i32) -> i32 = "BIO_write"
     fn forget() = "ERR_clear_error"
+    // Float's own, in native/trust.c.
+    fn want_staple(ssl: u64) -> i32 = "float_want_staple"
+    fn stapled(ssl: u64) -> i32 = "float_stapled"
+    fn must_staple(ssl: u64) -> i32 = "float_must_staple"
+    fn links(ssl: u64) -> i32 = "float_links"
+    fn mark(ssl: u64, @ptr mut out: [u8]) -> i32 = "float_chain_mark"
+    fn lists_in(@ptr path: [u8]) = "float_lists_in"
+    fn list_kept(ssl: u64, i: i32, @ptr mut url: [u8], room: i32) -> i32 = "float_list_kept"
+    fn list_new(ssl: u64, i: i32, @ptr url: [u8], @ptr der: [u8], n: i64) -> i32 = "float_list_new"
     fn error() -> u64 = "ERR_get_error"
 }
 
@@ -134,7 +143,7 @@ pub struct Pipe {
     priv fd: std.os.Fd
     priv poll: std.sys.Poller
     /// OpenSSL's side of it, with what came in for it and what it wants sent; zero when it is plain.
-    priv ssl: u64 = 0
+    ssl: u64 = 0
     priv into: u64 = 0
     priv out: u64 = 0
     /// What was read and nobody has asked for yet.
@@ -232,6 +241,7 @@ pub fn Pipe.secure(mut p: Pipe, t: Trusting, host: str, until: u64) needs { Ssl,
         if Ssl.host(p.ssl, name) != 1 || Ssl.ctrl(p.ssl, 55, 0, name) != 1 { fail .Unsafe }
     }
     if Ssl.alpn(p.ssl, "\u{8}http/1.1", 9) != 0 { fail .Unsafe }
+    if Ssl.want_staple(p.ssl) != 1 { fail .Unsafe }
     Ssl.as_client(p.ssl)
     loop {
         Ssl.forget()

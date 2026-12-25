@@ -80,6 +80,6 @@ jobs:
         if: success() || failure()
         run: |
           ./float --text https://example.com | tee page.txt
-          grep -q "Example Domain" page.txt
+          grep -q "documentation examples" page.txt
           ./float --png page.png https://example.com
           test -s page.png
