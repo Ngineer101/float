@@ -99,6 +99,7 @@ is never replaced. GitHub sees the computer's address when Float looks for news.
 | `FLOAT_LISTS` | a file with lists to use in place of the usual ones |
 | `FLOAT_KEYCHAIN` | `off` keeps the key in a file and leaves the system's keyring alone |
 | `FLOAT_SAY` | anything: tells on the terminal why a certificate isn't in the logs |
+| `FLOAT_WINDOW` | `off`: sees to updates and ends without opening a window |
 
 ## What is missing
 

@@ -219,7 +219,6 @@ def serve_word(name):
     """OpenSSL's own server, since Python's can't send such words."""
     with socket.create_server(("127.0.0.1", 0)) as s:
         port = s.getsockname()[1]
-    open(f"{D}/page.html", "wb").write(PAGE)
     p = subprocess.Popen(["openssl", "s_server", "-accept", f"127.0.0.1:{port}", "-cert", f"{name}.crt", "-key", f"{name}.key", "-status_file", f"{name}.word", "-WWW", "-quiet"],
                          cwd=D, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     atexit.register(p.kill)
@@ -343,6 +342,9 @@ def attempt(case):
     return what, ok, " ".join(r.stdout.split())[:110]
 
 
+# Once for all: a server that reads it while it is written would have an empty page.
+with open(f"{D}/page.html", "wb") as f:
+    f.write(PAGE)
 bad = 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for what, ok, said in pool.map(attempt, CASES):

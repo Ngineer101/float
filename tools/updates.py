@@ -67,7 +67,7 @@ c.load_cert_chain(f"{D}/s.crt", f"{D}/s.key")
 s.socket = c.wrap_socket(s.socket, server_side=True)
 threading.Thread(target=s.serve_forever, daemon=True).start()
 ENV = {**{k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "HTTPS_PROXY", "https_proxy", "FLOAT_LISTS")},
-       "SSL_CERT_FILE": f"{D}/s.crt", "no_proxy": "*", "HOME": f"{D}/user", "XDG_DATA_HOME": f"{D}/data", "FLOAT_UPDATES": f"https://localhost:{s.server_port}/r"}
+       "SSL_CERT_FILE": f"{D}/s.crt", "no_proxy": "*", "HOME": f"{D}/user", "XDG_DATA_HOME": f"{D}/data", "FLOAT_UPDATES": f"https://localhost:{s.server_port}/r", "FLOAT_WINDOW": "off"}
 os.mkdir(f"{D}/user")
 NEW = f"{D}/data/float/new"
 bad = 0
@@ -102,7 +102,7 @@ def fetch():
 
 
 def start():
-    # There is no screen, so it stops once it has seen to its updates.
+    # It may open no window, so it stops once it has seen to its updates.
     return subprocess.run([f"{D}/bin/float", "about:blank"], env=ENV, capture_output=True, text=True, timeout=60).stderr
 
 
