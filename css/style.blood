@@ -152,6 +152,9 @@ pub struct Style {
     pub generated: u32 = NONE
     /// Index into `Styles.vars`.
     pub vars: u32 = NONE
+    /// Whether rules can ask how wide it is, 1, or how high too, 2, and its names for that, in `Extras.texts`.
+    pub holds: u8 = 0
+    pub called: u32 = NONE
 }
 
 @derive(Copy, Eq, Show)
@@ -696,6 +699,13 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
         "min-height" | "min-block-size" => { if positive(t, u) is .Some(v) { s.min_height = v } },
         "max-width" | "max-inline-size" => { if positive(t, u) is .Some(v) { s.max_width = v } },
         "max-height" | "max-block-size" => { if positive(t, u) is .Some(v) { s.max_height = v } },
+        "container-type" => { s.holds = if keyword_in(t, "size") { 2 } else if keyword_in(t, "inline-size") { 1 } else { 0 } },
+        "container-name" => { if k == "none" { s.called = NONE } else { x.texts.push(show_toks(t)); s.called = (x.texts.len() - 1).to_u32() } },
+        "container" => {
+            let two = split_slash(t)
+            s.apply("container-name", two[0], parent, units, mut x)
+            s.apply("container-type", if two.len() > 1 { two[1].clone() } else { [.Ident("normal")] }, parent, units, mut x)
+        },
         "aspect-ratio" => {
             let n: Vec<f64> = []
             for w in t { if w is .Num(v) { n.push(v) } }
@@ -1006,7 +1016,7 @@ priv fn Style.apply_side(mut s: Style, prop: str, t: Vec<Tok>, u: Units) {
     }
 }
 
-priv fn keyword_in(t: Vec<Tok>, k: str) -> bool {
+fn keyword_in(t: Vec<Tok>, k: str) -> bool {
     for v in t { if v is .Ident(n) && n == k { return true } }
     false
 }

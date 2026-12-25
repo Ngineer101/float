@@ -1,0 +1,543 @@
+/// Shorthands: spreading them over their longhands, and putting those together again.
+namespace float.css
+
+/// A property with its value.
+pub struct Bit {
+    pub prop: str
+    pub value: Vec<Tok>
+}
+
+priv fn word_tok(w: str) -> Vec<Tok> { [Tok.Ident(w.clone())] }
+
+/// Splits on slashes outside of brackets.
+fn split_slash(t: [Tok]) -> Vec<Vec<Tok>> {
+    let out: Vec<Vec<Tok>> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] is .Delim(c) && c == '/' { out.push(trimmed(t[from..i])); i += 1; from = i } else { i = skip_value(t, i) }
+    }
+    out.push(trimmed(t[from..]))
+    out
+}
+
+priv fn give(mut l: Vec<Bit>, prop: str, value: Vec<Tok>) {
+    for i in 0..l.len() { if l[i].prop == prop { l[i].value = value.clone(); return } }
+    l.push(Bit { prop: prop.clone(), value: value.clone() })
+}
+
+/// Fits `t` to the syntax of a shorthand, answering what each part got, in the order written.
+priv fn Grammar.parts(g: Grammar, form: Form, t: [Tok]) -> Option<Vec<Bit>> {
+    for f in g.fit(form, t, 0, .None) {
+        if skip_space(t, f.end) < t.len() { continue }
+        return .Some([Bit { prop: g.list[x.0].name.clone(), value: x.1.clone() } for x in f.got])
+    }
+    .None
+}
+
+/// What a longhand is where a shorthand doesn't mention it.
+priv fn Grammar.rest(mut g: Grammar, prop: str) -> Vec<Tok> { g.start(prop) }
+
+/// Spreads the value of a shorthand, or `.None` when it isn't one it can have.
+pub fn Grammar.spread(mut g: Grammar, prop: str, t: [Tok]) -> Option<Vec<Bit>> {
+    let k = g.find(prop)?
+    if g.list[k].how.is_empty() { return .None }
+    g.ready(k)
+    let how = g.list[k].how.clone()
+    let longs = g.list[k].longs.clone()
+    let out: Vec<Bit> = []
+    let word = keyword(t)
+    let form = g.form_of(k)?
+    match how {
+        "all" => return .None,
+        "sides" | "pair" | "edges" => {
+            let got = g.parts(form, t)?
+            let v = [x.value.clone() for x in got]
+            if v.len() == 0 { v = words(g.read(prop, t, .None)?) }
+            if how == "edges" { for p in longs { give(mut out, p, g.rest(p)) }; for p in longs { for x in got { if p[p.len() - 5..] == x.prop[x.prop.len() - 5..] { give(mut out, p, x.value) } } }; return .Some(out) }
+            for i in 0..longs.len() { out.push(Bit { prop: longs[i].clone(), value: (if i < v.len() { v[i] } else if i >= 2 && i - 2 < v.len() { v[i - 2] } else { v[0] }).clone() }) }
+            return .Some(out)
+        },
+        "radius" => {
+            let r = fit_kind("radii", 0.0, 0.0, [], t, skip_space(t, 0), .None)?
+            if skip_space(t, r.0) < t.len() { return .None }
+            let two = split_slash(r.1)
+            let a = words(two[0])
+            let b = words(two[two.len() - 1])
+            for i in 0..4u64 {
+                let x = (if i < a.len() { a[i] } else if i >= 2 && i - 2 < a.len() { a[i - 2] } else { a[0] }).clone()
+                let y: Vec<Tok> = (if i < b.len() { b[i] } else if i >= 2 && i - 2 < b.len() { b[i - 2] } else { b[0] }).clone()
+                if !(x == y) { put_after(mut x, y) }
+                out.push(Bit { prop: longs[i].clone(), value: x })
+            }
+            return .Some(out)
+        },
+        "border" => {
+            let got = g.parts(form, t)?
+            for p in longs {
+                let v = g.rest(p)
+                for x in got { if !p.starts_with("border-image") && p[p.len() - 5..] == x.prop[x.prop.len() - 5..] { v = x.value.clone() } }
+                out.push(Bit { prop: p.clone(), value: v })
+            }
+            return .Some(out)
+        },
+        "flex" => {
+            let v: (f64, f64, str) = (1.0, 1.0, "0%")
+            if word == "none" { v = (0.0, 0.0, "auto") }
+            let got = if word == "none" { [] } else { g.parts(form, t)? }
+            // Without a share of the room, only the size is given.
+            if got.len() == 1 && got[0].prop == "flex-basis" && word == "auto" { v = (1.0, 1.0, "auto") }
+            out.push(Bit { prop: "flex-grow", value: [.Num(v.0)] })
+            out.push(Bit { prop: "flex-shrink", value: [.Num(v.1)] })
+            out.push(Bit { prop: "flex-basis", value: tokenize(v.2) })
+            for x in got { give(mut out, x.prop, x.value) }
+            return .Some(out)
+        },
+        "place" => {
+            let got = g.parts(form, t)?
+            let a = got[0].value.clone()
+            let b = if got.len() > 1 { got[1].value.clone() } else if longs[1] == "justify-content" && keyword([a[a.len() - 1].clone()]) == "baseline" { word_tok("start") } else { a.clone() }
+            return .Some([Bit { prop: longs[0].clone(), value: a }, Bit { prop: longs[1].clone(), value: b }])
+        },
+        "lines" => {
+            let _ = g.read(prop, t, .None)?
+            let v: Vec<Vec<Tok>> = []
+            for p in split_slash(t) { v.push(g.read("grid-row-start", p, .None)?) }
+            for i in 0..longs.len() {
+                if i < v.len() { out.push(Bit { prop: longs[i].clone(), value: v[i].clone() }); continue }
+                // What is left out is the same area, or else up to the grid.
+                let from: u64 = if longs.len() == 2 { 0 } else if i == 3 { 1 } else { 0 }
+                let like = out[from].value.clone()
+                out.push(Bit { prop: longs[i].clone(), value: if like.len() == 1 && like[0] is .Ident(n) && n != "auto" { like } else { word_tok("auto") } })
+            }
+            return .Some(out)
+        },
+        "same" => { let v = g.read(longs[0], t, .None)?; return .Some([Bit { prop: p.clone(), value: v.clone() } for p in longs]) },
+        "break" => {
+            let v = g.read(prop, t, .None)?
+            return .Some([Bit { prop: longs[0].clone(), value: if keyword(v) == "always" { word_tok("page") } else { v } }])
+        },
+        "space" => {
+            let two: Option<(str, str)> = match word { "normal" => .Some(("collapse", "wrap")), "pre" => .Some(("preserve", "nowrap")), "pre-wrap" => .Some(("preserve", "wrap")), "pre-line" => .Some(("preserve-breaks", "wrap")), _ => .None }
+            if two is .Some(w) { return .Some([Bit { prop: longs[0].clone(), value: word_tok(w.0) }, Bit { prop: longs[1].clone(), value: word_tok(w.1) }]) }
+        },
+        "synthesis" => {
+            let v = g.read(prop, t, .None)?
+            for p in longs { out.push(Bit { prop: p.clone(), value: word_tok(if keyword_in(v, p[15..]) { "auto" } else { "none" }) }) }
+            return .Some(out)
+        },
+        "liststyle" => {
+            // `none` can be about the picture, the marker or both.
+            let bare: Vec<Tok> = []
+            let nones: u64 = 0
+            for w in words(t) { if keyword(w) == "none" { nones += 1 } else { put_after(mut bare, w) } }
+            let got: Vec<Bit> = if bare.len() == 0 { [] } else { g.parts(form, bare)? }
+            let typed = false
+            let pictured = false
+            for x in got { if x.prop == "list-style-type" { typed = true }; if x.prop == "list-style-image" { pictured = true } }
+            if nones > (if typed { 0 } else { 1u64 }) + (if pictured { 0 } else { 1u64 }) { return .None }
+            for p in longs { out.push(Bit { prop: p.clone(), value: g.rest(p) }) }
+            if nones > 0 && !typed { give(mut out, "list-style-type", word_tok("none")) }
+            for x in got { give(mut out, x.prop, x.value) }
+            return .Some(out)
+        },
+        "variant" => {
+            for p in longs { out.push(Bit { prop: p.clone(), value: word_tok(if word == "none" && p.ends_with("ligatures") { "none" } else { "normal" }) }) }
+            if word != "normal" && word != "none" { for x in g.parts(form, t)? { give(mut out, x.prop, x.value) } }
+            return .Some(out)
+        },
+        "list" | "ranges" | "layers" | "spots" | "masks" | "timelines" => return g.spread_list(prop, form, how, longs, t),
+        "grid" | "template" => return g.spread_grid(how, longs, t),
+        _ => {},
+    }
+    // Everything else says what it says, and the rest starts over.
+    let got = g.parts(form, t)?
+    for p in longs { out.push(Bit { prop: p.clone(), value: g.rest(p) }) }
+    for x in got { give(mut out, x.prop, x.value) }
+    .Some(out)
+}
+
+priv fn Grammar.form_of(g: Grammar, k: u64) -> Option<Form> { if g.list[k].form is .Some(f) { .Some(f.clone()) } else { .None } }
+
+priv fn Grammar.spread_list(mut g: Grammar, prop: str, form: Form, how: str, longs: Vec<str>, t: [Tok]) -> Option<Vec<Bit>> {
+    let .Times { of, .. } = form else { return .None }
+    let cols: Vec<Vec<Tok>> = [[] for _ in longs]
+    let segs = split_commas(t)
+    for n in 0..segs.len() {
+        if segs[n].len() == 0 { return .None }
+        let got: Vec<Bit> = []
+        if how == "spots" {
+            let r = fit_place(segs[n], 0, true, .None)?
+            if skip_space(segs[n], r.0) < segs[n].len() { return .None }
+            got.push(Bit { prop: longs[0].clone(), value: r.1.clone() })
+            got.push(Bit { prop: longs[1].clone(), value: r.2.clone() })
+        } else {
+            for x in g.parts(of[0], segs[n])? {
+                if x.prop == "background-position" {
+                    let r = fit_place(x.value, 0, true, .None)?
+                    got.push(Bit { prop: "background-position-x", value: r.1.clone() })
+                    got.push(Bit { prop: "background-position-y", value: r.2.clone() })
+                } else {
+                    got.push(x.clone())
+                }
+            }
+        }
+        for x in got {
+            if x.prop == "background-color" && n + 1 < segs.len() { return .None }
+            if x.prop == "transition-property" && keyword(x.value) == "none" && segs.len() > 1 { return .None }
+        }
+        // One box is for both what is painted in and what is painted from.
+        if how == "layers" || how == "masks" {
+            let (a, b) = if how == "layers" { ("background-origin", "background-clip") } else { ("mask-origin", "mask-clip") }
+            let box: Option<Vec<Tok>> = .None
+            let clipped = false
+            for x in got { if x.prop == a { box = .Some(x.value.clone()) }; if x.prop == b { clipped = true } }
+            if !clipped && box is .Some(v) { got.push(Bit { prop: b, value: v.clone() }) }
+        }
+        if how == "ranges" {
+            let start = got[0].value.clone()
+            let ended = false
+            for x in got { if x.prop == "animation-range-end" { ended = true } }
+            if !ended && start.len() > 0 && start[0] is .Ident(w) && w != "normal" { got.push(Bit { prop: "animation-range-end", value: word_tok(w) }) }
+        }
+        for i in 0..longs.len() {
+            if longs[i] == "background-color" {
+                if n + 1 == segs.len() { cols[i] = g.rest("background-color"); for x in got { if x.prop == longs[i] { cols[i] = x.value.clone() } } }
+                continue
+            }
+            // Only ever reset, never a list.
+            if longs[i] == "animation-timeline" || (how == "list" && longs[i].starts_with("animation-range")) { cols[i] = g.rest(longs[i]); continue }
+            let v: Option<Vec<Tok>> = .None
+            for x in got { if x.prop == longs[i] { v = .Some(x.value.clone()) } }
+            let value = if v is .Some(x) { x.clone() } else { g.rest(longs[i]) }
+            if n > 0 { cols[i].push(.Comma) }
+            for y in value { cols[i].push(y.clone()) }
+        }
+    }
+    .Some([Bit { prop: longs[i].clone(), value: cols[i].clone() } for i in 0..longs.len()])
+}
+
+/// `grid-template` and `grid`, whose rows can be drawn as strings.
+priv fn Grammar.spread_grid(mut g: Grammar, how: str, longs: Vec<str>, t: [Tok]) -> Option<Vec<Bit>> {
+    let out = [Bit { prop: p.clone(), value: g.rest(p) } for p in longs]
+    if keyword(t) == "none" { return .Some(out) }
+    let two = split_slash(t)
+    if two.len() > 2 { return .None }
+    let drawn = false
+    for x in two[0] { if x is .Str { drawn = true } }
+    if drawn {
+        let rows: Vec<Tok> = []
+        let areas: Vec<Tok> = []
+        let sized = true
+        let named = false
+        for w in words(two[0]) {
+            if w[0] is .Str {
+                if !sized { put_after(mut rows, word_tok("auto")) }
+                put_after(mut areas, w)
+                sized = false
+                named = false
+            } else if w[0] is .Open(c) && c == '[' {
+                // Names in front of a row close the one before it.
+                if !sized && named { return .None }
+                if !sized { put_after(mut rows, word_tok("auto")); sized = true }
+                put_after(mut rows, w)
+                named = true
+            } else {
+                if sized { return .None }
+                put_after(mut rows, w)
+                sized = true
+                named = false
+            }
+        }
+        if !sized { put_after(mut rows, word_tok("auto")) }
+        give(mut out, "grid-template-areas", g.read("grid-template-areas", areas, .None)?)
+        for x in rows { if x is .Func(f) && f == "repeat" { return .None } }
+        give(mut out, "grid-template-rows", g.read("grid-template-rows", merged_names(rows), .None)?)
+        if two.len() == 2 {
+            for x in two[1] { if x is .Func(f) && f == "repeat" { return .None } }
+            if keyword(two[1]) == "none" { return .None }
+            give(mut out, "grid-template-columns", g.read("grid-template-columns", two[1], .None)?)
+        }
+        return .Some(out)
+    }
+    if two.len() != 2 { return .None }
+    if how == "grid" {
+        for side in 0..2u64 {
+            if !keyword_in(two[side], "auto-flow") { continue }
+            let sizes: Vec<Tok> = []
+            let dense = false
+            let flows: u64 = 0
+            let list = words(two[side])
+            for i in 0..list.len() {
+                match keyword(list[i]) {
+                    "auto-flow" => { flows += 1; if i > 1 { return .None } },
+                    "dense" => { if dense || i > 1 { return .None }; dense = true },
+                    _ => put_after(mut sizes, list[i]),
+                }
+            }
+            if flows != 1 { return .None }
+            let (auto, fixed) = if side == 0 { ("grid-auto-rows", "grid-template-columns") } else { ("grid-auto-columns", "grid-template-rows") }
+            if sizes.len() > 0 { give(mut out, auto, g.read(auto, sizes, .None)?) }
+            give(mut out, fixed, g.read(fixed, two[1 - side], .None)?)
+            let flow = word_tok(if side == 0 { "row" } else { "column" })
+            if dense { put_after(mut flow, word_tok("dense")) }
+            give(mut out, "grid-auto-flow", g.read("grid-auto-flow", flow, .None)?)
+            return .Some(out)
+        }
+    }
+    give(mut out, "grid-template-rows", g.read("grid-template-rows", two[0], .None)?)
+    give(mut out, "grid-template-columns", g.read("grid-template-columns", two[1], .None)?)
+    .Some(out)
+}
+
+/// Joins `[a] [b]` into `[a b]`.
+priv fn merged_names(t: Vec<Tok>) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] is .Close(c) && c == ']' {
+            let k = skip_space(t, i + 1)
+            if k < t.len() && t[k] is .Open(o) && o == '[' { out.push(.Space); i = k + 1; continue }
+        }
+        out.push(t[i].clone())
+        i += 1
+    }
+    out
+}
+
+// ---- And back ----
+
+fn wide(k: str) -> bool { match k { "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule" => true, _ => false } }
+
+/// Writes longhands as their shorthand, or answers `""` when it can't say all of that. Without `loose` parts.
+pub fn Grammar.gather(mut g: Grammar, prop: str, vals: Vec<str>) -> str {
+    let Option.Some(k) = g.find(prop) else { return "" }
+    let how = g.list[k].how.clone()
+    let longs = g.list[k].longs.clone()
+    if longs.len() != vals.len() || longs.len() == 0 { return "" }
+    let same = true
+    let wides = false
+    for v in vals { if v.is_empty() { return "" }; if v != vals[0] { same = false }; if wide(v) { wides = true } }
+    if wides { return if same { vals[0].clone() } else { "" } }
+    // What each would be if nothing were said.
+    let start = [show_toks(g.start(p)) for p in longs]
+    match how {
+        "sides" => return said_sides(vals),
+        "pair" => return if vals[0] == vals[1] { vals[0].clone() } else { "${vals[0]} ${vals[1]}" },
+        "place" => return if vals[0] == vals[1] { vals[0].clone() } else { "${vals[0]} ${vals[1]}" },
+        "same" => return if same { vals[0].clone() } else { "" },
+        "break" => return match vals[0] { "page" => "always", "auto" | "left" | "right" | "avoid" => vals[0].clone(), _ => "" },
+        "edges" => {
+            for i in 0..3u64 { if vals[i] != vals[i + 3] { return "" } }
+            return said_each([vals[0].clone(), vals[1].clone(), vals[2].clone()], start)
+        },
+        "border" => {
+            for i in 0..3u64 { for s in 1..4u64 { if vals[s * 3 + i] != vals[i] { return "" } } }
+            for i in 12..vals.len() { if vals[i] != start[i] { return "" } }
+            return said_each([vals[0].clone(), vals[1].clone(), vals[2].clone()], start)
+        },
+        "radius" => {
+            let a: Vec<str> = []
+            let b: Vec<str> = []
+            for v in vals { let w = [show_toks(x) for x in words(tokenize(v))]; a.push(w[0].clone()); b.push(w[w.len() - 1].clone()) }
+            let (x, y) = (said_sides(a), said_sides(b))
+            return if x == y { x } else { "$x / $y" }
+        },
+        "flex" => return "${vals[0]} ${vals[1]} ${vals[2]}",
+        "slash" => return if vals[1] == start[1] { vals[0].clone() } else { "${vals[0]} / ${vals[1]}" },
+        "lines" => {
+            let n = vals.len()
+            while n > 1 {
+                let from = if longs.len() == 2 { 0u64 } else if n == 4 { 1 } else { 0 }
+                let like: str = vals[from].clone()
+                let implied = if like != "auto" && tokenize(like).len() == 1 && tokenize(like)[0] is .Ident { like } else { "auto" }
+                if vals[n - 1] != implied { break }
+                n -= 1
+            }
+            return std.text.join([vals[i].clone() for i in 0..n], " / ")
+        },
+        "space" => {
+            return match "${vals[0]} ${vals[1]}" { "collapse wrap" => "normal", "preserve nowrap" => "pre", "preserve wrap" => "pre-wrap", "preserve-breaks wrap" => "pre-line", _ => said_each(vals, start) }
+        },
+        "synthesis" => {
+            let out: Vec<str> = []
+            for i in 0..longs.len() { if vals[i] == "auto" { out.push(longs[i][15..].clone()) } else if vals[i] != "none" { return "" } }
+            return if out.len() == 0 { "none" } else { std.text.join(out, " ") }
+        },
+        "liststyle" => {
+            if vals[1] == "none" && vals[2] == "none" { return if vals[0] == "outside" { "none" } else { "${vals[0]} none" } }
+            return said_each(vals, start)
+        },
+        "variant" => {
+            let out = [v.clone() for v in vals if v != "normal"]
+            if out.len() == 0 { return "normal" }
+            if vals[0] == "none" { return if out.len() == 1 { "none" } else { "" } }
+            return std.text.join(out, " ")
+        },
+        "font" => return said_font(vals, start),
+        "image" => {
+            let out: Vec<str> = []
+            if vals[0] != start[0] { out.push(vals[0].clone()) }
+            if vals[1] != start[1] || vals[2] != start[2] || vals[3] != start[3] {
+                let mid = vals[1].clone()
+                if vals[2] != start[2] || vals[3] != start[3] { mid.push(" /"); if vals[2] != start[2] { mid.push(" ${vals[2]}") }; if vals[3] != start[3] { mid.push(" / ${vals[3]}") } }
+                out.push(mid)
+            }
+            if vals[4] != start[4] { out.push(vals[4].clone()) }
+            return if out.len() == 0 { "none" } else { std.text.join(out, " ") }
+        },
+        "offset" => {
+            let out: Vec<str> = []
+            if vals[0] != start[0] { out.push(vals[0].clone()) }
+            if vals[1] != start[1] { out.push(vals[1].clone()) }
+            if vals[2] != start[2] || vals[3] != start[3] { if vals[1] == start[1] { out.push("none") } }
+            if vals[2] != start[2] { out.push(vals[2].clone()) }
+            if vals[3] != start[3] { out.push(vals[3].clone()) }
+            if out.len() == 0 { out.push(vals[0].clone()) }
+            let v = std.text.join(out, " ")
+            return if vals[4] == start[4] { v } else { "$v / ${vals[4]}" }
+        },
+        "ranges" => {
+            let a = split_commas(tokenize(vals[0]))
+            let b = split_commas(tokenize(vals[1]))
+            if a.len() != b.len() { return "" }
+            let out: Vec<str> = []
+            for i in 0..a.len() {
+                let (x, y) = (show_toks(a[i]), show_toks(b[i]))
+                let implied = if a[i][0] is .Ident(w) { w.clone() } else { "normal" }
+                out.push(if y == implied { x } else { "$x $y" })
+            }
+            return std.text.join(out, ", ")
+        },
+        "list" | "layers" | "masks" | "spots" | "timelines" => return said_list(how, longs, vals, start),
+        "template" => return said_template(vals, start),
+        "grid" => {
+            if vals[3] == start[3] && vals[4] == start[4] && vals[5] == start[5] { return said_template([vals[0].clone(), vals[1].clone(), vals[2].clone()], start) }
+            if vals[2] != "none" { return "" }
+            let dense = if vals[5].contains("dense") { " dense" } else { "" }
+            if vals[5].starts_with("column") {
+                if vals[1] != "none" || vals[3] != "auto" { return "" }
+                return "${vals[0]} / auto-flow$dense${if vals[4] == "auto" { "" } else { " ${vals[4]}" }}"
+            }
+            if vals[0] != "none" || vals[4] != "auto" { return "" }
+            return "auto-flow$dense${if vals[3] == "auto" { "" } else { " ${vals[3]}" }} / ${vals[1]}"
+        },
+        "all" => return "",
+        _ => {},
+    }
+    if prop == "outline" && vals[0] == start[0] && vals[1] == start[1] && vals[2] == start[2] { return "none" }
+    if prop == "text-box" { if vals[0] == "none" && vals[1] == "auto" { return "normal" }; if vals[0] == "trim-both" && vals[1] != "auto" { return "trim-both ${vals[1]}" } }
+    said_each(vals, start)
+}
+
+priv fn said_each(vals: Vec<str>, start: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..vals.len() { if vals[i] != start[i] { out.push(vals[i].clone()) } }
+    if out.len() == 0 { vals[0].clone() } else { std.text.join(out, " ") }
+}
+
+fn said_sides(v: Vec<str>) -> str {
+    let n: u64 = 4
+    if v[3] == v[1] { n = 3; if v[2] == v[0] { n = 2; if v[1] == v[0] { n = 1 } } }
+    std.text.join([v[i].clone() for i in 0..n], " ")
+}
+
+priv fn said_font(vals: Vec<str>, start: Vec<str>) -> str {
+    // Style, then the seven kinds of variants, weight, stretch, size, line height and family.
+    for i in [1u64, 3, 4, 5, 6, 7] { if vals[i] != "normal" { return "" } }
+    if vals[2] != "normal" && vals[2] != "small-caps" { return "" }
+    for i in 13..vals.len() { if vals[i] != start[i] { return "" } }
+    let wide = match vals[9] { "100%" | "normal" => "", "50%" => "ultra-condensed", "62.5%" => "extra-condensed", "75%" => "condensed", "87.5%" => "semi-condensed", "112.5%" => "semi-expanded", "125%" => "expanded", "150%" => "extra-expanded", "200%" => "ultra-expanded", _ => if vals[9].ends_with("%") || vals[9].contains("(") { return "" } else { vals[9].clone() } }
+    let out: Vec<str> = []
+    for v in [vals[0].clone(), vals[2].clone(), vals[8].clone(), wide] { if v != "normal" && !v.is_empty() && v != "400" { out.push(v.clone()) } }
+    out.push(if vals[11] == "normal" { vals[10].clone() } else { "${vals[10]} / ${vals[11]}" })
+    out.push(vals[12].clone())
+    std.text.join(out, " ")
+}
+
+priv fn said_list(how: str, longs: Vec<str>, vals: Vec<str>, start: Vec<str>) -> str {
+    let cols: Vec<Vec<str>> = []
+    let n: u64 = 0
+    for i in 0..longs.len() {
+        if longs[i] == "background-color" { cols.push([vals[i].clone()]); continue }
+        if longs[i] == "animation-timeline" || (how == "list" && longs[i].starts_with("animation-range")) { if vals[i] != start[i] { return "" }; cols.push([]); continue }
+        let c = [show_toks(x) for x in split_commas(tokenize(vals[i]))]
+        if n == 0 { n = c.len() }
+        if c.len() != n { return "" }
+        cols.push(c)
+    }
+    let layers: Vec<str> = []
+    for r in 0..n {
+        let out: Vec<str> = []
+        if how == "spots" { layers.push("${cols[0][r]} ${cols[1][r]}"); continue }
+        if how == "layers" || how == "masks" {
+            // Picture, place / size, repeating, attachment, boxes and color.
+            let l = how == "layers"
+            let at: u64 = if l { 3 } else { 2 }
+            if cols[0][r] != start[0] { out.push(cols[0][r].clone()) }
+            let place = if l { "${cols[1][r]} ${cols[2][r]}" } else { cols[1][r].clone() }
+            let sized = cols[at][r] != start[at]
+            if place != "0% 0%" || sized { out.push(if sized { "$place / ${cols[at][r]}" } else { place }) }
+            if cols[at + 1][r] != start[at + 1] { out.push(cols[at + 1][r].clone()) }
+            if l && cols[5][r] != start[5] { out.push(cols[5][r].clone()) }
+            let k: u64 = if l { 6 } else { 4 }
+            let (from, clip) = (cols[k][r].clone(), cols[k + 1][r].clone())
+            if from != start[k] || clip != start[k + 1] { out.push(from.clone()); if clip != from { out.push(clip) } }
+            if l { if r + 1 == n && cols[8][0] != start[8] { out.push(cols[8][0].clone()) } } else { for j in 6..8u64 { if cols[j][r] != start[j] { out.push(cols[j][r].clone()) } } }
+            layers.push(if out.len() == 0 { "none" } else { std.text.join(out, " ") })
+            continue
+        }
+        for i in 0..longs.len() {
+            if cols[i].len() == 0 { continue }
+            // The first of two times is always the duration.
+            let must = longs[i].ends_with("-duration") && cols[(if longs[i].starts_with("animation") { i + 2 } else { i + 2 })][r] != "0s"
+            if cols[i][r] != start[i] || must || (how == "timelines" && i == 0) { out.push(cols[i][r].clone()) }
+        }
+        layers.push(if out.len() == 0 { if longs[0].starts_with("transition") { "all" } else { "none" } } else { std.text.join(out, " ") })
+    }
+    std.text.join(layers, ", ")
+}
+
+priv fn said_template(v: Vec<str>, start: Vec<str>) -> str {
+    let (rows, columns, areas) = (v[0].clone(), v[1].clone(), v[2].clone())
+    if areas == "none" { return if rows == "none" && columns == "none" { "none" } else { "$rows / $columns" } }
+    if rows == "none" || rows.contains("repeat(") || columns.contains("repeat(") || rows.starts_with("subgrid") { return "" }
+    let list = words(tokenize(areas))
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let sizes = words(tokenize(rows))
+    for a in list {
+        while at < sizes.len() && sizes[at][0] is .Open { out.push(show_toks(sizes[at])); at += 1 }
+        if at >= sizes.len() { return "" }
+        out.push(show_toks(a))
+        let size = show_toks(sizes[at])
+        if size != "auto" { out.push(size) }
+        at += 1
+    }
+    while at < sizes.len() { if !(sizes[at][0] is .Open) { return "" }; out.push(show_toks(sizes[at])); at += 1 }
+    let text = std.text.join(out, " ")
+    if columns == "none" { text } else { "$text / $columns" }
+}
+
+/// Spreads a shorthand and puts it together again, for tests.
+priv fn there_and_back(mut g: Grammar, prop: str, src: str) -> str {
+    let Option.Some(l) = g.spread(prop, tokenize(src)) else { return "bad" }
+    g.gather(prop, [show_toks(x.value) for x in l])
+}
+
+test "shorthands" {
+    let g = Grammar.new()
+    let bad = ""
+    let list = [("margin", "0 auto=0px auto"), ("margin", "1px 2px 1px 2px=1px 2px"), ("border", "solid red 1px=1px solid red"), ("border", "none=medium"), ("flex", "1=1 1 0%"), ("flex", "none=0 0 auto"), ("flex", "auto=1 1 auto"), ("flex", "2 30px=2 1 30px"),
+        ("font", "italic bold 12px/2 Arial, serif=italic bold 12px / 2 Arial, serif"), ("font", "12px=bad"), ("background", "url(a.png) no-repeat right 10px center / 20px, red=url(\"a.png\") right 10px center / 20px auto no-repeat, red"), ("background", "none=none"),
+        ("animation", "2s ease-out 1s infinite foo=2s ease-out 1s infinite foo"), ("animation", "foo 1s, bar 2s=1s foo, 2s bar"), ("transition", "opacity .5s linear=opacity 0.5s linear"), ("list-style", "none=none"), ("list-style", "square inside=inside square"),
+        ("grid-area", "1 / 2 / 3 / 4"), ("grid-area", "a=a"), ("grid-row", "1 / auto=1"), ("grid-template", "\"a b\" 10px \"c d\" / 1fr 2fr"), ("grid", "auto-flow 1fr / 100px"), ("place-items", "center"), ("border-radius", "1px 2px / 3px"), ("white-space", "pre"),
+        ("inset", "0=0px"), ("gap", "1px 1px=1px"), ("text-decoration", "underline dotted red"), ("border-image", "url(a.png) 30 / 10px=url(\"a.png\") 30 / 10px"), ("columns", "3 100px=100px 3"), ("overflow", "hidden"), ("border-color", "red blue"), ("font-variant", "small-caps")]
+    for x in list {
+        let src = if spot(x.1, '=') is .Some(i) { x.1[..i].clone() } else { x.1.clone() }
+        let want = if spot(x.1, '=') is .Some(i) { x.1[i + 1..].clone() } else { x.1.clone() }
+        let got = there_and_back(mut g, x.0, src)
+        if got != want { bad.push("[${x.0}: $got]") }
+    }
+    assert bad == ""
+}

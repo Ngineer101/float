@@ -1,0 +1,926 @@
+/// Matches values against the syntax of properties, and says them back in their shortest usual form.
+namespace float.css
+
+/// A piece of syntax.
+pub enum Form {
+    /// A keyword, and what is written for it; `""` when it goes without saying.
+    Word(str, str)
+    /// A word whose case matters.
+    Exact(str)
+    /// Written, though nobody has to say it.
+    Extra(str)
+    Mark(u8)
+    /// A kind of value, by its name, with the smallest and largest it may be and the words it can't be.
+    Kind { name: str, low: f64, high: f64, not: Vec<str> }
+    /// Another definition, by its place in the table.
+    Of(u64)
+    /// The value of a property that a shorthand is made of.
+    Part { prop: u64, of: Vec<Form> }
+    Call(str, Vec<Form>)
+    Row(Vec<Form>)
+    Both(Vec<Form>)
+    Some(Vec<Form>)
+    Either(Vec<Form>)
+    Times { of: Vec<Form>, least: u64, most: u64, commas: bool, sides: bool }
+    /// At least one of its parts has to be there.
+    Must(Vec<Form>)
+}
+
+/// One line of the table.
+pub struct Entry {
+    pub name: str
+    pub inherited: bool = false
+    pub initial: str = ""
+    /// How a shorthand spreads, `""` for a plain property.
+    pub how: str = ""
+    pub longs: Vec<str> = []
+    pub other: str = ""
+    pub syntax: str = ""
+    pub form: Option<Form> = .None
+}
+
+pub struct Grammar {
+    pub list: Vec<Entry>
+    pub names: Map<str, u64>
+    /// Initial values in their canonical form.
+    pub starts: Map<str, Vec<Tok>>
+    /// Stylesheets that have been read, by their text.
+    pub sheets: Map<str, Sheet>
+}
+
+/// One that knows nothing yet.
+pub fn Grammar.none() -> Grammar { Grammar { list: [], names: Map.new<str, u64>(), starts: Map.new<str, Vec<Tok>>(), sheets: Map.new<str, Sheet>() } }
+
+/// Where a value is used, for the computed form of it.
+@derive(Copy)
+pub struct Place {
+    pub u: Units = Units {}
+    pub ground: Ground = Ground {}
+}
+
+/// One way that some of the tokens fit: up to `end`, written as `out`.
+struct Fit {
+    end: u64
+    out: Vec<Tok>
+    got: Vec<(u64, Vec<Tok>)>
+}
+
+const MANY: u64 = 1000000
+const HUGE: f64 = 1.0e300
+
+pub fn Grammar.new() -> Grammar {
+    let g = Grammar.none()
+    for raw in TABLE.split("\n") {
+        let f = [x.trim() for x in raw.split(" ; ")]
+        if f.len() < 4 { continue }
+        let e = Entry { name: f[0].clone(), inherited: f[1] == "i", initial: f[2].clone(), syntax: f[3].clone() }
+        if f[1].starts_with("=") {
+            let spread = f[1][1..].clone()
+            let w = spread.split(" ")
+            e.how = w[0].clone()
+            for i in 1..w.len() { if !w[i].is_empty() { e.longs.push(w[i].clone()) } }
+        } else if f[1].starts_with(">") {
+            e.other = f[1][1..].trim().clone()
+        }
+        g.names.insert(e.name.clone(), g.list.len())
+        g.list.push(e)
+    }
+    g
+}
+
+fn Grammar.place_of(g: Grammar, name: str) -> Option<u64> { try { .Some(g.names.get(name)?) } catch { _ => .None } }
+
+/// Where `c` first comes in `s`.
+priv fn spot(s: str, c: u8) -> Option<u64> { let b: [u8] = s; for i in 0..b.len() { if b[i] == c { return .Some(i) } }; .None }
+
+/// The property a name stands for.
+pub fn Grammar.find(g: Grammar, name: str) -> Option<u64> {
+    let i = g.place_of(name)?
+    if g.list[i].other.is_empty() { .Some(i) } else { g.place_of(g.list[i].other) }
+}
+
+pub fn Grammar.real_name(g: Grammar, name: str) -> str { if g.find(name) is .Some(i) { g.list[i].name.clone() } else { name.clone() } }
+
+// ---- Reading the notation ----
+
+priv struct Notes { b: Vec<u8>, i: u64 = 0 }
+
+priv fn Notes.peek(mut n: Notes) -> u8 {
+    while n.i < n.b.len() && n.b[n.i] == ' ' { n.i += 1 }
+    if n.i < n.b.len() { n.b[n.i] } else { 0 }
+}
+
+priv fn Notes.next_is(n: Notes, a: str) -> bool {
+    let w: [u8] = a
+    if n.i + w.len() > n.b.len() { return false }
+    for i in 0..w.len() { if n.b[n.i + i] != w[i] { return false } }
+    true
+}
+
+/// Compiles a definition, with everything that it refers to.
+fn Grammar.ready(mut g: Grammar, at: u64) {
+    if g.list[at].form is .Some { return }
+    // A mark that keeps definitions that go around from being compiled again and again.
+    g.list[at].form = .Some(.Extra(""))
+    let form = g.compiled(g.list[at].syntax.clone())
+    g.list[at].form = .Some(form)
+}
+
+/// Compiles a syntax by itself, as those of `@property` are.
+pub fn Grammar.compiled(mut g: Grammar, syntax: str) -> Form {
+    let raw: [u8] = syntax
+    let n = Notes { b: raw.to_vec() }
+    g.either(mut n)
+}
+
+priv fn Grammar.either(mut g: Grammar, mut n: Notes) -> Form {
+    let l: Vec<Form> = [g.some(mut n)]
+    while n.peek() == '|' && !n.next_is("||") { n.i += 1; l.push(g.some(mut n)) }
+    if l.len() == 1 { l.remove(0) ?? .Extra("") } else { .Either(l) }
+}
+
+priv fn Grammar.some(mut g: Grammar, mut n: Notes) -> Form {
+    let l: Vec<Form> = [g.both(mut n)]
+    while n.peek() == '|' && n.next_is("||") { n.i += 2; l.push(g.both(mut n)) }
+    if l.len() == 1 { l.remove(0) ?? .Extra("") } else { .Some(l) }
+}
+
+priv fn Grammar.both(mut g: Grammar, mut n: Notes) -> Form {
+    let l: Vec<Form> = [g.row(mut n)]
+    while n.peek() == '&' { n.i += 2; l.push(g.row(mut n)) }
+    if l.len() == 1 { l.remove(0) ?? .Extra("") } else { .Both(l) }
+}
+
+priv fn Grammar.row(mut g: Grammar, mut n: Notes) -> Form {
+    let l: Vec<Form> = []
+    loop {
+        let c = n.peek()
+        if c == 0 || c == '|' || c == '&' || c == ']' || c == ')' { break }
+        l.push(g.piece(mut n))
+    }
+    if l.len() == 1 { l.remove(0) ?? .Extra("") } else { .Row(l) }
+}
+
+priv fn wordy(c: u8) -> bool { float.html.is_alpha(c) || float.html.is_digit(c) || c == '-' || c == '_' || c == '=' }
+
+priv fn Grammar.piece(mut g: Grammar, mut n: Notes) -> Form {
+    let c = n.peek()
+    let f: Form = .Extra("")
+    if c == '[' {
+        n.i += 1
+        f = g.either(mut n)
+        let _ = n.peek()
+        n.i += 1
+    } else if c == '<' {
+        let from = n.i + 1
+        while n.i < n.b.len() && n.b[n.i] != '>' { n.i += 1 }
+        f = g.kind(std.text.from_utf8_lossy(n.b.view_of()[from..n.i]))
+        n.i += 1
+    } else if c == '\'' {
+        f = .Mark(n.b[n.i + 1])
+        n.i += 3
+    } else if c == '^' {
+        n.i += 1
+        let from = n.i
+        while n.i < n.b.len() && wordy(n.b[n.i]) { n.i += 1 }
+        f = .Extra(std.text.from_utf8_lossy(n.b.view_of()[from..n.i]))
+    } else if wordy(c) {
+        let from = n.i
+        while n.i < n.b.len() && wordy(n.b[n.i]) { n.i += 1 }
+        let w = std.text.from_utf8_lossy(n.b.view_of()[from..n.i])
+        let next = if n.i < n.b.len() { n.b[n.i] } else { 0 }
+        if next == '(' {
+            n.i += 1
+            let body = g.either(mut n)
+            let _ = n.peek()
+            n.i += 1
+            f = .Call(w, [body])
+        } else if next == '~' {
+            n.i += 1
+            f = .Word(w, "")
+        } else if spot(w, '=') is .Some(at) {
+            let a = w[..at].clone()
+            let b = w[at + 1..].clone()
+            f = .Word(a, b)
+        } else {
+            f = .Word(w.clone(), w)
+        }
+    } else {
+        n.i += 1
+        f = .Mark(c)
+        // A comma that goes together with what is left out.
+        if n.next_is("~") { n.i += 1; f = .Call(",", []) }
+    }
+    loop {
+        let least: u64 = 1
+        let most: u64 = 1
+        let commas = false
+        let sides = false
+        match n.peek() {
+            '?' => { n.i += 1; least = 0 },
+            '*' => { n.i += 1; least = 0; most = MANY },
+            '+' => { n.i += 1; most = MANY },
+            '#' => { n.i += 1; most = MANY; commas = true; if n.i < n.b.len() && n.b[n.i] == '{' { let r = n.range(); least = r.0; most = r.1 } },
+            '{' => { let r = n.range(); least = r.0; most = r.1; sides = r.2 },
+            '!' => { n.i += 1; f = .Must([f]); continue },
+            _ => break,
+        }
+        f = .Times { of: [f], least, most, commas, sides: sides && !commas }
+    }
+    f
+}
+
+/// How often something may be there. With a semicolon it is all kept, else repeated sides are left out.
+priv fn Notes.range(mut n: Notes) -> (u64, u64, bool) {
+    let v: [u64; 2] = [0, 0]
+    let at: u64 = 0
+    let sides = true
+    let open = false
+    n.i += 1
+    while n.i < n.b.len() && n.b[n.i] != '}' {
+        let c = n.b[n.i]
+        if c == ',' || c == ';' { at = 1; open = true; if c == ';' { sides = false } } else if float.html.is_digit(c) { v[at] = v[at] * 10 + (c - '0').to_u64(); if at == 1 { open = false } }
+        n.i += 1
+    }
+    n.i += 1
+    if at == 0 { return (v[0], v[0], false) }
+    (v[0], if open { MANY } else { v[1] }, sides && !open)
+}
+
+/// What is between angle brackets.
+priv fn Grammar.kind(mut g: Grammar, s: str) -> Form {
+    if s.starts_with("'") {
+        let name = s[1..s.len() - 1].clone()
+        let alone = name.ends_with("*")
+        let as_type = ""
+        if alone { name = name[..name.len() - 1].clone() }
+        if spot(name, '=') is .Some(at) { as_type = name[at + 1..].clone(); name = name[..at].clone() }
+        let Option.Some(prop) = g.place_of(name) else { return .Extra("") }
+        if !as_type.is_empty() { let of = g.kind(as_type); return .Part { prop, of: [of] } }
+        // One layer of a list.
+        let syntax = g.list[prop].syntax.clone()
+        if alone && syntax.trim().ends_with("#") { let l = syntax.trim(); syntax = l[..l.len() - 1].clone() }
+        let of = g.compiled(syntax)
+        return .Part { prop, of: [of] }
+    }
+    let w = [x.clone() for x in s.split(" ")]
+    let name = w[0].clone()
+    if g.place_of("<$name>") is .Some(at) { g.ready(at); return .Of(at) }
+    let low = 0.0 - HUGE
+    let high = HUGE
+    let not: Vec<str> = []
+    for i in 1..w.len() {
+        if w[i].starts_with("[") {
+            let r = w[i][1..w[i].len() - 1].clone().split(",")
+            low = if r[0].is_empty() { low } else { std.num.parse_f64(r[0]) ?? low }
+            high = if r[1].is_empty() { high } else { std.num.parse_f64(r[1]) ?? high }
+        } else {
+            not.push(w[i].clone())
+        }
+    }
+    .Kind { name, low, high, not }
+}
+
+// ---- Matching ----
+
+/// Whether `a` is `low`, which is lowercase, whatever its case.
+fn same_word(a: str, low: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = low
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if float.html.lower(x[i]) != y[i] { return false } }
+    true
+}
+
+priv fn tight(t: Tok) -> bool { t is .Comma | .Close | .Space }
+
+/// Puts one bit of a value behind another.
+fn put_after(mut out: Vec<Tok>, more: Vec<Tok>) {
+    if more.len() == 0 { return }
+    if out.len() > 0 && !(out[out.len() - 1] is .Comma | .Open | .Func | .Space) && !tight(more[0]) { out.push(.Space) }
+    for t in more { out.push(t.clone()) }
+}
+
+priv fn Fit.again(f: Fit) -> Fit { Fit { end: f.end, out: f.out.clone(), got: f.got.clone() } }
+
+priv fn keep_new(mut list: Vec<Fit>, f: Fit) {
+    for x in list { if x.end == f.end { return } }
+    list.push(f.again())
+}
+
+/// All the ways that tokens from `i` on fit a form, at most one for every place to end.
+fn Grammar.fit(g: Grammar, f: Form, t: [Tok], from: u64, at: Option<Place>) -> Vec<Fit> {
+    let out: Vec<Fit> = []
+    match f {
+        .Word(w, shown) => {
+            let i = skip_space(t, from)
+            if i >= t.len() { return out }
+            let same = match t[i] { .Ident(s) => same_word(s, w), .Num(n) => n == 1.0 && w == "1", _ => false }
+            if same { out.push(Fit { end: i + 1, out: if shown.is_empty() { [] } else { [Tok.Ident(shown.clone())] }, got: [] }) }
+        },
+        .Exact(w) => { let i = skip_space(t, from); if i < t.len() && t[i] is .Ident(s) && s == w { out.push(Fit { end: i + 1, out: [t[i].clone()], got: [] }) } },
+        .Extra(w) => out.push(Fit { end: from, out: if w.is_empty() { [] } else { [Tok.Ident(w.clone())] }, got: [] }),
+        .Mark(c) => {
+            let i = skip_space(t, from)
+            if i >= t.len() { return out }
+            let same = match t[i] { .Comma => c == ',', .Delim(d) | .Open(d) | .Close(d) => d == c, .Colon => c == ':', _ => false }
+            if same { out.push(Fit { end: i + 1, out: [t[i].clone()], got: [] }) }
+        },
+        .Kind { name, low, high, not } => {
+            let i = skip_space(t, from)
+            if i >= t.len() && name != "round" { return out }
+            if name == "declaration-value" { if t.len() > i { out.push(Fit { end: t.len(), out: trimmed(t[i..]), got: [] }) }; return out }
+            if fit_kind(name, low, high, not, t, i, at) is .Some(r) { out.push(Fit { end: r.0, out: r.1, got: [] }) }
+        },
+        .Of(k) => { if g.list[k].form is .Some(form) { return g.fit(form, t, from, at) } },
+        .Part { prop, of } => {
+            for x in g.fit(of[0], t, from, at) {
+                if x.end == from { continue }
+                out.push(Fit { end: x.end, out: x.out.clone(), got: [(prop, x.out.clone())] })
+            }
+        },
+        .Call(name, body) => {
+            let i = skip_space(t, from)
+            if i >= t.len() { return out }
+            if body.len() == 0 { if t[i] is .Comma { out.push(Fit { end: i + 1, out: [], got: [] }) }; return out }
+            if t[i] is .Func(s) && s == name {
+                let end = skip_value(t, i)
+                let last = if t[end - 1] is .Close { end - 1 } else { end }
+                for x in g.fit(body[0], t[..last], i + 1, at) {
+                    if skip_space(t, x.end) < last { continue }
+                    let call: Vec<Tok> = [.Func(name.clone())]
+                    put_after(mut call, x.out)
+                    if call[call.len() - 1] is .Comma { let _ = call.pop() ?? Tok.Space }
+                    call.push(.Close(')'))
+                    out.push(Fit { end, out: call, got: x.got.clone() })
+                    break
+                }
+            }
+        },
+        .Row(l) => {
+            out.push(Fit { end: from, out: [], got: [] })
+            for x in l {
+                let next: Vec<Fit> = []
+                for a in out {
+                    for b in g.fit(x, t, a.end, at) {
+                        let f = a.again()
+                        f.end = b.end
+                        put_after(mut f.out, b.out)
+                        for y in b.got { f.got.push(y.clone()) }
+                        keep_new(mut next, f)
+                    }
+                }
+                out = next
+                if out.len() == 0 { break }
+            }
+        },
+        .Either(l) => { for x in l { for y in g.fit(x, t, from, at) { keep_new(mut out, y) } } },
+        .Must(l) => { for x in g.fit(l[0], t, from, at) { if x.end > from { out.push(x.again()) } } },
+        .Times { of, least, most, commas, sides } => return g.fit_times(of[0], least, most, commas, sides, t, from, at),
+        .Some(l) => return g.fit_any(l, false, t, from, at),
+        .Both(l) => return g.fit_any(l, true, t, from, at),
+    }
+    out
+}
+
+priv struct Run {
+    end: u64
+    items: Vec<Vec<Tok>>
+    got: Vec<(u64, Vec<Tok>)>
+}
+
+priv fn Grammar.fit_times(g: Grammar, of: Form, least: u64, most: u64, commas: bool, sides: bool, t: [Tok], from: u64, at: Option<Place>) -> Vec<Fit> {
+    let out: Vec<Fit> = []
+    let level: Vec<Run> = [Run { end: from, items: [], got: [] }]
+    let n: u64 = 0
+    let all: Vec<Run> = []
+    while level.len() > 0 && n < most {
+        let next: Vec<Run> = []
+        for a in level {
+            let i = a.end
+            if commas && n > 0 {
+                i = skip_space(t, i)
+                if i >= t.len() || !(t[i] is .Comma) { continue }
+                i += 1
+            }
+            for b in g.fit(of, t, i, at) {
+                if b.end <= i { continue }
+                let known = false
+                for x in next { if x.end == b.end { known = true } }
+                if known { continue }
+                let r = Run { end: b.end, items: a.items.clone(), got: a.got.clone() }
+                r.items.push(b.out.clone())
+                for y in b.got { r.got.push(y.clone()) }
+                next.push(r)
+            }
+        }
+        if n >= least { for x in level { all.push(Run { end: x.end, items: x.items.clone(), got: x.got.clone() }) } }
+        level = next
+        n += 1
+    }
+    if n >= least { for x in level { all.push(Run { end: x.end, items: x.items.clone(), got: x.got.clone() }) } }
+    // The longest run first.
+    let k = all.len()
+    while k > 0 {
+        k -= 1
+        let r = all[k]
+        let items = r.items.clone()
+        if sides { items = fewer(items) }
+        let v: Vec<Tok> = []
+        for i in 0..items.len() {
+            if commas && i > 0 { v.push(.Comma) }
+            put_after(mut v, items[i])
+        }
+        keep_new(mut out, Fit { end: r.end, out: v, got: r.got.clone() })
+    }
+    out
+}
+
+/// Sides that are what they would be anyway go without saying.
+pub fn fewer(l: Vec<Vec<Tok>>) -> Vec<Vec<Tok>> {
+    let out = l.clone()
+    if out.len() == 4 && out[3] == out[1] { let _ = out.pop() ?? [] }
+    if out.len() == 3 && out[2] == out[0] { let _ = out.pop() ?? [] }
+    if out.len() == 2 && out[1] == out[0] { let _ = out.pop() ?? [] }
+    out
+}
+
+priv struct Pick {
+    end: u64
+    used: u64
+    parts: Vec<Option<Vec<Tok>>>
+    got: Vec<(u64, Vec<Tok>)>
+}
+
+/// Parts in any order, each at most once, and with `every` none left out that has to be there.
+priv fn Grammar.fit_any(g: Grammar, l: Vec<Form>, every: bool, t: [Tok], from: u64, at: Option<Place>) -> Vec<Fit> {
+    let states: Vec<Pick> = [Pick { end: from, used: 0, parts: [Option<Vec<Tok>>.None for _ in l], got: [] }]
+    let i: u64 = 0
+    while i < states.len() {
+        for k in 0..l.len() {
+            if states[i].used >> k & 1 == 1 { continue }
+            for f in g.fit(l[k], t, states[i].end, at) {
+                if f.end <= states[i].end { continue }
+                let used = states[i].used | 1 << k
+                let known = false
+                for s in states { if s.end == f.end && s.used == used { known = true; break } }
+                if known { continue }
+                let p = Pick { end: f.end, used, parts: states[i].parts.clone(), got: states[i].got.clone() }
+                p.parts[k] = .Some(f.out.clone())
+                for y in f.got { p.got.push(y.clone()) }
+                states.push(p)
+            }
+        }
+        i += 1
+    }
+    // What may be left out, and what stands for it then.
+    let blank: Vec<Option<Vec<Tok>>> = []
+    if every { for x in l { blank.push(g.nothing_for(x)) } }
+    let out: Vec<Fit> = []
+    // What was found first follows the order of the syntax the closest.
+    for n in 0..states.len() {
+        let s = states[n]
+        if !every && s.used == 0 { continue }
+        let v: Vec<Tok> = []
+        let whole = true
+        for k in 0..l.len() {
+            if s.parts[k] is .Some(p) { put_after(mut v, p) } else if every { if blank[k] is .Some(p) { put_after(mut v, p) } else { whole = false; break } }
+        }
+        if whole { keep_new(mut out, Fit { end: s.end, out: v, got: s.got.clone() }) }
+    }
+    out.sort_by { a, b => b.end.cmp(a.end) }
+    out
+}
+
+/// What a form is without any tokens.
+priv fn Grammar.nothing_for(g: Grammar, f: Form) -> Option<Vec<Tok>> {
+    for x in g.fit(f, [], 0, .None) { return .Some(x.out.clone()) }
+    .None
+}
+
+// ---- Kinds of values ----
+
+priv fn unit_named(k: u64) -> str { match k { 0 => "px", 1 => "deg", 2 => "s", 3 => "hz", 4 => "dppx", 5 => "fr", 6 => "%", _ => "" } }
+
+/// A number with or without a unit. `pct` says what percentages count as, `zero` whether a plain 0 will do.
+priv fn fit_number(t: [Tok], i: u64, of: u64, pct: bool, zero: bool, low: f64, high: f64, at: Option<Place>) -> Option<(u64, Vec<Tok>)> {
+    let unit = ""
+    let n: f64 = 0.0
+    match t[i] {
+        .Num(v) => { n = v; if of != NUMBER { if !zero || v != 0.0 { return .None }; unit = unit_named(of) } },
+        .Pct(v) => { if !pct { return .None }; n = v; unit = "%" },
+        .Dim { n: v, unit: u } => { let k = unit_kind(u)?; if k != of { return .None }; n = v; unit = u.clone() },
+        .Func(name) => {
+            if !is_math(name) { return .None }
+            let end = skip_value(t, i)
+            let s = read_math(t[i..end])?
+            // With both a unit and percentages allowed, percentages turn into that unit.
+            let as_pct = if pct && of != NUMBER { of } else { PERCENT }
+            let k = s.kind(as_pct)?
+            if !(k == Kind.one(of) || (pct && k == Kind.one(PERCENT))) { return .None }
+            if at is .Some(p) {
+                let r = s.simple(.Some(p.u), as_pct)
+                if r is .Val { n: got, unit: u } {
+                    let v = if std.f64.is_nan(got) { 0.0 } else { got }
+                    return .Some((end, [val_tok(std.num.clamp(v, std.num.max(low, -3.4e38), std.num.min(high, 3.4e38)), u)]))
+                }
+                return .Some((end, r.toks()))
+            }
+            return .Some((end, s.simple(.None, as_pct).toks()))
+        },
+        _ => return .None,
+    }
+    if n < low || n > high { return .None }
+    if at is .Some(p) && !unit.is_empty() && unit != "%" {
+        let v = Sum.Val { n, unit: unit.clone() }.simple(.Some(p.u), PERCENT)
+        if v is .Val { n: m, unit: u } { return .Some((i + 1, [val_tok(m, u)])) }
+    }
+    .Some((i + 1, [val_tok(n, unit)]))
+}
+
+fn wide_word(s: str) -> bool { same_word(s, "initial") || same_word(s, "inherit") || same_word(s, "unset") || same_word(s, "revert") || same_word(s, "revert-layer") || same_word(s, "revert-rule") }
+
+priv fn one(end: u64, move t: Tok) -> Option<(u64, Vec<Tok>)> { .Some((end, [t])) }
+
+/// The value of a kind at `i`: where it ends, and how it is written.
+fn fit_kind(name: str, low: f64, high: f64, not: Vec<str>, t: [Tok], i: u64, at: Option<Place>) -> Option<(u64, Vec<Tok>)> {
+    match name {
+        "length" => fit_number(t, i, LENGTH, false, true, low, high, at),
+        "length-percentage" => fit_number(t, i, LENGTH, true, true, low, high, at),
+        "percentage" => fit_number(t, i, PERCENT, true, false, low, high, at),
+        "number" => fit_number(t, i, NUMBER, false, false, low, high, at),
+        // Percentages of 1.
+        "amount" => {
+            let r = fit_number(t, i, NUMBER, true, false, low, high, at)?
+            if r.1[0] is .Pct(n) && (at is .Some || low < 0.0) { return one(r.0, .Num(n / 100.0)) }
+            .Some(r)
+        },
+        "integer" => {
+            if t[i] is .Num(n) && n != std.f64.floor(n) { return .None }
+            let r = fit_number(t, i, NUMBER, false, false, low, high, at)?
+            if r.1[0] is .Num(n) { one(r.0, .Num(std.f64.floor(n + 0.5))) } else { .Some(r) }
+        },
+        "angle" => fit_number(t, i, ANGLE, false, false, low, high, at),
+        "angle0" => fit_number(t, i, ANGLE, false, true, low, high, at),
+        "angle-percentage" => fit_number(t, i, ANGLE, true, true, low, high, at),
+        "time" => fit_number(t, i, TIME, false, false, low, high, at),
+        "resolution" => fit_number(t, i, RESOLUTION, false, false, low, high, at),
+        "flex" => fit_number(t, i, FLEX, false, false, low, high, at),
+        "line-width" => {
+            if t[i] is .Ident(s) {
+                let px: f64 = if same_word(s, "thin") { 1.0 } else if same_word(s, "medium") { 3.0 } else if same_word(s, "thick") { 5.0 } else { return .None }
+                return one(i + 1, if at is .Some { .Dim { n: px, unit: "px" } } else { .Ident(std.text.ascii_lower_str(s)) })
+            }
+            let r = fit_number(t, i, LENGTH, false, true, 0.0, HUGE, at)?
+            // Lines are whole pixels, and there when they are asked for.
+            if at is .Some && r.1[0] is .Dim { n, .. } { return one(r.0, .Dim { n: if n > 0.0 && n < 1.0 { 1.0 } else { std.f64.floor(n) }, unit: "px" }) }
+            .Some(r)
+        },
+        "ratio" => {
+            let a = fit_number(t, i, NUMBER, false, false, 0.0, HUGE, at)?
+            let out = a.1.clone()
+            let end = a.0
+            let k = skip_space(t, end)
+            let second: Vec<Tok> = [.Num(1.0)]
+            if k < t.len() && t[k] is .Delim(c) && c == '/' {
+                let j = skip_space(t, k + 1)
+                if j < t.len() && fit_number(t, j, NUMBER, false, false, 0.0, HUGE, at) is .Some(b) { second = b.1.clone(); end = b.0 }
+            }
+            put_after(mut out, [.Delim('/')])
+            put_after(mut out, second)
+            .Some((end, out))
+        },
+        "color" => {
+            let end = skip_value(t, i)
+            let c = read_color(t[i..end])?
+            .Some((end, if at is .Some(p) { c.solve(p.ground).toks() } else { c.toks() }))
+        },
+        "string" => { let .Str(s) = t[i] else { return .None }; one(i + 1, .Str(s.clone())) },
+        "feature-tag" => {
+            let .Str(s) = t[i] else { return .None }
+            let b: [u8] = s
+            if b.len() != 4 { return .None }
+            for c in b { if c < 32 || c > 126 { return .None } }
+            one(i + 1, .Str(s.clone()))
+        },
+        "url" => match t[i] {
+            .Url(s) => one(i + 1, .Url(s.clone())),
+            .Func(f) => {
+                if f != "url" && f != "src" { return .None }
+                let end = skip_value(t, i)
+                let body = inside(t[i..end])
+                if body.len() == 0 || !(body[0] is .Str(s)) { return .None }
+                let .Str(s) = body[0] else { return .None }
+                for k in 1..body.len() { if !(body[k] is .Space | .Ident | .Func | .Close | .Str | .Url | .Comma) { return .None } }
+                if f == "url" && body.len() == 1 { one(end, .Url(s.clone())) } else { .Some((end, trimmed(t[i..end]))) }
+            },
+            _ => .None,
+        },
+        "custom-ident" => {
+            let .Ident(s) = t[i] else { return .None }
+            if wide_word(s) || same_word(s, "default") { return .None }
+            for x in not { if same_word(s, x) { return .None } }
+            one(i + 1, .Ident(s.clone()))
+        },
+        "dashed-ident" => { let .Ident(s) = t[i] else { return .None }; if s.starts_with("--") { one(i + 1, .Ident(s.clone())) } else { .None } },
+        "family" => fit_family(t, i),
+        "position" | "bg-position" => { let p = fit_place(t, i, name == "bg-position", at)?; let out = p.1.clone(); put_after(mut out, p.2); .Some((p.0, out)) },
+        "origin" => fit_origin(t, i, at),
+        "round" => {
+            if i >= t.len() || !(t[i] is .Ident(s) && same_word(s, "round")) { return .Some((i, [])) }
+            let r = fit_radii(t, i + 1, at)?
+            for x in r.1 { if !(x is .Dim { n, .. } && n == 0.0) && !(x is .Space) { let out: Vec<Tok> = [.Ident("round")]; put_after(mut out, r.1); return .Some((r.0, out)) } }
+            .Some((r.0, []))
+        },
+        "radii" => fit_radii(t, i, at),
+        "clip-rect" => {
+            if !(t[i] is .Func(f) && f == "rect") { return .None }
+            let end = skip_value(t, i)
+            let body = inside(t[i..end])
+            let parts = split_commas(body)
+            if parts.len() == 1 { parts = words(body) }
+            if parts.len() != 4 { return .None }
+            let out: Vec<Tok> = [.Func("rect")]
+            for k in 0..4u64 {
+                if k > 0 { out.push(.Comma) }
+                if keyword(parts[k]) == "auto" { out.push(.Ident("auto")); continue }
+                if parts[k].len() == 0 { return .None }
+                let r = fit_number(parts[k], 0, LENGTH, false, true, low, high, at)?
+                if r.0 != parts[k].len() { return .None }
+                for x in r.1 { out.push(x.clone()) }
+            }
+            out.push(.Close(')'))
+            .Some((end, out))
+        },
+        "areas" => fit_areas(t, i),
+        // Anything in the notation of a function of its own.
+        "any-function" => { if !(t[i] is .Func) { return .None }; let end = skip_value(t, i); .Some((end, copy_toks(t[i..end]))) },
+        _ => .None,
+    }
+}
+
+/// Font names: a string, or words that stand together.
+priv fn fit_family(t: [Tok], i: u64) -> Option<(u64, Vec<Tok>)> {
+    if t[i] is .Str(s) { return one(i + 1, .Str(s.clone())) }
+    if t[i] is .Func(f) && f == "generic" { let end = skip_value(t, i); return .Some((end, copy_toks(t[i..end]))) }
+    let out: Vec<Tok> = []
+    let end = i
+    let k = i
+    while k < t.len() && t[k] is .Ident(s) {
+        put_after(mut out, [.Ident(s.clone())])
+        end = k + 1
+        k = skip_space(t, end)
+    }
+    if out.len() == 0 { return .None }
+    if out.len() == 1 && out[0] is .Ident(s) {
+        if wide_word(s) || same_word(s, "default") { return .None }
+        for w in ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded"] { if same_word(s, w) { return one(end, .Ident(w.clone())) } }
+    }
+    .Some((end, out))
+}
+
+/// Four corners, and after a slash the other way.
+priv fn fit_radii(t: [Tok], from: u64, at: Option<Place>) -> Option<(u64, Vec<Tok>)> {
+    let sets: Vec<Vec<Vec<Tok>>> = [[]]
+    let end = from
+    loop {
+        let i = skip_space(t, end)
+        if i >= t.len() { break }
+        let k = sets.len() - 1
+        if t[i] is .Delim(c) && c == '/' && k == 0 && sets[0].len() > 0 { sets.push([]); end = i + 1; continue }
+        if sets[k].len() == 4 { break }
+        let Option.Some(r) = fit_number(t, i, LENGTH, true, true, 0.0, HUGE, at) else { break }
+        sets[k].push(r.1.clone())
+        end = r.0
+    }
+    if sets[sets.len() - 1].len() == 0 { return .None }
+    let out: Vec<Tok> = []
+    let a = fewer(sets[0])
+    for x in a { put_after(mut out, x) }
+    if sets.len() == 2 {
+        let b = fewer(sets[1])
+        if !(a == b) { put_after(mut out, [.Delim('/')]); for x in b { put_after(mut out, x) } }
+    }
+    .Some((end, out))
+}
+
+priv fn edge_kind(w: str) -> u64 { match w { "left" => 1, "right" => 2, "top" => 3, "bottom" => 4, "center" => 5, "x-start" => 1, "x-end" => 2, "y-start" => 3, "y-end" => 4, _ => 0 } }
+
+/// One axis of a position, from its edge and the distance to it.
+priv fn axis_toks(edge: str, off: Option<Vec<Tok>>, full: bool, at: Option<Place>) -> Vec<Tok> {
+    if at is .Some(p) {
+        let far = edge == "right" || edge == "bottom"
+        if off is .Some(v) {
+            if !far { return v.clone() }
+            // A distance to the far edge is one from the near one.
+            if v.len() == 1 && v[0] is .Pct(n) { return [.Pct(100.0 - n)] }
+            let whole: Vec<Tok> = [.Func("calc"), .Pct(100.0), .Space, .Delim('-'), .Space, .Open('(')]
+            for x in v { whole.push(x.clone()) }
+            whole.push(.Close(')'))
+            whole.push(.Close(')'))
+            let s = read_math(whole)
+            return if s is .Some(x) { let r = x.simple(.Some(p.u), LENGTH); if r is .Val { n, unit } { [val_tok(n, unit)] } else { r.toks() } } else { v.clone() }
+        }
+        return [.Pct(if far { 100.0 } else if edge == "center" { 50.0 } else { 0.0 })]
+    }
+    let out: Vec<Tok> = []
+    if !edge.is_empty() { out.push(.Ident(edge.clone())) }
+    if off is .Some(v) { put_after(mut out, v) }
+    out
+}
+
+/// A position: where it ends, and both axes. `three` allows a distance to only one of the edges.
+fn fit_place(t: [Tok], from: u64, three: bool, at: Option<Place>) -> Option<(u64, Vec<Tok>, Vec<Tok>)> {
+    let edge: Vec<str> = []
+    let off: Vec<Option<Vec<Tok>>> = []
+    let ends: Vec<u64> = []
+    let end = from
+    let i = from
+    while i < t.len() && edge.len() + (if edge.len() > 0 && off[edge.len() - 1] is .Some { 1u64 } else { 0u64 }) < 5 {
+        if t[i] is .Ident(s) {
+            let w = std.text.ascii_lower_str(s)
+            if edge_kind(w) == 0 || edge.len() == 2 { break }
+            edge.push(w)
+            off.push(.None)
+            end = i + 1
+        } else if fit_number(t, i, LENGTH, true, true, 0.0 - HUGE, HUGE, at) is .Some(r) {
+            let k = edge.len()
+            // Behind a side it is the distance to it, except where only two values can be.
+            if k > 0 && !edge[k - 1].is_empty() && edge[k - 1] != "center" && off[k - 1] is .None && (three || k == 2 || after_side(t, r.0)) && !(k == 1 && !after_side(t, r.0)) {
+                off[k - 1] = .Some(r.1.clone())
+            } else if k < 2 {
+                edge.push("")
+                off.push(.Some(r.1.clone()))
+            } else {
+                break
+            }
+            end = r.0
+        } else {
+            break
+        }
+        ends.push(end)
+        i = skip_space(t, end)
+    }
+    if edge.len() == 0 { return .None }
+    // Distances to a side need the other side to be named too.
+    if edge.len() == 2 {
+        let far0 = !edge[0].is_empty() && off[0] is .Some
+        let far1 = !edge[1].is_empty() && off[1] is .Some
+        if (far0 && edge[1].is_empty()) || (far1 && edge[0].is_empty()) { return .None }
+        if !three && far0 != far1 { return .None }
+        let a = edge_kind(edge[0])
+        let b = edge_kind(edge[1])
+        let swap = (a == 3 || a == 4 || b == 1 || b == 2)
+        if swap && (edge[0].is_empty() || edge[1].is_empty()) { return .None }
+        if (a == 1 || a == 2) && (b == 1 || b == 2) || (a == 3 || a == 4) && (b == 3 || b == 4) { return .None }
+        if swap { edge.swap(0, 1); off.swap(0, 1) }
+    } else {
+        if !edge[0].is_empty() && off[0] is .Some { return .None }
+        edge.push("center")
+        off.push(.None)
+        if edge_kind(edge[0]) == 3 || edge_kind(edge[0]) == 4 { edge.swap(0, 1); off.swap(0, 1) }
+    }
+    .Some((end, axis_toks(edge[0], off[0].clone(), true, at), axis_toks(edge[1], off[1].clone(), true, at)))
+}
+
+/// Whether another side of a position comes at `i`.
+priv fn after_side(t: [Tok], from: u64) -> bool { let i = skip_space(t, from); i < t.len() && t[i] is .Ident(s) && edge_kind(std.text.ascii_lower_str(s)) > 0 }
+
+priv fn fit_origin(t: [Tok], from: u64, at: Option<Place>) -> Option<(u64, Vec<Tok>)> {
+    // Three values at most, the third a length.
+    let k = from
+    let n: u64 = 0
+    while k < t.len() && n < 2 {
+        let good = t[k] is .Ident(s) && edge_kind(std.text.ascii_lower_str(s)) > 0 || (t[k] is .Num | .Pct | .Dim | .Func && fit_number(t, k, LENGTH, true, true, 0.0 - HUGE, HUGE, .None) is .Some)
+        if !good { break }
+        n += 1
+        k = skip_space(t, skip_value(t, k))
+    }
+    if n == 0 { return .None }
+    let p = fit_place(t[..k], from, false, at)?
+    if skip_space(t, p.0) < k { return .None }
+    let out = p.1.clone()
+    put_after(mut out, p.2)
+    let end = p.0
+    if n == 2 && k < t.len() && fit_number(t, k, LENGTH, false, true, 0.0 - HUGE, HUGE, at) is .Some(z) {
+        if !(z.1[0] is .Dim { n: v, .. } && v == 0.0) || at is .Some { put_after(mut out, z.1) }
+        end = z.0
+    }
+    .Some((end, out))
+}
+
+/// The strings of `grid-template-areas`: rows of the same length, with every area a rectangle.
+priv fn fit_areas(t: [Tok], from: u64) -> Option<(u64, Vec<Tok>)> {
+    let rows: Vec<Vec<str>> = []
+    let end = from
+    let i = from
+    let out: Vec<Tok> = []
+    while i < t.len() && t[i] is .Str(s) {
+        let row = area_row(s)?
+        if row.len() == 0 || (rows.len() > 0 && rows[0].len() != row.len()) { return .None }
+        put_after(mut out, [.Str(std.text.join(row, " "))])
+        rows.push(row)
+        end = i + 1
+        i = skip_space(t, end)
+    }
+    if rows.len() == 0 || !are_rectangles(rows) { return .None }
+    .Some((end, out))
+}
+
+/// The names of the cells in a row, dots for those without one.
+fn area_row(s: str) -> Option<Vec<str>> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if float.html.is_space(b[i]) { i += 1; continue }
+        let from = i
+        if b[i] == '.' {
+            while i < b.len() && b[i] == '.' { i += 1 }
+            out.push(".")
+        } else {
+            while i < b.len() && (name_char(b[i]) && b[i] != '\\') { i += 1 }
+            if i == from { return .None }
+            out.push(std.text.from_utf8_lossy(b[from..i]))
+        }
+    }
+    .Some(out)
+}
+
+fn are_rectangles(rows: Vec<Vec<str>>) -> bool {
+    let seen: Set<str> = Set.new<str>()
+    for y in 0..rows.len() {
+        for x in 0..rows[y].len() {
+            let n = rows[y][x]
+            if n == "." || seen.contains(n) { continue }
+            let _ = seen.insert(n.clone())
+            let w = x
+            while w < rows[y].len() && rows[y][w] == n { w += 1 }
+            let h = y
+            while h < rows.len() && rows[h][x] == n { h += 1 }
+            for j in 0..rows.len() { for k in 0..rows[j].len() { if (rows[j][k] == n) != (j >= y && j < h && k >= x && k < w) { return false } } }
+        }
+    }
+    true
+}
+
+// ---- What the rest of the engine asks ----
+
+/// Whether anything in the value is only known on an element.
+pub fn is_loose(t: [Tok]) -> bool {
+    for x in t { if x is .Func(f) { match f { "var" | "env" | "attr" | "if" | "random-item" | "inherit" => return true, _ => { if f.starts_with("--") { return true } } } } }
+    false
+}
+
+/// The value in its canonical form, or `.None` when it doesn't fit. Given a place, the computed value.
+pub fn Grammar.read(mut g: Grammar, prop: str, t: [Tok], at: Option<Place>) -> Option<Vec<Tok>> {
+    let k = g.find(prop)?
+    g.ready(k)
+    let Option.Some(form) = g.list[k].form else { return .None }
+    for f in g.fit(form, t, 0, at) { if skip_space(t, f.end) >= t.len() { return .Some(f.out.clone()) } }
+    .None
+}
+
+/// The same for a syntax that is not in the table.
+pub fn Grammar.read_as(g: Grammar, form: Form, t: [Tok], at: Option<Place>) -> Option<Vec<Tok>> {
+    for f in g.fit(form, t, 0, at) { if skip_space(t, f.end) >= t.len() { return .Some(f.out.clone()) } }
+    .None
+}
+
+/// What a property starts out as.
+pub fn Grammar.start(mut g: Grammar, prop: str) -> Vec<Tok> {
+    if g.starts.contains(prop) { return try { g.starts.get(prop)?.clone() } catch { _ => [] } }
+    let Option.Some(k) = g.find(prop) else { return [] }
+    let raw = tokenize(g.list[k].initial)
+    let v = g.read(prop, raw, .None) ?? raw
+    g.starts.insert(prop.clone(), v.clone())
+    v
+}
+
+priv fn said(mut g: Grammar, prop: str, src: str) -> str { if g.read(prop, tokenize(src), .None) is .Some(t) { show_toks(t) } else { "bad" } }
+
+test "grammar" {
+    let g = Grammar.new()
+    for i in 0..g.list.len() { g.ready(i) }
+    let bad = ""
+    for i in 0..g.list.len() {
+        let (name, initial) = (g.list[i].name.clone(), g.list[i].initial.clone())
+        if g.list[i].how.is_empty() && g.list[i].other.is_empty() && !name.starts_with("<") && said(mut g, name, initial) == "bad" { bad.push("$name: $initial; ") }
+    }
+    for x in ["unsafe center", "first baseline=baseline", "safe=bad", "center unsafe=bad"] { check_said(mut g, mut bad, "align-items", x) }
+    for x in ["1px 2px red=red 1px 2px", "inset 0 0 3px 4px blue, none=bad", "0 0 RED INSET=red 0px 0px inset", "1px=bad"] { check_said(mut g, mut bad, "box-shadow", x) }
+    for x in ["left=left center", "10px center", "10px left=bad", "top left=left top"] { check_said(mut g, mut bad, "mask-position", x) }
+    for x in ["left=left center", "bottom right 10px=bad", "right 10px bottom 5%"] { check_said(mut g, mut bad, "object-position", x) }
+    for x in ["repeat(2, 1fr)", "[a] 10px [b c] auto", "repeat(auto-fill, minmax(100px, 1fr))", "10px repeat(auto-fit, 1fr)=bad"] { check_said(mut g, mut bad, "grid-template-columns", x) }
+    for x in ["rotate(0)=rotate(0deg)", "translate(1px,2%) scale(50%)=translate(1px, 2%) scale(0.5)", "skew(1px)=bad"] { check_said(mut g, mut bad, "transform", x) }
+    for x in ["Arial Black, 'x y', SERIF=Arial Black, \"x y\", serif", "1x=bad"] { check_said(mut g, mut bad, "font-family", x) }
+    for x in ["block flow=block", "inline flow-root=inline-block", "flex", "grid block=grid", "list-item flow=list-item", "wat=bad"] { check_said(mut g, mut bad, "display", x) }
+    for x in ["1=1 / 1", "auto 2/3=auto 2 / 3", "16 / 9 auto=auto 16 / 9"] { check_said(mut g, mut bad, "aspect-ratio", x) }
+    assert bad == ""
+}
+
+priv fn check_said(mut g: Grammar, mut bad: str, prop: str, line: str) {
+    let (src, want) = if spot(line, '=') is .Some(i) { (line[..i].clone(), line[i + 1..].clone()) } else { (line.clone(), line.clone()) }
+    let got = said(mut g, prop, src)
+    if got != want { bad.push("$prop: $src -> $got, not $want; ") }
+}

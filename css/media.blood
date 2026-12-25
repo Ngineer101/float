@@ -1,0 +1,433 @@
+/// Conditions: media queries, container queries and `@supports`.
+namespace float.css
+
+/// What the window looks like to `@media`.
+@derive(Copy)
+pub struct Screen {
+    pub width: f64 = 1024.0
+    pub height: f64 = 768.0
+}
+
+/// What a container has to show to `@container`.
+@derive(Copy)
+pub struct Room {
+    pub w: Option<f64> = .None
+    pub h: Option<f64> = .None
+}
+
+/// A condition, taken apart.
+pub enum Test {
+    Not(Vec<Test>)
+    All(Vec<Test>)
+    Any(Vec<Test>)
+    /// In brackets of its own.
+    Group(Vec<Test>)
+    Fact { name: str, value: Vec<Tok> }
+    /// The feature between what it is compared with. Either side can be missing.
+    Range { name: str, left: Vec<Tok>, first: str, second: str, right: Vec<Tok> }
+    /// `style()` with a property and maybe a value.
+    Look { prop: str, value: Vec<Tok>, bare: bool }
+    Unknown(Vec<Tok>)
+}
+
+pub struct Query {
+    pub not: bool = false
+    pub only: bool = false
+    pub kind: str = ""
+    pub ask: Option<Test> = .None
+    /// It can't be understood, and so never matches.
+    pub bad: bool = false
+}
+
+priv enum Sort { Length, Ratio, Integer, Resolution, Number, Words(str) }
+
+/// The features there are, and what they can be. Those with words can't be compared.
+priv fn sort_of(name: str, room: bool) -> Option<Sort> {
+    if room { return match name { "width" | "height" | "inline-size" | "block-size" => .Some(.Length), "aspect-ratio" => .Some(.Ratio), "orientation" => .Some(.Words("portrait landscape")), _ => .None } }
+    match name {
+        "width" | "height" | "device-width" | "device-height" => .Some(.Length),
+        "aspect-ratio" | "device-aspect-ratio" => .Some(.Ratio),
+        "color" | "color-index" | "monochrome" | "horizontal-viewport-segments" | "vertical-viewport-segments" => .Some(.Integer),
+        "resolution" => .Some(.Resolution),
+        "-webkit-device-pixel-ratio" => .Some(.Number),
+        "orientation" => .Some(.Words("portrait landscape")),
+        "scan" => .Some(.Words("interlace progressive")),
+        "grid" | "-webkit-transform-3d" => .Some(.Words("0 1")),
+        "update" => .Some(.Words("none slow fast")),
+        "overflow-block" => .Some(.Words("none scroll paged")),
+        "overflow-inline" => .Some(.Words("none scroll")),
+        "color-gamut" | "video-color-gamut" => .Some(.Words("srgb p3 rec2020")),
+        "dynamic-range" | "video-dynamic-range" => .Some(.Words("standard high")),
+        "inverted-colors" => .Some(.Words("none inverted")),
+        "pointer" | "any-pointer" => .Some(.Words("none coarse fine")),
+        "hover" | "any-hover" => .Some(.Words("none hover")),
+        "scripting" => .Some(.Words("none initial-only enabled")),
+        "prefers-reduced-motion" | "prefers-reduced-data" | "prefers-reduced-transparency" => .Some(.Words("no-preference reduce")),
+        "prefers-contrast" => .Some(.Words("no-preference less more custom")),
+        "prefers-color-scheme" => .Some(.Words("light dark")),
+        "forced-colors" => .Some(.Words("none active")),
+        "display-mode" => .Some(.Words("fullscreen standalone minimal-ui browser picture-in-picture window-controls-overlay")),
+        "environment-blending" => .Some(.Words("opaque additive subtractive")),
+        "nav-controls" => .Some(.Words("none back")),
+        _ => .None,
+    }
+}
+
+/// Reads a condition that is all of `t`. `room` asks about a container and not the window.
+pub fn read_test(t: [Tok], room: bool) -> Option<Test> {
+    let l = words(t)
+    if l.len() == 0 { return .None }
+    if keyword(l[0]) == "not" { return if l.len() == 2 { .Some(.Not([in_brackets(l[1], room)?])) } else { .None } }
+    let one = in_brackets(l[0], room)?
+    if l.len() == 1 { return .Some(one) }
+    let list: Vec<Test> = [one]
+    let how = keyword(l[1])
+    if (how != "and" && how != "or") || l.len() % 2 == 0 { return .None }
+    let i: u64 = 1
+    while i < l.len() {
+        if keyword(l[i]) != how { return .None }
+        list.push(in_brackets(l[i + 1], room)?)
+        i += 2
+    }
+    if how == "and" { .Some(.All(list)) } else { .Some(.Any(list)) }
+}
+
+priv fn in_brackets(t: Vec<Tok>, room: bool) -> Option<Test> {
+    let body = inside(t)
+    if t[0] is .Func(f) {
+        if room && f == "style" { return .Some(read_look(body) ?? .Unknown(t.clone())) }
+        return .Some(.Unknown(t.clone()))
+    }
+    if !(t[0] is .Open(c) && c == '(') || !(t[t.len() - 1] is .Close) { return .None }
+    if read_feature(body, room) is .Some(f) { return .Some(f.clone()) }
+    if read_test(body, room) is .Some(x) { return .Some(.Group([x.clone()])) }
+    .Some(.Unknown(t.clone()))
+}
+
+priv fn read_look(t: Vec<Tok>) -> Option<Test> {
+    if t.len() > 0 && t[0] is .Ident(p) {
+        let i = skip_space(t, 1)
+        let prop = if p.starts_with("--") { p.clone() } else { std.text.ascii_lower_str(p) }
+        if i >= t.len() { return .Some(.Look { prop, value: [], bare: true }) }
+        if t[i] is .Colon { return .Some(.Look { prop, value: trimmed(t.view_of()[i + 1..]), bare: false }) }
+        if keyword([t[0].clone()]) != "not" { return .None }
+    }
+    // Conditions about looks hold others of their kind.
+    let l = words(t)
+    if l.len() == 0 { return .None }
+    if keyword(l[0]) == "not" && l.len() == 2 { return .Some(.Not([look_in(l[1])?])) }
+    if l.len() == 1 { return look_in(l[0]) }
+    let how = keyword(l[1])
+    if (how != "and" && how != "or") || l.len() % 2 == 0 { return .None }
+    let list: Vec<Test> = []
+    for i in 0..l.len() { if i % 2 == 0 { list.push(look_in(l[i])?) } else if keyword(l[i]) != how { return .None } }
+    if how == "and" { .Some(.All(list)) } else { .Some(.Any(list)) }
+}
+
+priv fn look_in(t: Vec<Tok>) -> Option<Test> { if t[0] is .Open(c) && c == '(' { .Some(.Group([read_look(inside(t))?])) } else { .None } }
+
+/// Takes `min-` or `max-` off a name.
+priv fn bare_name(name: str) -> (str, str) {
+    if name.starts_with("min-") || name.starts_with("max-") { return (name[4..].clone(), name[..4].clone()) }
+    if name.starts_with("-webkit-min-") { return ("-webkit-${name[12..]}", "min-") }
+    if name.starts_with("-webkit-max-") { return ("-webkit-${name[12..]}", "max-") }
+    (name.clone(), "")
+}
+
+priv fn fits_sort(s: Sort, t: Vec<Tok>) -> bool {
+    if t.len() == 0 { return false }
+    let kind = match s { .Length => "length", .Ratio => "ratio", .Integer => "integer", .Resolution => { if keyword(t) == "infinite" { return true }; "resolution" }, .Number => "number", .Words(list) => {
+        let w = if t.len() == 1 && t[0] is .Num(n) { show_number(n) } else { keyword(t) }
+        return !w.is_empty() && list.split(" ").contains(w)
+    } }
+    if t.len() > 0 && t[0] is .Func(f) && !is_math(f) { return false }
+    if fit_kind(kind, 0.0 - HUGE, HUGE, [], t, 0, .None) is .Some(r) { r.0 == t.len() } else { false }
+}
+
+/// A sign that compares, at `i`: what it is and where it ends.
+priv fn sign_at(t: Vec<Tok>, i: u64) -> Option<(str, u64)> {
+    if i >= t.len() { return .None }
+    let .Delim(c) = t[i] else { return .None }
+    if c == '=' { return .Some(("=", i + 1)) }
+    if c != '<' && c != '>' { return .None }
+    let or = i + 1 < t.len() && t[i + 1] is .Delim(d) && d == '='
+    .Some((if c == '<' { if or { "<=" } else { "<" } } else if or { ">=" } else { ">" }, if or { i + 2 } else { i + 1 }))
+}
+
+priv fn read_feature(t: Vec<Tok>, room: bool) -> Option<Test> {
+    if t.len() == 0 { return .None }
+    if t[0] is .Ident(raw) {
+        let name = std.text.ascii_lower_str(raw)
+        if t.len() == 1 { return if sort_of(name, room) is .Some { .Some(.Fact { name, value: [] }) } else { .None } }
+        let i = skip_space(t, 1)
+        if t[i] is .Colon {
+            let value = trimmed(t.view_of()[i + 1..])
+            let (bare, pre) = bare_name(name)
+            let s = sort_of(bare, room)?
+            if !pre.is_empty() && s is .Words { return .None }
+            return if fits_sort(s, value) { .Some(.Fact { name, value }) } else { .None }
+        }
+    }
+    // Comparisons: with the feature first, last or in the middle.
+    let cuts: Vec<(str, u64, u64)> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if sign_at(t, i) is .Some(s) { cuts.push((s.0.clone(), i, s.1)); i = s.1 } else { i = skip_value(t, i) }
+    }
+    if cuts.len() == 0 || cuts.len() > 2 { return .None }
+    let parts: Vec<Vec<Tok>> = [trimmed(t.view_of()[..cuts[0].1])]
+    for k in 0..cuts.len() { parts.push(trimmed(t.view_of()[cuts[k].2..if k + 1 < cuts.len() { cuts[k + 1].1 } else { t.len() }])) }
+    let at: u64 = if cuts.len() == 2 { 1 } else if sort_of(keyword(parts[0]), room) is .Some { 0 } else { 1 }
+    let name = keyword(parts[at])
+    let s = sort_of(name, room)?
+    if s is .Words { return .None }
+    for k in 0..parts.len() { if k != at && !fits_sort(s, parts[k]) { return .None } }
+    if cuts.len() == 2 {
+        // Both signs have to point the same way.
+        if cuts[0].0 == "=" || cuts[1].0 == "=" || cuts[0].0[..1] != cuts[1].0[..1] { return .None }
+        return .Some(.Range { name, left: parts[0].clone(), first: cuts[0].0.clone(), second: cuts[1].0.clone(), right: parts[2].clone() })
+    }
+    if at == 0 { .Some(.Range { name, left: [], first: "", second: cuts[0].0.clone(), right: parts[1].clone() }) } else { .Some(.Range { name, left: parts[0].clone(), first: cuts[0].0.clone(), second: "", right: [] }) }
+}
+
+pub fn read_queries(t: [Tok]) -> Vec<Query> {
+    if trimmed(t).len() == 0 { return [] }
+    [read_query(q) ?? Query { bad: true } for q in split_commas(t)]
+}
+
+priv fn read_query(t: Vec<Tok>) -> Option<Query> {
+    if t.len() == 0 { return .None }
+    let q = Query {}
+    let l = words(t)
+    let i: u64 = 0
+    if l.len() > 1 && l[1][0] is .Ident { let k = keyword(l[0]); if k == "not" { q.not = true; i = 1 } else if k == "only" { q.only = true; i = 1 } }
+    if !(l[i][0] is .Ident) || (i == 0 && keyword(l[0]) == "not") {
+        q.ask = .Some(read_test(t, false)?)
+        return .Some(q)
+    }
+    q.kind = keyword(l[i])
+    match q.kind { "" | "and" | "or" | "not" | "only" | "layer" => return .None, _ => {} }
+    i += 1
+    if i == l.len() { return .Some(q) }
+    if keyword(l[i]) != "and" || i + 1 >= l.len() { return .None }
+    let rest: Vec<Tok> = []
+    for k in i + 1..l.len() { if keyword(l[k]) == "or" { return .None }; put_after(mut rest, l[k]) }
+    q.ask = .Some(read_test(rest, false)?)
+    .Some(q)
+}
+
+priv fn said_value(t: Vec<Tok>) -> str {
+    if fit_kind("ratio", 0.0 - HUGE, HUGE, [], t, 0, .None) is .Some(r) && r.0 == t.len() && t.len() > 1 { return show_toks(r.1) }
+    if t.len() > 0 && t[0] is .Func(f) && is_math(f) && read_math(t) is .Some(s) { return show_toks(s.simple(.None, PERCENT).toks()) }
+    if t.len() == 1 && t[0] is .Ident { return keyword(t) }
+    show_toks(t)
+}
+
+pub fn Test.text(x: Test) -> str {
+    match x {
+        .Not(l) => "not ${l[0].text()}",
+        .All(l) => std.text.join([y.text() for y in l], " and "),
+        .Any(l) => std.text.join([y.text() for y in l], " or "),
+        .Group(l) => "(${l[0].text()})",
+        .Fact { name, value } => if value.len() == 0 { "($name)" } else { "($name: ${said_value(value)})" },
+        .Range { name, left, first, second, right } => "(${if left.len() > 0 { "${said_value(left)} $first " } else { "" }}$name${if right.len() > 0 { " $second ${said_value(right)}" } else { "" }})",
+        .Look { prop, value, bare } => if bare { "style($prop)" } else { "style($prop: ${show_toks(value)})" },
+        .Unknown(t) => show_toks(t),
+    }
+}
+
+pub fn Query.text(q: Query) -> str {
+    if q.bad { return "not all" }
+    let out = if q.not { "not " } else if q.only { "only " } else { "" }
+    let Option.Some(t) = q.ask else { out.push(show_toks([.Ident(q.kind.clone())])); return out }
+    if q.kind.is_empty() || (q.kind == "all" && out.is_empty()) { return t.text() }
+    out.push(show_toks([.Ident(q.kind.clone())]))
+    out.push(" and ")
+    out.push(t.text())
+    out
+}
+
+/// Whether it asks about the width or the height of a container.
+fn Test.axes(x: Test) -> (bool, bool) {
+    match x {
+        .Not(l) | .Group(l) | .All(l) | .Any(l) => { let (a, b) = (false, false); for y in l { let (p, q) = y.axes(); a = a || p; b = b || q }; (a, b) },
+        .Fact { name, .. } | .Range { name, .. } => { let (n, _) = bare_name(name); (n != "height" && n != "block-size", n == "height" || n == "block-size" || n == "aspect-ratio" || n == "orientation") },
+        _ => (false, false),
+    }
+}
+
+/// The properties it wants to see.
+fn Test.looks_at(x: Test, mut out: Vec<str>) {
+    match x {
+        .Not(l) | .Group(l) | .All(l) | .Any(l) => { for y in l { y.looks_at(mut out) } },
+        .Look { prop, .. } => out.push(prop.clone()),
+        _ => {},
+    }
+}
+
+/// Whoever is asked.
+@derive(Copy)
+pub struct Asked {
+    pub screen: Screen = Screen {}
+    pub room: Option<Room> = .None
+    pub u: Units = Units {}
+}
+
+/// What a feature is here, in pixels, dots per pixel or just a number. `.None` when it can't be told.
+priv fn Asked.fact(a: Asked, name: str) -> Option<f64> {
+    if a.room is .Some(r) {
+        return match name { "width" | "inline-size" => r.w, "height" | "block-size" => r.h, "aspect-ratio" => .Some(r.w? / r.h?), _ => .None }
+    }
+    match name {
+        "width" => .Some(a.screen.width), "height" => .Some(a.screen.height),
+        "device-width" => .Some(std.num.max(a.screen.width, 1024.0)), "device-height" => .Some(std.num.max(a.screen.height, 768.0)),
+        "aspect-ratio" => .Some(a.screen.width / a.screen.height), "device-aspect-ratio" => .Some(std.num.max(a.screen.width, 1024.0) / std.num.max(a.screen.height, 768.0)),
+        "color" => .Some(8.0), "color-index" | "monochrome" => .Some(0.0),
+        "horizontal-viewport-segments" | "vertical-viewport-segments" | "resolution" | "-webkit-device-pixel-ratio" => .Some(1.0),
+        _ => .None,
+    }
+}
+
+priv fn Asked.word(a: Asked, name: str) -> str {
+    match name {
+        "orientation" => { let (w, h) = if a.room is .Some(r) { (r.w ?? 0.0, r.h ?? 0.0) } else { (a.screen.width, a.screen.height) }; if h >= w { "portrait" } else { "landscape" } },
+        "scan" => "progressive", "grid" => "0", "-webkit-transform-3d" => "1", "update" => "fast", "overflow-block" | "overflow-inline" => "scroll", "color-gamut" | "video-color-gamut" => "srgb",
+        "dynamic-range" | "video-dynamic-range" => "standard", "inverted-colors" | "forced-colors" | "nav-controls" => "none", "pointer" | "any-pointer" => "fine", "hover" | "any-hover" => "hover",
+        // Animations run a few frames each second here, so pages are asked for less of them.
+        "scripting" => "enabled", "prefers-reduced-motion" => "reduce", "prefers-reduced-data" | "prefers-reduced-transparency" | "prefers-contrast" => "no-preference",
+        "prefers-color-scheme" => "light", "display-mode" => "browser", "environment-blending" => "opaque", _ => "",
+    }
+}
+
+/// What a value to compare with comes to.
+priv fn Asked.worth(a: Asked, name: str, t: Vec<Tok>) -> f64 {
+    let Option.Some(s) = sort_of(name, a.room is .Some) else { return 0.0 }
+    if s is .Ratio {
+        let r = fit_kind("ratio", 0.0, HUGE, [], t, 0, .Some(Place { u: a.u }))
+        if r is .Some(x) && x.1.len() > 0 && x.1[0] is .Num(n) && x.1[x.1.len() - 1] is .Num(m) { return n / m }
+        return 0.0
+    }
+    if keyword(t) == "infinite" { return 1.0e30 }
+    let kind = match s { .Length => "length", .Resolution => "resolution", _ => "number" }
+    if fit_kind(kind, 0.0 - HUGE, HUGE, [], t, 0, .Some(Place { u: a.u })) is .Some(x) { match x.1[0] { .Num(n) | .Dim { n, .. } => return n, _ => {} } }
+    0.0
+}
+
+priv fn compare(a: f64, sign: str, b: f64) -> bool {
+    let same = std.f64.abs(a - b) < 0.0001
+    match sign { "<" => a < b && !same, "<=" => a < b || same, ">" => a > b && !same, ">=" => a > b || same, _ => same }
+}
+
+/// Whether a condition holds: 0 for no, 1 for yes, 2 when nobody can tell. `looks` are custom properties.
+pub fn Test.holds(x: Test, a: Asked, looks: Vec<(str, str)>) -> u8 {
+    match x {
+        .Not(l) => match l[0].holds(a, looks) { 0 => 1, 1 => 0, _ => 2 },
+        .Group(l) => l[0].holds(a, looks),
+        .All(l) => { let out: u8 = 1; for y in l { let v = y.holds(a, looks); if v == 0 { return 0 }; if v == 2 { out = 2 } }; out },
+        .Any(l) => { let out: u8 = 0; for y in l { let v = y.holds(a, looks); if v == 1 { return 1 }; if v == 2 { out = 2 } }; out },
+        .Unknown => 2,
+        .Fact { name, value } => {
+            let (bare, pre) = bare_name(name)
+            if sort_of(bare, a.room is .Some) is .Some(.Words(_)) {
+                let have = a.word(bare)
+                if value.len() == 0 { return if have != "none" && have != "0" && have != "no-preference" { 1 } else { 0 } }
+                let want = if value[0] is .Num(n) { show_number(n) } else { keyword(value) }
+                return if have == want || (bare == "display-mode" && want == "browser") { 1 } else { 0 }
+            }
+            let Option.Some(have) = a.fact(bare) else { return 2 }
+            if value.len() == 0 { return if have != 0.0 { 1 } else { 0 } }
+            if compare(have, match pre { "min-" => ">=", "max-" => "<=", _ => "=" }, a.worth(bare, value)) { 1 } else { 0 }
+        },
+        .Range { name, left, first, second, right } => {
+            let Option.Some(have) = a.fact(name) else { return 2 }
+            if left.len() > 0 && !compare(a.worth(name, left), first, have) { return 0 }
+            if right.len() > 0 && !compare(have, second, a.worth(name, right)) { return 0 }
+            1
+        },
+        .Look { prop, value, bare } => {
+            for l in looks { if l.0 == prop { return if bare || l.1 == show_toks(value) { 1 } else { 0 } } }
+            0
+        },
+    }
+}
+
+pub fn Query.holds(q: Query, screen: Screen) -> bool {
+    if q.bad { return false }
+    let kind = match q.kind { "" | "all" | "screen" => true, _ => false }
+    let out: u8 = if !kind { 0 } else if q.ask is .Some(t) { t.holds(Asked { screen, u: Units { vw: screen.width, vh: screen.height } }, []) } else { 1 }
+    if q.not { out == 0 } else { out == 1 }
+}
+
+pub fn media_matches(t: Vec<Tok>, screen: Screen) -> bool {
+    let l = read_queries(t)
+    if l.len() == 0 { return true }
+    for q in l { if q.holds(screen) { return true } }
+    false
+}
+
+/// Whether what is between the brackets of `@supports`, or all of it, holds. `.None` when it makes no sense.
+pub fn Grammar.supports(mut g: Grammar, t: [Tok]) -> Option<bool> {
+    let l = words(t)
+    if l.len() == 0 { return .None }
+    if keyword(l[0]) == "not" { return if l.len() == 2 { .Some(!g.supports_in(l[1])?) } else { .None } }
+    let out = g.supports_in(l[0])?
+    if l.len() == 1 { return .Some(out) }
+    let how = keyword(l[1])
+    if (how != "and" && how != "or") || l.len() % 2 == 0 { return .None }
+    let i: u64 = 1
+    while i < l.len() {
+        if keyword(l[i]) != how { return .None }
+        let v = g.supports_in(l[i + 1])?
+        out = if how == "and" { out && v } else { out || v }
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn Grammar.supports_in(mut g: Grammar, t: Vec<Tok>) -> Option<bool> {
+    let body = inside(t)
+    if t[0] is .Func(f) {
+        return .Some(match f {
+            "selector" => body.len() > 0 && split_commas(body).len() == 1 && parse_selectors(body, [], false, false) is .Some,
+            "font-tech" => match keyword(body) { "features-opentype" | "color-colrv0" | "color-svg" | "variations" => true, _ => false },
+            "font-format" => match if body.len() == 1 && body[0] is .Str(s) { s.clone() } else { keyword(body) } { "opentype" | "truetype" | "woff" | "woff2" | "collection" => true, _ => false },
+            "at-rule" => body.len() > 0 && body[0] is .At(n) && (match n { "media" | "supports" | "layer" | "scope" | "container" | "import" | "font-face" | "keyframes" | "property" | "namespace" | "page" | "starting-style" => true, _ => false }),
+            _ => false,
+        })
+    }
+    if !(t[0] is .Open(c) && c == '(') { return .None }
+    if body.len() > 0 && body[0] is .Ident(p) {
+        let i = skip_space(body, 1)
+        if i < body.len() && body[i] is .Colon { return .Some(g.can_have(p, trimmed(body.view_of()[i + 1..]))) }
+    }
+    if body.len() > 0 && (body[0] is .Open | .Func || keyword([body[0].clone()]) == "not") && g.supports(body) is .Some(v) { return .Some(v) }
+    .Some(false)
+}
+
+/// Whether a property can have a value, as far as can be told from here.
+pub fn Grammar.can_have(mut g: Grammar, prop: str, value: [Tok]) -> bool {
+    let v = trimmed(value)
+    if v.len() > 2 && v[v.len() - 1] is .Ident(w) && same_word(w, "important") {
+        let k = v.len() - 2
+        while k > 0 && v[k] is .Space { k -= 1 }
+        if v[k] is .Delim(c) && c == '!' { v = trimmed(v.view_of()[..k]) }
+    }
+    g.admit(prop, v) is .Some
+}
+
+priv fn asked(q: str) -> str { let l = read_queries(tokenize(q)); "${std.text.join([x.text() for x in l], ", ")}: ${media_matches(tokenize(q), Screen {})}" }
+
+test "media" {
+    assert asked("screen and (min-width:600px) and (max-width: 2000px)") == "screen and (min-width: 600px) and (max-width: 2000px): true"
+    assert asked("print, not all") == "print, not all: false"
+    assert asked("(400px<=width<900px)") == "(400px <= width < 900px): false"
+    assert asked("not (width < 40em)") == "not (width < 40em): true"
+    assert asked("only screen and (foo)") == "only screen and (foo): false"
+    assert asked("not all and (foo)") == "not all and (foo): false"
+    assert asked("screen or (color)") == "not all: false"
+    assert asked("(aspect-ratio > 1/1) and ((hover) or (grid:1))") == "(aspect-ratio > 1 / 1) and ((hover) or (grid: 1)): true"
+    let g = Grammar.new()
+    for x in ["(display:grid)", "(color: red) and (not (colour: red))", "selector(a > b)", "(--x: y)", "((color:red) or (x:y))"] { assert g.supports(tokenize(x)) == .Some(true) }
+    for x in ["(display:grod)", "not (color: red)", "selector(::foo)", "foo(bar)"] { assert g.supports(tokenize(x)) == .Some(false) }
+    assert g.supports(tokenize("(color:red) and (color:red) or (color:red)")) is .None
+}

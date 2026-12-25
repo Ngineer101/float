@@ -100,7 +100,7 @@ fn Vm.move_native(mut vm: Vm, f: Dom, mut w: World, id: u32, a: Args) -> Val fai
                     let part_ = vm.list_of(k)?
                     let ease = vm.to_text(part_[1])?
                     let css = vm.to_text(part_[2])?
-                    m.keys.push(float.css.Key { at: if part_[0] is .Num(n) { n } else { 0.0 }, ease: float.css.parse_ease(float.css.tokenize(ease)), decls: [d.clone() for d in float.css.parse_decls(css) if !d.important], add: part_[3] is .Bool(true) })
+                    m.keys.push(float.css.Key { at: if part_[0] is .Num(n) { n } else { 0.0 }, ease: float.css.parse_ease(float.css.tokenize(ease)), decls: [d.clone() for d in float.css.parse_decls(mut w.page.styles.grammar, css) if !d.important], add: part_[3] is .Bool(true) })
                 }
             }
             w.page.touch(float.page.MOTION)

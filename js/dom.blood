@@ -530,12 +530,12 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         .Knows => {
             let prop = vm.str_arg(a, 0)
             let value = vm.str_arg(a, 1)
-            return .Bool(prop.starts_with("--") || float.css.accepts(prop, value))
+            return .Bool(w.page.styles.grammar.can_have(prop, float.css.tokenize(value)))
         },
         .Decls => {
             let text = vm.str_arg(a, 0)
             let out: Vec<Val> = []
-            for d in float.css.parse_decls(text) {
+            for d in float.css.parse_decls(mut w.page.styles.grammar, text) {
                 out.push(vm.str(d.prop.clone()))
                 out.push(vm.str(float.css.show_toks(d.value)))
                 out.push(.Bool(d.important))
@@ -627,7 +627,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return vm.wrap(mut w, n)
         },
         .Screen => return vm.array([.Num(w.page.screen.width), .Num(w.page.screen.height)]),
-        .Media => { let q = vm.str_arg(a, 0); return .Bool(float.css.media_matches(float.css.trimmed(float.css.tokenize(q)), w.page.screen)) },
+        .Media => { let q = vm.str_arg(a, 0); return .Bool(float.css.media_matches(float.css.tokenize(q), w.page.screen)) },
         .Url => {
             let text = vm.str_arg(a, 0)
             let base: Option<float.url.Url> = .None
@@ -849,7 +849,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             }
             return vm.bytes_value(move out)
         },
-        .Supports => return .Bool(float.css.accepts(vm.str_arg(a, 0), vm.str_arg(a, 1))),
+        .Supports => { let p = vm.str_arg(a, 0); let v = vm.str_arg(a, 1); return .Bool(w.page.styles.grammar.can_have(p, float.css.tokenize(v))) },
         .Touch => { w.page.touch(float.page.STYLE); return .Undef },
         .Ease | .Place | .Advance | .MotionWait | .Motions | .Motion | .MotionKeys | .MotionPut | .MotionTime | .MotionDrop => return vm.move_native(f, mut w, id, a)?,
         .Quirks => return .Bool(w.page.doc.quirks is .Yes),

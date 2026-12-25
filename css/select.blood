@@ -100,6 +100,9 @@ pub struct Scene {
     pub scope: u32 = float.dom.NIL
 }
 
+/// The same, but with something else for `:scope`.
+pub fn Scene.about(s: Scene, id: u32) -> Scene { Scene { hover: s.hover, focus: s.focus, target: s.target.clone(), active: s.active, scope: id } }
+
 struct Bad {}
 
 /// Parses a selector list. One bad selector spoils the list unless `forgiving`.
@@ -129,6 +132,7 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
     let nested = false
     let i = skip_space(t, 0)
     // A leading combinator, as in `:has(> a)` or a nested rule.
+    let scoped = is_scoped(parent)
     if (relative || parent.len() > 0) && i < t.len() && t[i] is .Delim(c) && join_of(c) is .Some(first) {
         i = skip_space(t, i + 1)
         join = first
@@ -220,13 +224,18 @@ priv fn parse_one(t: [Tok], parent: Vec<Selector>, relative: bool) -> Selector f
             i = skip_space(t, i + 1)
         } else if i == gap { fail Bad {} }
     }
-    if parent.len() > 0 && !nested && !relative {
+    if parent.len() > 0 && !nested && !relative && !scoped {
         steps[0].join = .Descendant
         steps.insert(0, Step { join: .Same, parts: [.Is(parent.clone())] }) catch { NotFound {} => fail Bad {} }
     }
     let weight = weigh(steps) + (if pseudo is .None { 0 } else { 1 })
     Selector { steps: move steps, pseudo, weight }
 }
+
+/// What `&` stands for right inside of `@scope`.
+pub fn scoped_parent() -> Vec<Selector> { [Selector { steps: [Step { join: .Same, parts: [.Where([Selector { steps: [Step { join: .Same, parts: [.State(.Scope)] }], weight: 0x100 }])] }] }] }
+
+fn is_scoped(parent: Vec<Selector>) -> bool { parent.len() == 1 && parent[0].steps.len() == 1 && parent[0].weight == 0 && parent == scoped_parent() }
 
 priv fn known_part(name: str) -> bool {
     match name {
@@ -441,7 +450,7 @@ priv fn element_after(d: float.dom.Doc, id: u32) -> u32 {
     at
 }
 
-priv fn parent_element(d: float.dom.Doc, id: u32) -> u32 {
+fn parent_element(d: float.dom.Doc, id: u32) -> u32 {
     let p = d.nodes[id].parent
     if p != float.dom.NIL && d.nodes[p].kind is .Element { p } else { float.dom.NIL }
 }

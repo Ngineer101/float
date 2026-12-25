@@ -211,6 +211,9 @@ pub struct Page {
     pub rewritten: Map<u32, str> = Map.new()
     /// Sheets a script added without an element, by the document or shadow root.
     pub adopted: Map<u32, str> = Map.new()
+    /// Custom properties that scripts have registered.
+    pub registered: Vec<float.css.Property> = []
+    priv nameless: u64 = 0
     /// The size of what is seen in each frame.
     priv views: Map<u32, float.layout.Extent> = Map.new()
     pub scroll_x: f64 = 0.0
@@ -262,7 +265,8 @@ pub struct Caret {
 }
 
 pub fn Page.new(url: str, move doc: float.dom.Doc, screen: float.css.Screen, move faces: float.paint.Faces) -> Page {
-    Page { url: url.clone(), doc: move doc, screen, faces: move faces, stylist: float.css.Stylist.new([], screen) }
+    let g = float.css.Grammar.new()
+    Page { url: url.clone(), doc: move doc, screen, faces: move faces, stylist: float.css.Stylist.new([], screen, mut g), styles: float.css.Styles.knowing(move g) }
 }
 
 pub fn Page.touch(mut p: Page, how: u8) { p.dirty = std.num.max(p.dirty, how) }
@@ -383,8 +387,10 @@ pub fn Page.take_faces(mut p: Page) -> float.paint.Faces {
 /// Makes the styles, the layout and `rects` current.
 pub fn Page.refresh(mut p: Page) {
     if p.dirty == CLEAN { return }
-    for _ in 0..3 {
+    for _ in 0..4 {
         p.settle()
+        // Containers may turn out to have another size than their rules were chosen by.
+        if p.measure_rooms() { p.dirty = STYLE; continue }
         // What is in a frame may look different at the size the frame turned out to have.
         if !p.measure_frames() { break }
         p.dirty = SHEETS
@@ -412,6 +418,29 @@ pub fn Page.advance(mut p: Page, now: f64) {
     if drawn { p.draw_vectors(engine) }
     p.engine = .Some(move engine)
     p.looks += 1
+}
+
+/// Notes the sizes of containers, answering whether any that something asked for has changed.
+priv fn Page.measure_rooms(mut p: Page) -> bool {
+    let now: Map<u32, float.css.Room> = Map.new()
+    let changed = false
+    let .Some(e) = p.engine else { return false }
+    for id in 0..p.styles.of.len() {
+        let st = p.styles.list[p.styles.of[id]]
+        if st.holds == 0 || p.styles.of[id] == 0 { continue }
+        let node = id.to_u32()
+        let k = e.box_of(node)
+        if k == float.layout.NIL || e.t.boxes[k].kind is .Inline { continue }
+        let b: view float.layout.Box = e.t.boxes[k]
+        let w = std.num.max(b.w - b.border[1] - b.border[3] - b.pad[1] - b.pad[3], 0.0)
+        let h = std.num.max(b.h - b.border[0] - b.border[2] - b.pad[0] - b.pad[2], 0.0)
+        now.insert(node, float.css.Room { w: .Some(w), h: if st.holds == 2 { .Some(h) } else { .None } })
+        let old = p.styles.rooms.lookup(node) ?? float.css.Room {}
+        if std.f64.abs((old.w ?? -1.0) - w) > 0.01 || (st.holds == 2 && std.f64.abs((old.h ?? -1.0) - h) > 0.01) { changed = true }
+    }
+    if p.styles.rooms.len() != now.len() { changed = true }
+    p.styles.rooms = move now
+    changed
 }
 
 /// Notes the sizes of frames, answering whether any has changed.
@@ -632,7 +661,9 @@ priv fn Page.gather_sheets(mut p: Page) { p.stylist = p.stylist_for(float.dom.RO
 priv fn Page.stylist_for(mut p: Page, doc: u32, screen: float.css.Screen) -> float.css.Stylist {
     let base = p.base_of(doc)
     let key = ""
-    let out = float.css.Stylist.new(p.sheets_in(doc, base, screen, mut key), screen)
+    let list = p.sheets_in(doc, base, screen, mut key)
+    let out = float.css.Stylist.new(list, screen, mut p.styles.grammar)
+    if doc == float.dom.ROOT { for x in p.registered { out.register(x, mut p.styles.grammar) } }
     // Many elements of a kind share their rules.
     let known: Map<str, u64> = Map.new()
     for host in p.doc.shadows.keys() {
@@ -640,6 +671,8 @@ priv fn Page.stylist_for(mut p: Page, doc: u32, screen: float.css.Screen) -> flo
         let root = p.doc.shadows.lookup(host) ?? float.dom.NIL
         let key = ""
         let sheets = p.sheets_in(root, base, screen, mut key)
+        // An `@scope` can begin at the host, which nobody shares.
+        for x in sheets { if x.owner == host && x.limits.len() > 0 { key.push("\n$host") } }
         let n = known.lookup(key) ?? out.add_scope(sheets)
         known.insert(key, n)
         out.share(root, n)
@@ -664,25 +697,25 @@ priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Scree
             let wanted = true
             if p.doc.attr(at, "media") is .Some(m) {
                 let text: str = m.to_owned()
-                wanted = float.css.media_matches(float.css.trimmed(float.css.tokenize(text)), screen)
+                wanted = float.css.media_matches(float.css.tokenize(text), screen)
             }
             let changed = ""
             if p.rewritten.get_view(at) is .Some(t) { changed = t.to_owned() }
             if !wanted {
             } else if !changed.is_empty() {
                 key.push("\n/**/$changed")
-                p.add_sheet(changed, base, 0, screen, mut sheets, at)
+                p.add_sheet(changed, base, 0, screen, mut sheets, at, float.css.Sheet.empty())
             } else if style {
                 let src = p.doc.text_content(at)
                 if !ruled || p.may_style(at, src) {
                     key.push("\n/**/$src")
-                    p.add_sheet(src, base, 0, screen, mut sheets, at)
+                    p.add_sheet(src, base, 0, screen, mut sheets, at, float.css.Sheet.empty())
                 }
             } else if p.doc.attr(at, "href") is .Some(h) {
                 let href: str = h.to_owned()
                 let url = absolute(base, href)
                 key.push("\n@$url")
-                p.link_sheet(url, 0, screen, mut sheets, at)
+                p.link_sheet(url, 0, screen, mut sheets, at, float.css.Sheet.empty())
             }
         }
         at = p.doc.next_in(at, top)
@@ -690,12 +723,12 @@ priv fn Page.sheets_in(mut p: Page, top: u32, base: str, screen: float.css.Scree
     let more = if p.adopted.get_view(top) is .Some(t) { t.to_owned() } else { "" }
     if !more.is_empty() {
         key.push("\n/**/$more")
-        p.add_sheet(more, base, 0, screen, mut sheets, top)
+        p.add_sheet(more, base, 0, screen, mut sheets, top, float.css.Sheet.empty())
     }
     sheets
 }
 
-priv fn Page.link_sheet(mut p: Page, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>, node: u32) {
+priv fn Page.link_sheet(mut p: Page, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>, node: u32, like: float.css.Sheet) {
     let from = ""
     let text = ""
     if p.has_rules() && !p.may_want(node, url, "style-src-elem") { return }
@@ -706,18 +739,44 @@ priv fn Page.link_sheet(mut p: Page, url: str, depth: u64, screen: float.css.Scr
         p.want(url, .Sheet, node)
         return
     }
-    p.add_sheet(text, from, depth, screen, mut sheets, node)
+    p.add_sheet(text, from, depth, screen, mut sheets, node, like)
 }
 
-priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>, node: u32) {
-    let s = float.css.Sheet {}
-    s.add(src, screen)
+priv fn Page.add_sheet(mut p: Page, src: str, url: str, depth: u64, screen: float.css.Screen, mut sheets: Vec<float.css.Sheet>, node: u32, like: float.css.Sheet) {
+    let s = p.styles.grammar.sheet(src, false)
+    s.within = like.within.clone()
+    s.first = like.first.clone()
+    s.limit = like.limit.clone()
+    s.owner = p.home_of(node)
     if depth < 5 {
-        for i in s.imports.clone() { p.link_sheet(absolute(url, i), depth + 1, screen, mut sheets, node) }
+        for i in s.imports.clone() {
+            let fine = i.media.len() == 0
+            for q in i.media { if q.holds(screen) { fine = true } }
+            if !fine { continue }
+            let n = float.css.Sheet.empty()
+            n.within = s.within.clone()
+            for k in 0..i.after { n.first.push(s.layer_name(k, sheets.len())) }
+            if i.layer is .Some(l) {
+                // One without a name is a layer of its own.
+                p.nameless += 1
+                let own = if l.is_empty() { "#i${p.nameless}" } else { l.clone() }
+                n.within = if s.within.is_empty() { own } else { "${s.within}.$own" }
+            }
+            n.limit = if i.limit is .None { s.limit.clone() } else { i.limit.clone() }
+            p.link_sheet(absolute(url, i.url), depth + 1, screen, mut sheets, node, n)
+        }
     }
     // Addresses in a stylesheet are relative to it, not to the page.
     s.rebase(url)
     sheets.push(move s)
+}
+
+/// The element that `@scope` starts at in a stylesheet that is in `node`.
+priv fn Page.home_of(p: Page, node: u32) -> u32 {
+    if !(p.doc.nodes[node].kind is .Element) { return p.doc.hosts.lookup(node) ?? float.dom.NIL }
+    if p.doc.nodes[node].name == "link" && p.doc.nodes[p.doc.nodes[node].parent].name == "head" { return float.dom.NIL }
+    let up = p.doc.nodes[node].parent
+    if p.doc.nodes[up].kind is .Element { up } else { p.doc.hosts.lookup(up) ?? float.dom.NIL }
 }
 
 /// Decodes a picture, drawing an SVG at its own size.
@@ -754,7 +813,8 @@ priv fn svg_shot(data: Vec<u8>, faces: float.paint.Faces) -> Option<float.paint.
     if !d.has_attr(root, "viewBox") && w > 0.0 && h > 0.0 { d.set_attr(root, "viewBox", "0 0 $w $h") }
     let most = std.num.max(std.num.max(wide, tall), 1.0)
     let k = if most > 4096.0 { 4096.0 / most } else { std.num.clamp(std.f64.floor(1024.0 / most), 1.0, 3.0) }
-    let st = float.css.Stylist.new(inner_sheets(d), float.css.Screen {})
+    let g = float.css.Grammar.new()
+    let st = float.css.Stylist.new(inner_sheets(d, mut g), float.css.Screen {}, mut g)
     let styles = st.compute(d, float.css.Scene {}, float.css.Styles.empty(), false, [])
     let img = float.paint.draw_svg(d, st, mut styles, faces, inside, root, std.num.max(std.f64.ceil(wide * k), 1.0).to_u64(), std.num.max(std.f64.ceil(tall * k), 1.0).to_u64())
     .Some(float.paint.Shot { img, w, h, ratio })
@@ -837,17 +897,18 @@ priv fn Page.inline_svg(mut p: Page, id: u32) {
 /// Reads an SVG and the stylesheets in it.
 priv fn sprite(data: Vec<u8>) -> float.paint.Sprite {
     let d = float.html.parse(std.text.from_utf8_lossy(data), false)
-    let st = float.css.Stylist.new(inner_sheets(d), float.css.Screen {})
+    let g = float.css.Grammar.new()
+    let st = float.css.Stylist.new(inner_sheets(d, mut g), float.css.Screen {}, mut g)
     float.paint.Sprite { doc: move d, st: move st }
 }
 
-priv fn inner_sheets(d: float.dom.Doc) -> Vec<float.css.Sheet> {
+priv fn inner_sheets(d: float.dom.Doc, mut g: float.css.Grammar) -> Vec<float.css.Sheet> {
     let out: Vec<float.css.Sheet> = []
     let at = d.next_in(float.dom.ROOT, float.dom.ROOT)
     while at != float.dom.NIL {
         if d.nodes[at].name == "style" {
-            let sheet = float.css.Sheet {}
-            sheet.add(d.text_content(at), float.css.Screen {})
+            let sheet = float.css.Sheet.empty()
+            sheet.add(mut g, d.text_content(at))
             out.push(move sheet)
         }
         at = d.next_in(at, float.dom.ROOT)

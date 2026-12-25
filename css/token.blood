@@ -114,11 +114,17 @@ priv fn range_end(b: [u8], i: u64) -> u64 {
     if at > i + 2 && (c == ',' || c == ';' || c == '}' || c == 0) { at } else { i }
 }
 
-pub fn tokenize(src: str) -> Vec<Tok> {
+pub fn tokenize(src: str) -> Vec<Tok> { let at: Vec<u32> = []; tokenize_at(src, mut at) }
+
+/// The same, noting where in the text each token begins.
+pub fn tokenize_at(src: str, mut at_: Vec<u32>) -> Vec<Tok> {
     let b: [u8] = src
     let out: Vec<Tok> = []
     let i: u64 = 0
+    let last: u64 = 0
     while i < b.len() {
+        while at_.len() < out.len() { at_.push(last.to_u32()) }
+        last = i
         let c = b[i]
         if float.html.is_space(c) {
             while i < b.len() && float.html.is_space(b[i]) { i += 1 }
@@ -210,6 +216,7 @@ pub fn tokenize(src: str) -> Vec<Tok> {
             }
         }
     }
+    while at_.len() < out.len() { at_.push(last.to_u32()) }
     out
 }
 

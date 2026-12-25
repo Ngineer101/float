@@ -151,175 +151,72 @@ fn unflowed(prop: str) -> str {
     if out.starts_with("inset-") { out[6..].clone() } else { out }
 }
 
-/// The longhands that make up a shorthand, and how they are written together.
-priv fn parts_of(prop: str) -> Vec<str> {
+/// Whether only the finished style knows what a property has come to.
+priv fn worked_out(prop: str) -> bool {
     match prop {
-        "inset" => ["top", "right", "bottom", "left"],
-        "gap" => ["row-gap", "column-gap"],
-        "flex" => ["flex-grow", "flex-shrink", "flex-basis"],
-        "flex-flow" => ["flex-direction", "flex-wrap"],
-        "place-content" => ["align-content", "justify-content"],
-        "place-items" => ["align-items", "justify-items"],
-        "place-self" => ["align-self", "justify-self"],
-        "outline" => ["outline-color", "outline-style", "outline-width"],
-        "list-style" => ["list-style-position", "list-style-image", "list-style-type"],
-        "overflow" => ["overflow-x", "overflow-y"],
-        "margin-inline" => ["margin-left", "margin-right"],
-        "margin-block" => ["margin-top", "margin-bottom"],
-        "padding-inline" => ["padding-left", "padding-right"],
-        "padding-block" => ["padding-top", "padding-bottom"],
-        "inset-inline" => ["left", "right"],
-        "inset-block" => ["top", "bottom"],
-        "grid-column" => ["grid-column-start", "grid-column-end"],
-        "grid-row" => ["grid-row-start", "grid-row-end"],
-        "grid-area" => ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"],
-        "columns" => ["column-width", "column-count"],
-        "column-rule" => ["column-rule-width", "column-rule-style", "column-rule-color"],
-        "text-emphasis" => ["text-emphasis-style", "text-emphasis-color"],
-        "font" => ["font-style", "font-weight", "font-size", "line-height", "font-family"],
-        "scroll-margin" => ["scroll-margin-top", "scroll-margin-right", "scroll-margin-bottom", "scroll-margin-left"],
-        "scroll-padding" => ["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"],
-        "overscroll-behavior" => ["overscroll-behavior-x", "overscroll-behavior-y"],
-        "border-spacing" => [],
-        "animation" => ["animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state", "animation-name"],
-        "background" => ["background-color", "background-image", "background-repeat", "background-attachment", "background-position", "background-size", "background-origin", "background-clip"],
-        "border-inline" => ["border-left"],
-        "border-block" => ["border-top"],
-        _ => [],
+        "display" | "float" | "position" | "width" | "height" | "top" | "right" | "bottom" | "left" | "overflow-x" | "overflow-y" | "font-size" | "font-weight" | "line-height" | "transform" | "transform-origin" | "color" => true,
+        _ => prop.starts_with("margin-") || prop.starts_with("padding-") || (prop.starts_with("border-") && prop.ends_with("-width")),
     }
-}
-
-/// What a property is when nobody says anything, and whether children take it over.
-priv fn unsaid(prop: str) -> Option<(str, bool)> {
-    let (v, down) = match prop {
-        "appearance" | "column-width" | "column-count" | "break-after" | "break-before" | "break-inside" | "clip" | "caret-color" | "font-optical-sizing" | "isolation" | "overflow-anchor" | "overscroll-behavior-x" | "overscroll-behavior-y" | "page-break-after" | "scroll-behavior"
-        | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width" | "text-decoration-thickness" | "touch-action" | "user-select" | "will-change" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left" => ("auto", false),
-        "grid-auto-columns" | "grid-auto-rows" => ("auto", false),
-        "grid-template-columns" | "grid-template-rows" | "grid-template-areas" | "border-image-source" | "mask-image" | "perspective" | "offset-path" | "shape-outside" | "counter-increment" | "counter-reset" | "counter-set" | "scroll-snap-type" | "scroll-snap-align" | "resize" | "view-transition-name" | "container-name" | "column-rule-style" | "column-span" => ("none", false),
-        "mask" | "contain" => ("none", false),
-        "mask-size" | "contain-intrinsic-size" => ("auto", false),
-        "mask-position" => ("0% 0%", false),
-        "mask-repeat" => ("repeat", false),
-        "mask-clip" | "mask-origin" => ("border-box", false),
-        "mask-composite" => ("add", false),
-        "mask-mode" => ("match-source", false),
-        "accent-color" | "dominant-baseline" => ("auto", true),
-        "content-visibility" => ("visible", false),
-        "text-emphasis-position" => ("over", true),
-        "ruby-position" => ("over", true),
-        "hyphenate-character" => ("auto", true),
-        "print-color-adjust" => ("economy", true),
-        "image-rendering" | "line-break" | "quotes" | "text-align-last" | "text-rendering" | "text-underline-offset" | "cursor" | "font-kerning" | "text-underline-position" => ("auto", true),
-        "backface-visibility" => ("visible", false),
-        "background-attachment" => ("scroll", false),
-        "background-blend-mode" | "mix-blend-mode" | "unicode-bidi" | "container-type" => ("normal", false),
-        "border-image" => ("none", false),
-        "border-image-width" => ("1", false),
-        "border-image-slice" => ("100%", false),
-        "border-image-outset" => ("0", false),
-        "border-image-repeat" => ("stretch", false),
-        "caption-side" => ("top", true),
-        "color-scheme" | "word-break" | "overflow-wrap" | "font-feature-settings" | "font-variant" | "font-variant-caps" | "font-variant-numeric" | "font-variant-ligatures" | "font-variant-east-asian" | "font-variant-position" | "font-variation-settings" => ("normal", true),
-        "column-fill" => ("balance", false),
-        "column-rule-color" => ("currentcolor", false),
-        "column-rule-width" | "outline-offset" | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left" => ("0px", false),
-        "empty-cells" => ("show", true),
-        "font-stretch" => ("100%", true),
-        "font-size-adjust" | "list-style-image" | "text-emphasis-style" => ("none", true),
-        "font-synthesis" => ("weight style small-caps", true),
-        "hyphens" => ("manual", true),
-        "orphans" | "widows" => ("2", true),
-        "perspective-origin" => ("50% 50%", false),
-        "tab-size" => ("8", true),
-        "text-decoration-style" => ("solid", false),
-        "text-emphasis-color" => ("currentcolor", true),
-        "text-wrap" | "text-wrap-mode" => ("wrap", true),
-        "transform-style" => ("flat", false),
-        "transform-box" => ("view-box", false),
-        "transition-behavior" => ("normal", false),
-        "animation-composition" => ("replace", false),
-        "animation-timeline" => ("auto", false),
-        "writing-mode" => ("horizontal-tb", true),
-        "text-orientation" => ("mixed", true),
-        "direction" => ("ltr", true),
-        "zoom" => ("1", false),
-        "object-view-box" | "text-combine-upright" => ("none", true),
-        "vector-effect" => ("none", false),
-        "stop-color" => ("rgb(0, 0, 0)", false),
-        "stop-opacity" => ("1", false),
-        "paint-order" => ("normal", true),
-        "shape-rendering" | "color-rendering" => ("auto", true),
-        _ => return .None,
-    }
-    .Some((v.clone(), down))
-}
-
-/// Writes tokens down with lengths in pixels and colors in one way.
-priv fn canonical(t: Vec<Tok>, u: Units, current: Rgba) -> str {
-    if t.len() > 0 && parse_color(t, current) is .Some(c) { return show_color(c) }
-    let out: Vec<Tok> = []
-    for x in t {
-        if x is .Dim { n, unit } && unit_px(n, std.text.ascii_lower_str(unit), u) is .Some(v) { out.push(.Dim { n: v, unit: "px" }) } else if x is .Ident(k) && !k.starts_with("--") && t.len() == 1 { out.push(.Ident(std.text.ascii_lower_str(k))) } else { out.push(x.clone()) }
-    }
-    show_toks(out)
-}
-
-/// Finds the rules for an element, which may be in a frame, answering the last word on a property.
-priv fn Stylist.last_word(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, prop: str) -> Option<Vec<Tok>> {
-    let top = d.top_of(id)
-    while d.hosts.lookup(top) is .Some(h) { top = d.top_of(h) }
-    if top != float.dom.ROOT { for f in c.frames { if f.0 == top { return f.1.last_word(d, scene, id, part, prop) } } }
-    let decls = c.said(d, scene, id, part, c.scope_at(d, id))
-    for i in 0..decls.len() {
-        let x: view Decl = decls[decls.len() - 1 - i]
-        if x.prop == prop || (x.prop.starts_with("-webkit-") && x.prop[8..] == prop) || (x.prop == "word-wrap" && prop == "overflow-wrap") { return .Some(x.value.clone()) }
-    }
-    .None
 }
 
 /// The computed value of any property, or `""` for one that Float has never heard of.
-pub fn Stylist.computed(c: Stylist, d: float.dom.Doc, scene: Scene, s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 10]>) -> str {
-    if name.starts_with("--") { return s.show(st, name, used) }
-    let prop = unflowed(if name.starts_with("-webkit-") { name[8..].clone() } else { name.clone() })
-    let parts = parts_of(prop)
-    if parts.len() > 0 {
-        let v: Vec<str> = []
-        for p in parts { v.push(c.computed(d, scene, s, id, part, st, p, used)) }
-        return match prop {
-            "inset" | "scroll-margin" | "scroll-padding" => sides([v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()]),
-            "gap" | "place-content" | "place-items" | "place-self" | "overflow" | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" | "inset-inline" | "inset-block" | "overscroll-behavior" => pair(v[0], v[1]),
-            "flex-flow" => if v[1] == "nowrap" { v[0].clone() } else if v[0] == "row" { v[1].clone() } else { std.text.join(v, " ") },
-            "grid-column" | "grid-row" => if v[1] == "auto" { v[0].clone() } else { "${v[0]} / ${v[1]}" },
-            "grid-area" => if v[1] == "auto" && v[2] == "auto" && v[3] == "auto" { v[0].clone() } else { std.text.join(v, " / ") },
-            "columns" => if v[0] == "auto" { v[1].clone() } else if v[1] == "auto" { v[0].clone() } else { std.text.join(v, " ") },
-            "font" => "${if v[0] == "normal" { "" } else { "${v[0]} " }}${if v[1] == "400" { "" } else { "${v[1]} " }}${v[2]}${if v[3] == "normal" { "" } else { " / ${v[3]}" }} ${v[4]}",
-            "background" => "${v[0]} ${v[1]} ${v[2]} ${v[3]} ${v[4]} / ${v[5]} ${v[6]} ${v[7]}",
-            "animation" => if v[7] == "none" { "none" } else { std.text.join(v, " ") },
-            _ => std.text.join(v, " "),
-        }
+pub fn Stylist.computed(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 10]>) -> str {
+    let top = d.top_of(id)
+    while d.hosts.lookup(top) is .Some(h) { top = d.top_of(h) }
+    if top != float.dom.ROOT { for f in c.frames { if f.0 == top { return f.1.computed_here(d, scene, mut s, id, part, st, name, used) } } }
+    c.computed_here(d, scene, mut s, id, part, st, name, used)
+}
+
+priv fn Stylist.computed_here(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, name: str, used: Option<[f64; 10]>) -> str {
+    if name.starts_with("--") { return s.var_text(st.vars, name) }
+    let .Some(k) = s.grammar.find(name) else { return "" }
+    let longs = s.grammar.list[k].longs.clone()
+    if s.grammar.list[k].how.is_empty() { return c.longhand(d, scene, mut s, id, part, st, unflowed(s.grammar.list[k].name), used) }
+    if longs.len() == 0 { return "" }
+    let real = s.grammar.list[k].name.clone()
+    let vals: Vec<str> = []
+    for p in longs { vals.push(c.longhand(d, scene, mut s, id, part, st, unflowed(p), used)) }
+    s.grammar.gather(real, vals)
+}
+
+priv fn Styles.moving(s: Styles, id: u32, part: Pseudo, prop: str) -> bool {
+    if !s.motions.busy.contains(id) { return false }
+    let mine = movings(prop, s.motions.all)
+    for m in s.motions.list {
+        if m.node != id || m.part != part { continue }
+        for t in m.tracks { if mine.contains(t.what) { return true } }
     }
-    if prop != "cursor" && prop != "direction" {
+    false
+}
+
+priv fn Stylist.longhand(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, prop: str, used: Option<[f64; 10]>) -> str {
+    let quick = worked_out(prop) || s.moving(id, part, prop)
+    if quick && prop != "color" {
         let v = s.show(st, prop, used)
         if v.is_empty() { v = s.show_more(st, prop, used) }
         if !v.is_empty() { return v }
     }
-    let .Some((start, down)) = unsaid(prop) else { return "" }
-    let u = Units { em: st.font_size, rem: if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, vw: c.screen.width, vh: c.screen.height }
-    let at = id
-    let which = part
-    loop {
-        if c.last_word(d, scene, at, which, prop) is .Some(t) {
-            let value = t.clone()
-            if uses_var(value) { value = trimmed(s.substitute(value, st.vars, 0) ?? []) }
-            let k = keyword(value)
-            if value.len() > 0 && k != "inherit" && !((k == "unset" || k == "revert" || k == "revert-layer") && down) {
-                if k == "initial" || k == "unset" || k == "revert" || k == "revert-layer" { break }
-                return canonical(value, u, st.color)
-            }
-            if value.len() == 0 && !down { break }
-        } else if !down { break }
-        if which is .None { at = d.slots.lookup(at) ?? d.hosts.lookup(d.nodes[at].parent) ?? d.nodes[at].parent } else { which = .None }
-        if at == float.dom.NIL || !(d.nodes[at].kind is .Element) { break }
+    if quick && s.moving(id, part, prop) { return s.show(st, prop, used) }
+    let decls = c.recall(d, scene, id, part, c.scope_at(d, id), mut s)
+    let v = s.winner(decls, prop, st.vars, d, id) ?? [.Ident("unset")]
+    let k = if v.len() == 1 { keyword(v) } else { "" }
+    if k == "inherit" || (k == "unset" && s.grammar.inherits(prop)) || (prop == "color" && k == "currentcolor") {
+        let up = if part is .None { box_around(d, id) } else { id }
+        if up != float.dom.NIL && s.of[up] != 0 { let around = s.list[s.of[up]]; return c.longhand(d, scene, mut s, up, .None, around, prop, .None) }
+        k = "initial"
     }
-    if start == "currentcolor" { show_color(st.color) } else { start }
+    if k == "unset" || k == "initial" { v = s.grammar.start(prop) }
+    let up_size = if part is .None { let up = box_around(d, id); if up != float.dom.NIL { s.list[s.of[up]].font_size } else { 16.0 } } else { st.font_size }
+    let u = c.units(d, id, part, if prop == "font-size" { up_size } else { st.font_size }, if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, mut s)
+    if prop != "color" && keyword(v) == "currentcolor" { return c.longhand(d, scene, mut s, id, part, st, "color", used) }
+    let now = st.color.color()
+    if prop != "color" { if read_color(tokenize(c.longhand(d, scene, mut s, id, part, st, "color", used))) is .Some(t) { now = t.solve(Ground {}) } }
+    let place = Place { u, ground: Ground { u, current: now } }
+    if s.grammar.read(prop, v, .Some(place)) is .Some(t) { return adjusted(prop, t, st) }
+    let old = s.show(st, prop, used)
+    if old.is_empty() { s.show_more(st, prop, used) } else { old }
 }
+
+/// What a computed value is in the end, given what else the style says.
+priv fn adjusted(prop: str, t: Vec<Tok>, st: Style) -> str { if prop == "outline-width" && st.outline == 0.0 && t.len() == 1 { show_px(st.outline) } else { show_toks(t) } }
+

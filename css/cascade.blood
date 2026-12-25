@@ -78,12 +78,36 @@ priv const DEFAULTS: str = """
     slot { display: contents }
     """
 
-/// A named set of custom properties, shared by every element that inherits it unchanged.
+/// The custom properties that an element says something about, on top of those it was given.
 priv struct Vars {
-    names: Vec<str>
-    values: Vec<Vec<Tok>>
+    up: u32 = NONE
+    at: Map<str, u64> = Map.new()
+    /// `.None` where there is no value at all, which leaves `var()` its fallback.
+    values: Vec<Option<Vec<Tok>>> = []
+    /// How each was written, or `""`.
+    texts: Vec<str> = []
     /// Whether any of these stay with their element.
     own: bool = false
+}
+
+/// Custom properties being worked out, which can need one another.
+priv struct Work {
+    names: Vec<str> = []
+    raw: Vec<Vec<Tok>> = []
+    /// 0 for not yet, 1 for being worked on, 2 for done.
+    state: Vec<u8> = []
+    out: Vec<Option<Vec<Tok>>> = []
+    stack: Vec<u64> = []
+    looped: Vec<bool> = []
+    d: u32 = 0
+}
+
+/// A custom property that has been registered.
+priv struct Known {
+    name: str
+    form: Option<Form>
+    inherits: bool
+    start: Option<Vec<Tok>>
 }
 
 /// A counter in scope, made by an element so many levels deep.
@@ -104,6 +128,13 @@ pub struct Styles {
     pub texts: Vec<str> = []
     /// What is under way.
     pub motions: Motions = Motions {}
+    /// What properties there are, and what they can be.
+    pub grammar: Grammar = Grammar.none()
+    /// The sizes of containers when they were last laid out, and whether anything asked for them.
+    pub rooms: Map<u32, Room> = Map.new()
+    pub asked: bool = false
+    /// `style` attributes that have been read.
+    priv inline: Map<str, Vec<Decl>> = Map.new()
     past: Past = Past {}
     /// The rules of every element and of its two generated parts, and whether they still hold.
     priv found: Vec<Option<Found>> = []
@@ -114,6 +145,8 @@ pub struct Styles {
 }
 
 pub fn Styles.empty() -> Styles { Styles {} }
+
+pub fn Styles.knowing(move g: Grammar) -> Styles { Styles { grammar: move g } }
 
 /// Rules bucketed by the id, class or tag their last compound needs.
 priv struct Index {
@@ -151,23 +184,136 @@ priv fn reaches_of(s: Selector) -> (bool, bool, bool) {
     (far, beside, styled)
 }
 
-/// The rules for one document or shadow tree.
+/// The rules for one document or shadow tree. Their layers are ranks here, the weakest first.
 priv struct Scope {
     rules: Vec<Rule>
     index: Index
-    /// The steps of animations, by name.
-    frames: Map<str, Vec<Key>>
+    /// The steps of animations, by name, and the ranks of their layers.
+    frames: Map<str, (u32, Vec<Key>)>
+    conds: Vec<Cond>
+    limits: Vec<Limit>
+    /// The element each limit begins at when it doesn't say.
+    owners: Vec<u32>
+    fonts: Vec<FontFace>
+    properties: Vec<Property>
 }
 
-priv fn Scope.of(sheets: Vec<Sheet>) -> Scope {
-    let rules: Vec<Rule> = []
-    let frames: Map<str, Vec<Key>> = Map.new()
-    // Layers number from zero in each sheet, so keep the sheets' own order between them.
-    for sheet in sheets {
-        for r in sheet.rules { rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: r.layer }) }
-        for f in sheet.frames { let _ = frames.insert(f.name.clone(), f.keys.clone()) }
+/// The rank of what is in no layer.
+priv const TOP_RANK: u32 = 0xfff
+
+/// Notes a layer and those around it.
+priv fn note_layer(mut names: Vec<str>, name: str) {
+    let b: [u8] = name
+    for i in 0..b.len() { if b[i] == '.' { let up = name[..i].clone(); if !names.contains(up) { names.push(up) } } }
+    if !names.contains(name) { names.push(name.clone()) }
+}
+
+/// Whether the layer `a` yields to `b`: by which came up first, and what is inside of a layer to the rest of it.
+priv fn layer_before(names: Vec<str>, a: str, b: str) -> bool {
+    if a.starts_with("$b.") { return true }
+    if b.starts_with("$a.") { return false }
+    let (x, y) = (a.split("."), b.split("."))
+    let k: u64 = 0
+    while k < x.len() && k < y.len() && x[k] == y[k] { k += 1 }
+    let first = std.text.join([x[i].clone() for i in 0..std.num.min(k + 1, x.len())], ".")
+    let second = std.text.join([y[i].clone() for i in 0..std.num.min(k + 1, y.len())], ".")
+    for n in names { if n == first { return true }; if n == second { return false } }
+    false
+}
+
+/// The full name of a layer: unnamed ones are told apart by their sheet.
+priv fn whole_name(within: str, name: str, sheet: u64) -> str {
+    let own = name.replace("#", "#$sheet-")
+    if within.is_empty() { own } else if own.is_empty() { within.clone() } else { "$within.$own" }
+}
+
+priv fn Scope.of(sheets: Vec<Sheet>, screen: Screen) -> Scope {
+    let out = Scope { rules: [], index: Index {}, frames: Map.new<str, (u32, Vec<Key>)>(), conds: [], limits: [], owners: [], fonts: [], properties: [] }
+    let holds: Vec<Vec<bool>> = []
+    let names: Vec<str> = []
+    for n in 0..sheets.len() {
+        let list: Vec<bool> = []
+        for c in sheets[n].conds {
+            let fine = c.up == NONE || list[c.up]
+            if fine && c.need is .Media(q) { fine = q.len() == 0; for x in q { if x.holds(screen) { fine = true } } }
+            list.push(fine)
+        }
+        for x in sheets[n].first { note_layer(mut names, x) }
+        if !sheets[n].within.is_empty() { note_layer(mut names, sheets[n].within) }
+        for l in sheets[n].layers { if l.1 == NONE || list[l.1] { note_layer(mut names, whole_name(sheets[n].within, l.0, n)) } }
+        holds.push(list)
     }
-    Scope { index: Index.of(rules), rules: move rules, frames: move frames }
+    let order = names.clone()
+    for i in 1..order.len() { let k = i; while k > 0 && layer_before(names, order[k], order[k - 1]) { let x = order[k].clone(); order[k] = order[k - 1].clone(); order[k - 1] = x; k -= 1 } }
+    for n in 0..sheets.len() {
+        let sheet: view Sheet = sheets[n]
+        let rank_of: Vec<u32> = []
+        for l in sheet.layers {
+            let name = whole_name(sheet.within, l.0, n)
+            let r: u32 = 0
+            for i in 0..order.len() { if order[i] == name { r = i.to_u32() + 1 } }
+            rank_of.push(std.num.min(r, TOP_RANK - 1))
+        }
+        let base = TOP_RANK
+        for i in 0..order.len() { if order[i] == sheet.within { base = std.num.min(i.to_u32() + 1, TOP_RANK - 1) } }
+        let conds = out.conds.len().to_u32()
+        let limits = out.limits.len().to_u32()
+        let outer = NONE
+        if sheet.limit is .Some(l) { out.limits.push(Limit { up: NONE, start: l.0.clone(), end: l.1.clone() }); out.owners.push(sheet.owner); outer = limits; limits += 1 }
+        for c in sheet.conds { out.conds.push(Cond { up: if c.up == NONE { NONE } else { c.up + conds }, need: c.need.clone() }) }
+        for l in sheet.limits { out.limits.push(Limit { up: if l.up == NONE { outer } else { l.up + limits }, start: l.start.clone(), end: l.end.clone() }); out.owners.push(sheet.owner) }
+        for r in sheet.rules {
+            if r.cond != NONE && !holds[n][r.cond] { continue }
+            out.rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: if r.layer == NONE { base } else { rank_of[r.layer] }, cond: if r.cond == NONE { NONE } else { r.cond + conds }, limit: if r.limit == NONE { outer } else { r.limit + limits } })
+        }
+        for f in sheet.frames {
+            if f.cond != NONE && !holds[n][f.cond] { continue }
+            let rank = if f.layer == NONE { base } else { rank_of[f.layer] }
+            if out.frames.get_view(f.name) is .Some(old) { if old.0 > rank { continue } }
+            let _ = out.frames.insert(f.name.clone(), (rank, f.keys.clone()))
+        }
+        for f in sheet.fonts { if f.1 == NONE || holds[n][f.1] { out.fonts.push(f.0.clone()) } }
+        for p in sheet.properties { if p.cond == NONE || holds[n][p.cond] { let x = p.clone(); x.layer = if p.layer == NONE { base } else { rank_of[p.layer] }; out.properties.push(x) } }
+    }
+    out.index = Index.of(out.rules)
+    for l in out.limits {
+        for s in l.start { let (a, b, e) = reaches_of(s); out.index.far = out.index.far || a; out.index.beside = out.index.beside || b; out.index.styled = out.index.styled || e }
+        for s in l.end { let (a, b, e) = reaches_of(s); out.index.far = out.index.far || a; out.index.beside = out.index.beside || b; out.index.styled = out.index.styled || e }
+    }
+    out
+}
+
+/// The element around one, which for the top of a shadow tree is what it belongs to.
+priv fn outward(d: float.dom.Doc, id: u32) -> u32 {
+    let up = parent_element(d, id)
+    if up != float.dom.NIL || d.hosts.len() == 0 { return up }
+    d.hosts.lookup(d.top_of(id)) ?? float.dom.NIL
+}
+
+/// The roots of an `@scope` that an element is in, the closest first, and how far away they are.
+priv fn Scope.roots_of(c: Scope, k: u32, d: float.dom.Doc, scene: Scene, id: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let l: view Limit = c.limits[k]
+    let at = id
+    let far: u64 = 0
+    while at != float.dom.NIL {
+        let begins = false
+        if l.start.len() == 0 {
+            begins = if c.owners[k] == float.dom.NIL { parent_element(d, at) == float.dom.NIL } else { at == c.owners[k] }
+            if begins && l.up != NONE { begins = c.roots_of(l.up, d, scene, at).len() > 0 }
+        } else if l.up != NONE {
+            for o in c.roots_of(l.up, d, scene, at) { if matches_any(l.start, d, scene.about(o.0), at) { begins = true; break } }
+        } else { begins = matches_any(l.start, d, scene, at) }
+        if begins && l.end.len() > 0 {
+            let inner = scene.about(at)
+            let m = id
+            loop { if matches_any(l.end, d, inner, m) { begins = false; break }; if m == at { break }; m = outward(d, m) }
+        }
+        if begins { out.push((at, far)) }
+        far += 1
+        at = outward(d, at)
+    }
+    out
 }
 
 /// A match packs a rule number and a selector number.
@@ -211,26 +357,32 @@ priv fn Index.of(rules: Vec<Rule>) -> Index {
 
 @derive(Copy)
 priv struct Hit {
-    /// Layer, then specificity, then order.
+    /// Layer, then specificity, then how close its `@scope` begins, then order.
     key: u64
     rule: u64
 }
 
-priv fn test_rules(rules: Vec<Rule>, list: Vec<u64>, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo, mut hits: Vec<Hit>) {
+priv fn hit_key(r: Rule, s: Selector, near: u64, order: u64) -> u64 { (r.layer.to_u64() << 52) | (std.num.min(s.weight, 0xffffff) << 28) | (near << 20) | std.num.min(order, 0xfffff) }
+
+priv fn Scope.test_rules(c: Scope, list: Vec<u64>, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo, mut hits: Vec<Hit>) {
     for v in list {
         let r = v / 0x10000
-        let s: view Selector = rules[r].selectors[v % 0x10000]
-        if s.pseudo == pseudo && s.matches(d, scene, id) {
-            hits.push(Hit { key: (rules[r].layer << 48) | (std.num.min(s.weight, 0xffffff) << 24) | r, rule: r })
-        }
+        let s: view Selector = c.rules[r].selectors[v % 0x10000]
+        if s.pseudo != pseudo { continue }
+        if c.rules[r].limit != NONE {
+            for x in c.roots_of(c.rules[r].limit, d, scene, id) {
+                if s.matches(d, scene.about(x.0), id) { hits.push(Hit { key: hit_key(c.rules[r], s, 255 - std.num.min(x.1, 254), r), rule: r }); break }
+            }
+        } else if s.matches(d, scene, id) { hits.push(Hit { key: hit_key(c.rules[r], s, 0, r), rule: r }) }
     }
 }
 
-priv fn Index.find(x: Index, rules: Vec<Rule>, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo) -> Vec<Hit> {
+priv fn Scope.find(c: Scope, d: float.dom.Doc, scene: Scene, id: u32, pseudo: Pseudo) -> Vec<Hit> {
     let hits: Vec<Hit> = []
+    let x: view Index = c.index
     if d.attr(id, "id") is .Some(v) {
         let key = std.text.ascii_lower_str(v.to_owned())
-        if x.ids.get_view(key) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
+        if x.ids.get_view(key) is .Some(l) { c.test_rules(l, d, scene, id, pseudo, mut hits) }
     }
     if d.attr(id, "class") is .Some(v) {
         let all = std.text.ascii_lower_str(v.to_owned())
@@ -238,12 +390,12 @@ priv fn Index.find(x: Index, rules: Vec<Rule>, d: float.dom.Doc, scene: Scene, i
         for w in all.replace("\n", " ").replace("\t", " ").split(" ") {
             if w.is_empty() || seen.contains(w) { continue }
             seen.push(w.clone())
-            if x.classes.get_view(w) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
+            if x.classes.get_view(w) is .Some(l) { c.test_rules(l, d, scene, id, pseudo, mut hits) }
         }
     }
     let tag = std.text.ascii_lower_str(d.nodes[id].name)
-    if x.tags.get_view(tag) is .Some(l) { test_rules(rules, l, d, scene, id, pseudo, mut hits) }
-    test_rules(rules, x.rest, d, scene, id, pseudo, mut hits)
+    if x.tags.get_view(tag) is .Some(l) { c.test_rules(l, d, scene, id, pseudo, mut hits) }
+    c.test_rules(x.rest, d, scene, id, pseudo, mut hits)
     hits.sort_by { a, b => a.key.cmp(b.key) }
     hits
 }
@@ -264,7 +416,10 @@ priv fn named_rules(c: Scope, list: Vec<u64>, d: float.dom.Doc, scene: Scene, id
                 for n in names { if !has_word(have, n) { fits = false } }
             }
         }
-        if fits && s.matches(d, scene, of) { hits.push(Hit { key: (c.rules[r].layer << 48) | (std.num.min(s.weight, 0xffffff) << 24) | r, rule: r }) }
+        if !fits { continue }
+        if c.rules[r].limit != NONE {
+            for x in c.roots_of(c.rules[r].limit, d, scene, of) { if s.matches(d, scene.about(x.0), of) { hits.push(Hit { key: hit_key(c.rules[r], s, 255 - std.num.min(x.1, 254), r), rule: r }); break } }
+        } else if s.matches(d, scene, of) { hits.push(Hit { key: hit_key(c.rules[r], s, 0, r), rule: r }) }
     }
     hits.sort_by { a, b => a.key.cmp(b.key) }
     hits
@@ -279,7 +434,7 @@ priv fn Stylist.find(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, pseudo
     if c.roots.len() > 0 {
         if d.shadows.lookup(id) is .Some(root) && c.roots.lookup(root) is .Some(k) && c.scopes[k].index.hosts.len() > 0 {
             let hits: Vec<Hit> = []
-            test_rules(c.scopes[k].rules, c.scopes[k].index.hosts, d, scene, id, pseudo, mut hits)
+            c.scopes[k].test_rules(c.scopes[k].index.hosts, d, scene, id, pseudo, mut hits)
             hits.sort_by { a, b => a.key.cmp(b.key) }
             out.push((k, hits))
         }
@@ -290,7 +445,7 @@ priv fn Stylist.find(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, pseudo
             slot = d.slots.lookup(slot) ?? float.dom.NIL
         }
     }
-    out.push((scope, c.scopes[scope].index.find(c.scopes[scope].rules, d, scene, id, pseudo)))
+    out.push((scope, c.scopes[scope].find(d, scene, id, pseudo)))
     if c.roots.len() > 0 && d.has_attr(id, "part") && d.hosts.lookup(d.top_of(id)) is .Some(host) {
         let k = c.scope_at(d, host)
         if c.scopes[k].index.parts.len() > 0 { out.push((k, named_rules(c.scopes[k], c.scopes[k].index.parts, d, scene, id, host, pseudo))) }
@@ -298,103 +453,311 @@ priv fn Stylist.find(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, pseudo
     out
 }
 
-priv fn Stylist.pour(c: Stylist, found: Vec<(u64, Vec<Hit>)>, important: bool, mut out: Vec<Decl>) {
+priv fn Stylist.pour(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, found: Vec<(u64, Vec<Hit>)>, important: bool, mut s: Styles, mut out: Vec<Decl>) {
     for n in 0..found.len() {
         let i = if important { found.len() - 1 - n } else { n }
-        gather(c.scopes[found[i].0].rules, found[i].1, important, mut out)
+        let of: view Scope = c.scopes[found[i].0]
+        let list = found[i].1.clone()
+        // Among what is important, the first layer is the strongest.
+        if important && of.layered() { list = [Hit { key: h.key ^ 0xfff0_0000_0000_0000, rule: h.rule } for h in list]; list.sort_by { a, b => a.key.cmp(b.key) } }
+        for h in list {
+            let r: view Rule = of.rules[h.rule]
+            if r.cond != NONE && !c.contained(of, r.cond, d, id, part, mut s) { continue }
+            for x in r.decls {
+                if x.important == important { out.push(Decl { prop: x.prop.clone(), value: x.value.clone(), important, text: x.text.clone(), level: 16 + found[i].0.to_u32() * 0x1000 + r.layer, by: (found[i].0.to_u32() + 1) * 0x100000 + h.rule.to_u32() }) }
+            }
+        }
     }
 }
 
-priv fn uses_var(t: Vec<Tok>) -> bool {
-    for x in t {
-        if x is .Func(f) && f == "var" { return true }
+priv fn Scope.layered(c: Scope) -> bool { for r in c.rules { if r.layer != TOP_RANK { return true } }; false }
+
+/// The element whose box is around that of another.
+priv fn box_around(d: float.dom.Doc, at: u32) -> u32 {
+    let up = d.slots.lookup(at) ?? d.hosts.lookup(d.nodes[at].parent) ?? d.nodes[at].parent
+    if up == float.dom.NIL || !(d.nodes[up].kind is .Element) { float.dom.NIL } else { up }
+}
+
+/// Whether the containers around an element are as a rule needs them.
+priv fn Stylist.contained(c: Stylist, of: Scope, cond: u32, d: float.dom.Doc, id: u32, part: Pseudo, mut s: Styles) -> bool {
+    let k = cond
+    while k != NONE {
+        let x: view Cond = of.conds[k]
+        k = x.up
+        let .Container(list) = x.need else { continue }
+        s.asked = true
+        let fits = false
+        for one in list { if !fits && c.fits_in(one.0, one.1, d, if part is .None { box_around(d, id) } else { id }, s) { fits = true } }
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn Stylist.fits_in(c: Stylist, name: str, ask: Option<Test>, d: float.dom.Doc, from: u32, s: Styles) -> bool {
+    let (wide, tall) = if ask is .Some(t) { t.axes() } else { (false, false) }
+    let at = from
+    while at != float.dom.NIL {
+        let st = s.list[s.of[at]]
+        let named = name.is_empty() || (st.called != NONE && has_word(s.extras.texts[st.called], name))
+        if named && (!wide || st.holds > 0) && (!tall || st.holds == 2) {
+            let .Some(t) = ask else { return true }
+            let looks: Vec<(str, str)> = []
+            let wanted: Vec<str> = []
+            t.looks_at(mut wanted)
+            for w in wanted { if s.var_of(st.vars, w) is .Some(v) { looks.push((w.clone(), show_toks(v))) } }
+            let u = Units { em: st.font_size, rem: if s.list.len() > 1 { s.list[1].font_size } else { 16.0 }, vw: c.screen.width, vh: c.screen.height }
+            return t.holds(Asked { screen: c.screen, room: .Some(s.rooms.lookup(at) ?? Room {}), u }, looks) == 1
+        }
+        at = box_around(d, at)
     }
     false
 }
 
-/// Replaces each `var()`, or answers `.None` when one has neither a value nor a fallback.
-fn Styles.substitute(s: Styles, t: Vec<Tok>, vars: u32, depth: u64) -> Option<Vec<Tok>> {
-    if depth > 16 { return .None }
+fn uses_var(t: Vec<Tok>) -> bool { is_loose(t) }
+
+/// The value of a custom property for whoever has these.
+fn Styles.var_of(s: Styles, vars: u32, name: str) -> Option<Vec<Tok>> {
+    let at = vars
+    while at != NONE {
+        if s.vars[at].at.lookup(name) is .Some(i) { return s.vars[at].values[i].clone() }
+        at = s.vars[at].up
+    }
+    .None
+}
+
+/// A custom property as text.
+fn Styles.var_text(s: Styles, vars: u32, name: str) -> str {
+    let at = vars
+    while at != NONE {
+        if s.vars[at].at.lookup(name) is .Some(i) {
+            if s.vars[at].values[i] is .Some(v) { return if s.vars[at].texts[i].is_empty() { show_toks(v) } else { s.vars[at].texts[i].clone() } }
+            return ""
+        }
+        at = s.vars[at].up
+    }
+    ""
+}
+
+/// Every custom property that has a value here.
+pub fn Styles.var_names(s: Styles, vars: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let gone: Vec<str> = []
+    let at = vars
+    while at != NONE {
+        for k in s.vars[at].at.keys() {
+            if out.contains(k) || gone.contains(k) { continue }
+            if s.vars[at].values[s.vars[at].at.lookup(k) ?? 0] is .Some { out.push(k.clone()) } else { gone.push(k.clone()) }
+        }
+        at = s.vars[at].up
+    }
+    out
+}
+
+/// Replaces what is only known on an element, or answers `.None` when something has neither a value nor a fallback.
+fn Styles.substitute(s: Styles, t: Vec<Tok>, vars: u32, d: float.dom.Doc, id: u32) -> Option<Vec<Tok>> { let w = Work {}; s.fill(t, vars, d, id, mut w, 0) }
+
+priv fn Styles.fill(s: Styles, t: Vec<Tok>, vars: u32, d: float.dom.Doc, id: u32, mut w: Work, depth: u64) -> Option<Vec<Tok>> {
+    if depth > 200 { return .None }
     let out: Vec<Tok> = []
     let i: u64 = 0
     while i < t.len() {
-        if t[i] is .Func(f) && f == "var" {
-            let end = skip_value(t, i)
-            let args = inside(t.view_of()[i..end])
-            let comma: u64 = 0
-            while comma < args.len() && !(args[comma] is .Comma) { comma += 1 }
-            let found: Option<Vec<Tok>> = .None
-            if args.len() > 0 && args[0] is .Ident(name) && vars != NONE {
-                let env: view Vars = s.vars[vars]
-                for k in 0..env.names.len() {
-                    if env.names[k] == name { found = s.substitute(env.values[k], vars, depth + 1) }
-                }
+        let call = if t[i] is .Func(f) { match f { "var" | "env" | "attr" => f.clone(), _ => "" } } else { "" }
+        if call.is_empty() { out.push(t[i].clone()); i += 1; continue }
+        let end = skip_value(t, i)
+        let args = inside(t.view_of()[i..end])
+        let comma: u64 = 0
+        while comma < args.len() && !(args[comma] is .Comma) { comma = skip_value(args, comma) }
+        let found: Option<Vec<Tok>> = .None
+        if args.len() > 0 && args[0] is .Ident(name) {
+            if call == "var" { found = s.look_up_var(name, vars, d, id, mut w, depth) }
+            if call == "env" && (name.starts_with("safe-area-inset-") || name.starts_with("titlebar-area-") || name.starts_with("keyboard-inset-")) { found = .Some([Tok.Dim { n: 0.0, unit: "px" }]) }
+            if call == "attr" && id != float.dom.NIL {
+                let kind = trimmed(args.view_of()[1..comma])
+                if d.attr(id, name) is .Some(v) { found = read_attr(v.to_owned(), kind) } else if comma >= args.len() && kind.len() == 0 { found = .Some([Tok.Str("")]) }
             }
-            if found is .None && comma < args.len() {
-                found = s.substitute(trimmed(args.view_of()[comma + 1..]), vars, depth + 1)
-            }
-            let .Some(v) = found else { return .None }
-            for x in v { out.push(x.clone()) }
-            i = end
-        } else {
-            out.push(t[i].clone())
-            i += 1
         }
+        if found is .None && comma < args.len() { found = s.fill(trimmed(args.view_of()[comma + 1..]), vars, d, id, mut w, depth + 1) }
+        let .Some(v) = found else { return .None }
+        if out.len() + v.len() > 200000 { return .None }
+        // Two names next to each other must not become one.
+        for x in v { out.push(x.clone()) }
+        i = end
     }
     .Some(out)
 }
 
-priv fn Styles.define(mut s: Styles, from: u32, names: Vec<str>, values: Vec<Vec<Tok>>) -> u32 {
-    let env = if from == NONE { Vars { names: [], values: [] } } else { Vars { names: s.vars[from].names.clone(), values: s.vars[from].values.clone() } }
-    for i in 0..names.len() {
-        let at = env.names.len()
-        for k in 0..env.names.len() { if env.names[k] == names[i] { at = k } }
-        match keyword(values[i]) {
-            "inherit" | "unset" | "revert" | "revert-layer" => { continue },
-            // `initial` is no value at all, which leaves `var()` its fallback.
-            "initial" => {
-                if at < env.names.len() { env.names[at] = "" }
-                continue
-            },
-            _ => {},
+/// An attribute as a value of some kind.
+priv fn read_attr(v: str, kind: Vec<Tok>) -> Option<Vec<Tok>> {
+    if kind.len() == 0 || keyword(kind) == "raw-string" { return .Some([Tok.Str(v.clone())]) }
+    let t = trimmed(tokenize(v))
+    if is_loose(t) { return .None }
+    if kind[0] is .Func(f) && f == "type" {
+        let what = inside(kind)
+        if what.len() == 1 && what[0] is .Delim(c) && c == '*' { return .Some(t) }
+        let name = ""
+        for x in what { if x is .Ident(n) { name = n.clone() } }
+        if fit_kind(name, 0.0 - HUGE, HUGE, [], t, 0, .None) is .Some(r) { if r.0 == t.len() { return .Some(t) } }
+        return .None
+    }
+    let unit = if kind[0] is .Delim(c) && c == '%' { "%" } else { keyword(kind) }
+    if t.len() == 1 && t[0] is .Num(n) { return .Some([if unit == "%" { Tok.Pct(n) } else if unit == "number" { .Num(n) } else { .Dim { n, unit } }]) }
+    .None
+}
+
+priv fn Styles.look_up_var(s: Styles, name: str, vars: u32, d: float.dom.Doc, id: u32, mut w: Work, depth: u64) -> Option<Vec<Tok>> {
+    for k in 0..w.names.len() {
+        if w.names[k] != name { continue }
+        if w.state[k] == 2 { return w.out[k].clone() }
+        if w.state[k] == 1 {
+            // Everything from there to here needs itself, and so is nothing.
+            let on = false
+            for q in w.stack { if q == k { on = true }; if on { w.looped[q] = true } }
+            return .None
         }
-        if at < env.names.len() {
-            env.values[at] = values[i].clone()
-        } else {
-            env.names.push(names[i].clone())
-            env.values.push(values[i].clone())
+        s.work_out(k, vars, d, id, mut w, depth + 1)
+        return w.out[k].clone()
+    }
+    s.var_of(vars, name)
+}
+
+priv fn Styles.work_out(s: Styles, k: u64, vars: u32, d: float.dom.Doc, id: u32, mut w: Work, depth: u64) {
+    if w.state[k] != 0 { return }
+    w.state[k] = 1
+    w.stack.push(k)
+    let raw = w.raw[k].clone()
+    let v = if is_loose(raw) { s.fill(raw, vars, d, id, mut w, depth) } else { Option<Vec<Tok>>.Some(raw) }
+    let _ = w.stack.pop() ?? 0
+    w.out[k] = if w.looped[k] || w.looped[k] { Option<Vec<Tok>>.None } else { v }
+    w.state[k] = 2
+}
+
+/// Works out the custom properties of an element from what is said about them, answering the new set.
+priv fn Stylist.define(c: Stylist, from: u32, decls: Vec<Decl>, d: float.dom.Doc, id: u32, place: Place, mut s: Styles) -> u32 {
+    let w = Work {}
+    let texts: Vec<str> = []
+    let n = decls.len()
+    let seen: Set<str> = Set.new()
+    while n > 0 {
+        n -= 1
+        let x: view Decl = decls[n]
+        if !x.prop.starts_with("--") || seen.contains(x.prop) { continue }
+        // What takes itself back leaves the word to what is weaker.
+        let at = n
+        let gone: Vec<u32> = []
+        let rules: Vec<u32> = []
+        let author = true
+        loop {
+            let y: view Decl = decls[at]
+            let k = if y.prop == x.prop && !gone.contains(y.level) && !rules.contains(y.by) && (author || y.level == 0) { keyword(y.value) } else { "-" }
+            if k == "revert" { author = false } else if k == "revert-layer" { gone.push(y.level) } else if k == "revert-rule" { rules.push(y.by) } else if k != "-" { break }
+            if at == 0 { at = decls.len(); break }
+            at -= 1
         }
+        seen.insert(x.prop.clone())
+        if at == decls.len() { continue }
+        let y: view Decl = decls[at]
+        let known = c.known_at.lookup(x.prop)
+        let down = if known is .Some(k) { c.known[k].inherits } else { true }
+        let start: Option<Vec<Tok>> = if known is .Some(k) { c.known[k].start.clone() } else { .None }
+        let k = keyword(y.value)
+        if k == "unset" || k == "inherit" {
+            if down { continue }
+            if k == "inherit" { start = s.var_of(from, x.prop) }
+        }
+        w.names.push(x.prop.clone())
+        w.looped.push(false)
+        w.stack = []
+        if k == "initial" || k == "unset" || k == "inherit" { w.raw.push([]); w.state.push(2); w.out.push(start); texts.push("") } else { w.raw.push(y.value.clone()); w.state.push(0); w.out.push(.None); texts.push(if is_loose(y.value) { "" } else { y.text.clone() }) }
+    }
+    // Those that stay with the element around start over.
+    let base = from
+    if from != NONE && s.vars[from].own {
+        let env = Vars { up: from }
+        for k in c.known { if !k.inherits { env.at.insert(k.name.clone(), env.values.len()); env.values.push(k.start.clone()); env.texts.push("") } }
+        s.vars.push(move env)
+        base = (s.vars.len() - 1).to_u32()
+    }
+    if w.names.len() == 0 { return base }
+    let env = Vars { up: base }
+    for i in 0..w.names.len() {
+        w.stack = []
+        s.work_out(i, base, d, id, mut w, 0)
+        let v = w.out[i].clone()
+        let text = texts[i].clone()
+        if c.known_at.lookup(w.names[i]) is .Some(k) {
+            let r: view Known = c.known[k]
+            if !r.inherits { env.own = true }
+            if r.form is .Some(f) && v is .Some(t) {
+                text = ""
+                v = if wide(keyword(t)) { .None } else { s.grammar.read_as(f, t, .Some(place)) }
+            }
+            // What can't be is as if nothing had been said.
+            if v is .None { v = if r.inherits { s.var_of(base, w.names[i]) } else { r.start.clone() } }
+        }
+        env.at.insert(w.names[i].clone(), env.values.len())
+        env.values.push(v)
+        env.texts.push(text)
     }
     s.vars.push(move env)
     (s.vars.len() - 1).to_u32()
 }
 
-pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Screen) -> Styles { Stylist.new(sheets, screen).compute(d, scene, Styles {}, false, []) }
+pub fn compute(d: float.dom.Doc, sheets: Vec<Sheet>, scene: Scene, screen: Screen) -> Styles { let g = Grammar.new(); Stylist.new(sheets, screen, mut g).compute(d, scene, Styles { grammar: move g }, false, []) }
+
+/// Reads a stylesheet, or finds what became of the same text before.
+pub fn Grammar.sheet(mut g: Grammar, src: str, trusted: bool) -> Sheet {
+    if g.sheets.get_view(src) is .Some(s) { return s.to_owned() }
+    let s = Sheet { trusted }
+    s.add(mut g, src)
+    if g.sheets.len() > 300 { g.sheets = Map.new() }
+    g.sheets.insert(src.clone(), s.clone())
+    s
+}
 
 /// Collects and indexes rules, ready to style a document again and again.
-pub fn Stylist.new(sheets: Vec<Sheet>, screen: Screen) -> Stylist {
-    let ua = Sheet {}
-    ua.add(DEFAULTS, screen)
-    let kept: Map<str, bool> = Map.new()
-    let names: Vec<str> = []
-    let values: Vec<Vec<Tok>> = []
-    let fonts: Vec<FontFace> = []
-    for sheet in sheets {
-        for f in sheet.fonts { fonts.push(f.clone()) }
-        for p in sheet.properties {
-            if !p.inherits { let _ = kept.insert(p.name.clone(), true) }
-            if p.value.len() > 0 {
-                names.push(p.name.clone())
-                values.push(p.value.clone())
-            }
+pub fn Stylist.new(sheets: Vec<Sheet>, screen: Screen, mut g: Grammar) -> Stylist {
+    let ua = Scope.of([g.sheet(DEFAULTS, true)], screen)
+    let page = Scope.of(sheets, screen)
+    let c = Stylist { fonts: page.fonts.clone(), scopes: [], ua, screen }
+    let ranks: Vec<u32> = []
+    for p in page.properties {
+        let form: Option<Form> = if p.syntax == "*" { .None } else { g.custom_form(p.syntax) }
+        let start: Option<Vec<Tok>> = p.value.clone()
+        if form is .Some(f) && start is .Some(v) { start = g.read_as(f, v, .Some(Place { u: Units { vw: screen.width, vh: screen.height } })) }
+        let x = Known { name: p.name.clone(), form, inherits: p.inherits, start }
+        if c.known_at.lookup(p.name) is .Some(k) {
+            if ranks[k] <= p.layer { c.known[k] = x; ranks[k] = p.layer }
+        } else {
+            c.known_at.insert(p.name.clone(), c.known.len())
+            c.known.push(x)
+            ranks.push(p.layer)
         }
     }
-    Stylist { scopes: [Scope.of(sheets)], ua_index: Index.of(ua.rules), ua: move ua.rules, screen, kept: move kept, names: move names, values: move values, fonts: move fonts }
+    c.scopes.push(move page)
+    c
+}
+
+/// Registers a custom property from a script, which counts more than any `@property`.
+pub fn Stylist.register(mut c: Stylist, p: Property, mut g: Grammar) {
+    let form: Option<Form> = if p.syntax == "*" { .None } else { g.custom_form(p.syntax) }
+    let start: Option<Vec<Tok>> = p.value.clone()
+    if form is .Some(f) && start is .Some(v) { start = g.read_as(f, v, .Some(Place { u: Units { vw: c.screen.width, vh: c.screen.height } })) }
+    let x = Known { name: p.name.clone(), form, inherits: p.inherits, start }
+    if c.known_at.lookup(p.name) is .Some(k) { c.known[k] = x } else { c.known_at.insert(p.name.clone(), c.known.len()); c.known.push(x) }
+}
+
+/// What every element starts from.
+priv fn Stylist.ground(c: Stylist, mut s: Styles) -> Style {
+    let base = Style { display: .Block }
+    let env = Vars {}
+    for k in c.known { if k.start is .Some { env.at.insert(k.name.clone(), env.values.len()); env.values.push(k.start.clone()); env.texts.push("") } }
+    if env.values.len() > 0 { s.vars.push(move env); base.vars = (s.vars.len() - 1).to_u32() }
+    base
 }
 
 /// Adds the rules of a shadow tree, answering their number for `share`.
 pub fn Stylist.add_scope(mut c: Stylist, sheets: Vec<Sheet>) -> u64 {
-    c.scopes.push(Scope.of(sheets))
+    c.scopes.push(Scope.of(sheets, c.screen))
     c.scopes.len() - 1
 }
 
@@ -413,8 +776,7 @@ pub fn Stylist.all_fonts(c: Stylist) -> Vec<FontFace> {
 
 /// Styles a document in a frame. What it paints behind everything goes to the frame.
 priv fn Stylist.frame(c: Stylist, d: float.dom.Doc, scene: Scene, doc: u32, frame: u32, mut s: Styles) {
-    let base = Style { display: .Block }
-    if c.names.len() > 0 { base.vars = s.define(NONE, c.names, c.values) }
+    let base = c.ground(mut s)
     let kid = d.nodes[doc].first
     while kid != float.dom.NIL {
         if d.nodes[kid].kind is .Element {
@@ -441,9 +803,9 @@ priv fn Stylist.frame(c: Stylist, d: float.dom.Doc, scene: Scene, doc: u32, fram
 /// What a change to an attribute can matter to: 0 for nothing else, 1 for what is in the element, 2 for
 /// all that is beside it too, and 3 for the whole page.
 pub fn Stylist.touched_by(c: Stylist, name: str) -> u8 {
-    let far = c.ua_index.far
-    let beside = c.ua_index.beside
-    let styled = c.ua_index.styled
+    let far = c.ua.index.far
+    let beside = c.ua.index.beside
+    let styled = c.ua.index.styled
     for s in c.scopes { far = far || s.index.far; beside = beside || s.index.beside; styled = styled || s.index.styled }
     for f in c.frames {
         let inner = f.1.touched_by(name)
@@ -460,8 +822,10 @@ pub fn Stylist.touched_by(c: Stylist, name: str) -> u8 {
 /// Works out every style, given those from before, which changes set out from. `steady` promises
 /// that the same rules still apply, except in the trees of `stale`.
 pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene, move old: Styles, steady: bool, stale: Vec<u32>) -> Styles {
-    let Styles { list, of, before, after, extras, motions, found, .. } = move old
-    let s = Styles { motions: move motions, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras }, steady }
+    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, .. } = move old
+    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras }, steady }
+    if s.grammar.list.len() == 0 { s.grammar = Grammar.new() }
+    if s.inline.len() > 5000 { s.inline = Map.new() }
     if s.steady {
         s.found = move found
         let roots: Set<u32> = Set.new()
@@ -484,8 +848,7 @@ pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene, move old: Sty
     for i in 0..s.motions.list.len() { s.motions.list[i].met = false }
     s.of = Vec.filled<u32>(d.nodes.len(), 0)
     s.list.push(Style { display: .Block })
-    let base = Style { display: .Block }
-    if c.names.len() > 0 { base.vars = s.define(NONE, c.names, c.values) }
+    let base = c.ground(mut s)
     let kid = d.nodes[float.dom.ROOT].first
     while kid != float.dom.NIL {
         if d.nodes[kid].kind is .Element { c.element(d, scene, kid, base, 16.0, mut s, 0) }
@@ -508,51 +871,125 @@ pub struct Stylist {
     /// The documents in frames.
     frames: Vec<(u32, Stylist)> = []
     framed: bool = false
-    ua: Vec<Rule>
-    ua_index: Index
+    ua: Scope
     screen: Screen
-    /// Custom properties that aren't inherited, and the values the registered ones start with.
-    kept: Map<str, bool>
-    names: Vec<str>
-    values: Vec<Vec<Tok>>
+    /// Custom properties that have been registered.
+    known: Vec<Known> = []
+    known_at: Map<str, u64> = Map.new()
     pub fonts: Vec<FontFace>
 }
 
-/// Copies the declarations of `hits` that are, or aren't, important.
-priv fn gather(rules: Vec<Rule>, hits: Vec<Hit>, important: bool, mut out: Vec<Decl>) {
-    for h in hits {
-        for x in rules[h.rule].decls {
-            if x.important == important { out.push(x.clone()) }
+/// The longhands of a property, or itself.
+fn Grammar.longhands(g: Grammar, prop: str) -> Vec<str> {
+    let .Some(k) = g.find(prop) else { return [] }
+    if g.list[k].how.is_empty() { return [g.list[k].name.clone()] }
+    if g.list[k].how == "all" { return [e.name.clone() for e in g.list if e.how.is_empty() && e.other.is_empty() && !e.name.starts_with("<") && e.name != "direction" && e.name != "unicode-bidi"] }
+    g.list[k].longs.clone()
+}
+
+fn Grammar.inherits(g: Grammar, prop: str) -> bool { if g.find(prop) is .Some(k) { g.list[k].inherited } else { false } }
+
+/// The value that wins for a plain property, which can still be one of the words that every property knows.
+fn Styles.winner(mut s: Styles, decls: Vec<Decl>, prop: str, vars: u32, d: float.dom.Doc, id: u32) -> Option<Vec<Tok>> {
+    let gone: Vec<u32> = []
+    let rules: Vec<u32> = []
+    let author = true
+    let n = decls.len()
+    while n > 0 {
+        n -= 1
+        let x: view Decl = decls[n]
+        let own = x.prop == prop
+        if !own && !s.grammar.holds(x.prop, prop) { continue }
+        if (!author && x.level != 0) || gone.contains(x.level) || rules.contains(x.by) { continue }
+        let v = x.value.clone()
+        if is_loose(v) { if s.substitute(v, vars, d, id) is .Some(y) { v = trimmed(y) } else { return .Some([.Ident("unset")]) } }
+        match keyword(v) {
+            "revert" => { author = false; continue },
+            "revert-layer" => { gone.push(x.level); continue },
+            "revert-rule" => { rules.push(x.by); continue },
+            "initial" | "inherit" | "unset" => return .Some(v),
+            _ => {},
         }
+        if own { return .Some(v) }
+        // Without a value that can be, a value that was only known now is no value.
+        if s.grammar.spread(x.prop, v) is .Some(l) { for b in l { if b.prop == prop { return .Some(b.value.clone()) } } }
+        if is_loose(x.value) { return .Some([.Ident("unset")]) }
+    }
+    .None
+}
+
+/// Whether a shorthand has something to say about a property.
+fn Grammar.holds(g: Grammar, short: str, prop: str) -> bool {
+    let .Some(k) = g.find(short) else { return false }
+    if g.list[k].how.is_empty() { return g.list[k].name == prop }
+    if g.list[k].how == "all" { return prop != "direction" && prop != "unicode-bidi" && !prop.starts_with("--") }
+    g.list[k].longs.contains(prop)
+}
+
+/// Turns what is said about an element into what `Style` can apply, in order.
+priv fn Styles.ready(mut s: Styles, decls: Vec<Decl>, vars: u32, d: float.dom.Doc, id: u32) -> Vec<Decl> {
+    let back = false
+    for x in decls { if x.prop == "all" { back = true }; if x.value.len() == 1 && x.value[0] is .Ident(w) && w.starts_with("revert") { back = true } }
+    let out: Vec<Decl> = []
+    if back {
+        // Something takes itself back, so every property has to be looked at on its own.
+        let done: Set<str> = Set.new()
+        for x in decls {
+            for p in s.grammar.longhands(x.prop) {
+                if done.contains(p) { continue }
+                done.insert(p.clone())
+                if s.winner(decls, p, vars, d, id) is .Some(v) { s.put_ready(p, v, x.important, mut out) }
+            }
+        }
+        return out
+    }
+    for x in decls {
+        if x.prop.starts_with("--") { continue }
+        if is_loose(x.value) {
+            if s.substitute(x.value, vars, d, id) is .Some(v) { s.put_ready(x.prop, trimmed(v), x.important, mut out) } else { s.put_ready(x.prop, [.Ident("unset")], x.important, mut out) }
+        } else { s.put_ready(x.prop, x.value, x.important, mut out) }
+    }
+    out
+}
+
+fn Styles.put_ready(mut s: Styles, prop: str, v: Vec<Tok>, important: bool, mut out: Vec<Decl>) {
+    let k = if v.len() == 1 && v[0] is .Ident { keyword(v) } else { "" }
+    if !wide(k) { out.push(Decl { prop: prop.clone(), value: v.clone(), important }); return }
+    for p in s.grammar.longhands(prop) {
+        let down = k == "inherit" || (k != "initial" && s.grammar.inherits(p))
+        out.push(Decl { prop: p.clone(), value: if down { [.Ident("inherit")] } else { s.grammar.start(p) }, important })
     }
 }
 
-priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style, scope: u64) -> Style {
-    let names: Vec<str> = []
-    let values: Vec<Vec<Tok>> = []
-    for x in decls {
-        if x.prop.starts_with("--") {
-            names.push(x.prop.clone())
-            values.push(x.value.clone())
+fn Stylist.units(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, em: f64, rem: f64, mut s: Styles) -> Units {
+    let u = Units { em, rem, vw: c.screen.width, vh: c.screen.height }
+    if s.rooms.len() == 0 { return u }
+    let at = if part is .None { box_around(d, id) } else { id }
+    while at != float.dom.NIL && (u.cw < 0.0 || u.ch_box < 0.0) {
+        let st = s.list[s.of[at]]
+        if st.holds > 0 && s.rooms.lookup(at) is .Some(r) {
+            if u.cw < 0.0 && r.w is .Some(w) { u.cw = w }
+            if st.holds == 2 && u.ch_box < 0.0 && r.h is .Some(h) { u.ch_box = h }
         }
+        at = box_around(d, at)
     }
-    if st.vars != NONE && s.vars[st.vars].own { st.vars = c.disown(st.vars, mut s) }
-    if names.len() > 0 {
-        st.vars = s.define(st.vars, names, values)
-        for n in names { if c.kept.contains(n) { s.vars[st.vars].own = true } }
-    }
-    let ready: Vec<Decl> = []
-    for x in decls {
-        if x.prop.starts_with("--") { continue }
-        if uses_var(x.value) {
-            if s.substitute(x.value, st.vars, 0) is .Some(v) { ready.push(Decl { prop: x.prop.clone(), value: trimmed(v) }) }
-        } else {
-            ready.push(x.clone())
-        }
-    }
-    let u = Units { em: parent.font_size, rem, vw: c.screen.width, vh: c.screen.height }
+    u
+}
+
+priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style, scope: u64, d: float.dom.Doc, id: u32, part: Pseudo) -> Style {
+    let u = c.units(d, id, part, parent.font_size, rem, mut s)
+    let from = st.vars
+    let marks = s.vars.len()
+    st.vars = c.define(from, decls, d, id, Place { u }, mut s)
+    let ready = s.ready(decls, st.vars, d, id)
     s.extras.begin()
     for x in ready { let _ = st.apply_font(x.prop, x.value, parent, u, mut s.extras) }
+    if c.known.len() > 0 && st.vars != from && st.font_size != parent.font_size {
+        // Lengths in registered properties go by the element's own font.
+        s.vars.truncate(marks)
+        st.vars = c.define(from, decls, d, id, Place { u: Units { em: st.font_size, ..u } }, mut s)
+        ready = s.ready(decls, st.vars, d, id)
+    }
     for x in ready {
         match x.prop {
             "font-size" | "font" | "color" => {},
@@ -562,26 +999,10 @@ priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, m
     st
 }
 
-/// Resets the custom properties an element's children don't get to see.
-priv fn Stylist.disown(c: Stylist, vars: u32, mut s: Styles) -> u32 {
-    let names: Vec<str> = []
-    let values: Vec<Vec<Tok>> = []
-    for i in 0..s.vars[vars].names.len() {
-        let n = s.vars[vars].names[i].clone()
-        if c.kept.contains(n) {
-            for k in 0..c.names.len() { if c.names[k] == n { values.push(c.values[k].clone()); names.push(n.clone()); break } }
-        } else {
-            names.push(move n)
-            values.push(s.vars[vars].values[i].clone())
-        }
-    }
-    s.define(NONE, names, values)
-}
-
 /// The steps of an animation that a tree or the document around it knows.
 fn Stylist.keys_of(c: Stylist, name: str, scope: u64) -> Option<Vec<Key>> {
-    if c.scopes[scope].frames.get_view(name) is .Some(k) { return .Some(k.to_owned()) }
-    if scope != 0 && c.scopes[0].frames.get_view(name) is .Some(k) { return .Some(k.to_owned()) }
+    if c.scopes[scope].frames.get_view(name) is .Some(k) { return .Some(k.1.clone()) }
+    if scope != 0 && c.scopes[0].frames.get_view(name) is .Some(k) { return .Some(k.1.clone()) }
     .None
 }
 
@@ -655,19 +1076,22 @@ priv struct Found {
     page: Vec<(u64, Vec<Hit>)> = []
 }
 
-priv fn Stylist.look_up(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64) -> Found { Found { ua: c.ua_index.find(c.ua, d, scene, id, part), page: c.find(d, scene, id, part, scope) } }
+priv fn Stylist.look_up(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64) -> Found { Found { ua: c.ua.find(d, scene, id, part), page: c.find(d, scene, id, part, scope) } }
+
+priv fn Stylist.pour_own(c: Stylist, hits: Vec<Hit>, important: bool, mut out: Vec<Decl>) {
+    for h in hits { for x in c.ua.rules[h.rule].decls { if x.important == important { out.push(x.clone()) } } }
+}
 
 /// Everything said about an element, what counts more coming later.
-fn Stylist.said(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64) -> Vec<Decl> { c.gathered(d, id, part, c.look_up(d, scene, id, part, scope)) }
-
-priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f: Found) -> Vec<Decl> {
+priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f: Found, mut s: Styles) -> Vec<Decl> {
     let decls: Vec<Decl> = []
-    gather(c.ua, f.ua, false, mut decls)
+    c.pour_own(f.ua, false, mut decls)
     if !(part is .None) {
-        c.pour(f.page, false, mut decls)
-        c.pour(f.page, true, mut decls)
+        c.pour(d, id, part, f.page, false, mut s, mut decls)
+        c.pour(d, id, part, f.page, true, mut s, mut decls)
         return decls
     }
+    let from = decls.len()
     if d.nodes[id].ns is .Html { hints(d, id, mut decls) }
     if d.nodes[id].ns is .Svg {
         for a in d.nodes[id].attrs {
@@ -677,32 +1101,38 @@ priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f:
             decls.push(Decl { prop: a.name.clone(), value: trimmed(value) })
         }
     }
-    c.pour(f.page, false, mut decls)
+    for i in from..decls.len() { decls[i].level = 1 }
+    c.pour(d, id, part, f.page, false, mut s, mut decls)
     let inline: Vec<Decl> = []
     if !(d.bare.len() > 0 && d.bare.contains(id)) && d.attr(id, "style") is .Some(v) {
         let src: str = v.to_owned()
-        inline = parse_decls(src)
+        let known = s.inline.contains(src)
+        if known { if s.inline.get_view(src) is .Some(l) { inline = l.to_owned() } } else {
+            inline = parse_decls(mut s.grammar, src)
+            for i in 0..inline.len() { inline[i].level = 2; inline[i].by = 2 }
+            s.inline.insert(src, inline.clone())
+        }
         for x in inline { if !x.important { decls.push(x.clone()) } }
     }
-    c.pour(f.page, true, mut decls)
+    c.pour(d, id, part, f.page, true, mut s, mut decls)
     for x in inline { if x.important { decls.push(x.clone()) } }
-    gather(c.ua, f.ua, true, mut decls)
+    c.pour_own(f.ua, true, mut decls)
     decls
 }
 
 /// The same, but remembering the rules, or going by those remembered.
-priv fn Stylist.recall(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64, mut s: Styles) -> Vec<Decl> {
+fn Stylist.recall(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64, mut s: Styles) -> Vec<Decl> {
     let at = id.to_u64() * 3 + (match part { .Before => 1, .After => 2, _ => 0 })
-    if s.steady && at < s.found.len() && s.found[at] is .Some(f) { return c.gathered(d, id, part, f) }
+    if s.steady && at < s.found.len() && s.found[at] is .Some(f) { let known = f.clone(); return c.gathered(d, id, part, known, mut s) }
     let f = c.look_up(d, scene, id, part, scope)
-    let out = c.gathered(d, id, part, f)
+    let out = c.gathered(d, id, part, f, mut s)
     if at < s.found.len() { s.found[at] = .Some(move f) }
     out
 }
 
 priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, parent: Style, rem: f64, mut s: Styles, scope: u64) {
     let decls = c.recall(d, scene, id, .None, scope, mut s)
-    let st = c.resolve(decls, parent, rem, mut s, parent.inherit(), scope)
+    let st = c.resolve(decls, parent, rem, mut s, parent.inherit(), scope, d, id, .None)
     let is_root = d.nodes[d.nodes[id].parent].kind is .Document
     if is_root || st.position is .Absolute | .Fixed || !(st.float is .None) || parent.display is .Flex | .InlineFlex | .Grid | .InlineGrid {
         if !(is_root && st.display is .None) { st.display = blockify(st.display) }
@@ -753,7 +1183,7 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
 priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, st: Style, rem: f64, pseudo: Pseudo, mut s: Styles, scope: u64) {
     let own = c.recall(d, scene, id, pseudo, scope, mut s)
     if own.len() == 0 { return }
-    let made = c.resolve(own, st, rem, mut s, st.inherit(), scope)
+    let made = c.resolve(own, st, rem, mut s, st.inherit(), scope, d, id, pseudo)
     if made.generated == NONE || made.display is .None {
         s.extras.counting = []
         return
@@ -866,8 +1296,9 @@ priv fn legacy_color(v: str) -> str {
 /// The style of the element with an id, for tests.
 priv fn style_of(page: str, sheet: str, id: str) -> Style {
     let d = float.html.parse(page, false)
+    let g = Grammar.new()
     let s = Sheet {}
-    s.add(sheet, Screen {})
+    s.add(mut g, sheet)
     let made = compute(d, [move s], Scene {}, Screen {})
     made.list[made.of[d.by_id(id)]]
 }
@@ -887,4 +1318,11 @@ test "the cascade" {
     assert t.width == .Len { px: 0.0, pct: 50.0 } && t.background == Rgba { r: 255 }
     assert t.display is .Table
     assert style_of(page, sheet, "c").display is .TableCell
+
+    let more = "@layer x, y; @layer y{.k{top:3px}} @layer x{.k{top:4px;left:1px!important}} @layer y{.k{left:2px!important}} #b{width:1px} p{width:revert-layer} @scope (.k) to (table) {p{margin:0} td{height:7px}} #a{--p:var(--q);--q:var(--p);--r:var(--p,3px);bottom:var(--r)}"
+    let a = style_of(page, more, "a")
+    assert a.inset[TOP] == px(1.0) && a.inset[LEFT] == px(5.0) && a.inset[BOTTOM] == px(3.0)
+    assert style_of(page, more, "b").width == px(1.0) && style_of(page, more, "b").margin[TOP] == px(0.0)
+    assert style_of(page, more, "c").height is .Auto
+    assert style_of(page, "p{all:initial} div{color:red}", "b").display is .Inline
 }

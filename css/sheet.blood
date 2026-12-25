@@ -1,4 +1,4 @@
-/// Stylesheets: rules, nesting, `@media`, `@supports` and `@layer`.
+/// Stylesheets: rules, nesting, and everything that begins with an `@`.
 namespace float.css
 
 @derive(Eq, Show)
@@ -6,36 +6,112 @@ pub struct Decl {
     pub prop: str
     pub value: Vec<Tok>
     pub important: bool = false
+    /// How a custom property, or a value that isn't known yet, was written.
+    pub text: str = ""
+    /// Which layer said so, 0 for Float itself, and which rule.
+    pub level: u32 = 0
+    pub by: u32 = 0
 }
 
 pub struct Rule {
     pub selectors: Vec<Selector>
     pub decls: Vec<Decl>
-    /// Position of the rule's `@layer`; rules outside any layer come after all of them.
-    pub layer: u64
+    /// Which of the sheet's layers it is in, or `NONE`.
+    pub layer: u32 = NONE
+    /// Which condition it needs, or `NONE`.
+    pub cond: u32 = NONE
+    /// Which `@scope` it is in, or `NONE`.
+    pub limit: u32 = NONE
 }
 
-/// The conditions `@media` asks about.
-@derive(Copy)
-pub struct Screen {
-    pub width: f64 = 1024.0
-    pub height: f64 = 768.0
+pub enum Need {
+    Media(Vec<Query>)
+    /// Any of these: a name, and what is asked of the container.
+    Container(Vec<(str, Option<Test>)>)
 }
 
+/// A condition and the one around it.
+pub struct Cond {
+    pub up: u32
+    pub need: Need
+}
+
+/// Where the rules of an `@scope` reach.
+pub struct Limit {
+    pub up: u32
+    /// Empty where the scope begins around the stylesheet.
+    pub start: Vec<Selector>
+    pub end: Vec<Selector>
+}
+
+pub struct Import {
+    pub url: str
+    pub media: Vec<Query>
+    pub layer: Option<str> = .None
+    /// How many layers were named before it.
+    pub after: u64 = 0
+    pub limit: Option<(Vec<Selector>, Vec<Selector>)> = .None
+}
+
+/// A parsed stylesheet. What it says about the window is still open.
 pub struct Sheet {
     pub rules: Vec<Rule> = []
-    pub imports: Vec<str> = []
-    pub layers: Vec<str> = []
-    pub fonts: Vec<FontFace> = []
+    pub imports: Vec<Import> = []
+    /// Full names, each with the condition it comes under.
+    pub layers: Vec<(str, u32)> = []
+    pub conds: Vec<Cond> = []
+    pub limits: Vec<Limit> = []
+    pub fonts: Vec<(FontFace, u32)> = []
     pub frames: Vec<Frames> = []
     pub properties: Vec<Property> = []
+    /// Taken at its word, as Float's own sheet is.
+    pub trusted: bool = false
+    /// The layer it was imported into, those that came before, and where its rules may reach.
+    pub within: str = ""
+    pub first: Vec<str> = []
+    pub limit: Option<(Vec<Selector>, Vec<Selector>)> = .None
+    /// The element that the sheet is in, for `@scope` without a start.
+    pub owner: u32 = float.dom.NIL
+    priv nameless: u64 = 0
 }
 
-pub const UNLAYERED: u64 = 0xfff
+pub fn Sheet.empty() -> Sheet { Sheet {} }
 
-pub fn Sheet.add(mut s: Sheet, src: str, screen: Screen) {
-    let t = tokenize(src)
-    s.block(t, [], screen, UNLAYERED)
+/// The text of a sheet in tokens, with where they are.
+priv struct Source {
+    t: Vec<Tok>
+    at: Vec<u32>
+    src: str
+}
+
+priv fn Source.text(s: Source, from: u64, to: u64) -> str {
+    let a = if from < s.at.len() { s.at[from].to_u64() } else { s.src.len() }
+    let b = if to < s.at.len() { s.at[to].to_u64() } else { s.src.len() }
+    let raw: [u8] = s.src
+    if a >= b { "" } else { std.text.from_utf8_lossy(raw[a..b]).trim().clone() }
+}
+
+/// The full name of one of its layers, when it is the `n`th sheet.
+pub fn Sheet.layer_name(s: Sheet, i: u64, n: u64) -> str { whole_name(s.within, s.layers[i].0, n) }
+
+/// Where rules are being read: what is around them.
+priv struct Around {
+    parent: Vec<Selector>
+    /// Declarations can stand here.
+    inner: bool
+    cond: u32 = NONE
+    limit: u32 = NONE
+    layer: u32 = NONE
+}
+
+priv fn Around.again(a: Around) -> Around { Around { parent: a.parent.clone(), inner: a.inner, cond: a.cond, limit: a.limit, layer: a.layer } }
+
+pub fn Sheet.add(mut s: Sheet, mut g: Grammar, src: str) {
+    let at: Vec<u32> = []
+    let t = tokenize_at(src, mut at)
+    let end = t.len()
+    let r = Source { t: move t, at: move at, src: src.clone() }
+    s.block(mut g, r, 0, end, Around { parent: [], inner: false })
 }
 
 /// Finds where the prelude at `i` stops: at a `{`, or at a `;` outside brackets.
@@ -55,12 +131,14 @@ priv fn is_decl(t: [Tok], i: u64) -> bool {
     if !(t[i] is .Ident) { return false }
     let colon = skip_space(t, i + 1)
     if colon >= t.len() || !(t[colon] is .Colon) { return false }
-    let end = prelude_end(t, i)
     if t[i] is .Ident(n) && n.starts_with("--") { return true }
+    let end = prelude_end(t, i)
     end >= t.len() || !(t[end] is .Open)
 }
 
-priv fn read_decl(t: [Tok], i: u64, mut out: Vec<Decl>) -> u64 {
+/// Reads the declaration at `i` of what goes up to `to`, answering where it ends.
+priv fn read_decl(mut g: Grammar, r: Source, i: u64, to: u64, trusted: bool, mut out: Vec<Decl>) -> u64 {
+    let t: [Tok] = r.t.view_of()[..to]
     let .Ident(raw) = t[i] else { return i + 1 }
     let custom = raw.starts_with("--")
     let colon = skip_space(t, i + 1)
@@ -69,31 +147,82 @@ priv fn read_decl(t: [Tok], i: u64, mut out: Vec<Decl>) -> u64 {
         if t[end] is .Close(c) && c == '}' { break }
         end = skip_value(t, end)
     }
-    let value = if colon + 1 <= end { trimmed(t[colon + 1..end]) } else { [] }
+    let a = skip_space(t, colon + 1)
+    let b = std.num.min(end, t.len())
+    while b > a && t[b - 1] is .Space { b -= 1 }
+    if a > b { a = b }
     let important = false
-    let n = value.len()
-    if n >= 2 && value[n - 1] is .Ident(w) && std.text.ascii_lower_str(w) == "important" {
-        let bang = n - 2
-        while bang > 0 && value[bang] is .Space { bang -= 1 }
-        if value[bang] is .Delim(c) && c == '!' {
+    if b >= a + 2 && t[b - 1] is .Ident(w) && same_word(w, "important") {
+        let bang = b - 2
+        while bang > a && t[bang] is .Space { bang -= 1 }
+        if t[bang] is .Delim(c) && c == '!' {
             important = true
-            value = trimmed(value[..bang])
+            b = bang
+            while b > a && t[b - 1] is .Space { b -= 1 }
         }
     }
     let prop = if custom { raw.clone() } else { std.text.ascii_lower_str(raw) }
-    if custom || value.len() > 0 { out.push(Decl { prop: move prop, value: move value, important }) }
+    let value = copy_toks(t[a..b])
+    if trusted { out.push(Decl { prop, value, important }); return end }
+    if g.admit(prop, value) is .Some(v) {
+        let text = if custom || is_loose(value) { r.text(a, b) } else { "" }
+        out.push(Decl { prop: if custom { prop } else { g.real_name(prop) }, value: v.clone(), important, text })
+    }
     end
 }
 
-/// Parses the contents of a `style` attribute.
-pub fn parse_decls(src: str) -> Vec<Decl> { read_decls(tokenize(src)) }
+/// A value as it is kept, if the property can have it. Shorthands stay as they were written.
+pub fn Grammar.admit(mut g: Grammar, prop: str, value: Vec<Tok>) -> Option<Vec<Tok>> {
+    // What is left unclosed, or closed without being open, is nothing anyone meant.
+    let depth: i64 = 0
+    for x in value {
+        if x is .Open | .Func { depth += 1 }
+        if x is .Close { depth -= 1; if depth < 0 { return .None } }
+        if x is .Delim(c) && c == '!' && depth == 0 { return .None }
+    }
+    if prop.starts_with("--") { return if prop.len() > 2 { .Some(value.clone()) } else { .None } }
+    if value.len() == 0 { return .None }
+    let k = g.find(std.text.ascii_lower_str(prop))?
+    if g.list[k].name.starts_with("<") { return .None }
+    let word = keyword(value)
+    if wide(word) { return .Some([.Ident(word)]) }
+    if is_loose(value) { return if loose_fits(value) { .Some(value.clone()) } else { .None } }
+    let name = g.list[k].name.clone()
+    if g.list[k].how.is_empty() { return g.read(name, value, .None) }
+    if g.spread(name, value) is .Some { .Some(value.clone()) } else { .None }
+}
 
-priv fn read_decls(t: [Tok]) -> Vec<Decl> {
-    let out: Vec<Decl> = []
+/// Whether every `var()` is one.
+priv fn loose_fits(t: [Tok]) -> bool {
     let i: u64 = 0
     while i < t.len() {
+        if t[i] is .Func(f) && f == "var" {
+            let a = inside(t[i..skip_value(t, i)])
+            if a.len() == 0 || !(a[0] is .Ident(n) && n.starts_with("--")) { return false }
+            let k = skip_space(a, 1)
+            if k < a.len() && !(a[k] is .Comma) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses the contents of a `style` attribute.
+pub fn parse_decls(mut g: Grammar, src: str) -> Vec<Decl> {
+    let at: Vec<u32> = []
+    let t = tokenize_at(src, mut at)
+    let end = t.len()
+    let r = Source { t: move t, at: move at, src: src.clone() }
+    read_decls(mut g, r, 0, end, false)
+}
+
+priv fn read_decls(mut g: Grammar, r: Source, from: u64, to: u64, trusted: bool) -> Vec<Decl> {
+    let t: [Tok] = r.t.view_of()[..to]
+    let out: Vec<Decl> = []
+    let i = from
+    while i < to {
         if is_decl(t, i) {
-            i = read_decl(t, i, mut out)
+            i = read_decl(mut g, r, i, to, trusted, mut out)
         } else {
             i = if t[i] is .Semi | .Space { i + 1 } else { std.num.max(prelude_end(t, i), i + 1) }
         }
@@ -101,250 +230,283 @@ priv fn read_decls(t: [Tok]) -> Vec<Decl> {
     out
 }
 
-/// Reads rules, and declarations too when `parent` says this is the inside of a style rule.
-priv fn Sheet.block(mut s: Sheet, t: [Tok], parent: Vec<Selector>, screen: Screen, layer: u64) {
-    let decls: Vec<Decl> = []
+/// The descriptors of `@font-face` and `@property`, which aren't properties: their names and values.
+priv fn descriptors(t: [Tok]) -> Vec<Decl> {
+    let out: Vec<Decl> = []
     let i: u64 = 0
     while i < t.len() {
-        if t[i] is .Space | .Semi | .Close {
-            i += 1
-            continue
+        if is_decl(t, i) && t[i] is .Ident(n) {
+            let colon = skip_space(t, i + 1)
+            let end = std.num.max(prelude_end(t, colon + 1), colon + 1)
+            out.push(Decl { prop: std.text.ascii_lower_str(n), value: trimmed(t[colon + 1..std.num.min(end, t.len())]) })
+            i = end
         }
-        if parent.len() > 0 && is_decl(t, i) {
-            i = read_decl(t, i, mut decls)
-            continue
-        }
-        let end = prelude_end(t, i)
-        let has_block = end < t.len() && t[end] is .Open
-        let stop = if has_block { skip_value(t, end) } else { std.num.max(end, i + 1) }
-        let body = if has_block { inside(t[end..stop]) } else { [] }
-        if t[i] is .At(name) {
-            let prelude = trimmed(t[i + 1..end])
-            match name {
-                "media" => { if media_matches(prelude, screen) { s.block(body, parent, screen, layer) } },
-                "supports" => { if supports(prelude) { s.block(body, parent, screen, layer) } },
-                "layer" => {
-                    if has_block {
-                        s.block(body, parent, screen, s.layer_named(layer_name(prelude)))
-                    } else {
-                        for part in split_commas(prelude) { let _ = s.layer_named(layer_name(part)) }
-                    }
-                },
-                "scope" | "container" => {},
-                "import" => {
-                    if prelude.len() > 0 && media_matches(trimmed(prelude.view_of()[skip_value(prelude, 0)..]), screen) {
-                        if prelude[0] is .Str(u) { s.imports.push(u.clone()) }
-                        if prelude[0] is .Url(u) { s.imports.push(u.clone()) }
-                        if prelude[0] is .Func(f) && f == "url" {
-                            let args = inside(prelude)
-                            if args.len() > 0 && args[0] is .Str(u) { s.imports.push(u.clone()) }
-                        }
-                    }
-                },
-                "font-face" => { if font_face(read_decls(body)) is .Some(f) { s.fonts.push(move f) } },
-                "keyframes" | "-webkit-keyframes" => {
-                    if prelude.len() > 0 {
-                        let what = if prelude.len() > 0 && prelude[0] is .Str(n) { n.clone() } else if prelude.len() > 0 && prelude[0] is .Ident(n) { n.clone() } else { "" }
-                        s.frames.push(Frames { name: move what, keys: read_keys(body) })
-                    }
-                },
-                "property" => {
-                    if prelude.len() > 0 && prelude[0] is .Ident(n) {
-                        let own = Property { name: n.clone() }
-                        for d in read_decls(body) {
-                            match d.prop { "inherits" => { own.inherits = keyword(d.value) == "true" }, "initial-value" => { own.value = d.value.clone() }, _ => {} }
-                        }
-                        s.properties.push(move own)
-                    }
-                },
-                _ => {},
-            }
-        } else if has_block {
-            if parse_selectors(trimmed(t[i..end]), parent, false, false) is .Some(list) {
-                // Declarations met so far come before the nested rule.
-                if decls.len() > 0 {
-                    s.rules.push(Rule { selectors: parent.clone(), decls: std.mem.replace(mut decls, []), layer })
-                }
-                s.block(body, list, screen, layer)
-            }
-        }
-        i = stop
-    }
-    if decls.len() > 0 { s.rules.push(Rule { selectors: parent.clone(), decls: move decls, layer }) }
-}
-
-priv fn layer_name(t: Vec<Tok>) -> str {
-    let out = ""
-    for x in t {
-        if x is .Ident(n) { out.push(n) }
-        if x is .Delim(c) && c == '.' { out.push(".") }
+        i += 1
     }
     out
 }
 
-priv fn Sheet.layer_named(mut s: Sheet, name: str) -> u64 {
-    if !name.is_empty() {
-        for i in 0..s.layers.len() {
-            if s.layers[i] == name { return i }
-        }
-    }
-    s.layers.push(name.clone())
-    std.num.min(s.layers.len() - 1, UNLAYERED - 1)
-}
-
-/// Assumes a tested property is supported unless it is one Float is known to lack.
-priv fn supports(t: Vec<Tok>) -> bool {
-    let i = skip_space(t, 0)
-    let result = true
-    let negate = false
-    let any = false
-    while i < t.len() {
-        let end = skip_value(t, i)
-        if t[i] is .Ident(w) {
-            if w == "not" { negate = !negate }
-            if w == "or" { any = true }
-        } else {
-            let body = inside(t.view_of()[i..end])
-            let ok = if t[i] is .Func(f) {
-                f == "selector"
-            } else if body.len() > 0 && body[0] is .Ident(p) {
-                knows(std.text.ascii_lower_str(p))
-            } else {
-                supports(body)
+/// Reads rules, and declarations too inside of a style rule.
+priv fn Sheet.block(mut s: Sheet, mut g: Grammar, r: Source, from: u64, to: u64, a: Around) {
+    let t: [Tok] = r.t.view_of()[..to]
+    let decls: Vec<Decl> = []
+    let i = from
+    // `@import` only counts before everything else.
+    let early = !a.inner && a.cond == NONE && a.layer == NONE && a.limit == NONE
+    while i < to {
+        if t[i] is .Space || (a.inner && t[i] is .Semi) { i += 1; continue }
+        if a.inner && t[i] is .Close { i += 1; continue }
+        if a.inner && is_decl(t, i) { i = read_decl(mut g, r, i, to, s.trusted, mut decls); continue }
+        let end = if a.inner || t[i] is .At { prelude_end(t, i) } else { rule_end(t, i) }
+        let has_block = end < to && t[end] is .Open
+        let stop = if has_block { skip_value(t, end) } else { std.num.max(end + 1, i + 1) }
+        let body = end + 1
+        let last = if has_block && stop > body && t[stop - 1] is .Close { stop - 1 } else { stop }
+        if t[i] is .At(name) {
+            let prelude = trimmed(t[i + 1..std.num.min(end, to)])
+            if name != "import" && name != "charset" && !(name == "layer" && !has_block) { early = false }
+            // What has to come before a nested block goes first.
+            if has_block && decls.len() > 0 { s.flush(a, std.mem.replace(mut decls, [])) }
+            s.at_rule(mut g, r, name, prelude, has_block, body, last, early, a)
+        } else if has_block {
+            early = false
+            if parse_selectors(trimmed(t[i..end]), a.parent, false, false) is .Some(list) {
+                if decls.len() > 0 { s.flush(a, std.mem.replace(mut decls, [])) }
+                let n = a.again()
+                n.parent = list.clone()
+                n.inner = true
+                s.block(mut g, r, body, last, n)
             }
-            if negate { ok = !ok }
-            negate = false
-            result = if any { result || ok } else { result && ok }
-            any = false
         }
-        i = skip_space(t, end)
+        i = stop
     }
-    result
+    if decls.len() > 0 { s.flush(a, decls) }
 }
 
-pub fn media_matches(t: Vec<Tok>, screen: Screen) -> bool {
-    if t.len() == 0 { return true }
-    for q in split_commas(t) {
-        if media_query(q, screen) { return true }
+/// At the top, a `;` doesn't end the start of a rule.
+priv fn rule_end(t: [Tok], i: u64) -> u64 {
+    let at = i
+    while at < t.len() {
+        if t[at] is .Open(c) && c == '{' { return at }
+        at = skip_value(t, at)
     }
-    false
+    at
 }
 
-priv fn media_query(t: Vec<Tok>, screen: Screen) -> bool {
-    let i = skip_space(t, 0)
-    let result = true
-    let negate = false
-    let whole = false
-    let any = false
-    while i < t.len() {
-        let end = skip_value(t, i)
-        let ok: Option<bool> = .None
-        if t[i] is .Ident(raw) {
-            match std.text.ascii_lower_str(raw) {
-                "not" => { if i == 0 { whole = true } else { negate = true } },
-                "or" => { any = true },
-                "only" | "and" => {},
-                "all" | "screen" => { ok = .Some(true) },
-                _ => { ok = .Some(false) },
-            }
-        } else {
-            let body = inside(t.view_of()[i..end])
-            ok = .Some(if body.len() > 0 && body[0] is .Open | .Func { media_query(body, screen) } else { media_feature(body, screen) })
-        }
-        if ok is .Some(v) {
-            let hit = if negate { !v } else { v }
-            negate = false
-            result = if any { result || hit } else { result && hit }
-            any = false
-        }
-        i = skip_space(t, end)
-    }
-    if whole { !result } else { result }
+priv fn Sheet.flush(mut s: Sheet, a: Around, move decls: Vec<Decl>) { s.rules.push(Rule { selectors: a.parent.clone(), decls: move decls, layer: a.layer, cond: a.cond, limit: a.limit }) }
+
+priv fn Sheet.under(mut s: Sheet, a: Around, move need: Need) -> Around {
+    s.conds.push(Cond { up: a.cond, need: move need })
+    let n = a.again()
+    n.cond = (s.conds.len() - 1).to_u32()
+    n
 }
 
-priv fn media_px(t: Tok) -> Option<f64> {
-    match t {
-        .Num(n) => .Some(n),
-        .Dim { n, unit } => match unit {
-            "px" => .Some(n),
-            "em" | "rem" => .Some(n * 16.0),
-            "pt" => .Some(n * 4.0 / 3.0),
-            "cm" => .Some(n * 96.0 / 2.54),
-            "in" => .Some(n * 96.0),
-            _ => .None,
+priv fn Sheet.at_rule(mut s: Sheet, mut g: Grammar, r: Source, name: str, prelude: Vec<Tok>, has_block: bool, body: u64, last: u64, early: bool, a: Around) {
+    let t: [Tok] = r.t.view_of()[..]
+    match name {
+        "media" => { if has_block { let n = s.under(a, .Media(read_queries(prelude))); s.block(mut g, r, body, last, n) } },
+        "supports" => { if has_block && (s.trusted || (g.supports(prelude) ?? false)) { s.block(mut g, r, body, last, a) } },
+        "container" => {
+            if !has_block { return }
+            if read_container(prelude) is .Some(l) { let n = s.under(a, .Container(l)); s.block(mut g, r, body, last, n) }
         },
-        _ => .None,
-    }
-}
-
-priv fn media_feature(t: Vec<Tok>, screen: Screen) -> bool {
-    let w = [x.clone() for x in t if !(x is .Space)]
-    if w.len() == 0 { return false }
-    if w[0] is .Ident(raw) {
-        let name = std.text.ascii_lower_str(raw)
-        if w.len() == 1 {
-            return match name { "width" | "height" | "color" | "hover" | "pointer" => true, _ => false }
-        }
-        if w.len() >= 3 && w[1] is .Colon {
-            let word = keyword([w[2].clone()])
-            let px = media_px(w[2]) ?? -1.0
-            return match name {
-                "min-width" => px >= 0.0 && screen.width >= px,
-                "max-width" => px >= 0.0 && screen.width <= px,
-                "width" => screen.width == px,
-                "min-height" => px >= 0.0 && screen.height >= px,
-                "max-height" => px >= 0.0 && screen.height <= px,
-                "orientation" => (word == "landscape") == (screen.width > screen.height),
-                "prefers-color-scheme" => word == "light",
-                "prefers-reduced-motion" => word == "reduce",
-                "prefers-contrast" | "prefers-reduced-transparency" => word == "no-preference",
-                "hover" | "any-hover" => word == "hover",
-                "pointer" | "any-pointer" => word == "fine",
-                "display-mode" => word == "browser",
-                "scripting" => word == "enabled",
-                "min-resolution" | "-webkit-min-device-pixel-ratio" => px >= 0.0 && px <= 1.0,
-                _ => false,
+        "layer" => {
+            if has_block {
+                let name = if prelude.len() == 0 { "" } else { layer_name(prelude) ?? { return } }
+                let n = a.again()
+                n.layer = s.layer_named(name, a)
+                s.block(mut g, r, body, last, n)
+            } else if !a.inner {
+                let list: Vec<str> = []
+                for part in split_commas(prelude) { list.push(layer_name(part) ?? { return }) }
+                for x in list { let _ = s.layer_named(x, a) }
             }
-        }
+        },
+        "scope" => {
+            if !has_block { return }
+            let l = words(prelude)
+            let start: Vec<Selector> = []
+            let end: Vec<Selector> = []
+            let k: u64 = 0
+            if l.len() > 0 && l[0][0] is .Open(c) && c == '(' {
+                start = parse_selectors(inside(l[0]), a.parent, false, false) ?? { return }
+                if inside(l[0]).len() == 0 { return }
+                k = 1
+            }
+            if l.len() > k {
+                if l.len() != k + 2 || keyword(l[k]) != "to" || inside(l[k + 1]).len() == 0 { return }
+                end = parse_selectors(inside(l[k + 1]), scoped_parent(), false, false) ?? { return }
+            }
+            for x in start { if !(x.pseudo is .None) { return } }
+            // In a nested one without a start, the rule around it says where.
+            if start.len() == 0 && a.inner { start = a.parent.clone() }
+            s.limits.push(Limit { up: a.limit, start: move start, end: move end })
+            let n = a.again()
+            n.limit = (s.limits.len() - 1).to_u32()
+            n.parent = scoped_parent()
+            n.inner = true
+            s.block(mut g, r, body, last, n)
+        },
+        "import" => { if !has_block && early && !a.inner { if read_import(mut g, prelude) is .Some(x) { let m = Import { url: x.url.clone(), media: x.media.clone(), layer: x.layer.clone(), limit: x.limit.clone(), after: s.layers.len() }; s.imports.push(move m) } } },
+        "font-face" => { if font_face(descriptors(t[body..last])) is .Some(f) { s.fonts.push((f.clone(), a.cond)) } },
+        "keyframes" | "-webkit-keyframes" => {
+            if !has_block || prelude.len() != 1 { return }
+            let what = match prelude[0] { .Str(n) => n.clone(), .Ident(n) => { if wide_word(n) || same_word(n, "none") || same_word(n, "default") { return }; n.clone() }, _ => return }
+            s.frames.push(Frames { name: move what, keys: read_keys(mut g, r, body, last), cond: a.cond, layer: a.layer })
+        },
+        "property" => {
+            if !has_block || prelude.len() != 1 { return }
+            let .Ident(n) = prelude[0] else { return }
+            if !n.starts_with("--") { return }
+            let own = Property { name: n.clone(), cond: a.cond, layer: a.layer }
+            let kind = false
+            let down = false
+            for d in descriptors(t[body..last]) {
+                match d.prop {
+                    "inherits" => { let k = keyword(d.value); if k == "true" || k == "false" { own.inherits = k == "true"; down = true } },
+                    "initial-value" => { own.value = .Some(d.value.clone()) },
+                    "syntax" => { if d.value.len() == 1 && d.value[0] is .Str(x) { own.syntax = x.trim().clone(); kind = true } },
+                    _ => {},
+                }
+            }
+            if kind && down && g.can_register(own) { s.properties.push(move own) }
+        },
+        _ => {},
     }
-    // Ranges such as `width >= 600px` and `400px < width <= 900px`.
-    let ok = true
-    let compared = false
-    let i: u64 = 0
-    while i + 2 < w.len() {
-        let .Delim(op) = w[i + 1] else { return false }
-        let or_equal = w[i + 2] is .Delim(e) && e == '='
-        let j = if or_equal { i + 3 } else { i + 2 }
-        if j >= w.len() { return false }
-        let a = range_side(w[i], screen)
-        let b = range_side(w[j], screen)
-        if a is .Some(x) && b is .Some(y) {
-            compared = true
-            ok = ok && (if op == '<' { x < y || (or_equal && x == y) } else if op == '>' { x > y || (or_equal && x == y) } else { x == y })
-        } else {
-            return false
-        }
-        i = j
-    }
-    ok && compared
 }
 
-priv fn range_side(t: Tok, screen: Screen) -> Option<f64> {
-    if t is .Ident(raw) {
-        return match raw { "width" => .Some(screen.width), "height" => .Some(screen.height), _ => .None }
+/// Whether a custom property can be registered like this.
+pub fn Grammar.can_register(mut g: Grammar, p: Property) -> bool {
+    if p.syntax == "*" { return true }
+    let Option.Some(form) = g.custom_form(p.syntax) else { return false }
+    let Option.Some(v) = p.value else { return false }
+    if is_loose(v) { return false }
+    let Option.Some(out) = g.read_as(form, v, .None) else { return false }
+    // What it starts with can't depend on where it is.
+    for x in out { if x is .Dim { unit, .. } && is_relative(unit) { return false } }
+    !wide(keyword(v))
+}
+
+/// The syntax of `@property`, which knows fewer kinds.
+pub fn Grammar.custom_form(mut g: Grammar, syntax: str) -> Option<Form> {
+    let list: Vec<Form> = []
+    for raw in syntax.split("|") {
+        let p = raw.trim().clone()
+        let how: u8 = if p.ends_with("+") { '+' } else if p.ends_with("#") { '#' } else { ' ' }
+        if how != ' ' { p = p[..p.len() - 1].clone() }
+        if p.is_empty() { return .None }
+        let f: Form = .Extra("")
+        if p.starts_with("<") {
+            let kind = p[1..p.len() - 1].clone()
+            if !p.ends_with(">") { return .None }
+            match kind {
+                "length" | "number" | "percentage" | "length-percentage" | "color" | "image" | "url" | "integer" | "angle" | "time" | "resolution" | "string" | "custom-ident" | "transform-function" => {},
+                "transform-list" => { if how != ' ' { return .None }; kind = "transform-function"; how = '+' },
+                _ => return .None,
+            }
+            f = g.compiled("<$kind>")
+        } else {
+            let t = tokenize(p)
+            if t.len() != 1 || !(t[0] is .Ident) { return .None }
+            let .Ident(w) = t[0] else { return .None }
+            if wide_word(w) || same_word(w, "default") { return .None }
+            // These keep their case.
+            f = .Exact(w.clone())
+        }
+        list.push(if how == ' ' { f } else { .Times { of: [f], least: 1, most: MANY, commas: how == '#', sides: false } })
     }
-    media_px(t)
+    .Some(.Either(list))
+}
+
+priv fn layer_name(t: [Tok]) -> Option<str> {
+    let out = ""
+    let dot = true
+    for x in t {
+        if x is .Ident(n) && dot { if wide_word(n) { return .None }; out.push(n); dot = false } else if x is .Delim(c) && c == '.' && !dot { out.push("."); dot = true } else { return .None }
+    }
+    if dot { .None } else { .Some(out) }
+}
+
+/// The number of a layer in this sheet, a new one for one without a name.
+priv fn Sheet.layer_named(mut s: Sheet, name: str, a: Around) -> u32 {
+    let full = name.clone()
+    if name.is_empty() { s.nameless += 1; full = "#${s.nameless}" }
+    if a.layer != NONE { full = "${s.layers[a.layer].0}.$full" }
+    for i in 0..s.layers.len() { if s.layers[i].0 == full && s.layers[i].1 == a.cond { return i.to_u32() } }
+    s.layers.push((full, a.cond))
+    (s.layers.len() - 1).to_u32()
+}
+
+priv fn read_container(t: Vec<Tok>) -> Option<Vec<(str, Option<Test>)>> {
+    let out: Vec<(str, Option<Test>)> = []
+    for part in split_commas(t) {
+        let l = words(part)
+        if l.len() == 0 { return .None }
+        let name = ""
+        let rest = part.clone()
+        if l[0][0] is .Ident(n) && !same_word(n, "not") {
+            if wide_word(n) || same_word(n, "none") || same_word(n, "and") || same_word(n, "or") || same_word(n, "default") { return .None }
+            name = n.clone()
+            rest = trimmed(part.view_of()[1..])
+        }
+        out.push((name, if rest.len() == 0 { Option<Test>.None } else { .Some(read_test(rest, true)?) }))
+    }
+    .Some(out)
+}
+
+priv fn read_import(mut g: Grammar, t: Vec<Tok>) -> Option<Import> {
+    if t.len() == 0 { return .None }
+    let out = Import { url: "", media: [] }
+    let i = skip_value(t, 0)
+    match t[0] {
+        .Str(u) | .Url(u) => { out.url = u.clone() },
+        .Func(f) => { let a = inside(t); if f != "url" || a.len() == 0 { return .None }; let .Str(u) = a[0] else { return .None }; out.url = u.clone() },
+        _ => return .None,
+    }
+    i = skip_space(t, i)
+    if i < t.len() && t[i] is .Ident(w) && same_word(w, "layer") {
+        out.layer = .Some("")
+        i = skip_space(t, i + 1)
+    } else if i < t.len() && t[i] is .Func(f) && f == "layer" {
+        let end = skip_value(t, i)
+        if layer_name(inside(t.view_of()[i..end])) is .Some(n) { out.layer = .Some(n.clone()); i = skip_space(t, end) }
+    }
+    loop {
+        if i >= t.len() || !(t[i] is .Func) { break }
+        let .Func(f) = t[i] else { break }
+        let end = skip_value(t, i)
+        let body = inside(t.view_of()[i..end])
+        if f == "supports" {
+            let fine = g.supports(body) ?? false
+            if !fine && body.len() > 0 && body[0] is .Ident(p) { let k = skip_space(body, 1); fine = k < body.len() && body[k] is .Colon && g.can_have(p, trimmed(body.view_of()[k + 1..])) }
+            if !fine { return .None }
+        } else if f == "scope" {
+            let l = words(body)
+            let start = if l.len() > 0 && l[0][0] is .Open { parse_selectors(inside(l[0]), [], false, false)? } else if l.len() > 0 && keyword(l[0]) != "to" { parse_selectors(body, [], false, false)? } else { [] }
+            let to: Vec<Selector> = []
+            for k in 1..l.len() { if keyword(l[k - 1]) == "to" { to = parse_selectors(inside(l[k]), scoped_parent(), false, false)? } }
+            out.limit = .Some((start, to))
+        } else { break }
+        i = skip_space(t, end)
+    }
+    out.media = read_queries(t.view_of()[i..])
+    .Some(out)
 }
 
 test "sheets" {
+    let g = Grammar.new()
     let s = Sheet {}
-    s.add("a{color:red;&:hover{top:1px}.b{left:0}} @media (min-width:600px) and (max-width: 2000px){p{x:1!important}} @media print{q{x:1}} @layer base{i{x:y}} @media (400px<=width<900px){z{a:b}} b{}", Screen {})
-    assert s.rules.len() == 5
+    s.add(mut g, "@import 'a.css' layer(x.y) print; a{color:red;&:hover{top:1px}.b{left:0}color:blue} @media (min-width:600px){p{top:1px!important;--x: A  b }} @layer base{i{top:3px} @layer in{i{x:y;left:var(--q)}}} @scope (.a) to (> b){z{top:0}} @container big (width>3px){z{top:0}} b{}")
+    assert s.imports.len() == 1 && s.imports[0].layer == .Some("x.y")
+    assert s.rules.len() == 9
     assert s.rules[0].decls[0] == Decl { prop: "color", value: [.Ident("red")] }
     assert s.rules[2].selectors[0].steps.len() == 2
-    assert s.rules[3].decls[0].important
-    assert s.rules[4].layer == 0
-    assert parse_decls("a:b;;c d;e:f(;)").len() == 2
+    assert s.rules[4].decls[0].important && s.rules[4].cond == 0 && s.rules[4].decls[1].text == "A  b"
+    assert s.layers.len() == 2 && s.layers[1].0 == "base.in"
+    assert s.rules[6].decls.len() == 1 && s.rules[6].decls[0].text == "var(--q)"
+    assert s.limits.len() == 1 && s.rules[7].limit == 0
+    assert parse_decls(mut g, "color:red;;c d;margin:0 auto;top:7;width:min(3px, 1em)").len() == 3
 }
 
 /// A font a sheet brings along.
@@ -364,13 +526,18 @@ pub struct FontFace {
 pub struct Frames {
     pub name: str
     pub keys: Vec<Key>
+    pub cond: u32 = NONE
+    pub layer: u32 = NONE
 }
 
 /// What `@property` says about a custom property.
 pub struct Property {
     pub name: str
-    pub value: Vec<Tok> = []
+    pub syntax: str = "*"
+    pub value: Option<Vec<Tok>> = .None
     pub inherits: bool = false
+    pub cond: u32 = NONE
+    pub layer: u32 = NONE
 }
 
 priv fn font_face(list: Vec<Decl>) -> Option<FontFace> {
@@ -433,18 +600,20 @@ priv fn ranges_of(r: str) -> Option<(u32, u32)> {
 }
 
 /// The steps of an animation, in order.
-priv fn read_keys(t: [Tok]) -> Vec<Key> {
+priv fn read_keys(mut g: Grammar, r: Source, from: u64, to: u64) -> Vec<Key> {
+    let t: [Tok] = r.t.view_of()[..to]
     let out: Vec<Key> = []
-    let i: u64 = 0
+    let i = skip_space(t, from)
     while i < t.len() {
         let end = prelude_end(t, i)
         if end >= t.len() { break }
+        if !(t[end] is .Open) { i = skip_space(t, end + 1); continue }
         let stop = skip_value(t, end)
         let decls: Vec<Decl> = []
         let ease: Option<Ease> = .None
-        for x in read_decls(inside(t[end..stop])) {
+        for x in read_decls(mut g, r, end + 1, if t[stop - 1] is .Close { stop - 1 } else { stop }, false) {
             if x.important { continue }
-            if x.prop == "animation-timing-function" || x.prop == "-webkit-animation-timing-function" { ease = parse_ease(x.value) } else { decls.push(x.clone()) }
+            if x.prop == "animation-timing-function" { ease = parse_ease(x.value) } else { decls.push(x.clone()) }
         }
         let at: Vec<f64> = []
         let fine = true
@@ -460,28 +629,25 @@ priv fn read_keys(t: [Tok]) -> Vec<Key> {
     out
 }
 
-/// Makes every `url()` in the sheet absolute.
+/// Makes every `url()` in a value absolute.
+priv fn rebase_toks(mut t: Vec<Tok>, base: str) {
+    for i in 0..t.len() {
+        let u = match t[i] { .Url(u) => u.clone(), .Str(u) => { if i > 0 && t[i - 1] is .Func(f) && (f == "url" || f == "src") { u.clone() } else { continue } }, _ => continue }
+        if u.starts_with("data:") || u.starts_with("#") || u.is_empty() { continue }
+        let full = std.url.resolve(base, u) catch { _ => continue }
+        t[i] = if t[i] is .Url { .Url(full.href()) } else { .Str(full.href()) }
+    }
+}
+
+/// Makes every address in the sheet absolute.
 pub fn Sheet.rebase(mut s: Sheet, base: str) {
     for f in 0..s.fonts.len() {
-        for i in 0..s.fonts[f].urls.len() {
-            if s.fonts[f].urls[i].starts_with("data:") { continue }
-            let full = std.url.resolve(base, s.fonts[f].urls[i]) catch { _ => continue }
-            s.fonts[f].urls[i] = full.href()
+        for i in 0..s.fonts[f].0.urls.len() {
+            if s.fonts[f].0.urls[i].starts_with("data:") { continue }
+            let full = std.url.resolve(base, s.fonts[f].0.urls[i]) catch { _ => continue }
+            s.fonts[f].0.urls[i] = full.href()
         }
     }
-    for r in 0..s.rules.len() {
-        for d in 0..s.rules[r].decls.len() {
-            for i in 0..s.rules[r].decls[d].value.len() {
-                if i > 0 && s.rules[r].decls[d].value[i] is .Str(u) && s.rules[r].decls[d].value[i - 1] is .Func(f) && (f == "url" || f == "src") && !u.starts_with("data:") && !u.starts_with("#") {
-                    let full = std.url.resolve(base, u) catch { _ => continue }
-                    s.rules[r].decls[d].value[i] = .Str(full.href())
-                    continue
-                }
-                if s.rules[r].decls[d].value[i] is .Url(u) && !u.starts_with("data:") && !u.starts_with("#") {
-                    let full = std.url.resolve(base, u) catch { _ => continue }
-                    s.rules[r].decls[d].value[i] = .Url(full.href())
-                }
-            }
-        }
-    }
+    for r in 0..s.rules.len() { for d in 0..s.rules[r].decls.len() { if !s.rules[r].decls[d].prop.starts_with("--") { rebase_toks(mut s.rules[r].decls[d].value, base) } } }
+    for f in 0..s.frames.len() { for k in 0..s.frames[f].keys.len() { for d in 0..s.frames[f].keys[k].decls.len() { rebase_toks(mut s.frames[f].keys[k].decls[d].value, base) } } }
 }

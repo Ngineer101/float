@@ -1068,7 +1068,7 @@ fn Stylist.set_off(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, mut st: 
         let m = std.mem.replace(mut s.motions.list[i], Motion { id: 0, node: 0, kind: 0 })
         m.met = true
         if m.kind != TRANSITION {
-            c.trace(mut m, st, parent, u, mut s)
+            c.trace(mut m, st, parent, u, d, id, mut s)
             if firm.len() > 0 { let k: u64 = 0; while k < m.tracks.len() { if firm.contains(m.tracks[k].what) { let _ = m.tracks.remove(k) catch { _ => break } } else { k += 1 } } }
         }
         let (_, at, _) = m.place(now)
@@ -1164,7 +1164,7 @@ priv fn Motions.leave(mut a: Motions, id: u32, part: Pseudo, what: Moving, from:
 }
 
 /// Works out what the steps of an animation mean for one element.
-priv fn Stylist.trace(c: Stylist, mut m: Motion, st: Style, parent: Style, u: Units, mut s: Styles) {
+priv fn Stylist.trace(c: Stylist, mut m: Motion, st: Style, parent: Style, u: Units, d: float.dom.Doc, id: u32, mut s: Styles) {
     m.tracks = []
     m.jumps = []
     if s.motions.all.len() == 0 { s.motions.all = all_moving() }
@@ -1172,7 +1172,8 @@ priv fn Stylist.trace(c: Stylist, mut m: Motion, st: Style, parent: Style, u: Un
         let pace: Ease = if key.ease is .Some(e) { e.clone() } else { .Linear }
         let ready: Vec<Decl> = []
         for x in key.decls {
-            if uses_var(x.value) { if s.substitute(x.value, st.vars, 0) is .Some(v) { ready.push(Decl { prop: x.prop.clone(), value: trimmed(v) }) } } else { ready.push(x.clone()) }
+            if x.prop.starts_with("--") { continue }
+            if uses_var(x.value) { if s.substitute(x.value, st.vars, d, id) is .Some(v) { s.put_ready(x.prop, trimmed(v), false, mut ready) } } else { s.put_ready(x.prop, x.value, false, mut ready) }
         }
         s.extras.begin()
         let made = st
