@@ -79,7 +79,7 @@ priv const DEFAULTS: str = """
     """
 
 /// The custom properties that an element says something about, on top of those it was given.
-priv struct Vars {
+struct Vars {
     up: u32 = NONE
     at: Map<str, u64> = Map.new()
     /// `.None` where there is no value at all, which leaves `var()` its fallback.
@@ -136,6 +136,12 @@ pub struct Styles {
     /// `style` attributes that have been read.
     priv inline: Map<str, Vec<Decl>> = Map.new()
     past: Past = Past {}
+    /// What `style` attributes said.
+    worn: Map<u32, str> = Map.new()
+    /// What animations make of properties that are not in `Style` as numbers.
+    shown: Map<u64, Vec<Decl>> = Map.new()
+    /// Whether rules in `@starting-style` count.
+    starting: bool = false
     /// The rules of every element and of its two generated parts, and whether they still hold.
     priv found: Vec<Option<Found>> = []
     priv steady: bool = false
@@ -186,6 +192,8 @@ priv fn reaches_of(s: Selector) -> (bool, bool, bool) {
 
 /// The rules for one document or shadow tree. Their layers are ranks here, the weakest first.
 priv struct Scope {
+    /// Whether any rule is in `@starting-style`.
+    starts: bool = false
     rules: Vec<Rule>
     index: Index
     /// The steps of animations, by name, and the ranks of their layers.
@@ -264,7 +272,7 @@ priv fn Scope.of(sheets: Vec<Sheet>, screen: Screen) -> Scope {
         for l in sheet.limits { out.limits.push(Limit { up: if l.up == NONE { outer } else { l.up + limits }, start: l.start.clone(), end: l.end.clone() }); out.owners.push(sheet.owner) }
         for r in sheet.rules {
             if r.cond != NONE && !holds[n][r.cond] { continue }
-            out.rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: if r.layer == NONE { base } else { rank_of[r.layer] }, cond: if r.cond == NONE { NONE } else { r.cond + conds }, limit: if r.limit == NONE { outer } else { r.limit + limits } })
+            out.rules.push(Rule { selectors: r.selectors.clone(), decls: r.decls.clone(), layer: if r.layer == NONE { base } else { rank_of[r.layer] }, cond: if r.cond == NONE { NONE } else { r.cond + conds }, limit: if r.limit == NONE { outer } else { r.limit + limits }, starting: r.starting })
         }
         for f in sheet.frames {
             if f.cond != NONE && !holds[n][f.cond] { continue }
@@ -276,6 +284,7 @@ priv fn Scope.of(sheets: Vec<Sheet>, screen: Screen) -> Scope {
         for p in sheet.properties { if p.cond == NONE || holds[n][p.cond] { let x = p.clone(); x.layer = if p.layer == NONE { base } else { rank_of[p.layer] }; out.properties.push(x) } }
     }
     out.index = Index.of(out.rules)
+    for x in sheets { if x.starts { out.starts = true } }
     for l in out.limits {
         for s in l.start { let (a, b, e) = reaches_of(s); out.index.far = out.index.far || a; out.index.beside = out.index.beside || b; out.index.styled = out.index.styled || e }
         for s in l.end { let (a, b, e) = reaches_of(s); out.index.far = out.index.far || a; out.index.beside = out.index.beside || b; out.index.styled = out.index.styled || e }
@@ -462,6 +471,7 @@ priv fn Stylist.pour(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, found:
         if important && of.layered() { list = [Hit { key: h.key ^ 0xfff0_0000_0000_0000, rule: h.rule } for h in list]; list.sort_by { a, b => a.key.cmp(b.key) } }
         for h in list {
             let r: view Rule = of.rules[h.rule]
+            if r.starting && !s.starting { continue }
             if r.cond != NONE && !c.contained(of, r.cond, d, id, part, mut s) { continue }
             for x in r.decls {
                 if x.important == important { out.push(Decl { prop: x.prop.clone(), value: x.value.clone(), important, text: x.text.clone(), level: 16 + found[i].0.to_u32() * 0x1000 + r.layer, by: (found[i].0.to_u32() + 1) * 0x100000 + h.rule.to_u32() }) }
@@ -473,7 +483,7 @@ priv fn Stylist.pour(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, found:
 priv fn Scope.layered(c: Scope) -> bool { for r in c.rules { if r.layer != TOP_RANK { return true } }; false }
 
 /// The element whose box is around that of another.
-priv fn box_around(d: float.dom.Doc, at: u32) -> u32 {
+fn box_around(d: float.dom.Doc, at: u32) -> u32 {
     let up = d.slots.lookup(at) ?? d.hosts.lookup(d.nodes[at].parent) ?? d.nodes[at].parent
     if up == float.dom.NIL || !(d.nodes[up].kind is .Element) { float.dom.NIL } else { up }
 }
@@ -822,8 +832,8 @@ pub fn Stylist.touched_by(c: Stylist, name: str) -> u8 {
 /// Works out every style, given those from before, which changes set out from. `steady` promises
 /// that the same rules still apply, except in the trees of `stale`.
 pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene, move old: Styles, steady: bool, stale: Vec<u32>) -> Styles {
-    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, .. } = move old
-    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras }, steady }
+    let Styles { list, of, before, after, extras, motions, found, grammar, rooms, inline, vars, worn, .. } = move old
+    let s = Styles { motions: move motions, grammar: move grammar, rooms: move rooms, inline: move inline, past: Past { list: move list, of: move of, before: move before, after: move after, extras: move extras, vars: move vars, worn: move worn }, steady }
     if s.grammar.list.len() == 0 { s.grammar = Grammar.new() }
     if s.inline.len() > 5000 { s.inline = Map.new() }
     if s.steady {
@@ -839,7 +849,7 @@ pub fn Stylist.compute(c: Stylist, d: float.dom.Doc, scene: Scene, move old: Sty
             let at = top
             while at != float.dom.NIL {
                 let k = at.to_u64() * 3
-                if k + 2 < s.found.len() { s.found[k] = .None; s.found[k + 1] = .None; s.found[k + 2] = .None }
+                if k + 2 < s.found.len() { for j in k..k + 3 { if std.mem.replace(mut s.found[j], .None) is .Some(f) { s.past.found.insert(j, move f) } } }
                 at = d.next_in(at, top)
             }
         }
@@ -976,7 +986,7 @@ fn Stylist.units(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, em: f64, r
     u
 }
 
-priv fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style, scope: u64, d: float.dom.Doc, id: u32, part: Pseudo) -> Style {
+fn Stylist.resolve(c: Stylist, decls: Vec<Decl>, parent: Style, rem: f64, mut s: Styles, move st: Style, scope: u64, d: float.dom.Doc, id: u32, part: Pseudo) -> Style {
     let u = c.units(d, id, part, parent.font_size, rem, mut s)
     let from = st.vars
     let marks = s.vars.len()
@@ -1071,19 +1081,20 @@ priv fn blockify(d: Display) -> Display {
 }
 
 /// The rules an element, or one of its generated parts, goes by.
-priv struct Found {
+struct Found {
     ua: Vec<Hit> = []
     page: Vec<(u64, Vec<Hit>)> = []
 }
 
-priv fn Stylist.look_up(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64) -> Found { Found { ua: c.ua.find(d, scene, id, part), page: c.find(d, scene, id, part, scope) } }
+fn Stylist.look_up(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64) -> Found { Found { ua: c.ua.find(d, scene, id, part), page: c.find(d, scene, id, part, scope) } }
 
 priv fn Stylist.pour_own(c: Stylist, hits: Vec<Hit>, important: bool, mut out: Vec<Decl>) {
     for h in hits { for x in c.ua.rules[h.rule].decls { if x.important == important { out.push(x.clone()) } } }
 }
 
 /// Everything said about an element, what counts more coming later.
-priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f: Found, mut s: Styles) -> Vec<Decl> {
+/// `worn` stands in for the `style` attribute.
+fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f: Found, worn: Option<str>, mut s: Styles) -> Vec<Decl> {
     let decls: Vec<Decl> = []
     c.pour_own(f.ua, false, mut decls)
     if !(part is .None) {
@@ -1104,8 +1115,9 @@ priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f:
     for i in from..decls.len() { decls[i].level = 1 }
     c.pour(d, id, part, f.page, false, mut s, mut decls)
     let inline: Vec<Decl> = []
-    if !(d.bare.len() > 0 && d.bare.contains(id)) && d.attr(id, "style") is .Some(v) {
-        let src: str = v.to_owned()
+    let src = if worn is .Some(w) { w.clone() } else if !(d.bare.len() > 0 && d.bare.contains(id)) && d.attr(id, "style") is .Some(v) { v.to_owned() } else { "" }
+    if !src.is_empty() {
+        if worn is .None { s.worn.insert(id, src.clone()) }
         let known = s.inline.contains(src)
         if known { if s.inline.get_view(src) is .Some(l) { inline = l.to_owned() } } else {
             inline = parse_decls(mut s.grammar, src)
@@ -1120,12 +1132,18 @@ priv fn Stylist.gathered(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, f:
     decls
 }
 
+/// Where what is known of an element, or of one of its generated parts, is kept.
+fn place_of(id: u32, part: Pseudo) -> u64 { id.to_u64() * 3 + (match part { .Before => 1, .After => 2, _ => 0 }) }
+
+/// Whether any rules in force say what elements set out from.
+fn Stylist.starts(c: Stylist, scope: u64) -> bool { c.scopes[0].starts || c.scopes[scope].starts }
+
 /// The same, but remembering the rules, or going by those remembered.
 fn Stylist.recall(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, scope: u64, mut s: Styles) -> Vec<Decl> {
-    let at = id.to_u64() * 3 + (match part { .Before => 1, .After => 2, _ => 0 })
-    if s.steady && at < s.found.len() && s.found[at] is .Some(f) { let known = f.clone(); return c.gathered(d, id, part, known, mut s) }
+    let at = place_of(id, part)
+    if s.steady && at < s.found.len() && s.found[at] is .Some(f) { let known = f.clone(); return c.gathered(d, id, part, known, .None, mut s) }
     let f = c.look_up(d, scene, id, part, scope)
-    let out = c.gathered(d, id, part, f, mut s)
+    let out = c.gathered(d, id, part, f, .None, mut s)
     if at < s.found.len() { s.found[at] = .Some(move f) }
     out
 }
@@ -1151,7 +1169,7 @@ priv fn Stylist.element(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, par
     }
     // The body's overflow belongs to the window when the root element sets none.
     if d.nodes[id].name == "body" && d.nodes[d.nodes[id].parent].name == "html" && !parent.overflow_hidden { st.overflow_hidden = false }
-    c.set_off(d, id, .None, mut st, parent, rem, scope, decls, mut s)
+    c.set_off(d, scene, id, .None, mut st, parent, rem, scope, decls, mut s)
     s.of[id] = s.list.len().to_u32()
     s.list.push(st)
     if st.display is .None {
@@ -1217,7 +1235,7 @@ priv fn Stylist.generated(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, s
     made.generated = s.texts.len().to_u32()
     s.texts.push(s.write(d, id, words))
     if made.position is .Absolute | .Fixed || !(made.float is .None) || st.display is .Flex | .InlineFlex | .Grid | .InlineGrid { made.display = blockify(made.display) }
-    c.set_off(d, id, pseudo, mut made, st, rem, scope, own, mut s)
+    c.set_off(d, scene, id, pseudo, mut made, st, rem, scope, own, mut s)
     let at = s.list.len().to_u32()
     s.list.push(made)
     if pseudo is .Before { s.before.insert(id, at) } else { s.after.insert(id, at) }

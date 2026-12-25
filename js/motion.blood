@@ -19,6 +19,7 @@ priv fn Vm.timing(mut vm: Vm, v: Val, mut m: float.css.Motion) fails { Thrown } 
     m.first_turn = n[4]
     m.way = n[5].to_u8()
     m.fill = n[6].to_u8()
+    if n.len() > 7 { m.piles = n[7] != 0.0 }
 }
 
 fn Vm.move_native(mut vm: Vm, f: Dom, mut w: World, id: u32, a: Args) -> Val fails { Thrown } {
@@ -49,7 +50,8 @@ fn Vm.move_native(mut vm: Vm, f: Dom, mut w: World, id: u32, a: Args) -> Val fai
             }
             vm.array(out)
         },
-        .MotionWait => .Num(w.page.styles.motions.wait(w.page.watched)),
+        // What has just changed may be about to move.
+        .MotionWait => { w.page.refresh(); .Num(w.page.styles.motions.wait(w.page.watched)) },
         .Motions => {
             w.page.refresh()
             let of = vm.node_of(vm.arg(a, 0))
@@ -100,7 +102,7 @@ fn Vm.move_native(mut vm: Vm, f: Dom, mut w: World, id: u32, a: Args) -> Val fai
                     let part_ = vm.list_of(k)?
                     let ease = vm.to_text(part_[1])?
                     let css = vm.to_text(part_[2])?
-                    m.keys.push(float.css.Key { at: if part_[0] is .Num(n) { n } else { 0.0 }, ease: float.css.parse_ease(float.css.tokenize(ease)), decls: [d.clone() for d in float.css.parse_decls(mut w.page.styles.grammar, css) if !d.important], add: part_[3] is .Bool(true) })
+                    m.keys.push(float.css.Key { at: if part_[0] is .Num(n) { n } else { 0.0 }, ease: float.css.parse_ease(float.css.tokenize(ease)), decls: [d.clone() for d in float.css.parse_decls(mut w.page.styles.grammar, css) if !d.important], mix: .Some(if part_[3] is .Num(n) { n.to_u8() } else { 0 }) })
                 }
             }
             w.page.touch(float.page.MOTION)

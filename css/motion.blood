@@ -150,6 +150,8 @@ pub struct Wish {
     pub spans: Vec<f64> = [0.0]
     pub waits: Vec<f64> = [0.0]
     pub eases: Vec<Ease> = [.Curve(PLAIN)]
+    /// Whether what can only jump takes its time too.
+    pub frees: Vec<bool> = [false]
     pub names: Vec<str> = []
     pub lasts: Vec<f64> = [0.0]
     pub delays: Vec<f64> = [0.0]
@@ -158,6 +160,8 @@ pub struct Wish {
     pub ways: Vec<u8> = [0]
     pub fills: Vec<u8> = [0]
     pub held: Vec<bool> = [false]
+    /// How they go together with what is there: 0 in its place, 1 on top of it, 2 added to it.
+    pub mixes: Vec<u8> = [0]
 }
 
 priv fn period(t: Vec<Tok>) -> Option<f64> {
@@ -190,12 +194,14 @@ fn Style.apply_motion(mut s: Style, name: str, t: Vec<Tok>, mut x: Extras) -> bo
     let parts = [trimmed(p) for p in split_commas(t)]
     match prop {
         "transition" => {
-            let (props, spans, waits, eases): (Vec<str>, Vec<f64>, Vec<f64>, Vec<Ease>) = ([], [], [], [])
+            let (props, spans, waits, eases, frees): (Vec<str>, Vec<f64>, Vec<f64>, Vec<Ease>, Vec<bool>) = ([], [], [], [], [])
             for p in parts {
                 let what = "all"
                 let n: Vec<f64> = []
                 let ease: Ease = .Curve(PLAIN)
+                let free = false
                 for v in words(p) {
+                    if keyword(v) == "allow-discrete" { free = true }
                     if period(v) is .Some(ms) { n.push(ms) } else if parse_ease(v) is .Some(e) { ease = e } else if v[0] is .Ident(k) && k != "allow-discrete" && k != "normal" { what = if k.starts_with("--") { k.clone() } else { std.text.ascii_lower_str(k) } }
                 }
                 if what == "none" { continue }
@@ -203,19 +209,23 @@ fn Style.apply_motion(mut s: Style, name: str, t: Vec<Tok>, mut x: Extras) -> bo
                 spans.push(if n.len() > 0 { std.num.max(n[0], 0.0) } else { 0.0 })
                 waits.push(if n.len() > 1 { n[1] } else { 0.0 })
                 eases.push(ease)
+                frees.push(free)
             }
-            if props.len() == 0 { spans = [0.0]; waits = [0.0]; eases = [.Curve(PLAIN)] }
+            if props.len() == 0 { spans = [0.0]; waits = [0.0]; eases = [.Curve(PLAIN)]; frees = [false] }
             w.props = props
             w.spans = spans
             w.waits = waits
             w.eases = eases
+            w.frees = frees
         },
-        "transition-property" => { w.props = []; for p in parts { if p.len() > 0 && p[0] is .Ident(k) && k != "none" { w.props.push(std.text.ascii_lower_str(k)) } } },
+        "transition-behavior" => { w.frees = []; for p in parts { w.frees.push(keyword(p) == "allow-discrete") } },
+        "animation-composition" => { w.mixes = []; for p in parts { w.mixes.push(blend_word(keyword(p))) } },
+        "transition-property" => { w.props = []; for p in parts { if p.len() > 0 && p[0] is .Ident(k) && k != "none" { w.props.push(if k.starts_with("--") { k.clone() } else { std.text.ascii_lower_str(k) }) } } },
         "transition-duration" => { let v: Vec<f64> = []; for p in parts { if period(p) is .Some(n) { v.push(std.num.max(n, 0.0)) } }; if v.len() > 0 { w.spans = v } },
         "transition-delay" => { let v: Vec<f64> = []; for p in parts { if period(p) is .Some(n) { v.push(n) } }; if v.len() > 0 { w.waits = v } },
         "transition-timing-function" => { let v: Vec<Ease> = []; for p in parts { if parse_ease(p) is .Some(e) { v.push(e) } }; if v.len() > 0 { w.eases = v } },
         "animation" => {
-            let made = Wish { props: w.props.clone(), spans: w.spans.clone(), waits: w.waits.clone(), eases: w.eases.clone(), lasts: [], delays: [], curves: [], turns: [], ways: [], fills: [], held: [] }
+            let made = Wish { props: w.props.clone(), spans: w.spans.clone(), waits: w.waits.clone(), eases: w.eases.clone(), frees: w.frees.clone(), lasts: [], delays: [], curves: [], turns: [], ways: [], fills: [], held: [] }
             for p in parts {
                 let what = ""
                 let n: Vec<f64> = []
@@ -261,6 +271,9 @@ fn Style.apply_motion(mut s: Style, name: str, t: Vec<Tok>, mut x: Extras) -> bo
     true
 }
 
+/// How an animation goes together with what is below it.
+fn blend_word(k: str) -> u8 { match k { "add" => 1, "accumulate" => 2, _ => 0 } }
+
 priv fn show_time(ms: f64) -> str { "${show_number(ms / 1000.0)}s" }
 
 /// The computed value of one of the properties about movement.
@@ -272,6 +285,8 @@ fn Extras.show_wish(x: Extras, at: u32, prop: str) -> str {
         "transition-duration" => { for v in w.spans { out.push(show_time(v)) } },
         "transition-delay" => { for v in w.waits { out.push(show_time(v)) } },
         "transition-timing-function" => { for v in w.eases { out.push(v.show()) } },
+        "transition-behavior" => { for v in w.frees { out.push(if v { "allow-discrete" } else { "normal" }) } },
+        "animation-composition" => { for v in w.mixes { out.push(match v { 1 => "add", 2 => "accumulate", _ => "replace" }) } },
         "animation-name" => { for v in w.names { out.push(if v.is_empty() { "none" } else { v.clone() }) } },
         "animation-duration" => { for v in w.lasts { out.push(show_time(v)) } },
         "animation-delay" => { for v in w.delays { out.push(show_time(v)) } },
@@ -302,6 +317,8 @@ pub enum Moving {
     Opacity, Color, Back, BorderColor(u64), OutlineColor, Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, Margin(u64), Padding(u64), Inset(u64), BorderWidth(u64), Radius(u64)
     FontSize, Weight, LineHeight, Letters, Words, Indent, Transform, Slide, Scale, Rotate, Origin, Filter, Behind, Shadow, TextShadow, Shape, Grow, Shrink, Basis, RowGap, ColumnGap, Z, Order, Seen
     Fill, Stroke, StrokeWidth, DashFrom, FillAlpha, StrokeAlpha, BackPlace, BackSize, Outline, FitPlace
+    /// Any other property, by its place in `Motions.names`.
+    Any(u32)
 }
 
 fn all_moving() -> Vec<Moving> {
@@ -330,7 +347,7 @@ pub fn Moving.name(m: Moving) -> str {
         .FontSize => "font-size", .Weight => "font-weight", .LineHeight => "line-height", .Letters => "letter-spacing", .Words => "word-spacing", .Indent => "text-indent", .Transform => "transform", .Slide => "translate", .Scale => "scale",
         .Rotate => "rotate", .Origin => "transform-origin", .Filter => "filter", .Behind => "backdrop-filter", .Shadow => "box-shadow", .TextShadow => "text-shadow", .Shape => "clip-path", .Grow => "flex-grow", .Shrink => "flex-shrink",
         .Basis => "flex-basis", .RowGap => "row-gap", .ColumnGap => "column-gap", .Z => "z-index", .Order => "order", .Seen => "visibility", .Fill => "fill", .Stroke => "stroke", .StrokeWidth => "stroke-width", .DashFrom => "stroke-dashoffset",
-        .FillAlpha => "fill-opacity", .StrokeAlpha => "stroke-opacity", .BackPlace => "background-position", .BackSize => "background-size", .Outline => "outline-width", .FitPlace => "object-position",
+        .FillAlpha => "fill-opacity", .Any => "?", .StrokeAlpha => "stroke-opacity", .BackPlace => "background-position", .BackSize => "background-size", .Outline => "outline-width", .FitPlace => "object-position",
     }
 }
 
@@ -399,6 +416,12 @@ pub enum Worth {
     Paint(Paint)
     Spots(Vec<(Size, Size)>)
     Fills(Vec<Fill>)
+    /// The computed value of any property, and whether its list goes round.
+    Text { v: Vec<Tok>, round: bool }
+    /// What can only jump.
+    Word(Vec<Tok>)
+    /// What decides whether something shows, which stays until the end on the way out.
+    Shown { v: Vec<Tok>, gone: bool }
 }
 
 fn read(s: Style, x: Extras, m: Moving) -> Worth {
@@ -464,6 +487,7 @@ fn read(s: Style, x: Extras, m: Moving) -> Worth {
         },
         .BackSize => .Fills(if s.back == NONE { [] } else { x.backs[s.back].fills.clone() }),
         .FitPlace => .Spot { x: s.fit_x, y: s.fit_y },
+        .Any => .Word([]),
     }
 }
 
@@ -574,6 +598,7 @@ fn Style.put(mut s: Style, mut x: Extras, m: Moving, w: Worth) {
             s.back = x.back(s.back)
             x.backs[s.back].fills = list.clone()
         },
+        .Text | .Word | .Shown => {},
     }
 }
 
@@ -760,6 +785,9 @@ fn between(a: Worth, b: Worth, t: f64) -> Option<Worth> {
             }
             .Some(.Fills(out))
         },
+        .Text { v: x, round } => { let .Text { v: y, .. } = b else { return .None }; if t == 0.0 { return .Some(a.clone()) }; if t == 1.0 { return .Some(b.clone()) }; .Some(.Text { v: meld_list(round, x, y, 1.0 - t, t)?, round }) },
+        .Word => .None,
+        .Shown { gone: x, .. } => { let .Shown { gone: y, .. } = b else { return .None }; if t <= 0.0 { .Some(a.clone()) } else if t >= 1.0 { .Some(b.clone()) } else if x { .Some(b.clone()) } else if y { .Some(a.clone()) } else { .None } },
     }
 }
 
@@ -798,8 +826,8 @@ pub struct Key {
     pub at: f64
     pub ease: Option<Ease> = .None
     pub decls: Vec<Decl> = []
-    /// Whether it adds to what is below rather than taking its place.
-    pub add: bool = false
+    /// How it goes together with what is below, where it says so: 0 in its place, 1 on top, 2 added.
+    pub mix: Option<u8> = .None
 }
 
 priv struct Beat {
@@ -812,6 +840,8 @@ priv struct Beat {
 priv struct Trail {
     what: Moving
     beats: Vec<Beat>
+    /// What was last made of it.
+    now: Option<Worth> = .None
 }
 
 pub const TRANSITION: u8 = 0
@@ -844,10 +874,11 @@ pub struct Motion {
     /// Begins with the next frame.
     pub waiting: bool = false
     pub keys: Vec<Key> = []
+    /// Whether every turn goes on from where the last one ended.
+    pub piles: bool = false
     tracks: Vec<Trail> = []
-    /// What only jumps, by the step it comes with.
-    jumps: Vec<(f64, Decl)> = []
-    jumped: Vec<u64> = []
+    /// Everything that its steps mention.
+    whats: Vec<Moving> = []
     what: Option<Moving> = .None
     /// Where a transition came from before it turned round, and how much of its time is left.
     back: Option<Worth> = .None
@@ -908,6 +939,8 @@ pub struct Motions {
     pub notes: Vec<Note> = []
     last: u64 = 0
     all: Vec<Moving> = []
+    /// The properties that `Moving.Any` stands for.
+    names: Vec<str> = []
     /// Whether changes may take their time, which someone may switch off.
     pub live: bool = true
 }
@@ -972,23 +1005,36 @@ priv fn Trail.at(t: Trail, p: f64) -> Worth {
     if between(a.worth, b.worth, k) is .Some(v) { v } else if k < 0.5 { a.worth.clone() } else { b.worth.clone() }
 }
 
-/// Which of the declarations that only jump count at a point of the way.
-priv fn Motion.landed(m: Motion, p: f64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let done: Vec<str> = []
-    for i in 0..m.jumps.len() {
-        let name: view str = m.jumps[i].1.prop
-        if done.contains(name) { continue }
-        done.push(name.to_owned())
-        let best: Option<u64> = .None
-        for j in 0..m.jumps.len() {
-            if m.jumps[j].1.prop != name { continue }
-            if best is .None { best = .Some(j); continue }
-            // It changes half way between two steps.
-            let from = m.jumps[best ?? 0].0
-            if p >= (from + m.jumps[j].0) / 2.0 { best = .Some(j) }
-        }
-        out.push(best ?? i)
+/// The value of one of its tracks, on top of the turns before.
+priv fn Motion.value(m: Motion, k: u64, p: f64, turn: f64) -> Worth {
+    let v = m.tracks[k].at(p)
+    if !m.piles || turn <= 0.0 || turn > 100000.0 { return v }
+    let last: view Worth = m.tracks[k].beats[m.tracks[k].beats.len() - 1].worth
+    for _ in 0..std.num.min(turn, 1000.0).to_u64() { v = piled(last, v) }
+    v
+}
+
+/// The place of a property among those that are not in `Style` as numbers.
+fn Motions.any(mut a: Motions, prop: str) -> Moving {
+    for i in 0..a.names.len() { if a.names[i] == prop { return .Any(i.to_u32()) } }
+    a.names.push(prop.clone())
+    .Any((a.names.len() - 1).to_u32())
+}
+
+fn Motions.name_of(a: Motions, what: Moving) -> str { if what is .Any(n) { a.names[n].clone() } else { what.name() } }
+
+/// Everything that moves with a property.
+fn Styles.movers(mut s: Styles, prop: str) -> Vec<Moving> {
+    if s.motions.all.len() == 0 { s.motions.all = all_moving() }
+    if prop.starts_with("--") { return [s.motions.any(prop)] }
+    if prop == "all" { return s.motions.all.clone() }
+    let out: Vec<Moving> = []
+    for p in s.grammar.longhands(prop) {
+        let real = unflowed(p)
+        if is_still(real) { continue }
+        let known = movings(real, s.motions.all)
+        if known.len() == 0 { known.push(s.motions.any(real)) }
+        for m in known { if !out.contains(m) { out.push(m) } }
     }
     out
 }
@@ -1000,6 +1046,10 @@ pub struct Past {
     pub before: Map<u32, u32> = Map.new()
     pub after: Map<u32, u32> = Map.new()
     pub extras: Extras = Extras {}
+    pub vars: Vec<Vars> = []
+    /// The rules of elements that have changed, and what their `style` attributes were.
+    pub found: Map<u64, Found> = Map.new()
+    pub worn: Map<u32, str> = Map.new()
 }
 
 priv fn Past.style(p: Past, id: u32, part: Pseudo) -> Option<Style> {
@@ -1009,25 +1059,120 @@ priv fn Past.style(p: Past, id: u32, part: Pseudo) -> Option<Style> {
     if s.display is .None { .None } else { .Some(s) }
 }
 
+/// What an element was like before: its style, and what was said about it.
+priv struct Before {
+    st: Style
+    /// Whether the style is of these styles rather than of the past.
+    fresh: bool = false
+    /// Empty when only the style is known.
+    decls: Vec<Decl> = []
+    known: bool = false
+}
+
+/// Whether going from one to the other passes through something in between.
+priv fn smooth(a: Worth, b: Worth) -> bool { !(a is .Shown) && between(a, b, 0.5) is .Some(_) }
+
+/// Swaps the custom properties of now with those of before.
+priv fn Styles.turn_back(mut s: Styles) {
+    let old = std.mem.take(mut s.past.vars)
+    let now = std.mem.replace(mut s.vars, move old)
+    s.past.vars = move now
+}
+
+/// The worth of a value that has been computed.
+priv fn worth_of(prop: str, t: Vec<Tok>, now: Color) -> Worth {
+    let k = keyword(t)
+    match prop {
+        "display" | "overlay" => return .Shown { v: t.clone(), gone: k == "none" },
+        "content-visibility" => return .Shown { v: t.clone(), gone: k == "hidden" },
+        _ => {},
+    }
+    let v: Vec<Tok> = []
+    for x in t { if x is .Ident(w) && same_word(w, "currentcolor") { for y in now.toks() { v.push(y.clone()) } } else { v.push(x.clone()) } }
+    .Text { v, round: goes_round(prop) }
+}
+
+/// What a value comes to for an element, whose style is `st`, or `.None` when it can't be.
+priv fn Stylist.weighed(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, prop: str, v: Vec<Tok>, st: Style, vars: u32, rem: f64, mut s: Styles) -> Option<Worth> {
+    let place = Place { u: c.units(d, id, part, st.font_size, rem, mut s), ground: Ground { current: st.color.color() } }
+    let k = if v.len() == 1 { keyword(v) } else { "" }
+    if prop.starts_with("--") {
+        let from = c.known_at.lookup(prop)
+        let around = box_around(d, id)
+        let up = if part is .None && around != float.dom.NIL { s.list[s.of[around]].vars } else { NONE }
+        let down = from is .None || c.known[from ?? 0].inherits
+        if k == "inherit" || (k == "unset" && down) { return .Some(s.var_worth(c, prop, up)) }
+        if k == "initial" || k == "unset" { return .Some(if from is .Some(i) && c.known[i].start is .Some(t) { worth_of(prop, t, place.ground.current) } else { .Word([]) }) }
+        if from is .Some(i) && c.known[i].form is .Some(f) { return .Some(worth_of(prop, s.grammar.read_as(f, v, .Some(place))?, place.ground.current)) }
+        return .Some(.Word(v.clone()))
+    }
+    if k == "inherit" {
+        let up = if part is .None { box_around(d, id) } else { id }
+        if up == float.dom.NIL || s.of[up] == 0 { return .Some(worth_of(prop, s.grammar.start(prop), place.ground.current)) }
+        let around = s.list[s.of[up]]
+        return .Some(worth_of(prop, tokenize(c.longhand(d, scene, mut s, up, .None, around, prop, .None)), place.ground.current))
+    }
+    .Some(worth_of(prop, s.grammar.read(prop, v, .Some(place))?, place.ground.current))
+}
+
+/// The worth of a custom property as it stands.
+priv fn Styles.var_worth(s: Styles, c: Stylist, prop: str, vars: u32) -> Worth {
+    let v = s.var_of(vars, prop) ?? []
+    if c.known_at.lookup(prop) is .Some(i) && !(c.known[i].form is .None) && v.len() > 0 { worth_of(prop, v, Color {}) } else { .Word(v) }
+}
+
+/// What an element has of something, without what is still to come.
+priv fn Stylist.worth_now(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, what: Moving, st: Style, mut s: Styles) -> Worth {
+    let .Any(n) = what else { return read(st, s.extras, what) }
+    let prop = s.motions.names[n].clone()
+    if prop.starts_with("--") { return s.var_worth(c, prop, st.vars) }
+    worth_of(prop, tokenize(c.longhand(d, scene, mut s, id, part, st, prop, .None)), st.color.color())
+}
+
+/// What it had before, if that can be told.
+priv fn Stylist.worth_then(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, what: Moving, was: Before, rem: f64, mut s: Styles) -> Option<Worth> {
+    let .Any(n) = what else { return .Some(if was.fresh { read(was.st, s.extras, what) } else { read(was.st, s.past.extras, what) }) }
+    let prop = s.motions.names[n].clone()
+    if prop == "display" && !was.known { return .None }
+    if !prop.starts_with("--") && !was.known { return .None }
+    if !was.fresh { s.turn_back() }
+    let out: Option<Worth> = .None
+    if prop.starts_with("--") { out = .Some(s.var_worth(c, prop, was.st.vars)) } else {
+        let v = s.winner(was.decls, prop, was.st.vars, d, id) ?? [.Ident("unset")]
+        let k = if v.len() == 1 { keyword(v) } else { "" }
+        if !was.fresh { s.turn_back() }
+        if k == "unset" { v = if s.grammar.inherits(prop) { [.Ident("inherit")] } else { s.grammar.start(prop) } } else if k == "initial" { v = s.grammar.start(prop) }
+        return c.weighed(d, scene, id, part, prop, v, was.st, was.st.vars, rem, mut s)
+    }
+    if !was.fresh { s.turn_back() }
+    out
+}
+
 /// Starts, turns round and ends the motions of an element whose style has just been worked out,
 /// and sets it to where they are.
-fn Stylist.set_off(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, mut st: Style, parent: Style, rem: f64, scope: u64, decls: Vec<Decl>, mut s: Styles) {
+fn Stylist.set_off(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, mut st: Style, parent: Style, rem: f64, scope: u64, decls: Vec<Decl>, mut s: Styles) {
     if st.motion == NONE && !s.motions.busy.contains(id) { return }
-    if st.display is .None { return }
     let wish = if st.motion == NONE { Wish {} } else { s.extras.wishes[st.motion].clone() }
+    if st.display is .None {
+        // On its way out it may still show for a while.
+        let out = false
+        for i in 0..wish.props.len() { if (wish.props[i] == "all" || wish.props[i] == "display") && wish.frees[i % wish.frees.len()] { out = true } }
+        if !out { return }
+    }
     let now = s.motions.now
     // Animations: those named again go on, the others end.
     let claimed: Vec<u64> = []
     let fresh: Vec<Motion> = []
-    for k in 0..wish.names.len() {
+    for k in 0..(if st.display is .None { 0 } else { wish.names.len() }) {
         let n: view str = wish.names[k]
         if n.is_empty() { continue }
         let keys = c.keys_of(n, scope)
         if keys is .None { continue }
         let (delay, span, turns, way, fill, held) = (wish.delays[k % wish.delays.len()], wish.lasts[k % wish.lasts.len()], wish.turns[k % wish.turns.len()], wish.ways[k % wish.ways.len()], wish.fills[k % wish.fills.len()], wish.held[k % wish.held.len()])
         let curve = wish.curves[k % wish.curves.len()].clone()
+        let mix = wish.mixes[k % wish.mixes.len()]
         let list: Vec<Key> = (keys ?? []).clone()
-        for q in 0..list.len() { if list[q].ease is .None { list[q].ease = .Some(curve.clone()) } }
+        for q in 0..list.len() { if list[q].ease is .None { list[q].ease = .Some(curve.clone()) }; if list[q].mix is .None { list[q].mix = .Some(mix) } }
         let old: Option<u64> = .None
         for i in 0..s.motions.list.len() {
             let m: view Motion = s.motions.list[i]
@@ -1041,6 +1186,7 @@ fn Stylist.set_off(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, mut st: 
             m.way = way
             m.fill = fill
             m.keys = move list
+            m.whats = []
             if m.held != held {
                 m.held = held
                 if held { m.hold = m.time(now); m.start = .None; m.waiting = false } else { m.waiting = true }
@@ -1058,66 +1204,148 @@ fn Stylist.set_off(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, mut st: 
     }
     for m in fresh { let _ = s.motions.add(Motion { id: 0, node: id, part, kind: ANIMATION, name: m.name.clone(), delay: m.delay, span: m.span, turns: m.turns, way: m.way, fill: m.fill, keys: m.keys.clone(), hold: .Some(0.0), waiting: m.waiting, held: m.held }) }
     if s.motions.all.len() == 0 { s.motions.all = all_moving() }
-    c.set_out(d, id, part, st, wish, mut s)
+    let custom = false
+    for i in 0..s.motions.list.len() {
+        if s.motions.list[i].node != id || s.motions.list[i].part != part { continue }
+        if s.motions.list[i].whats.len() == 0 {
+            let whats: Vec<Moving> = []
+            for k in s.motions.list[i].keys.clone() { for x in k.decls { for w in s.movers(x.prop) { if !whats.contains(w) { whats.push(w) } } } }
+            s.motions.list[i].whats = move whats
+        }
+        for w in s.motions.list[i].whats { if w is .Any(n) && s.motions.names[n].starts_with("--") { custom = true } }
+    }
+    c.set_out(d, scene, id, part, st, parent, rem, scope, wish, decls, mut s)
+    for m in s.motions.list { if m.kind == TRANSITION && m.node == id && m.name.starts_with("--") { custom = true } }
     // What each one makes of the style, those that come later winning, but not over what is important.
     let firm: Vec<Moving> = []
-    for x in decls { if x.important { for m in movings(x.prop, s.motions.all) { firm.push(m) } } }
-    let u = Units { em: parent.font_size, rem, vw: c.screen.width, vh: c.screen.height }
+    for x in decls { if x.important && !(x.level == 0) { for m in s.movers(x.prop) { firm.push(m) } } }
+    let u = c.units(d, id, part, parent.font_size, rem, mut s)
+    let key = place_of(id, part)
+    if custom {
+        // Everything else can go by these, so they come first.
+        let own: Vec<Decl> = []
+        for i in 0..s.motions.list.len() {
+            if s.motions.list[i].node != id || s.motions.list[i].part != part { continue }
+            let m = std.mem.replace(mut s.motions.list[i], Motion { id: 0, node: 0, kind: 0 })
+            if m.kind != TRANSITION { c.trace(mut m, true, st, parent, u, d, scene, id, rem, firm, mut s) }
+            let (_, at, turn) = m.place(now)
+            if at is .Some(p) {
+                for k in 0..m.tracks.len() {
+                    let .Any(n) = m.tracks[k].what else { continue }
+                    if !s.motions.names[n].starts_with("--") { continue }
+                    let v = m.value(k, p, turn)
+                    m.tracks[k].now = .Some(v.clone())
+                    let t: Vec<Tok> = match v { .Text { v: x, .. } => x.clone(), .Word(x) => x.clone(), _ => [] }
+                    own.push(Decl { prop: s.motions.names[n].clone(), value: if t.len() == 0 { [.Ident("initial")] } else { t }, level: 1 })
+                }
+            }
+            s.motions.list[i] = move m
+        }
+        if own.len() > 0 {
+            let all: Vec<Decl> = []
+            for x in decls { all.push(x.clone()) }
+            for x in own { all.push(x.clone()) }
+            let shown = st.display
+            st = c.resolve(all, parent, rem, mut s, parent.inherit(), scope, d, id, part)
+            if shown is .None { st.display = .None }
+        }
+    }
+    let shown: Vec<Decl> = []
     for i in 0..s.motions.list.len() {
         if s.motions.list[i].node != id || s.motions.list[i].part != part { continue }
         let m = std.mem.replace(mut s.motions.list[i], Motion { id: 0, node: 0, kind: 0 })
         m.met = true
-        if m.kind != TRANSITION {
-            c.trace(mut m, st, parent, u, d, id, mut s)
-            if firm.len() > 0 { let k: u64 = 0; while k < m.tracks.len() { if firm.contains(m.tracks[k].what) { let _ = m.tracks.remove(k) catch { _ => break } } else { k += 1 } } }
-        }
-        let (_, at, _) = m.place(now)
+        if m.kind != TRANSITION { c.trace(mut m, false, st, parent, u, d, scene, id, rem, firm, mut s) }
+        let (_, at, turn) = m.place(now)
         if at is .Some(p) {
             s.extras.begin()
-            for t in m.tracks { st.put(mut s.extras, t.what, t.at(p)) }
-            m.jumped = m.landed(p)
-            for k in m.jumped { let x: view Decl = m.jumps[k].1; if !st.apply_font(x.prop, x.value, parent, u, mut s.extras) { st.apply(x.prop, x.value, parent, u, mut s.extras) } }
+            for k in 0..m.tracks.len() {
+                let v = m.value(k, p, turn)
+                if m.tracks[k].what is .Any(n) {
+                    let prop = s.motions.names[n].clone()
+                    m.tracks[k].now = .Some(v.clone())
+                    if prop.starts_with("--") { continue }
+                    let t: Vec<Tok> = match v { .Text { v: x, .. } => x.clone(), .Word(x) => x.clone(), .Shown { v: x, .. } => x.clone(), _ => [] }
+                    let place = Place { u: Units { em: st.font_size, ..u }, ground: Ground { current: st.color.color() } }
+                    let t = s.grammar.read(prop, t, .Some(place)) ?? t
+                    if !st.apply_font(prop, t, parent, u, mut s.extras) { st.apply(prop, t, parent, u, mut s.extras) }
+                    shown.push(Decl { prop, value: t })
+                } else { st.put(mut s.extras, m.tracks[k].what, v) }
+            }
+            if shown.len() > 0 { s.shown.insert(key, shown.clone()) }
         }
         s.motions.list[i] = move m
     }
 }
 
 /// Whether an animation has a say in something now.
-priv fn Motion.rules(m: Motion, what: Moving, now: f64, all: Vec<Moving>) -> bool {
+priv fn Motion.rules(m: Motion, what: Moving, now: f64) -> bool {
     let (_, at, _) = m.place(now)
-    if at is .None { return false }
-    for k in m.keys { for x in k.decls { if movings(x.prop, all).contains(what) { return true } } }
-    false
+    !(at is .None) && m.whats.contains(what)
+}
+
+/// What an element was like, or what `@starting-style` says of one that wasn't there.
+priv fn Stylist.earlier(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, st: Style, parent: Style, rem: f64, scope: u64, decls: Vec<Decl>, mut s: Styles) -> Option<Before> {
+    if s.past.style(id, part) is .Some(o) {
+        let worn = if part is .None { s.past.worn.lookup(id) ?? "" } else { "" }
+        let wears = if part is .None { s.worn.lookup(id) ?? "" } else { "" }
+        let at = s.past.found.remove(place_of(id, part))
+        if at is .None && worn == wears { return .Some(Before { st: o }) }
+        let f = if at is .Some(f) { f } else { c.look_up(d, scene, id, part, scope) }
+        return .Some(Before { st: o, decls: c.gathered(d, id, part, f, .Some(worn), mut s), known: true })
+    }
+    if !c.starts(scope) { return .None }
+    s.starting = true
+    let f = c.look_up(d, scene, id, part, scope)
+    let all = c.gathered(d, id, part, f, .None, mut s)
+    s.starting = false
+    if all.len() == decls.len() { return .None }
+    let made = c.resolve(all, parent, rem, mut s, parent.inherit(), scope, d, id, part)
+    .Some(Before { st: made, fresh: true, decls: all, known: true })
 }
 
 /// Starts transitions for what has changed.
-priv fn Stylist.set_out(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, st: Style, wish: Wish, mut s: Styles) {
+priv fn Stylist.set_out(c: Stylist, d: float.dom.Doc, scene: Scene, id: u32, part: Pseudo, st: Style, parent: Style, rem: f64, scope: u64, wish: Wish, decls: Vec<Decl>, mut s: Styles) {
     let now = s.motions.now
-    let old = s.past.style(id, part)
     let covered: Vec<Moving> = []
     let most: f64 = 0.0
     for i in 0..wish.props.len() { most = std.num.max(most, wish.spans[i % wish.spans.len()] + wish.waits[i % wish.waits.len()]) }
     let any = false
     for m in s.motions.list { if m.node == id && m.part == part { any = true } }
-    if !any && (most <= 0.0 || old is .None) { return }
-    if s.motions.all.len() == 0 { s.motions.all = all_moving() }
+    if !any && most <= 0.0 { return }
+    let old: Option<Before> = if most > 0.0 && s.motions.live { c.earlier(d, scene, id, part, st, parent, rem, scope, decls, mut s) } else { .None }
+    if !any && old is .None { return }
     // Later entries win.
     for n in 0..wish.props.len() {
         let i = wish.props.len() - 1 - n
         let span = wish.spans[i % wish.spans.len()]
         let wait = wish.waits[i % wish.waits.len()]
-        for what in movings(wish.props[i], s.motions.all) {
+        let free = wish.frees[i % wish.frees.len()]
+        let list = s.movers(wish.props[i])
+        if wish.props[i] == "all" {
+            for m in s.motions.list { if m.node == id && m.part == part && m.kind == TRANSITION && m.what is .Some(w) && !list.contains(w) { list.push(w) } }
+            for k in c.known { list.push(s.motions.any(k.name)) }
+            if old is .Some(o) && o.known {
+                let names: Vec<str> = []
+                for x in o.decls { if !names.contains(x.prop) { names.push(x.prop.clone()) } }
+                for x in decls { if !names.contains(x.prop) { names.push(x.prop.clone()) } }
+                for x in names { if x != "all" && (free || !x.starts_with("--")) { for w in s.movers(x) { if w is .Any && !list.contains(w) { list.push(w) } } } }
+            }
+        }
+        for what in list {
             if covered.contains(what) { continue }
             covered.push(what)
-            let after = read(st, s.extras, what)
             let run: Option<u64> = .None
             let ruled = false
             for k in 0..s.motions.list.len() {
                 let m: view Motion = s.motions.list[k]
                 if m.node != id || m.part != part { continue }
-                if m.kind == TRANSITION { if m.what == .Some(what) { run = .Some(k) } } else if m.rules(what, now, s.motions.all) { ruled = true }
+                if m.kind == TRANSITION { if m.what == .Some(what) { run = .Some(k) } } else if m.rules(what, now) { ruled = true }
             }
             if ruled { continue }
+            if run is .None && (span + wait <= 0.0 || !s.motions.live || old is .None) { continue }
+            if run is .None && what is .Any(n) && old is .Some(o) && !o.known && !s.motions.names[n].starts_with("--") { continue }
+            let after = c.worth_now(d, scene, id, part, what, st, mut s)
             if run is .Some(k) {
                 let m: view Motion = s.motions.list[k]
                 if m.tracks[0].beats[1].worth == after { continue }
@@ -1129,16 +1357,15 @@ priv fn Stylist.set_out(c: Stylist, d: float.dom.Doc, id: u32, part: Pseudo, st:
                 if turning { short = std.num.clamp(std.f64.abs((at ?? 1.0) * m.short + (1.0 - m.short)), 0.0, 1.0) }
                 let reached = m.tracks[0].beats[1].worth.clone()
                 s.motions.cancel(k)
-                if here == after || span + wait <= 0.0 || between(here, after, 0.5) is .None { continue }
+                if here == after || span + wait <= 0.0 || !(free || smooth(here, after)) { continue }
                 let long = if turning { span * short } else { span }
                 let pause = if turning && wait < 0.0 { wait * short } else { wait }
                 s.motions.leave(id, part, what, here, after, long, pause, wish.eases[i % wish.eases.len()], if turning { .Some(reached) } else { .None }, short)
                 continue
             }
-            if span + wait <= 0.0 || !s.motions.live { continue }
             let .Some(o) = old else { continue }
-            let before = read(o, s.past.extras, what)
-            if before == after || between(before, after, 0.5) is .None { continue }
+            let .Some(before) = c.worth_then(d, scene, id, part, what, o, rem, mut s) else { continue }
+            if before == after || !(free || smooth(before, after)) { continue }
             if what.inherits() && part is .None && s.follows(d, id, what, after) { continue }
             s.motions.leave(id, part, what, before, after, span, wait, wish.eases[i % wish.eases.len()], .None, 1.0)
         }
@@ -1160,44 +1387,71 @@ priv fn Styles.follows(s: Styles, d: float.dom.Doc, id: u32, what: Moving, after
 
 priv fn Motions.leave(mut a: Motions, id: u32, part: Pseudo, what: Moving, from: Worth, to: Worth, span: f64, wait: f64, ease: Ease, back: Option<Worth>, short: f64) {
     let track = Trail { what, beats: [Beat { at: 0.0, ease: .Linear, worth: from.clone() }, Beat { at: 1.0, ease: .Linear, worth: to.clone() }] }
-    let _ = a.add(Motion { id: 0, node: id, part, kind: TRANSITION, name: what.name(), delay: wait, span, fill: 1, ease: ease.clone(), hold: .Some(0.0), waiting: true, tracks: [move track], what: .Some(what), back: back.clone(), short })
+    let _ = a.add(Motion { id: 0, node: id, part, kind: TRANSITION, name: a.name_of(what), delay: wait, span, fill: 1, ease: ease.clone(), hold: .Some(0.0), waiting: true, tracks: [move track], what: .Some(what), back: back.clone(), short })
 }
 
-/// Works out what the steps of an animation mean for one element.
-priv fn Stylist.trace(c: Stylist, mut m: Motion, st: Style, parent: Style, u: Units, d: float.dom.Doc, id: u32, mut s: Styles) {
-    m.tracks = []
-    m.jumps = []
-    if s.motions.all.len() == 0 { s.motions.all = all_moving() }
+/// Works out what the steps of an animation mean for one element: those of custom properties, or the others.
+priv fn Stylist.trace(c: Stylist, mut m: Motion, custom: bool, st: Style, parent: Style, u: Units, d: float.dom.Doc, scene: Scene, id: u32, rem: f64, firm: Vec<Moving>, mut s: Styles) {
+    let keep: Vec<Trail> = []
+    for t in std.mem.take(mut m.tracks) { if t.what is .Any(n) && s.motions.names[n].starts_with("--") != custom || (custom && !(t.what is .Any)) { if !custom { keep.push(Trail { what: t.what, beats: t.beats.clone(), now: t.now.clone() }) } } }
+    m.tracks = move keep
+    let done = m.tracks.len()
     for key in m.keys.clone() {
         let pace: Ease = if key.ease is .Some(e) { e.clone() } else { .Linear }
         let ready: Vec<Decl> = []
+        // What each plain property is given, in the end.
+        let bits: Map<str, Vec<Tok>> = Map.new()
+        let names: Vec<Moving> = []
         for x in key.decls {
-            if x.prop.starts_with("--") { continue }
-            if uses_var(x.value) { if s.substitute(x.value, st.vars, d, id) is .Some(v) { s.put_ready(x.prop, trimmed(v), false, mut ready) } } else { s.put_ready(x.prop, x.value, false, mut ready) }
+            if x.prop.starts_with("--") != custom { continue }
+            let v = x.value.clone()
+            if uses_var(v) { v = if s.substitute(v, st.vars, d, id) is .Some(t) { trimmed(t) } else { [.Ident("unset")] } }
+            for w in s.movers(x.prop) { if !names.contains(w) { names.push(w) } }
+            if custom { bits.insert(x.prop.clone(), v); continue }
+            let back = keyword(v).starts_with("revert")
+            if back { for p in s.grammar.longhands(x.prop) { bits.insert(unflowed(p), [.Ident("revert")]) }; continue }
+            let l: Vec<Decl> = []
+            s.put_ready(x.prop, v, false, mut l)
+            for y in l {
+                if s.grammar.spread(y.prop, y.value) is .Some(all) { for b in all { bits.insert(unflowed(b.prop), b.value.clone()) } } else { for p in s.grammar.longhands(y.prop) { bits.insert(unflowed(p), y.value.clone()) } }
+                ready.push(y.clone())
+            }
         }
         s.extras.begin()
         let made = st
         for x in ready { let _ = made.apply_font(x.prop, x.value, parent, u, mut s.extras) }
         for x in ready { match x.prop { "font-size" | "font" | "color" => {}, _ => made.apply(x.prop, x.value, parent, u, mut s.extras) } }
-        for x in ready {
-            let list = movings(x.prop, s.motions.all)
-            if list.len() == 0 { if !x.prop.starts_with("animation") && !x.prop.starts_with("transition") { m.jumps.push((key.at, x.clone())) }; continue }
-            for what in list {
-                let k: Option<u64> = .None
-                for i in 0..m.tracks.len() { if m.tracks[i].what == what { k = .Some(i) } }
-                if k is .None { m.tracks.push(Trail { what, beats: [] }); k = .Some(m.tracks.len() - 1) }
-                let at = k ?? 0
-                let worth = read(made, s.extras, what)
-                if key.add { worth = added(read(st, s.extras, what), worth) }
-                let n = m.tracks[at].beats.len()
-                if n > 0 && m.tracks[at].beats[n - 1].at == key.at && (m.kind == ANIMATION || n > 1 && m.tracks[at].beats[n - 2].at == key.at) { let _ = m.tracks[at].beats.pop() ?? Beat { at: 0.0, ease: .Linear, worth: .Num(0.0) } }
-                m.tracks[at].beats.push(Beat { at: key.at, ease: pace.clone(), worth })
+        for what in names {
+            if firm.contains(what) { continue }
+            let worth: Worth = .Word([])
+            if what is .Any(n) {
+                let prop = s.motions.names[n].clone()
+                let .Some(v) = bits.get_view(prop) else { continue }
+                let v = v.to_owned()
+                if keyword(v).starts_with("revert") { worth = c.worth_now(d, scene, id, m.part, what, st, mut s) } else {
+                    let .Some(w) = c.weighed(d, scene, id, m.part, prop, v, made, st.vars, rem, mut s) else { continue }
+                    worth = w
+                }
+            } else { worth = read(made, s.extras, what) }
+            let how = key.mix ?? 0
+            if how != 0 {
+                let base = c.worth_now(d, scene, id, m.part, what, st, mut s)
+                worth = if how == 1 { added(base, worth) } else { piled(base, worth) }
             }
+            let k: Option<u64> = .None
+            for i in done..m.tracks.len() { if m.tracks[i].what == what { k = .Some(i) } }
+            if k is .None { m.tracks.push(Trail { what, beats: [] }); k = .Some(m.tracks.len() - 1) }
+            let at = k ?? 0
+            let n = m.tracks[at].beats.len()
+            if n > 0 && m.tracks[at].beats[n - 1].at == key.at && (m.kind == ANIMATION || n > 1 && m.tracks[at].beats[n - 2].at == key.at) { let _ = m.tracks[at].beats.pop() ?? Beat { at: 0.0, ease: .Linear, worth: .Num(0.0) } }
+            m.tracks[at].beats.push(Beat { at: key.at, ease: pace.clone(), worth })
         }
     }
     // What the ends don't mention goes to and from what the element has anyway.
-    for i in 0..m.tracks.len() {
-        let base = read(st, s.extras, m.tracks[i].what)
+    for i in done..m.tracks.len() {
+        let last = m.tracks[i].beats.len() - 1
+        if m.tracks[i].beats[0].at == 0.0 && m.tracks[i].beats[last].at == 1.0 { continue }
+        let base = c.worth_now(d, scene, id, m.part, m.tracks[i].what, st, mut s)
         let ease: Ease = if m.kind == ANIMATION && m.keys.len() > 0 && m.keys[0].ease is .Some(e) { e.clone() } else { .Linear }
         if m.tracks[i].beats[0].at != 0.0 { m.tracks[i].beats.insert(0, Beat { at: 0.0, ease: move ease, worth: base.clone() }) catch { _ => {} } }
         if m.tracks[i].beats[m.tracks[i].beats.len() - 1].at != 1.0 { m.tracks[i].beats.push(Beat { at: 1.0, ease: .Linear, worth: base }) }
@@ -1210,8 +1464,43 @@ priv fn added(a: Worth, b: Worth) -> Worth {
     if a is .Moves(x) && b is .Moves(y) { let l = x.clone(); for v in y { l.push(v) }; return .Moves(l) }
     if a is .Filters(x) && b is .Filters(y) { let l = x.clone(); for v in y { l.push(v) }; return .Filters(l) }
     if a is .Shadows(x) && b is .Shadows(y) { let l = x.clone(); for v in y { l.push(v) }; return .Shadows(l) }
+    if a is .Text { v: x, round } && b is .Text { v: y, .. } { return if meld_list(round, x, y, 1.0, 1.0) is .Some(v) { .Text { v, round } } else { b.clone() } }
     if a is .Color(x) && b is .Color(y) { return .Color(Rgba { r: std.num.min(x.r.to_u32() + y.r.to_u32(), 255).to_u8(), g: std.num.min(x.g.to_u32() + y.g.to_u32(), 255).to_u8(), b: std.num.min(x.b.to_u32() + y.b.to_u32(), 255).to_u8(), a: std.num.max(x.a, y.a) }) }
     b.clone()
+}
+
+/// Adds one value to another part by part, as far as they go together.
+priv fn piled(a: Worth, b: Worth) -> Worth {
+    if a is .Moves(x) && b is .Moves(y) {
+        if x.len() != y.len() { return if x.len() == 0 { b.clone() } else { added(a, b) } }
+        let l: Vec<Move> = []
+        for i in 0..x.len() {
+            let .Some(mid) = mix_move(x[i], y[i], 0.5) else { return added(a, b) }
+            l.push(mix_move(x[i].nothing(), mid, 2.0) ?? y[i])
+        }
+        return .Moves(l)
+    }
+    if a is .Filters(x) && b is .Filters(y) {
+        let l: Vec<Filter> = []
+        for i in 0..std.num.max(x.len(), y.len()) {
+            let p = if i < x.len() { x[i] } else { y[i].nothing() }
+            let q = if i < y.len() { y[i] } else { x[i].nothing() }
+            let .Some(mid) = mix_filter(p, q, 0.5) else { return b.clone() }
+            l.push(mix_filter(p.nothing(), mid, 2.0) ?? q)
+        }
+        return .Filters(l)
+    }
+    if a is .Shadows(x) && b is .Shadows(y) {
+        let l: Vec<Shadow> = []
+        for i in 0..std.num.max(x.len(), y.len()) {
+            if i >= x.len() { l.push(y[i]); continue }
+            if i >= y.len() { l.push(x[i]); continue }
+            if x[i].inner != y[i].inner { return b.clone() }
+            l.push(Shadow { x: x[i].x + y[i].x, y: x[i].y + y[i].y, blur: x[i].blur + y[i].blur, spread: x[i].spread + y[i].spread, color: if added(.Color(x[i].color), .Color(y[i].color)) is .Color(c) { c } else { y[i].color }, inner: x[i].inner })
+        }
+        return .Shadows(l)
+    }
+    added(a, b)
 }
 
 /// How much a step in time changed.
@@ -1247,13 +1536,14 @@ pub fn Styles.advance(mut s: Styles, d: float.dom.Doc, now: f64, mut touched: Ve
             continue
         }
         if how < EVERYTHING && phase is .Active && at is .Some(p) && m.met {
-            if m.landed(p) != m.jumped { how = EVERYTHING }
             let row = match m.part { .Before => s.before.lookup(m.node) ?? 0, .After => s.after.lookup(m.node) ?? 0, _ => if m.node.to_u64() < s.of.len() { s.of[m.node] } else { 0 } }
             if row != 0 {
                 let kids = m.part is .None && d.nodes[m.node].first != float.dom.NIL
                 let changed = false
-                for t in m.tracks {
-                    let v = t.at(p)
+                for k in 0..m.tracks.len() {
+                    let v = m.value(k, p, turn)
+                    let t: view Trail = m.tracks[k]
+                    if t.what is .Any { if t.now != .Some(v) { how = EVERYTHING }; continue }
                     if v == read(s.list[row], s.extras, t.what) { continue }
                     if t.what is .FontSize || (kids && t.what.inherits() && s.has_inner(d, m.node)) { how = EVERYTHING }
                     s.extras.own_all()
@@ -1277,6 +1567,8 @@ pub fn Styles.key_texts(s: Styles, i: u64) -> Vec<(f64, str, Vec<(str, str)>)> {
     let out: Vec<(f64, str, Vec<(str, str)>)> = []
     if m.kind == TRANSITION {
         for b in m.tracks[0].beats {
+            let text: Option<Vec<Tok>> = match b.worth { .Text { v, .. } => .Some(v.clone()), .Word(v) => .Some(v.clone()), .Shown { v, .. } => .Some(v.clone()), _ => .None }
+            if text is .Some(t) { out.push((b.at, m.ease.show(), [(m.name.clone(), show_toks(t))])); continue }
             // Any style will do to hold the value while it is written down.
             let st = if s.of[m.node] == 0 { Style {} } else { s.list[s.of[m.node]] }
             let x = Extras {}

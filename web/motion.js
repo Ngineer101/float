@@ -114,7 +114,7 @@ class KeyframeEffect extends AnimationEffect {
   get target() { return of(this).target; } set target(v) { if (v !== null && !(v instanceof Element)) throw new TypeError("The target is not an Element"); of(this).target = v; again(this); }
   get pseudoElement() { return of(this).part; } set pseudoElement(v) { of(this).part = partOf(v); again(this); }
   get composite() { return of(this).blend ?? "replace"; } set composite(v) { v = str(v); if (!blends.includes(v) || v === "auto") throw new TypeError(`'${v}' is not a way to compose`); of(this).blend = v; again(this); }
-  get iterationComposite() { return "replace"; } set iterationComposite(_) { }
+  get iterationComposite() { return of(this).piles ?? "replace"; } set iterationComposite(v) { v = str(v); if (v !== "replace" && v !== "accumulate") return; of(this).piles = v; again(this); }
   getKeyframes() { return stepsOf(this).map((s) => { const o = { offset: s.offset, computedOffset: s.at, easing: s.easing, composite: s.composite }; for (const [k, v] of s.props) o[humped(k)] = v; return o; }); }
   setKeyframes(v) { const s = of(this); s.steps = framesFrom(v); s.framed = true; again(this); }
 }
@@ -140,6 +140,8 @@ const take = (a) => {
   return s;
 };
 
+const blends_ = ["replace", "add", "accumulate"];
+
 /** Hands the state of an animation to the style engine. */
 const push = (a) => {
   const s = of(a), f = s.effect && of(s.effect);
@@ -150,8 +152,8 @@ const push = (a) => {
   const spent = !waitingOf(s) && now !== null && $.place(numbersOf(t), t.easing, now, s.rate)[1] === null && s.start === null;
   if (idle || spent && !s.sheet) { if (s.id) { $.motionDrop(s.id); motions.delete(s.id); s.id = 0; } return keepLively(a); }
   if (!s.id || f.framed || f.timed || s.stale) {
-    const steps = f.native && !f.framed ? null : (f.steps ?? []).map((k) => [k.at, k.easing, [...k.props].map(([p, v]) => `${p}: ${v}`).join("; "), k.composite === "add" || k.composite === "accumulate" || k.composite === "auto" && f.blend !== "replace" && !!f.blend]);
-    const id = $.call($.motionPut, f.target, s.id, f.part ?? "", numbersOf(t), t.easing, steps);
+    const steps = f.native && !f.framed ? null : (f.steps ?? []).map((k) => [k.at, k.easing, [...k.props].map(([p, v]) => `${p}: ${v}`).join("; "), blends_.indexOf(k.composite === "auto" ? f.blend ?? "replace" : k.composite)]);
+    const id = $.call($.motionPut, f.target, s.id, f.part ?? "", [...numbersOf(t), f.piles === "accumulate" ? 1 : 0], t.easing, steps);
     if (id !== s.id) { if (s.id) motions.delete(s.id); s.id = id; motions.set(id, a); }
     f.framed = !!(f.native && f.framed); s.stale = false;
   }

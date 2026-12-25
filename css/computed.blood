@@ -189,7 +189,11 @@ priv fn Styles.moving(s: Styles, id: u32, part: Pseudo, prop: str) -> bool {
     false
 }
 
-priv fn Stylist.longhand(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, prop: str, used: Option<[f64; 14]>) -> str {
+fn Stylist.longhand(c: Stylist, d: float.dom.Doc, scene: Scene, mut s: Styles, id: u32, part: Pseudo, st: Style, prop: str, used: Option<[f64; 14]>) -> str {
+    if s.shown.len() > 0 && s.shown.get_view(place_of(id, part)) is .Some(l) {
+        let n = l.len()
+        while n > 0 { n -= 1; if l[n].prop == prop { return adjusted(prop, l[n].value, st) } }
+    }
     let quick = worked_out(prop) || s.moving(id, part, prop)
     if quick && prop != "color" {
         let v = s.show(st, prop, used)

@@ -22,6 +22,8 @@ pub struct Rule {
     pub cond: u32 = NONE
     /// Which `@scope` it is in, or `NONE`.
     pub limit: u32 = NONE
+    /// Whether it is about what an element sets out from when it first shows.
+    pub starting: bool = false
 }
 
 pub enum Need {
@@ -66,6 +68,8 @@ pub struct Sheet {
     pub properties: Vec<Property> = []
     /// Taken at its word, as Float's own sheet is.
     pub trusted: bool = false
+    /// Whether any rule is in `@starting-style`.
+    pub starts: bool = false
     /// The layer it was imported into, those that came before, and where its rules may reach.
     pub within: str = ""
     pub first: Vec<str> = []
@@ -104,9 +108,10 @@ priv struct Around {
     cond: u32 = NONE
     limit: u32 = NONE
     layer: u32 = NONE
+    starting: bool = false
 }
 
-priv fn Around.again(a: Around) -> Around { Around { parent: a.parent.clone(), inner: a.inner, cond: a.cond, limit: a.limit, layer: a.layer } }
+priv fn Around.again(a: Around) -> Around { Around { parent: a.parent.clone(), inner: a.inner, cond: a.cond, limit: a.limit, layer: a.layer, starting: a.starting } }
 
 pub fn Sheet.add(mut s: Sheet, mut g: Grammar, src: str) {
     let at: Vec<u32> = []
@@ -323,7 +328,7 @@ fn rule_end(t: [Tok], i: u64) -> u64 {
     at
 }
 
-priv fn Sheet.flush(mut s: Sheet, a: Around, move decls: Vec<Decl>) { s.rules.push(Rule { selectors: a.parent.clone(), decls: move decls, layer: a.layer, cond: a.cond, limit: a.limit }) }
+priv fn Sheet.flush(mut s: Sheet, a: Around, move decls: Vec<Decl>) { s.rules.push(Rule { selectors: a.parent.clone(), decls: move decls, layer: a.layer, cond: a.cond, limit: a.limit, starting: a.starting }); if a.starting { s.starts = true } }
 
 priv fn Sheet.under(mut s: Sheet, a: Around, move need: Need) -> Around {
     s.conds.push(Cond { up: a.cond, need: move need })
@@ -341,6 +346,7 @@ priv fn Sheet.at_rule(mut s: Sheet, mut g: Grammar, r: Source, name: str, prelud
             if !has_block { return }
             if read_container(prelude) is .Some(l) { let n = s.under(a, .Container(l)); s.block(mut g, r, body, last, n) }
         },
+        "starting-style" => { if has_block && prelude.len() == 0 { let n = a.again(); n.starting = true; s.block(mut g, r, body, last, n) } },
         "layer" => {
             if has_block {
                 let name = if prelude.len() == 0 { "" } else { layer_name(prelude) ?? { return } }
@@ -641,9 +647,10 @@ priv fn read_keys(mut g: Grammar, r: Source, from: u64, to: u64) -> Vec<Key> {
         let stop = skip_value(t, end)
         let decls: Vec<Decl> = []
         let ease: Option<Ease> = .None
+        let mix: Option<u8> = .None
         for x in read_decls(mut g, r, end + 1, if t[stop - 1] is .Close { stop - 1 } else { stop }, false) {
             if x.important { continue }
-            if x.prop == "animation-timing-function" { ease = parse_ease(x.value) } else { decls.push(x.clone()) }
+            if x.prop == "animation-timing-function" { ease = parse_ease(x.value) } else if x.prop == "animation-composition" { mix = .Some(blend_word(keyword(x.value))) } else { decls.push(x.clone()) }
         }
         let at: Vec<f64> = []
         let fine = true
@@ -652,7 +659,7 @@ priv fn read_keys(mut g: Grammar, r: Source, from: u64, to: u64) -> Vec<Key> {
             let k = keyword(p)
             if k == "from" { at.push(0.0) } else if k == "to" { at.push(1.0) } else if p.len() == 1 && p[0] is .Pct(n) && n >= 0.0 && n <= 100.0 { at.push(n / 100.0) } else { fine = false }
         }
-        if fine { for a in at { out.push(Key { at: a, ease: ease.clone(), decls: decls.clone() }) } }
+        if fine { for a in at { out.push(Key { at: a, ease: ease.clone(), decls: decls.clone(), mix }) } }
         i = skip_space(t, stop)
     }
     out.sort_by { a, b => std.f64.round(a.at * 1.0e9).to_i64().cmp(std.f64.round(b.at * 1.0e9).to_i64()) }

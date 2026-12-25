@@ -1,0 +1,110 @@
+/// Adding up computed values of any property, which is what animations are made of.
+namespace float.css
+
+/// Properties whose lists go round until they are as long as each other.
+fn goes_round(prop: str) -> bool {
+    match prop {
+        "background-position-x" | "background-position-y" | "background-size" | "mask-position" | "mask-size" | "stroke-dasharray" | "-webkit-mask-position-x" | "-webkit-mask-position-y" => true,
+        _ => false,
+    }
+}
+
+priv fn counts(t: [Tok]) -> bool { match t[0] { .Num | .Pct | .Dim => true, .Func(f) => is_math(f), _ => false } }
+
+priv fn tint_at(t: [Tok], now: Color) -> Option<Color> {
+    match t[0] {
+        .Hash => {},
+        .Ident(w) => { if !same_word(w, "currentcolor") && !same_word(w, "transparent") { return .None } },
+        .Func(f) => { match f { "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" | "color-mix" | "light-dark" => {}, _ => return .None } },
+        _ => return .None,
+    }
+    .Some(read_color(t)?.solve(Ground { current: now }))
+}
+
+/// `p` of one color and `q` of the other.
+fn blend_colors(a: Color, b: Color, p: f64, q: f64) -> Color {
+    let old = a.old && b.old
+    let m: Model = if old { .Rgb } else { .Oklab }
+    let (x, y) = (a.into(m), b.into(m))
+    let out = Color {}
+    if std.f64.abs(p + q - 1.0) < 1.0e-9 {
+        out = mix_two(x, y, q, "shorter")
+    } else {
+        out = Color { model: m, a: x.a * p + y.a * q }
+        for i in 0..3u64 { out.c[i] = if out.a == 0.0 { 0.0 } else { (x.c[i] * x.a * p + y.c[i] * y.a * q) / out.a } }
+    }
+    out.a = std.num.clamp(out.a, 0.0, 1.0)
+    if out.a == 0.0 { out.c = [0.0, 0.0, 0.0] }
+    out.old = old
+    out
+}
+
+/// `p` times one value and `q` times another of the same build, or `.None` when nothing lies between them.
+fn meld(a: [Tok], b: [Tok], p: f64, q: f64, now: Color) -> Option<Vec<Tok>> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let (ie, je) = (skip_value(a, i), skip_value(b, j))
+        let x: [Tok] = a[i..ie]
+        let y: [Tok] = b[j..je]
+        i = ie
+        j = je
+        if counts(x) && counts(y) {
+            let sum: Vec<Tok> = [.Func("calc")]
+            for t in x { sum.push(t.clone()) }
+            for t in [Tok.Space, Tok.Delim('*'), Tok.Space, Tok.Num(p), Tok.Space, Tok.Delim('+'), Tok.Space] { sum.push(t.clone()) }
+            for t in y { sum.push(t.clone()) }
+            for t in [Tok.Space, Tok.Delim('*'), Tok.Space, Tok.Num(q), Tok.Close(')')] { sum.push(t.clone()) }
+            let s = read_math(sum)?
+            let _ = s.kind(LENGTH)?
+            for t in s.simple(.None, LENGTH).toks() { out.push(t.clone()) }
+            continue
+        }
+        if tint_at(x, now) is .Some(c) && tint_at(y, now) is .Some(d) {
+            for t in blend_colors(c, d, p, q).toks() { out.push(t.clone()) }
+            continue
+        }
+        if x == y { for t in x { out.push(t.clone()) }; continue }
+        let alike = match x[0] { .Func(f) => y[0] is .Func(g) && f == g, .Open(c) => y[0] is .Open(d) && c == d, _ => false }
+        if !alike { return .None }
+        out.push(x[0].clone())
+        for t in meld(inside(x), inside(y), p, q, now)? { out.push(t.clone()) }
+        out.push(x[x.len() - 1].clone())
+    }
+    if i < a.len() || j < b.len() { .None } else { .Some(out) }
+}
+
+/// The same for a whole value, whose list may go `round`.
+fn meld_list(round: bool, a: Vec<Tok>, b: Vec<Tok>, p: f64, q: f64) -> Option<Vec<Tok>> {
+    let now = Color {}
+    if !round { return meld(a, b, p, q, now) }
+    let (x, y) = (split_commas(a), split_commas(b))
+    if x.len() == 0 || y.len() == 0 || x.len() > 32 || y.len() > 32 { return .None }
+    let n = std.num.max(x.len(), y.len())
+    while n % x.len() != 0 || n % y.len() != 0 { n += 1 }
+    let out: Vec<Tok> = []
+    for i in 0..n {
+        if i > 0 { out.push(.Comma); out.push(.Space) }
+        for t in meld(x[i % x.len()], y[i % y.len()], p, q, now)? { out.push(t.clone()) }
+    }
+    .Some(out)
+}
+
+/// Whether a property can't be animated at all.
+fn is_still(prop: str) -> bool {
+    match prop {
+        "contain" | "container-name" | "container-type" | "direction" | "forced-color-adjust" | "interpolate-size" | "reading-flow" | "scroll-behavior" | "text-combine-upright" | "text-orientation" | "timeline-scope" | "touch-action" | "unicode-bidi" | "will-change" | "writing-mode" => true,
+        _ => prop.starts_with("animation") || prop.starts_with("transition") || prop.starts_with("scroll-timeline") || prop.starts_with("view-timeline") || prop.starts_with("trigger-") || prop.starts_with("timeline-") || prop.starts_with("event-trigger"),
+    }
+}
+
+priv fn half(a: str, b: str) -> str { if meld(tokenize(a), tokenize(b), 0.5, 0.5, Color {}) is .Some(t) { show_toks(t) } else { "bad" } }
+
+test "between any two values" {
+    assert half("10px 3", "20px 5") == "calc(15px) calc(4)"
+    assert half("10px", "50%") == "calc(25% + 5px)"
+    assert half("rgb(0, 0, 0) 1px", "rgb(100, 200, 50) 3px") == "rgb(50, 100, 25) calc(2px)"
+    assert half("rect(1px, auto)", "rect(3px, auto)") == "rect(calc(2px), auto)"
+    assert half("auto", "3px") == "bad" && half("1px 2px", "1px") == "bad" && half("3", "3px") == "bad"
+}
