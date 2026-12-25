@@ -77,6 +77,13 @@ pub struct Office {
 
 pub fn office() -> Office { Office { desk: std.sync.Mutex.new<Desk>(Desk {}), orders: std.sync.Channel.unbounded<Order>(), urgent: std.sync.Channel.unbounded<Order>(), pool: lines() } }
 
+/// Whether the site was known to insist on HTTPS before anybody here has been there.
+priv fn Trip.look_up(mut t: Trip) needs { Ssl } {
+    if !t.ask.url.starts_with("http:") && !t.ask.url.starts_with("ws:") { return }
+    let host = read(t.ask.url).host
+    if t.sworn != host && Ssl.is_safe("${bare_host(host)}\0") == 1 { t.sworn = host }
+}
+
 /// What the bell rings with.
 pub const BELL: u64 = 0xffff_0000
 
@@ -180,6 +187,7 @@ priv fn Office.fetch(o: Office, asks: Vec<float.page.Ask>) -> Vec<float.page.Ans
         o.desk.with { mut d =>
             for i in 0..trips.len() {
                 if trips[i].done is .Some(_) { continue }
+                trips[i].look_up()
                 if d.net.ready(mut trips[i], now) is .Some(a) { batch.push(a); of.push(i) }
             }
         }
@@ -197,6 +205,7 @@ priv fn Office.stream(o: Office, room: u64, id: u64, ask: float.page.Ask) needs 
     let lasts_on = t.how.lasting
     loop {
         let now = now_ms()
+        t.look_up()
         let next = o.desk.with { mut d => d.net.ready(mut t, now) }
         let .Some(a) = next else {
             if t.done is .Some(d) { o.whole(room, id, t.marked(d)); return }
@@ -278,7 +287,7 @@ priv fn Office.talk(o: Office, room: u64, id: u64, ask: float.page.Ask, protocol
     let to = float.url.parse(ask.url, .None) ?? float.url.Url {}
     let page = float.url.parse(ask.from, .None) ?? float.url.Url {}
     let strict = o.desk.with { mut d => d.net.vows.hold(to.host, now_ms()) }
-    if to.scheme == "ws" && strict { to.scheme = "wss"; if to.port == "80" { to.port = "" } }
+    if to.scheme == "ws" && (strict || Ssl.is_safe("${bare_host(to.host)}\0") == 1) { to.scheme = "wss"; if to.port == "80" { to.port = "" } }
     // The same rules hold as for the page's other requests.
     let as_web = Url_as_web(to)
     if !(to.scheme is "ws" | "wss") { o.gone(room, id, "this is no web socket"); return }

@@ -1,0 +1,66 @@
+name: lists
+
+# Packs what is known about sites every day: which insist on HTTPS, which are dangerous, and which
+# logs certificates have to be in. It is signed with the key for lists, which can sign nothing else
+# that Float would believe (see SECURITY.md).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    branches: [main]
+    paths: [tools/lists.py, .github/workflows/lists.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: lists
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lists:
+    if: github.repository == 'ngineer101/float'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Get the source
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+
+      - name: Get what others know
+        run: |
+          mkdir sources
+          get() { curl -sfL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 -o "sources/$1" "$2" || { echo "$1 can't be had"; exit 1; }; wc -c "sources/$1"; }
+          get hsts.json https://raw.githubusercontent.com/chromium/chromium/main/net/http/transport_security_state_static.json
+          get logs.json https://www.gstatic.com/ct/log_list/v3/log_list.json
+          get roots.pem https://curl.se/ca/cacert.pem
+          get danger-malware.txt https://urlhaus.abuse.ch/downloads/hostfile/
+          get danger-phishing.txt https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt
+          get popular.zip https://tranco-list.eu/top-1m.csv.zip
+          unzip -p sources/popular.zip > sources/popular.csv
+
+      - name: Pack them
+        run: python3 -I tools/lists.py sources lists.dat
+
+      - name: Sign and publish them
+        env:
+          KEY: ${{ secrets.FLOAT_LISTS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(lists.dat)
+          if [ -n "$KEY" ]; then
+            umask 077
+            printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+            openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in lists.dat -out lists.sig
+            rm "$RUNNER_TEMP/key.pem"
+            files+=(lists.sig)
+          else
+            echo "::warning::There is no key to sign with yet, so no Float will use these. See SECURITY.md."
+          fi
+          gh release view lists -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create lists -R "$GITHUB_REPOSITORY" --prerelease --title "Lists" --notes "What Float knows about sites, made anew every day. This isn't a version of Float."
+          gh release upload lists -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"

@@ -44,7 +44,14 @@ pub shareable extern service Ssl {
     fn bio_read(bio: u64, @ptr mut out: [u8], n: i32) -> i32 = "BIO_read"
     fn bio_write(bio: u64, @ptr data: [u8], n: i32) -> i32 = "BIO_write"
     fn forget() = "ERR_clear_error"
-    // Float's own, in native/trust.c.
+    // Float's own, in native/lists.c and native/trust.c.
+    fn signed(@ptr key: [u8], nkey: i64, @ptr data: [u8], n: i64, @ptr sig: [u8], nsig: i64) -> i32 = "float_signed"
+    fn lists_use(@ptr data: [u8], n: i64) -> i32 = "float_lists_use"
+    fn lists_made() -> i64 = "float_lists_made"
+    fn is_safe(@ptr host: [u8]) -> i32 = "float_lists_safe"
+    fn is_danger(@ptr host: [u8]) -> i32 = "float_lists_danger"
+    fn want_logged(ssl: u64) -> i32 = "float_want_logged"
+    fn logged(ssl: u64) -> i32 = "float_logged"
     fn want_staple(ssl: u64) -> i32 = "float_want_staple"
     fn stapled(ssl: u64) -> i32 = "float_stapled"
     fn must_staple(ssl: u64) -> i32 = "float_must_staple"
@@ -241,7 +248,7 @@ pub fn Pipe.secure(mut p: Pipe, t: Trusting, host: str, until: u64) needs { Ssl,
         if Ssl.host(p.ssl, name) != 1 || Ssl.ctrl(p.ssl, 55, 0, name) != 1 { fail .Unsafe }
     }
     if Ssl.alpn(p.ssl, "\u{8}http/1.1", 9) != 0 { fail .Unsafe }
-    if Ssl.want_staple(p.ssl) != 1 { fail .Unsafe }
+    if Ssl.want_staple(p.ssl) != 1 || Ssl.want_logged(p.ssl) != 1 { fail .Unsafe }
     Ssl.as_client(p.ssl)
     loop {
         Ssl.forget()

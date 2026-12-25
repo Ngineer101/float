@@ -89,7 +89,7 @@ pub fn is_near(host: str) -> bool {
 /// Whether a name is one that belongs to nobody in particular, like `com` or `co.uk`.
 pub fn is_shared(host: str) -> bool { let h = bare_host(host); ending(h) == h }
 
-priv fn bare_host(host: str) -> str { std.text.ascii_lower_str(if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }) }
+fn bare_host(host: str) -> str { std.text.ascii_lower_str(if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }) }
 
 /// The part of a host that one owner holds.
 pub fn site_of(host: str) -> str {

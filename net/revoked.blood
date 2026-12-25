@@ -29,6 +29,7 @@ fn vet(p: std.sync.Shared<std.sync.Mutex<Lines>>, made: Pipe) needs { http.HostL
     for b in raw { name.push("$b.") }
     let now = std.sys.Clock.now()
     if std.sync.Shared.with_mutex<Lines, bool>(p, |mut l: Lines| (l.vetted.fine.lookup(name) ?? 0) > now) { return }
+    if Ssl.logged(made.ssl) < 0 { fail tell("The site's certificate isn't in the public records, so it may have been made behind the site's back") }
     let word = Ssl.stapled(made.ssl)
     if word < 0 { fail tell(TAKEN_BACK) }
     if word == 0 && Ssl.must_staple(made.ssl) == 1 { fail tell("The site doesn't prove that its certificate still holds, though it has promised to") }

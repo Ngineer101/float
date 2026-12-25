@@ -83,6 +83,8 @@ pub struct Keeper {
     picking: u64 = 0
     /// The address that wants a password, and how it was to come into the history.
     login: Option<(str, Way)> = .None
+    /// The dangerous address the user is being warned of.
+    risk: str = ""
     /// Whether the page may want to hold on to what was typed into it, and what to do once it lets go.
     wary: bool = false
     parting: Option<Parting> = .None
@@ -120,14 +122,14 @@ priv enum Errand {
 
 /// Shuts the keeper in, before it starts anything. `fonts` is where the user's own are and `trust` whom
 /// they trust besides the system's list.
-pub fn enter(home: str, saves: str, user: str, notes: str, trust: str, local: bool) -> bool needs { Cage, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn enter(home: str, saves: str, user: str, notes: str, trust: str, local: bool) -> bool needs { Cage, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     die_with_parent()
     write_privately()
     // It holds everybody's cookies.
     hide_memory()
     std.sys.Fs.make_dir_all(saves) ?? ()
     let program = std.sys.Process.self_path() ?? ""
-    let seen: Vec<str> = ["$user/.fonts", "$user/.local/share/fonts", "$user/Library/Fonts", "$notes/float", trust.clone()]
+    let seen: Vec<str> = ["$user/.fonts", "$user/.local/share/fonts", "$user/Library/Fonts", "$notes/float", trust.clone(), std.sys.Env.var("FLOAT_LISTS") ?? ""]
     if local { seen.push("/") }
     let why = lock_keeper([home.clone(), saves.clone()], seen, program)
     if !why.is_empty() { std.sys.Stdio.eprintln("float: no tab can open, because there would be no sandbox around its keeper: $why") }
@@ -137,9 +139,10 @@ pub fn enter(home: str, saves: str, user: str, notes: str, trust: str, local: bo
 /// Runs a tab for the window listening at `path`.
 ///
 /// With `local` it shows the user's own files, and leaves the web to others.
-pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { float.page.Web, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
+pub fn keeper_main(path: str, home: str, saves: str, told: Vec<str>, local: bool) needs { std.sys.Env, float.page.Web, http.HostLookup, float.net.Ssl, std.tasks.Tasks, std.sys.Clock, std.sys.TlsRoots, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, Cage } {
     std.sys.Fs.create_dir_mode("$home/lists", 0o700) ?? ()
     float.net.Ssl.lists_in("$home/lists\0")
+    float.net.use_lists(home, std.sys.Env.var("FLOAT_LISTS") ?? "")
     let o = float.net.office()
     scope {
         let hands = fork { o.work() }
@@ -717,6 +720,13 @@ fn Keeper.wonder(mut k: Keeper, id: u64, what: str, host: str, text: str, given:
     k.shell.queue(move m)
 }
 
+/// Leaves it to the user whether to see a dangerous site; the lists may be wrong.
+fn Keeper.warn(mut k: Keeper, a: float.page.Answer) needs { std.sys.Net } {
+    if a.why != float.net.DANGER { return }
+    k.risk = a.url.clone()
+    k.wonder(DARE, "danger", host_of(a.url), "", "")
+}
+
 /// Passes on what the user said.
 fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text: str, other: str) needs { float.page.Web, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     if id == LEAVE { if yes { k.part(o) } else { k.parting = .None; k.busy() }; return }
@@ -725,6 +735,11 @@ fn Keeper.answered(mut k: Keeper, o: float.net.Office, id: u64, yes: bool, text:
         if !yes { return }
         let i = url.find("://") catch { NotFound {} => return }
         k.go(o, float.page.Ask { url: "${url[..i + 3]}${float.url.encode(text, ":/?#[]@!%&'()*+,;=\"<>")}:${float.url.encode(other, ":/?#[]@!%&'()*+,;=\"<>")}@${url[i + 3..]}" }, .Replace)
+        return
+    }
+    if id == DARE {
+        let url = std.mem.take(mut k.risk)
+        if yes && !url.is_empty() { o.dare((float.url.parse(url, .None) ?? float.url.Url {}).host); k.go(o, float.page.Ask { url }, .Replace) }
         return
     }
     let r = k.room(id)
@@ -854,6 +869,9 @@ priv enum Parting { Go(float.page.Ask, Way), Close }
 /// The number of the question whether to leave a page.
 priv const LEAVE: u64 = 0xffff_ffff_ffff
 
+/// And of whether to see a dangerous site.
+priv const DARE: u64 = 0xffff_ffff_fffe
+
 /// Asks the page whether something may be lost by leaving it. What was to happen has to wait then,
 /// unless it was already waiting: who insists needn't.
 fn Keeper.waits(mut k: Keeper, move what: Parting) -> bool needs { std.sys.Net } {
@@ -882,6 +900,7 @@ fn Keeper.go(mut k: Keeper, o: float.net.Office, ask: float.page.Ask, way: Way) 
     if k.waits(.Go(ask.clone(), way.clone())) { return }
     k.give_up(o)
     k.login = .None
+    k.risk = ""
     // The browser's own pages are for the user, and not for others to lead to.
     if own_page(ask.url, k.home, ask.from.starts_with("about:")) is .Some(a) { if ask.from.is_empty() || ask.from.starts_with("about:") { k.show(o, a, way) }; return }
     // The user's own files and the web are kept apart: the window starts another tab for the other kind.
@@ -940,7 +959,7 @@ fn Keeper.heard(mut k: Keeper, o: float.net.Office, x: float.net.Report) needs {
             let how = std.text.ascii_lower_str(answer.header("content-disposition"))
             match move e {
                 .Page { way, source, .. } => {
-                    if answer.status == 0 { k.going = 0; k.show(o, answer, way); k.busy(); return }
+                    if answer.status == 0 { k.going = 0; k.warn(answer); k.show(o, answer, way); k.busy(); return }
                     if answer.status == 204 || answer.status == 205 { o.drop(x.id); k.going = 0; k.busy(); return }
                     if how.trim().starts_with("attachment") || !shows(answer.kind) {
                         k.going = 0

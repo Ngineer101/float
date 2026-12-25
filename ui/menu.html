@@ -80,14 +80,17 @@
   /** Something a page says or wants to know. */
   function ask(kind, host, text, given, again) {
     if (kind === "leave") text = "What you changed on it may be lost.";
+    if (kind === "danger") text = `${host} is on a list of sites that steal passwords or spread harmful programs. Such lists can be wrong, but rarely are.`;
     const field = kind === "prompt" ? make("input", { type: "text", value: given }) : kind === "login" ? make("input", { type: "text", placeholder: "Name" }) : null, other = kind === "login" ? make("input", { type: "password", placeholder: "Password" }) : null;
     const hush = again ? make("input", { type: "checkbox" }) : null;
     const answer = (yes) => tell("answer", [yes ? 1 : 0, hush?.checked ? 1 : 0, field?.value ?? "", other?.value ?? ""].join("\n"));
-    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : "OK", onclick: () => answer(true) });
-    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : "Cancel", onclick: () => answer(false) })]), main);
-    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
-    keys = (e) => { if (e.key === "Escape") answer(kind === "alert"); else if (e.key === "Enter" && e.target.localName !== "button") answer(true); else return false; return true; };
-    fit(); (field ?? main).focus(); field?.select?.();
+    const main = make("button", { className: "main", type: "button", textContent: kind === "login" ? "Sign in" : kind === "leave" ? "Leave" : kind === "danger" ? "Visit it anyway" : "OK", onclick: () => answer(true) });
+    const foot = make("div", { className: "foot" }, ...(hush ? [make("label", {}, hush, " No more of these")] : []), ...(kind === "alert" ? [] : [make("button", { type: "button", textContent: kind === "leave" ? "Stay" : kind === "danger" ? "Stay away" : "Cancel", onclick: () => answer(false) })]), main);
+    panel(make("h1", { textContent: kind === "leave" ? "Leave this page?" : kind === "danger" ? "This site is dangerous" : kind === "login" ? `${host} wants a name and password` : host ? `${host} says` : "This page says" }), ...(text ? [make("p", { textContent: text })] : []), ...[field, other].filter(Boolean), foot);
+    keys = (e) => { if (e.key === "Escape") answer(kind === "alert"); else if (e.key === "Enter" && e.target.localName !== "button") answer(kind !== "danger"); else return false; return true; };
+    // What is easiest to press is what is safest.
+    if (kind === "danger") { main.className = ""; foot.firstChild.className = "main"; }
+    fit(); (field ?? (kind === "danger" ? foot.firstChild : main)).focus(); field?.select?.();
   }
   /** Files to pick from: names, what they are (0 a folder, 1 what is wanted, 2 something else) and sizes. */
   function files(path, list, many, folder) {

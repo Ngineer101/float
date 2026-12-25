@@ -420,7 +420,7 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
             let kind = g.text()
             let host = g.text()
             let text = g.text()
-            if s.panes[i].hushed && id != 0 && kind != "leave" { s.reply(i, id, false, "", ""); return }
+            if s.panes[i].hushed && id != 0 && !(kind is "leave" | "danger") { s.reply(i, id, false, "", ""); return }
             s.panes[i].asks.push(Question { id, kind, host, text: if text.len() > 5000 { text[..text.floor_char_boundary(5000)].clone() } else { text }, given: g.text() })
         },
         'i' => {
@@ -552,7 +552,7 @@ fn Shell.wonder(mut s: Shell) needs { float.page.Web, std.sys.Fs } {
     let kind = s.panes[s.at].asks[0].kind.clone()
     if kind == "files" { s.list_files(); return }
     let q: view Question = s.panes[s.at].asks[0]
-    let line = "ask(${quote(q.kind)}, ${quote(q.host)}, ${quote(q.text)}, ${quote(q.given)}, ${q.id != 0 && q.kind != "leave" && s.panes[s.at].asked > 0})"
+    let line = "ask(${quote(q.kind)}, ${quote(q.host)}, ${quote(q.text)}, ${quote(q.given)}, ${q.id != 0 && !(q.kind is "leave" | "danger") && s.panes[s.at].asked > 0})"
     s.panel(line, 420.0, .Question)
 }
 

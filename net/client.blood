@@ -21,6 +21,8 @@ pub struct Lines {
     priv found: Map<str, (Vec<str>, u64)> = Map.new()
     priv roots: Trusting = Trusting {}
     vetted: Vetted = Vetted {}
+    /// Dangerous sites the user wants to see all the same.
+    dared: Set<str> = Set.new()
 }
 
 
@@ -130,12 +132,20 @@ priv fn trusted(p: std.sync.Shared<std.sync.Mutex<Lines>>) -> Trusting needs { S
     first
 }
 
+/// What is said of a site on the list of those that harm people.
+pub const DANGER: str = "This site is known to steal passwords or to spread harmful programs"
+
+/// Lets a site be reached that is known to be dangerous.
+pub fn Office.dare(o: Office, host: str) { let h = bare_host(host); std.sync.Shared.with_mutex<Lines, ()>(o.pool, |mut l: Lines| { let _ = l.dared.insert(h.clone()) }) }
+
 /// Makes a new connection.
 fn dial(p: std.sync.Shared<std.sync.Mutex<Lines>>, u: float.url.Url, brief: bool) -> Pipe needs { http.HostLookup, Ssl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
     let start = std.sys.Clock.now()
     let port = std.num.parse_u16(if u.port.is_empty() { float.url.usual_port(u.scheme) } else { u.port.clone() }) ?? 80
     let bare: str = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
     let safe = u.scheme is "https" | "wss"
+    let plain = bare_host(bare)
+    if Ssl.is_danger("$plain\0") == 1 && !std.sync.Shared.with_mutex<Lines, bool>(p, |mut l: Lines| l.dared.contains(plain)) { fail tell(DANGER) }
     let addrs = whereis(p, bare, start)?
     let i: u64 = 0
     for a in addrs {

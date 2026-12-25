@@ -3,7 +3,7 @@
 
 usage: tools/badtls.py <the float program>
 """
-import atexit, concurrent.futures, http.server, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, warnings
+import atexit, base64, concurrent.futures, hashlib, http.server, json, os, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, warnings
 
 warnings.simplefilter("ignore")
 
@@ -131,6 +131,88 @@ make_word("promised", "root", False)
 make_word("forged", "other", False)
 
 
+# A public authority, whose certificates have to be in logs, and the logs.
+make("public", None, CA, "/CN=Public Root")
+open(f"{D}/root.crt", "a").write(open(f"{D}/public.crt").read())
+NOW = int(time.time())
+
+
+def der(name, what="x509"):
+    return subprocess.run(["openssl", what, "-in", f"{D}/{name}.crt", "-outform", "DER"], capture_output=True, check=True).stdout
+
+
+def spki(key):
+    return subprocess.run(["openssl", "pkey", "-in", f"{D}/{key}.key", "-pubout", "-outform", "DER"], capture_output=True, check=True).stdout
+
+
+def inner(b):
+    """The first thing inside a DER sequence, with its header."""
+    def head(b, at):
+        n, k = b[at + 1], 2
+        if n > 127:
+            k = 2 + (n & 127)
+            n = int.from_bytes(b[at + 2:at + k], "big")
+        return k, n
+    k, _ = head(b, 0)
+    k2, n = head(b, k)
+    return b[k:k + k2 + n]
+
+
+for n in ("log1", "log2", "log3", "gonelog", "nolog"):
+    run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{n}.key")
+
+
+def make_logged(name, logs, days=90, spoil=False):
+    """A certificate with what `logs` have signed for it."""
+    stamp = lambda t: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(t))
+    run("genrsa", "-out", f"{name}.key", "2048")
+    run("req", "-new", "-key", f"{name}.key", "-subj", "/O=x", "-out", f"{name}.csr")
+
+    def issue(more):
+        open(f"{D}/ca.cnf", "w").write("[ca]\ndefault_ca=c\n[c]\ndatabase=db\nserial=ser\nnew_certs_dir=.\ndefault_md=sha256\npolicy=p\nx509_extensions=e\nunique_subject=no\n[p]\nO=optional\n[e]\n" + HERE + more)
+        open(f"{D}/db", "w").close()
+        open(f"{D}/ser", "w").write("77\n")
+        run("ca", "-batch", "-notext", "-config", "ca.cnf", "-cert", "public.crt", "-keyfile", "public.key", "-in", f"{name}.csr", "-startdate", stamp(NOW - 3600), "-enddate", stamp(NOW + days * 86400), "-out", f"{name}.crt")
+
+    issue("")
+    if not logs:
+        return
+    tbs, all_ = inner(der(name)), b""
+    for l in logs:
+        when = (NOW - 1800) * 1000
+        said = struct.pack(">BBQH", 0, 0, when, 1) + hashlib.sha256(spki("public")).digest() + struct.pack(">I", len(tbs))[1:] + tbs + b"\0\0"
+        open(f"{D}/said", "wb").write(said + (b"!" if spoil else b""))
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", f"{D}/{l}.key", f"{D}/said"], capture_output=True, check=True).stdout
+        one = b"\0" + hashlib.sha256(spki(l)).digest() + struct.pack(">QHBBH", when, 0, 4, 3, len(sig)) + sig
+        all_ += struct.pack(">H", len(one)) + one
+    all_ = struct.pack(">H", len(all_)) + all_
+    size = lambda n: bytes([n]) if n < 128 else bytes([0x81, n]) if n < 256 else b"\x82" + struct.pack(">H", n)
+    issue("1.3.6.1.4.1.11129.2.4.2=DER:" + (b"\x04" + size(len(all_)) + all_).hex() + "\n")
+
+
+make_logged("logged", ["log1", "log2"])
+make_logged("unlogged", [])
+make_logged("once", ["log1"])
+make_logged("twice", ["log1", "log1"])
+make_logged("onehouse", ["log1", "log3"])
+make_logged("stranger2", ["log1", "nolog"])
+make_logged("long", ["log1", "log2"], days=300)
+make_logged("retired", ["log1", "gonelog"])
+make_logged("lie", ["log1", "log2"], spoil=True)
+
+# What Float would know beforehand of all this.
+SRC = f"{D}/sources"
+os.mkdir(SRC)
+log = lambda n, state=None: {"key": base64.b64encode(spki(n)).decode(), "log_id": base64.b64encode(hashlib.sha256(spki(n)).digest()).decode(), "state": state or {"usable": {}}}
+json.dump({"operators": [{"name": "A", "logs": [log("log1"), log("log3")]}, {"name": "B", "logs": [log("log2"), log("gonelog", {"retired": {"timestamp": "2020-01-01T00:00:00Z"}})]}]}, open(f"{SRC}/logs.json", "w"))
+shutil.copy(f"{D}/public.crt", f"{SRC}/roots.pem")
+json.dump({"entries": [{"name": "localhost", "mode": "force-https"}]}, open(f"{SRC}/hsts.json", "w"))
+open(f"{SRC}/danger-x.txt", "w").write("# such as\n127.0.0.1\tevil.localhost.test\n0.0.0.0 bad.test\n")
+PACK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lists.py")
+for out, made in (("new.dat", NOW), ("stale.dat", NOW - 80 * 86400)):
+    subprocess.run([sys.executable, "-I", PACK, "--some", SRC, f"{D}/{out}", str(made)], check=True, stderr=subprocess.DEVNULL)
+
+
 def serve_word(name):
     """OpenSSL's own server, since Python's can't send such words."""
     with socket.create_server(("127.0.0.1", 0)) as s:
@@ -225,6 +307,18 @@ CASES = [
     ("a promise that was kept", "promised", serve_word, True, "localhost"),
     ("a promise that wasn't", "promise", none, False, "localhost"),
     ("a promise kept with a forgery", "forged", serve_word, False, "localhost"),
+    ("a public one in two logs", "logged", none, True, "localhost"),
+    ("a public one in no log", "unlogged", none, False, "localhost"),
+    ("a public one in one log", "once", none, False, "localhost"),
+    ("the same log twice", "twice", none, False, "localhost"),
+    ("two logs of one house", "onehouse", none, False, "localhost"),
+    ("a log nobody knows", "stranger2", none, False, "localhost"),
+    ("a long life in only two logs", "long", none, False, "localhost"),
+    ("a log that had closed by then", "retired", none, False, "localhost"),
+    ("logs that have signed something else", "lie", none, False, "localhost"),
+    ("no logs, but lists too old to go by", "unlogged", none, True, "stale"),
+    ("a site known to be dangerous", "good", none, False, "bad.test"),
+    ("a part of a dangerous site", "good", none, False, "www.bad.test"),
 ]
 
 
@@ -236,7 +330,8 @@ def attempt(case):
         port = serve_word(cert) if worded else serve(cert, tweak, heard)
     except (ssl.SSLError, ValueError) as e:
         return what, None, f"this OpenSSL can't act it: {e}"
-    env = {**os.environ, "SSL_CERT_FILE": f"{D}/root.crt", "no_proxy": "*"}
+    env = {**os.environ, "SSL_CERT_FILE": f"{D}/root.crt", "no_proxy": "*", "FLOAT_LISTS": f"{D}/{'stale' if host == 'stale' else 'new'}.dat"}
+    host = "localhost" if host == "stale" else host
     r = subprocess.run([FLOAT, "--text", f"https://{host}:{port}/page.html"], capture_output=True, text=True, env=env, timeout=60)
     # Not even the request may reach a server that isn't who it should be.
     ok = ("LOADED" in r.stdout and (worded or bool(heard))) if fine else ("LOADED" not in r.stdout and not heard)

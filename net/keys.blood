@@ -1,0 +1,9 @@
+/// Whose word Float takes for what replaces a part of it. Both are public halves of Ed25519 keys, in
+/// hexadecimal; `tools/keys.sh` makes them. While they are empty, nothing is fetched and nothing replaced.
+namespace float.net
+
+/// Signs the lists, every day and by itself. It can't sign programs.
+pub const LISTS_KEY: str = ""
+
+/// Signs new versions of Float.
+pub const RELEASE_KEY: str = ""

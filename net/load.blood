@@ -58,6 +58,8 @@ struct Trip {
     /// Whether only a look at the body can tell if the page's process may have it.
     unsure: bool = false
     plain: str = ""
+    /// The host, if it was known beforehand to insist on HTTPS.
+    sworn: str = ""
 }
 
 const WALLED: str = "this belongs to another site, which doesn't share it"
@@ -272,7 +274,7 @@ fn Net.ready(mut n: Net, mut t: Trip, now: f64) -> Option<float.page.Ask> {
     let how = t.how.clone()
     if url.scheme.is_empty() { t.fail("this is not an address"); return .None }
     // Pictures and the like move over to TLS quietly.
-    let upgrade = url.scheme == "http" && ((page.scheme == "https" && !is_safe(url) && how.kind != "page" && !t.ask.script) || n.vows.hold(url.host, now))
+    let upgrade = url.scheme == "http" && ((page.scheme == "https" && !is_safe(url) && how.kind != "page" && !t.ask.script) || n.vows.hold(url.host, now) || t.sworn == url.host)
     if upgrade { url.scheme = "https"; if url.port == "80" { url.port = "" }; t.ask.url = url.show() }
     // A visit tries the safe way first, once, where there may be one.
     if !upgrade && url.scheme == "http" && how.kind == "page" && t.ask.method == "GET" && t.hoped != url.host && may_hope(url) {

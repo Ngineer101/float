@@ -127,6 +127,7 @@ pub fn main() fails { std.sys.IoError } {
         return
     }
     provide { std.sys.Host, float.host.Cage, float.page.Files } { if window(o) { return } }
+    provide { std.sys.Host, float.net.Ssl } { float.net.use_lists("", std.sys.Env.var("FLOAT_LISTS") ?? "") }
     provide { std.sys.Host, float.net.Ssl, std.tasks.PoolTasks, float.net.Trust(trust), float.net.Names(road), float.net.Roads(road) } {
         let url = address(o.target)
         let k = if o.scale > 0.0 { o.scale } else { 1.0 }

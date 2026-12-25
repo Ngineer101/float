@@ -1,0 +1,35 @@
+/// The lists of sites that Float comes with, and newer ones that take their place.
+namespace float.net
+
+/// The bytes a hexadecimal text stands for; none if it is something else.
+fn unhex(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    if b.len() % 2 != 0 { return out }
+    for i in 0..b.len() {
+        let c = b[i]
+        let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return [] }
+        if i % 2 == 0 { out.push(v * 16) } else { out[i / 2] += v }
+    }
+    out
+}
+
+/// Whether `data` was signed with the other half of `key`. Without a key, nothing is.
+pub fn is_signed(key: str, data: [u8], sig: [u8]) -> bool needs { Ssl } {
+    let k = unhex(key)
+    k.len() == 32 && sig.len() == 64 && Ssl.signed(k, 32, data, data.len().to_i64(), sig, 64) == 1
+}
+
+/// Takes the lists that were fetched the last time, if those who make Float have signed them. `given` is
+/// a file whoever runs this program has named, which needs no signature. To be called before all else.
+pub fn use_lists(home: str, given: str) needs { Ssl, std.sys.Fs } {
+    if !given.is_empty() { let b = std.sys.Fs.read(given) ?? []; let _ = Ssl.lists_use(b, b.len().to_i64()); return }
+    if home.is_empty() { return }
+    let b = std.sys.Fs.read("$home/new/lists.dat") catch { _ => return }
+    let sig = std.sys.Fs.read("$home/new/lists.sig") catch { _ => return }
+    if is_signed(LISTS_KEY, b, sig) { let _ = Ssl.lists_use(b, b.len().to_i64()) }
+}
+
+test "hexadecimal" {
+    assert unhex("00ff1A") == [0, 255, 26] && unhex("0").is_empty() && unhex("zz").is_empty() && unhex("+1").is_empty()
+}
