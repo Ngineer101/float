@@ -237,13 +237,13 @@ const entry = (v, name) => { if (v instanceof Blob) return v instanceof File && 
 pairs(FormData, (o) => of(o).list);
 const submits = (e) => e.localName === "button" ? e.type === "submit" : e.localName === "input" && (e.type === "submit" || e.type === "image");
 /** What a form holds, once its page has had a say; nothing while that is already going on. */
-const formEntries = (form, by) => {
+const formEntries = (form, by, charset = undefined) => {
   const s = of(form); if (s.reading) return null; s.reading = true;
-  try { const d = new FormData(); of(d).list = entriesOf(form, by).map(([k, v]) => [str(k).toWellFormed(), v instanceof Blob ? v : str(v).toWellFormed()]); fire(form, "formdata", { bubbles: true, formData: d }, FormDataEvent); return [...of(d).list]; } finally { s.reading = false; }
+  try { const d = new FormData(); of(d).list = entriesOf(form, by, charset).map(([k, v]) => [str(k).toWellFormed(), v instanceof Blob ? v : str(v).toWellFormed()]); fire(form, "formdata", { bubbles: true, formData: d }, FormDataEvent); return [...of(d).list]; } finally { s.reading = false; }
 };
 /** Line ends as forms send them. */
 const crlf = (v) => typeof v === "string" ? v.replace(/\r\n?|\n/g, "\r\n") : v;
-const multipart = (data) => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r?\n/g, "%0D%0A"); for (let [k, v] of data) { k = crlf(k); v = crlf(v); out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
+const multipart = (data, charset = "UTF-8") => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A"), bytesOf = (t) => /^UTF-/.test(charset) ? new TextEncoder().encode(t) : new Uint8Array($.charset("encode", charset, t)); for (let [k, v] of data) { k = crlf(k); v = crlf(v); out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
 expose(TextEncoder, TextDecoder, Blob, File, FileList, FileReader, FormData);
 
 // Fetching
@@ -282,7 +282,7 @@ const streamComing = (c) => {
 
 const pictures = new Map();
 const loadImage = (e) => {
-  const u = e.currentSrc; if (!u) { pictures.delete(e); return; }
+  const u = e.localName === "input" ? e.src : e.currentSrc; if (!u) { pictures.delete(e); return; }
   if (pictures.get(e) === u && $.pictureSize(u)) return;
   if (rules()) { const ok = $.guard("want", docOf(e), "img-src", u, e, !!of(e).was); of(e).was = true; breached(); if (!ok) { pictures.delete(e); queueTask(() => fire(e, "error")); return; } }
   pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u, e);
@@ -512,7 +512,13 @@ const look = () => {
 const mediaLists = new Set();
 class MediaQueryList extends EventTarget { get media() { return of(this).media; } get matches() { return $.media(of(this).media); } addListener(f) { this.addEventListener("change", f); } removeListener(f) { this.removeEventListener("change", f); } }
 handlers(MediaQueryList.prototype, ["change"]);
+const active = () => $.clock() - activeAt < 5000;
+/** Something that a page may do once for each thing the user does. */
+const useUp = () => { activeAt = -1e9; };
+class UserActivation { constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); } get hasBeenActive() { return touchedAt > 0; } get isActive() { return active(); } }
+expose(UserActivation);
 class Navigator {
+  get userActivation() { return of(this).activation ??= new UserActivation(own); }
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
   javaEnabled() { return false; } sendBeacon(u, b = null) { const d = docAtWork(), p = $.url(str(u), baseOf(d), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); if (!mayLoad(d, "connect-src", p[0])) return true; ask("POST", p[0], [...guardMark(d, "connect-src", p[0]), "float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
@@ -618,7 +624,7 @@ const functions = {
   queueMicrotask(f) { if (typeof f !== "function") throw new TypeError("The callback is not a function"); Promise.resolve().then(() => { guard(f, undefined); }); }, reportError(e) { report(e); }, fetch, structuredClone,
   atob(s) { s = str(s).replace(/[\t\n\f\r ]/g, ""); if (s.length % 4 === 0) s = s.replace(/==?$/, ""); if (s.length % 4 === 1 || /[^A-Za-z\d+\/]/.test(s)) oops("InvalidCharacterError", "The string is not correctly encoded."); let out = ""; for (const c of base64Bytes(s)) out += String.fromCharCode(c); return out; },
   btoa(s) { s = str(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) oops("InvalidCharacterError", "The string holds characters outside Latin-1."); b[i] = c; } return $.base64(b.buffer); },
-  getComputedStyle(e, part = undefined) {
+  getComputedStyle(e, part = undefined) { if ($.judging()) judgeFields();
     if (!(e instanceof Element)) throw new TypeError("The argument is not an Element");
     part = part === undefined || part === null ? "" : str(part);
     if (part[0] !== ":") return styleFor({ e, fixed: true, part: "" });
@@ -688,18 +694,33 @@ of(customElements).doc = () => document;
 
 const mouse = { over: null, down: null, button: 0, last: 0, count: 0, at: [0, 0] };
 const point = (type, target, x, y, init = {}, from = originOf(docOf(target))) => fire(target, type, { bubbles: true, cancelable: true, composed: true, view: viewOf(target), clientX: x - from[0], clientY: y - from[1], screenX: x, screenY: y, movementX: x - mouse.at[0], movementY: y - mouse.at[1], ...init }, type.startsWith("pointer") || type === "click" || type === "auxclick" || type === "contextmenu" ? PointerEvent : MouseEvent);
+/** What is at a point of the window. In a picture with a map, that is one of the map's areas. */
+const hitAt = (x, y) => {
+  const e = $.at(x, y); if (e?.localName !== "img") return e;
+  const name = /^[^#]*#(.+)$/.exec(e.getAttribute("usemap") ?? "")?.[1]; if (!name) return e;
+  const map = $.call($.queryAll, $.call($.nRoot, e), "map").find((m) => m.getAttribute("name") === name || m.id === name); if (!map) return e;
+  const [u, v] = originOf(docOf(e)), r = rectOf(e), m = $.call($.metrics, e), px = x - u - r.left - (parseFloat($.call($.style, e, "padding-left")) || 0) - (parseFloat($.call($.style, e, "border-left-width")) || 0), py = y - v - r.top - (parseFloat($.call($.style, e, "padding-top")) || 0) - (parseFloat($.call($.style, e, "border-top-width")) || 0);
+  for (const a of $.call($.queryAll, map, "area")) {
+    const c = (a.getAttribute("coords") ?? "").split(/[\s,;]+/).filter((w) => w).map((w) => parseFloat(w) || 0), kind = lower(a.getAttribute("shape") ?? "rect");
+    if (kind === "default") return a;
+    if (/^circ/.test(kind)) { if (c.length >= 3 && c[2] > 0 && (px - c[0]) ** 2 + (py - c[1]) ** 2 <= c[2] ** 2) return a; continue; }
+    if (/^poly/.test(kind)) { let on = false; const n = c.length >> 1; if (n >= 3) for (let i = 0, j = n - 1; i < n; j = i++) if (c[i * 2 + 1] > py !== c[j * 2 + 1] > py && px < (c[j * 2] - c[i * 2]) * (py - c[i * 2 + 1]) / (c[j * 2 + 1] - c[i * 2 + 1]) + c[i * 2]) on = !on; if (on) return a; continue; }
+    if (c.length >= 4 && px >= Math.min(c[0], c[2]) && px < Math.max(c[0], c[2]) && py >= Math.min(c[1], c[3]) && py < Math.max(c[1], c[3])) return a;
+  }
+  return e;
+};
 const typing = (e) => e && (e.localName === "textarea" || e.localName === "input" && valueMode(e.type) === "value") && !disabledNow(e) && !e.hasAttribute("readonly");
 /** Puts text in place of what is selected in a field, as typing does. */
 const type = (e, text, how) => {
   let [a, b] = caret(e);
   if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(shownOf(e)[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(shownOf(e).length, b + 1); else if (how === "deleteWordBackward" && a === b) a = shownOf(e).slice(0, a).replace(/\S*\s*$/, "").length;
-  const v = shownOf(e), max = parseInt(e.getAttribute("maxlength"));
+  const v = shownOf(e), max = e.localName === "textarea" || /^(text|search|url|tel|email|password)$/.test(e.type) ? e.maxLength : -1;
   if (text && max >= 0) text = text.slice(0, Math.max(0, max - (v.length - (b - a))));
   if (!fire(e, "beforeinput", { bubbles: true, cancelable: true, composed: true, data: text || null, inputType: how }, InputEvent)) return;
   if (!text && a === b) return;
   setShown(e, v.slice(0, a) + text + v.slice(b));
-  of(e).typed = of(e).edited = true;
-  e.setSelectionRange(a + text.length, a + text.length);
+  if (!of(e).typed) { of(e).typed = true; of(e).before = v; } of(e).edited = true; fault = null;
+  putCaret(e, a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
 /** The slider or list that the mouse is moving, and what has been opened to choose from. */
@@ -752,6 +773,8 @@ const pickOn = (x, y) => {
   selectionOf(document).setBaseAndExtent(back ? a[2] : a[0], back ? a[3] : a[1], back ? b[0] : b[2], back ? b[1] : b[3]);
 };
 const focusables = () => tabScope([...$.call($.nKids, document, false)], focused);
+/** The button that the space bar holds down. */
+let keyed = null;
 let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
 const hooks = {
@@ -797,7 +820,7 @@ const hooks = {
   /** Tells the page how many stops the tab made before it, and what a script said about this one. */
   placed(count, state) { stopsBefore = count; if (state) try { entries[0].state = JSON.parse(state); } catch { } },
   move(x, y, buttons, held) {
-    const t = $.at(x, y) ?? document.documentElement;
+    const t = hitAt(x, y) ?? document.documentElement;
     if (!t) return;
     if (t !== mouse.over) {
       const old = mouse.over?.isConnected ? mouse.over : null, up = (e) => { const l = []; for (; e; e = above(e)) l.push(e); return l; }, a = up(old), b = up(t);
@@ -812,7 +835,7 @@ const hooks = {
     mouse.at = [x, y];
   },
   down(x, y, button, held) {
-    const t = $.at(x, y) ?? document.documentElement, now = $.clock();
+    const t = hitAt(x, y) ?? document.documentElement, now = $.clock();
     mouse.count = now - mouse.last < 400 && mouse.down === t ? mouse.count + 1 : 1; mouse.last = now; mouse.down = t; mouse.button = button;
     $.press(t);
     const init = { button, buttons: 1 << button, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
@@ -832,7 +855,7 @@ const hooks = {
     if (button === 0) pickFrom(t, f && typing(f) ? f : null, x, y, held);
   },
   up(x, y, button, held) {
-    const t = $.at(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
+    const t = hitAt(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
     $.press(null); picking = null; const slid = sliding; sliding = null;
     point("pointerup", t, x, y, init); point("mouseup", t, x, y, init);
     if (slid) { const now = slid.localName === "select" ? optionsOf(slid).map((o) => o.selected).join() : slid.value; if (now !== of(slid).was) { if (slid.localName === "select") fire(slid, "input", { bubbles: true, composed: true }); fire(slid, "change", { bubbles: true }); } }
@@ -842,14 +865,14 @@ const hooks = {
     if (button === 0) { point("click", c, x, y, init); if (mouse.count === 2) point("dblclick", c, x, y, init); } else { if (button === 2 && point("contextmenu", c, x, y, init)) asked = [x, y, c.closest?.("a[href], area[href]")?.href ?? "", c.localName === "img" ? c.currentSrc || c.src : ""]; if (point("auxclick", c, x, y, init) && button === 1) { const l = c.closest?.("a[href], area[href]"); if (l) $.go(l.href, "GET", "", "", false, true); } }
   },
   wheel(x, y, dx, dy, held) {
-    const t = $.at(x, y) ?? document.documentElement;
+    const t = hitAt(x, y) ?? document.documentElement;
     if (!fire(t, "wheel", { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held }, WheelEvent)) return;
     scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
   kin, breached,
   input(what, a) {
-    if (what === "down" || what === "key") touchedAt = $.clock();
+    if (what === "down" || what === "key") touchedAt = activeAt = $.clock();
     if (what === "blur") { if (focused) setFocus(null); return true; }
     if (passOn(what, a)) return true;
     const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
@@ -888,14 +911,14 @@ const hooks = {
     if (!fire(t, "keydown", init, KeyboardEvent)) return true;
     if (text && !held.ctrlKey && !held.metaKey && !fire(t, "keypress", { ...init, charCode: key === "Enter" ? 13 : text.charCodeAt(0), keyCode: key === "Enter" ? 13 : text.charCodeAt(0) }, KeyboardEvent)) return true;
     const e = focused;
-    if (key === "Tab") { const l = focusables(); if (l.length) { const i = l.indexOf(e); setFocus(l[(i + (held.shiftKey ? (i < 0 ? 0 : -1) : 1) + l.length) % l.length]); } return true; }
+    if (key === "Tab") { keyed = null; $.press(null); const l = focusables(); if (l.length) { const i = l.indexOf(e); setFocus(l[(i + (held.shiftKey ? (i < 0 ? 0 : -1) : 1) + l.length) % l.length]); } return true; }
     if (typing(e)) {
-      const [a, b] = caret(e), to = (p) => e.setSelectionRange(held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = shownOf(e);
+      const [a, b] = caret(e), to = (p) => putCaret(e, held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = shownOf(e);
       switch (key) {
         case "Backspace": type(e, "", held.ctrlKey || held.altKey ? "deleteWordBackward" : "deleteContentBackward"); return true; case "Delete": type(e, "", "deleteContentForward"); return true;
         case "ArrowLeft": to(a !== b && !held.shiftKey ? a : Math.max(0, a - 1)); return true; case "ArrowRight": to(a !== b && !held.shiftKey ? b : Math.min(v.length, b + 1)); return true; case "Home": to(v.lastIndexOf("\n", a - 1) + 1); return true; case "End": { const i = v.indexOf("\n", b); to(i < 0 ? v.length : i); return true; }
         case "ArrowUp": case "ArrowDown": if (held.altKey && opens(e)) { openFor(e); return true; } if (steps(e)) { stepUser(e, key === "ArrowUp" ? 1 : -1); return true; } if (key === "ArrowDown" && e.list) { openFor(e); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
-        case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { if (of(e).typed) { of(e).typed = false; fire(e, "change", { bubbles: true }); } const f = formOf(e); if (f) { const by = controlsOf(f).find((c) => c.type === "submit" || c.type === "image"); if (by) by.click(); else submitForm(f, null); } return true; }
+        case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { tellChange(e); const f = formOf(e); if (f) enterForm(f); return true; }
       }
       if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
       if (text) { type(e, text, "insertText"); return true; }
@@ -925,14 +948,19 @@ const hooks = {
       } else i = -2;
       if (i !== -2) { if (l[i] && (i !== from || e.multiple)) { choose_(e, l[i], {}); tellChosen(e); } return true; }
     }
-    if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
+    if (e?.localName === "input" && e.type === "radio" && /^Arrow/.test(key) && !held.ctrlKey && !held.altKey && !held.metaKey) {
+      const l = radiosOf(e).filter((x) => !disabledNow(x) && boxed(x)), n = l.length, to = l[(l.indexOf(e) + (key === "ArrowDown" || key === "ArrowRight" ? 1 : n - 1)) % n];
+      if (to && to !== e) { setFocus(to); to.click(); } return true;
+    }
+    if (e && key === " " && !again && (/^(button|summary)$/.test(e.localName) || e.localName === "input" && /^(checkbox|radio|submit|image|reset|button|file|color)$/.test(e.type))) { if (!disabledNow(e)) { keyed = e; $.press(e); } return true; }
+    if (e && key === "Enter") { if (e.localName === "input" && /^(checkbox|radio|range|color|file)$/.test(e.type)) { const f = formOf(e); if (f) enterForm(f); return true; } if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
     const page = innerHeight * 0.875, by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": held.shiftKey ? -page : page, Home: -1e9, End: 1e9 }[key];
     const aside = { ArrowLeft: -40, ArrowRight: 40 }[key];
     if ((by || aside) && !held.ctrlKey && !held.altKey && !held.metaKey) { scrollFrom(focused ?? mouse.over ?? document.documentElement, aside ?? 0, by ?? 0); return true; }
     return false;
   },
-  keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; if (t) fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); },
+  keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; const go = !t || fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); if (key === " " && keyed) { const e = keyed; keyed = null; $.press(null); if (go && e === focused && e.isConnected) e.click(); } },
   paste(text) { const t = focused ?? document.body ?? document.documentElement; if (t && clipboard("paste", t, text) === null && typing(focused)) type(focused, focused.localName === "textarea" ? text : text.replace(/[\r\n]+/g, " "), "insertFromPaste"); },
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
@@ -950,9 +978,10 @@ const hooks = {
     const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
     e.value = v; tellChosen(e);
   },
+  judge() { judgeFields(); },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
-  title() { return document.title; }, link() { const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
+  title() { return document.title; }, link() { if (fault && fault.e === focused) { const r = rectOf(focused), [x, y] = originOf(docOf(focused)); return `!${Math.round(r.left + x)} ${Math.round(r.bottom + y)} ${fault.text}`; } const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
 dressAll();
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));

@@ -468,9 +468,138 @@ priv fn Reader.char_escape(mut r: Reader, in_class: bool) -> u32 fails { BadRege
 
 priv fn Reader.class(mut r: Reader) -> u32 fails { BadRegex } {
     let not = r.eat('^')
+    if r.re.sets {
+        let Members { ranges, words } = r.members()?
+        if words.is_empty() { let id = r.add_class(move ranges); return r.node(.Class { id, not }) }
+        if not { fail no("Negated character class may contain strings") }
+        // The longest are tried first.
+        words.sort_by { a, b => b.len().cmp(a.len()) }
+        let all: Vec<u32> = []
+        let id = r.add_class(move ranges)
+        let single = r.node(.Class { id, not: false })
+        let placed = false
+        for w in words {
+            if w.is_empty() && !placed { placed = true; all.push(single) }
+            let list: Vec<u32> = []
+            for c in w { let one = r.add_class([(c, c)]); list.push(r.node(.Class { id: one, not: false })) }
+            all.push(if list.is_empty() { r.node(.Empty) } else { r.node(.Seq(list)) })
+        }
+        if !placed { all.push(single) }
+        return r.node(.Or(all))
+    }
     let ranges = r.class_ranges()?
     let id = r.add_class(move ranges)
     r.node(.Class { id, not })
+}
+
+/// What a class with sets in it holds: single characters, and longer texts or none at all.
+priv struct Members { ranges: Vec<(u32, u32)>, words: Vec<Vec<u32>> }
+
+/// Everything up to the `]` of a class that may have sets in it.
+priv fn Reader.members(mut r: Reader) -> Members fails { BadRegex } {
+    r.depth += 1
+    if r.depth > 400 { fail no("The pattern is nested too deeply") }
+    let ranges: Vec<(u32, u32)> = []
+    let words: Vec<Vec<u32>> = []
+    // What joins the operands: nothing yet, one after the other, `&` or `-`.
+    let how: u32 = 0
+    loop {
+        let c = r.peek(0)
+        if c == NIL { fail no("Unterminated character class") }
+        if c == 93 { r.at += 1; break }
+        let twice = r.peek(1) == c
+        if twice && (c == 38 || c == 45) && how != 0 {
+            if how == 2 { fail no("Invalid set operation in character class") }
+            if (how == 38 || how == 45) && how != c { fail no("Invalid set operation in character class") }
+            how = c
+            r.at += 2
+            if c == 38 && r.peek(0) == 38 { fail no("Invalid character in character class") }
+            let (other, _) = r.member()?
+            let Members { ranges: theirs, words: more } = move other
+            let kept: Vec<Vec<u32>> = []
+            for w in words { let there = false; for x in more { if x == w { there = true } }; if there == (c == 38) { kept.push(w.clone()) } }
+            words = move kept
+            let have = tidy(move ranges)
+            ranges = if c == 38 { meet(have, tidy(move theirs)) } else { meet(have, invert(tidy(move theirs))) }
+            continue
+        }
+        if how == 38 || how == 45 { fail no("Invalid set operation in character class") }
+        let (one, single) = r.member()?
+        how = if how == 0 && r.peek(0) == r.peek(1) && (r.peek(0) == 38 || r.peek(0) == 45) { 1 } else { 2 }
+        if single && r.peek(0) == 45 && r.peek(1) != 45 {
+            r.at += 1
+            let (end, also) = r.member()?
+            if !also { fail no("Invalid character class") }
+            let (a, b) = (one.ranges[0].0, end.ranges[0].0)
+            if b < a { fail no("Range out of order in character class") }
+            ranges.push((a, b))
+            how = 2
+            continue
+        }
+        let Members { ranges: theirs, words: more } = move one
+        for x in theirs { ranges.push(x) }
+        for w in more { if !words.contains(w) { words.push(w.clone()) } }
+    }
+    r.depth -= 1
+    Members { ranges, words }
+}
+
+/// One operand, and whether it is a single character as it stands.
+priv fn Reader.member(mut r: Reader) -> (Members, bool) fails { BadRegex } {
+    if r.eat('[') {
+        let not = r.eat('^')
+        let inner = r.members()?
+        if not {
+            if !inner.words.is_empty() { fail no("Negated character class may contain strings") }
+            let all = invert(tidy(inner.ranges.clone()))
+            return (Members { ranges: all, words: [] }, false)
+        }
+        return (move inner, false)
+    }
+    let c = r.peek(0)
+    if c == NIL { fail no("Unterminated character class") }
+    if c == 92 && r.peek(1) == 113 {
+        r.at += 2
+        if !r.eat('{') { fail no("Invalid escape") }
+        let ranges: Vec<(u32, u32)> = []
+        let words: Vec<Vec<u32>> = []
+        let word: Vec<u32> = []
+        loop {
+            let d = r.peek(0)
+            if d == NIL { fail no("Invalid escape") }
+            if d == 125 || d == 124 {
+                r.at += 1
+                if word.len() == 1 { ranges.push((word[0], word[0])) } else if !words.contains(word) { words.push(word.clone()) }
+                word = []
+                if d == 125 { break }
+                continue
+            }
+            word.push(r.lone_member()?)
+        }
+        return (Members { ranges, words }, false)
+    }
+    if c == 92 {
+        r.at += 1
+        let set: Vec<(u32, u32)> = []
+        let not = false
+        if r.class_escape(mut set, mut not)? {
+            if not { set = invert(tidy(move set)) }
+            return (Members { ranges: set, words: [] }, false)
+        }
+        r.at -= 1
+    }
+    let v = r.lone_member()?
+    (Members { ranges: [(v, v)], words: [] }, true)
+}
+
+priv fn Reader.lone_member(mut r: Reader) -> u32 fails { BadRegex } {
+    let c = r.peek(0)
+    r.at += 1
+    if c == 92 { return r.char_escape(true)? }
+    // These have to be escaped, and so has any of the others that stands twice.
+    for x in [40u32, 41, 91, 93, 123, 125, 47, 45, 124] { if x == c { fail no("Invalid character in character class") } }
+    if r.peek(0) == c { for x in [38u32, 33, 35, 36, 37, 42, 43, 44, 46, 58, 59, 60, 61, 62, 63, 64, 94, 96, 126] { if x == c { fail no("Invalid set operation in character class") } } }
+    c
 }
 
 /// Everything up to the class's `]`.
@@ -482,24 +611,8 @@ priv fn Reader.class_ranges(mut r: Reader) -> Vec<(u32, u32)> fails { BadRegex }
         let c = r.peek(0)
         if c == NIL { fail no("Unterminated character class") }
         if c == 93 { r.at += 1; break }
-        if r.re.sets && c == 38 && r.peek(1) == 38 {
-            r.at += 2
-            let other = r.class_operand()?
-            out = meet(tidy(move out), tidy(move other))
-            continue
-        }
-        if r.re.sets && c == 45 && r.peek(1) == 45 {
-            r.at += 2
-            let other = r.class_operand()?
-            out = meet(tidy(move out), invert(tidy(move other)))
-            continue
-        }
-        if r.re.sets && c == 91 {
-            for x in r.class_operand()? { out.push(x) }
-            continue
-        }
         let (a, single) = r.class_atom(mut out)?
-        if r.peek(0) == 45 && r.peek(1) != 93 && r.peek(1) != NIL && !(r.re.sets && r.peek(1) == 45) {
+        if r.peek(0) == 45 && r.peek(1) != 93 && r.peek(1) != NIL {
             r.at += 1
             let extra: Vec<(u32, u32)> = []
             let (b, also) = r.class_atom(mut extra)?
@@ -518,18 +631,6 @@ priv fn Reader.class_ranges(mut r: Reader) -> Vec<(u32, u32)> fails { BadRegex }
         }
     }
     r.depth -= 1
-    out
-}
-
-priv fn Reader.class_operand(mut r: Reader) -> Vec<(u32, u32)> fails { BadRegex } {
-    if r.eat('[') {
-        let not = r.eat('^')
-        let list = r.class_ranges()?
-        return if not { invert(tidy(move list)) } else { list }
-    }
-    let out: Vec<(u32, u32)> = []
-    let (a, single) = r.class_atom(mut out)?
-    if single { out.push((a, a)) }
     out
 }
 

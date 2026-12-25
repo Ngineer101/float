@@ -433,6 +433,12 @@ priv fn Parser.open_ns(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, ns:
     let spot = p.place(float.dom.NIL)
     let id = p.doc.element(name, ns, attrs.clone())
     p.put(id, spot)
+    if p.form != float.dom.NIL && ns is .Html && belongs(name) && !p.doc.has_attr(id, "form") && !p.in_a_template() {
+        // The tree says so by itself unless the form isn't around the control.
+        let at = p.doc.nodes[id].parent
+        while at != float.dom.NIL && !p.doc.is_html(at, "form") { at = p.doc.nodes[at].parent }
+        if at != p.form { let _ = p.doc.owners.insert(id, p.form) }
+    }
     p.stack.push(id)
     id
 }
@@ -440,6 +446,9 @@ priv fn Parser.open_ns(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, ns:
 priv fn Parser.open(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>) -> u32 {
     p.open_ns(name, attrs, .Html)
 }
+
+/// Whether a form is told of elements by this name.
+priv fn belongs(name: str) -> bool { match name { "button" | "fieldset" | "img" | "input" | "object" | "output" | "select" | "textarea" => true, _ => false } }
 
 /// Starts a template that stands for the shadow root of the element around it, if it does.
 priv fn Parser.open_shadow(mut p: Parser, attrs: Vec<float.dom.Attr>) -> bool {

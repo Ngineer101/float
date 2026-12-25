@@ -195,6 +195,8 @@ priv struct Index {
     far: bool = false
     beside: bool = false
     styled: bool = false
+    /// Whether a rule asks what is wrong with fields.
+    judges: bool = false
     /// Which pseudo-elements there are rules for.
     kinds: u32 = 0
 }
@@ -217,6 +219,28 @@ priv fn reaches_of(s: Selector) -> (bool, bool, bool) {
         }
     }
     (far, beside, styled)
+}
+
+/// Whether a selector asks what is wrong with fields.
+priv fn judges(s: Selector) -> bool {
+    for step in s.steps {
+        for p in step.parts {
+            match p {
+                .State(x) => { if x is .Invalid | .Valid | .UserInvalid | .UserValid | .InRange | .OutOfRange { return true } },
+                .Is(l) | .Where(l) | .Not(l) => { for x in l { if judges(x) { return true } } },
+                .Has(l) => { for x in l { if judges(x) { return true } } },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Whether any rule of the page asks what is wrong with fields.
+pub fn Stylist.judging(c: Stylist) -> bool {
+    for s in c.scopes { if s.index.judges { return true } }
+    for f in c.frames { if f.1.judging() { return true } }
+    false
 }
 
 /// The rules for one document or shadow tree. Their layers are ranks here, the weakest first.
@@ -371,6 +395,7 @@ priv fn Index.of(rules: Vec<Rule>) -> Index {
             x.far = x.far || far
             x.beside = x.beside || beside
             x.styled = x.styled || styled
+            x.judges = x.judges || judges(rules[r].selectors[s])
             x.kinds = x.kinds | rules[r].selectors[s].pseudo.bit()
             let id = ""
             let class = ""
@@ -1366,6 +1391,9 @@ priv fn attr_of(d: float.dom.Doc, id: u32, name: str) -> str {
 }
 
 /// Presentational attributes, as rules weaker than any the page sets.
+/// Whether an `<input>` is a button with a picture.
+priv fn pictured(d: float.dom.Doc, id: u32) -> bool { for a in d.nodes[id].attrs { if a.name == "type" { return a.value.len() == 5 && std.text.ascii_lower_str(a.value.clone()) == "image" } }; false }
+
 priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
     if d.nodes[id].attrs.len() == 0 && !(d.nodes[id].name == "td" || d.nodes[id].name == "th") { return }
     let name = d.nodes[id].name.clone()
@@ -1374,6 +1402,7 @@ priv fn hints(d: float.dom.Doc, id: u32, mut out: Vec<Decl>) {
             "bgcolor" => add_hint(mut out, "background-color", legacy_color(a.value)),
             "width" | "height" => {
                 match name {
+                    "input" => { if pictured(d, id) { let v = dimension(a.value); if !v.is_empty() { add_hint(mut out, a.name, v) } } },
                     "img" | "table" | "td" | "th" | "video" | "canvas" | "iframe" | "embed" | "object" | "hr" | "col" | "tr" => {
                         let v = dimension(a.value)
                         if !v.is_empty() { add_hint(mut out, a.name, v) }

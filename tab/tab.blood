@@ -15,6 +15,8 @@ pub enum Stage {
 
 pub struct Tab {
     pub vm: float.js.Vm
+    /// The page as it was when its fields were last looked over.
+    judged: u32 = 0xffff_ffff
     /// Functions of the web's own script for the browser to call.
     hooks: float.js.Val = .Undef
     pub stage: Stage = .Parsing
@@ -497,6 +499,7 @@ pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     t.vm.world[0].page.watched = t.paced
     for _ in 0..50 {
         t.vm.world[0].page.refresh()
+        t.judge()
         let busy = false
         t.bake(std.mem.replace(mut t.crumbs, false))
         if t.vm.wanted.len() > 0 { busy = true; t.serve_modules() }
@@ -644,7 +647,19 @@ pub fn Tab.find(mut t: Tab, word: str, step: f64) -> str needs { float.page.Web 
     if t.call("find", args) is .Str(s) { t.vm.own(s) } else { "" }
 }
 
-pub fn Tab.refresh(mut t: Tab) { t.vm.world[0].page.refresh() }
+pub fn Tab.refresh(mut t: Tab) needs { float.page.Web } {
+    t.vm.world[0].page.refresh()
+    t.judge()
+    t.vm.world[0].page.refresh()
+}
+
+/// Has scripts find out what is wrong with fields, when a rule goes by that.
+fn Tab.judge(mut t: Tab) needs { float.page.Web } {
+    let v = t.vm.world[0].version
+    if v == t.judged || !t.vm.world[0].page.judging() { return }
+    let _ = t.call("judge", [])
+    t.judged = t.vm.world[0].version
+}
 
 /// Paints what the window shows of the page.
 pub fn Tab.draw(mut t: Tab, mut c: float.paint.Canvas) {

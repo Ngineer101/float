@@ -90,7 +90,7 @@ const passOn = (what, a) => {
 
 /** Those that go by a name. */
 const popups = new Map();
-let touchedAt = -1e9;
+let touchedAt = -1e9, activeAt = -1e9;
 const openWindow = (u = "", name = "", features = "") => {
   u = str(u); name = str(name ?? ""); features = lower(str(features ?? ""));
   const url = u === "" ? "about:blank" : $.url(u, baseOf(document), document.characterSet)?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`), key = lower(name);
@@ -101,8 +101,9 @@ const openWindow = (u = "", name = "", features = "") => {
     const w = popups.get(name); if (w && !own.get(w).closed) { if (u !== "") steerFar(own.get(w).addr, url); return lone ? null : w; }
   }
   if (/^javascript:/.test(url)) return null;
-  if (lone || !$.far()) { $.go(url, "GET", "", "", false, true, bare ? "no-referrer" : ""); return null; }
-  if (family.may.has("sandbox") && !family.may.has("allow-popups") || !family.may.has("popups") && $.clock() - touchedAt > 5000) { $.log(`${url} was not opened: nobody asked for a window`); return null; }
+  if (lone || !$.far()) { useUp(); $.go(url, "GET", "", "", false, true, bare ? "no-referrer" : ""); return null; }
+  if (family.may.has("sandbox") && !family.may.has("allow-popups") || !family.may.has("popups") && $.clock() - activeAt > 5000) { $.log(`${url} was not opened: nobody asked for a window`); return null; }
+  useUp();
   const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
   $.kin("open", [id, url, key === "_blank" ? "" : name, $.manners()[0]], [], []);
   const w = farWindow(`${family.own.replace("/", "_")}.${id}/1`);

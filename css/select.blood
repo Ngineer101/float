@@ -84,6 +84,10 @@ pub enum State {
     Popped
     Invalid
     Valid
+    UserInvalid
+    UserValid
+    InRange
+    OutOfRange
     Defined
     /// Valid but never true here, such as `:visited`.
     Never
@@ -413,9 +417,13 @@ priv fn plain_pseudo(name: str) -> Simple fails { Bad } {
         "popover-open" => .State(.Popped),
         "invalid" => .State(.Invalid),
         "valid" => .State(.Valid),
+        "user-invalid" => .State(.UserInvalid),
+        "user-valid" => .State(.UserValid),
+        "in-range" => .State(.InRange),
+        "out-of-range" => .State(.OutOfRange),
         "defined" => .State(.Defined),
         "host" => .Host { list: [], plain: true, around: false },
-        "visited" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "fullscreen" | "playing" | "paused" | "muted" | "seeking" | "buffering" | "stalled" | "volume-locked" | "current" | "past" | "future" | "in-range" | "out-of-range" | "picture-in-picture" | "xr-overlay" | "target-current" | "active-view-transition" => .State(.Never),
+        "visited" | "autofill" | "-webkit-autofill" | "fullscreen" | "playing" | "paused" | "muted" | "seeking" | "buffering" | "stalled" | "volume-locked" | "current" | "past" | "future" | "picture-in-picture" | "xr-overlay" | "target-current" | "active-view-transition" => .State(.Never),
         _ => fail Bad {},
     }
 }
@@ -654,6 +662,7 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
                     let have = std.text.ascii_lower_str(raw.to_owned())
                     if have == "rtl" { return rtl }
                     if have == "ltr" { return !rtl }
+                    if have == "auto" { if way_text_runs(d, at) is .Some(back) { return back == rtl }; if d.is_html(at, "input") || d.is_html(at, "textarea") { return !rtl } }
                 }
                 at = d.nodes[at].parent
             }
@@ -772,6 +781,27 @@ priv fn is_control(name: str) -> bool {
     }
 }
 
+/// Which way the first letter with a direction in an element or a field runs: true for right to left.
+priv fn way_text_runs(d: float.dom.Doc, id: u32) -> Option<bool> {
+    let text = if d.is_html(id, "input") || d.is_html(id, "textarea") { d.value_of(id) } else { d.text_content(id) }
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let (c, n) = float.paint.decode(b, i)
+        i += n
+        if (c >= 0x590 && c < 0x900) || (c >= 0xfb1d && c < 0xfdfe) || (c >= 0xfe70 && c < 0xfeff) || (c >= 0x10800 && c < 0x11000) || (c >= 0x1e800 && c < 0x1f000) { if !(c >= 0x660 && c < 0x66a) { return .Some(true) } }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0xc0 && c < 0x590 && c != 0xd7 && c != 0xf7) || (c >= 0x900 && c < 0x2000) || (c >= 0x3040 && c < 0xd800) { return .Some(false) }
+    }
+    .None
+}
+
+/// Whether an element is something whose value can be right or wrong.
+priv fn is_judged(d: float.dom.Doc, id: u32) -> bool {
+    let name: view str = d.nodes[id].name
+    if !(d.nodes[id].ns is .Html) || name == "option" || name == "optgroup" { return false }
+    (is_control(name) || name == "form" || d.formed.contains(id)) && !d.exempt.contains(id)
+}
+
 priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
     let name: view str = d.nodes[id].name
     match s {
@@ -803,8 +833,12 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
         .Default => (name == "option" && d.has_attr(id, "selected")) || (name == "input" && d.has_attr(id, "checked")),
         .Modal => d.on_top.contains(id) && name == "dialog",
         .Popped => d.on_top.contains(id) && d.has_attr(id, "popover"),
-        .Invalid => (is_control(name) || d.formed.contains(id)) && name != "option" && name != "optgroup" && d.is_invalid(id),
-        .Valid => (is_control(name) || d.formed.contains(id)) && name != "option" && name != "optgroup" && !d.is_invalid(id),
+        .Invalid => is_judged(d, id) && d.is_invalid(id),
+        .Valid => is_judged(d, id) && !d.is_invalid(id),
+        .UserInvalid => d.touched.contains(id) && is_judged(d, id) && d.is_invalid(id),
+        .UserValid => d.touched.contains(id) && is_judged(d, id) && !d.is_invalid(id),
+        .InRange => d.inside.contains(id),
+        .OutOfRange => d.outside.contains(id),
         .Defined => d.defined.contains(id) || !(d.nodes[id].ns is .Html) || !(name.contains("-") || d.has_attr(id, "is")),
         .Empty => {
             let kid = d.nodes[id].first

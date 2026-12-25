@@ -56,6 +56,9 @@ pub fn Vm.write_elem(mut vm: Vm, buffer: u32, at: u64, of: Num, bits: u64, big: 
 /// Whether reading properties of an object may do more than look in its shape.
 fn Vm.exotic(vm: Vm, o: u32) -> bool { vm.objs[o].kind is .Proxy { .. } | .Typed { .. } | .Namespace(_) | .Wrapped(_) }
 
+/// Whether an object may answer for names that aren't its own.
+fn Vm.asks(vm: Vm, o: u32) -> bool { if vm.objs[o].kind is .Host { what, b, .. } { what == NODE && b == 1 } else { false } }
+
 /// An object's own property.
 pub fn Vm.own_slot(mut vm: Vm, o: u32, key: Key) -> Option<Slot> fails { Thrown } {
     if vm.objs[o].lazy { if key is .Name(n) && (n == A_NAME || n == A_LENGTH || n == A_PROTOTYPE) { vm.thaw(o) } }
@@ -80,6 +83,7 @@ pub fn Vm.own_slot(mut vm: Vm, o: u32, key: Key) -> Option<Slot> fails { Thrown 
             _ => {},
         }
     }
+    if vm.asks(o) && !(key is .Name(n) && vm.named_slot(o, n) is .Some) { if vm.named_own(o, key)? is .Some(s) { return .Some(s) } }
     match key {
         .At(i) => {
             if i.to_u64() < vm.objs[o].items.len() && !(vm.objs[o].items[i.to_u64()] is .Hole) { return .Some(Slot { flags: PLAIN, v: vm.objs[o].items[i.to_u64()] }) }
@@ -157,6 +161,7 @@ fn Vm.field(mut vm: Vm, v: Val, name: u32, cache: u32) -> Val fails { Thrown } {
     while at != NIL {
         if vm.exotic(at) && !(vm.objs[at].kind is .Wrapped(_)) { return vm.get_from(at, .Name(name), v)? }
         if vm.objs[at].lazy && (name == A_NAME || name == A_LENGTH || name == A_PROTOTYPE) { vm.thaw(at) }
+        if vm.asks(at) && !(vm.named_slot(at, name) is .Some) { if vm.named_own(at, .Name(name))? is .Some(s) { return s.v } }
         if name == A_LENGTH && vm.objs[at].kind is .Array { return .Num(vm.objs[at].len.to_f64()) }
         let s = vm.objs[at].shape
         let i = vm.shapes[s].find(name)
@@ -268,7 +273,7 @@ pub fn Vm.set_on(mut vm: Vm, o: u32, key: Key, v: Val, this: Val) -> bool fails 
                 }
             },
             .Namespace(_) => return false,
-            _ => {},
+            _ => { if key is .At(i) && vm.asks(at) && !vm.inside() { if vm.ask_named("putAt", [.Obj(at), .Num(i.to_f64()), v])? is .Bool(true) { return true } } },
         }
         if vm.own_slot(at, key)? is .Some(s) {
             if s.flags & ACCESSOR != 0 {
@@ -549,6 +554,10 @@ pub fn Vm.own_keys(mut vm: Vm, o: u32) -> Vec<Key> fails { Thrown } {
             if i != NIL { places.push(i) }
         }
         places.sort_by { a, b => a.cmp(b) }
+    }
+    if vm.asks(o) && !vm.inside() && vm.world.len() > 0 {
+        let more = vm.ask_named("namesIn", [.Obj(o)])?
+        if more is .Obj(_) { for v in vm.list_of(more)? { let k = vm.to_key(v)?; out.push(k) } }
     }
     for i in places { out.push(.At(i)) }
     if vm.objs[o].kind is .Array { out.push(.Name(A_LENGTH)) }

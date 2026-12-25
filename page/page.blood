@@ -684,6 +684,9 @@ pub fn Page.scroll_box(mut p: Page, node: u32, x: f64, y: f64) {
 }
 
 /// Collects every stylesheet in document order, asking for those that aren't here yet.
+/// Whether any rule asks what is wrong with fields.
+pub fn Page.judging(p: Page) -> bool { p.stylist.judging() }
+
 priv fn Page.gather_sheets(mut p: Page) { p.stylist = p.stylist_for(float.dom.ROOT, p.screen) }
 
 /// The rules of a document, of the shadow trees in it and of the documents in its frames.

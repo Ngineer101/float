@@ -1943,12 +1943,16 @@ const eventClass = (name, Base, members) => {
       super(type, init);
       const s = of(this);
       s.more = { ...s.more };
+      for (const k in members) if (wants[k] && init?.[k] !== undefined && init[k] !== null && !(init[k] instanceof wants[k]())) throw new TypeError(`The '${k}' of a ${name} is of another kind.`);
+      if (name === "FormDataEvent" && !init?.formData) throw new TypeError("A FormDataEvent needs its formData.");
       for (const k in members) s.more[k] = init?.[k] === undefined ? (typeof members[k] === "function" ? members[k]() : members[k]) : typeof members[k] === "number" ? Number(init[k]) || 0 : typeof members[k] === "boolean" ? !!init[k] : typeof members[k] === "string" ? str(init[k]) : init[k];
     }
   } }[name];
   for (const k in members) Object.defineProperty(made.prototype, k, { get() { if (!own.has(this)) throw new TypeError("Illegal invocation"); return of(this).more?.[k]; }, enumerable: true, configurable: true });
   return made;
 };
+/** Members of events that take only one kind of object, or null. */
+const wants = { submitter: () => HTMLElement, formData: () => FormData, relatedTarget: () => EventTarget };
 const CustomEvent = eventClass("CustomEvent", Event, { detail: null });
 CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) { if (of(this).busy) return; this.initEvent(type, bubbles, cancelable); of(this).more.detail = detail ?? null; };
 const UIEvent = eventClass("UIEvent", Event, { view: null, detail: 0, which: 0 });
@@ -2069,11 +2073,11 @@ const live = (proto, make, named) => {
 const itemsOf = (o) => { const s = of(o); if (!s.make) return s.items; if (s.always) return s.make(); const v = $.version(); if (s.version !== v) { s.version = v; s.items = s.make(); } return s.items; };
 const indexOf = (k) => typeof k === "string" && /^(0|[1-9]\d{0,9})$/.test(k) ? +k : -1;
 const namesOf = (o) => { const out = []; for (const e of itemsOf(o)) { for (const n of [e.id, e.namespaceURI === HTML ? e.getAttribute("name") : null]) if (n && !out.includes(n)) out.push(n); } return out; };
-const byName = (o, name) => { if (!name) return undefined; for (const e of itemsOf(o)) if (e.id === name || e.namespaceURI === HTML && e.getAttribute("name") === name) return e; };
+const byName = (o, name) => { if (!name) return undefined; if (of(o).pick) return of(o).pick(name); for (const e of itemsOf(o)) if (e.id === name || e.namespaceURI === HTML && e.getAttribute("name") === name) return e; };
 const liveTraps = {
   get(o, k, self) { const i = indexOf(k); if (i >= 0) return itemsOf(o)[i]; if (typeof k === "string" && of(o).named && !(k in o)) { const e = byName(o, k); if (e) return e; } return Reflect.get(o, k, o); },
   has(o, k) { const i = indexOf(k); return i >= 0 ? i < itemsOf(o).length : k in o || typeof k === "string" && !!of(o).named && byName(o, k) !== undefined; },
-  set(o, k, v) { if (indexOf(k) >= 0) return false; return Reflect.set(o, k, v, o); },
+  set(o, k, v) { const i = indexOf(k); if (i >= 0) { if (!of(o).select) return false; putOption(of(o).select, i, v); return true; } return Reflect.set(o, k, v, o); },
   deleteProperty(o, k) { const i = indexOf(k); if (i >= 0) return i >= itemsOf(o).length; if (typeof k === "string" && of(o).named && !Object.hasOwn(o, k) && !(k in Object.getPrototypeOf(o)) && byName(o, k)) return false; return Reflect.deleteProperty(o, k); },
   defineProperty(o, k, d) { return indexOf(k) >= 0 ? false : Reflect.defineProperty(o, k, d); },
   ownKeys(o) { const out = itemsOf(o).map((_, i) => str(i)); if (of(o).named) for (const n of namesOf(o)) if (!out.includes(n)) out.push(n); for (const k of Reflect.ownKeys(o)) if (!out.includes(k)) out.push(k); return out; },
@@ -2094,7 +2098,7 @@ class NodeList {
 for (const k of ["forEach", "keys", "values", "entries"]) NodeList.prototype[k] = Array.prototype[k];
 $.hide(NodeList.prototype, Symbol.iterator, Array.prototype.values, 5);
 class RadioNodeList extends NodeList {
-  get value() { for (const e of itemsOf(this)) if (e.type === "radio" && e.checked) return e.getAttribute("value") ?? "on"; return ""; }
+  get value() { for (const e of itemsOf(this)) if (e.localName === "input" && e.type === "radio" && e.checked) return e.getAttribute("value") ?? "on"; return ""; }
   set value(v) { for (const e of itemsOf(this)) if (e.type === "radio" && (e.getAttribute("value") ?? "on") === str(v)) { e.checked = true; return; } }
 }
 const nodeList = (items) => { const o = Object.create(NodeList.prototype), s = of(o); s.items = items; if (items.length === 0) return o; const p = new Proxy(o, liveTraps); own.set(p, s); return p; };
@@ -2107,9 +2111,9 @@ class HTMLCollection {
 $.hide(HTMLCollection.prototype, Symbol.iterator, Array.prototype.values, 5);
 class HTMLOptionsCollection extends HTMLCollection {
   get length() { return itemsOf(this).length; }
-  set length(n) { const l = itemsOf(this), s = of(this).select; for (let i = l.length - 1; i >= n; i--) l[i].remove(); for (let i = l.length; i < n; i++) s.append(document.createElement("option")); }
-  add(e, before = null) { of(this).select.add(e, before); }
-  remove(i) { itemsOf(this)[i]?.remove(); }
+  set length(n) { of(this).select.length = n; }
+  add(e, before = null) { need(arguments, 1, "add"); of(this).select.add(e, before); }
+  remove(i) { need(arguments, 1, "remove"); itemsOf(this)[i | 0]?.remove(); }
   get selectedIndex() { return of(this).select.selectedIndex; }
   set selectedIndex(i) { of(this).select.selectedIndex = i; }
 }
@@ -2295,7 +2299,7 @@ const copyNow = (n, deep, doc) => {
   if (doc) $.call($.nSetOwner, c, doc);
   if (deep || $.call($.nType, n) === 1) {
     const from = [n, ...($.call($.nType, n) === 1 || deep ? $.call($.queryAll, n, "*") : [])], to = [c, ...$.call($.queryAll, c, "*")];
-    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
+    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.mixed) to[i].indeterminate = true; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
   }
   return c;
 };
@@ -2318,6 +2322,7 @@ const childNode = {
 };
 const select = (root, how, text) => {
   text = str(text);
+  if (/:(in)?valid|-range|of-range|:user-/.test(text) && document.body) judgeFields();
   const r = $.call(how, root, text);
   if (r === undefined) oops("SyntaxError", `'${text}' is not a valid selector.`);
   return r;
@@ -2485,10 +2490,13 @@ const attrChanged = (e, name, space, old, value) => {
   if (space !== null) return;
   if (name === "nonce" && !isXml(docOf(e))) $.guard("nonce", e, value ?? "");
   if (s?.refs?.[name]) delete s.refs[name];
-  if (name === "src" || name === "srcset") { if (e.localName === "img") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
+  if (name === "src" || name === "srcset") { if (e.localName === "img" || e.localName === "input" && e.type === "image") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
   else if (name === "href" && e.isConnected && e.localName === "link") loadLink(e);
   else if (name === "href" && ruled && e.isConnected && e.localName === "base") checkBase(e);
   else if (name === "checked" && value !== null && e.type === "radio") quietRadios(e);
+  else if (name === "type" && e.localName === "input" && e.namespaceURI === HTML) typeChanged(e, old, value);
+  else if (name === "disabled" && value !== null && focused !== null && !canFocus(focused)) queueTask(() => { if (focused !== null && !canFocus(focused)) { focused = null; $.focus(null); } });
+  else if ((name === "name" || name === "form") && e.localName === "input" && e.type === "radio" && e.checked) quietRadios(e);
   else if (name === "open" && e.localName === "details" && (old === null) !== (value === null)) queueTask(() => fire(e, "toggle", { oldState: value === null ? "open" : "closed", newState: value === null ? "closed" : "open" }, ToggleEvent));
   else if (name === "slot" || name === "name" && e.localName === "slot") $.reslot?.(e);
 };
@@ -2899,6 +2907,7 @@ const arrive = (n) => {
       case "base": if (ruled) checkBase(e); break;
       case "style": { const ok = !rules() || $.guard("style", e); breached(); queueTask(() => fire(e, ok ? "load" : "error")); break; }
       case "img": loadImage(e); break;
+      case "input": if (e.type === "image") loadImage(e); else if (e.type === "radio" && e.checked) quietRadios(e); break;
       case "iframe": loadFrame(e); break;
     }
     if (s?.shadow) for (const k of $.call($.nKids, s.shadow, true)) arrive(k);
@@ -3249,6 +3258,460 @@ for (const [i, k] of ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"]
 expose(Headers, Request, Response, XMLHttpRequestEventTarget, XMLHttpRequestUpload, XMLHttpRequest);
 "## }
 
+pub fn forms_text() -> str { r##"// Forms
+
+const listed = "button, fieldset, input, object, output, select, textarea";
+const isListed = (e) => /^(button|fieldset|input|object|output|select|textarea)$/.test(e.localName) && e.namespaceURI === HTML || !!own.get(e)?.custom?.formed;
+/** The form an element belongs to: the one it names, the one it was read inside of, or the one around it. */
+const formOf = (e) => {
+  const id = e.localName === "img" ? null : e.getAttribute?.("form");
+  if (id !== null && id !== undefined && e.isConnected) { const f = id === "" ? null : $.call($.byId, $.call($.nRoot, e), id); return f?.localName === "form" ? f : null; }
+  return $.call($.formFor, e) ?? e.parentElement?.closest("form") ?? null;
+};
+const controlsOf = (form) => { const root = $.call($.nRoot, form); return $.call($.queryAll, root, defs.formed ? "*" : listed).filter((e) => isListed(e) && formOf(e) === form); };
+const disabledNow = (e) => { if (e.hasAttribute("disabled")) return true; for (let p = e.parentElement; p; p = p.parentElement) if (p.localName === "fieldset" && p.hasAttribute("disabled")) { const l = firstOf(p, "legend"); if (!l?.contains(e)) return true; } return false; };
+class HTMLFormControlsCollection extends HTMLCollection { namedItem(n) { return of(this).pick(str(n)) ?? null; } }
+expose(HTMLFormControlsCollection);
+/** The controls that `make` finds. A name that several have stands for a list of them. */
+const controlList = (make) => {
+  const list = collection(make, HTMLFormControlsCollection.prototype), groups = new Map();
+  of(list).pick = (n) => {
+    if (n === "") return undefined;
+    const same = () => itemsOf(list).filter((e) => $.call($.aGet, e, "id") === n || $.call($.aGet, e, "name") === n), l = same();
+    if (l.length < 2) return l[0];
+    if (!groups.has(n)) groups.set(n, live(RadioNodeList.prototype, same));
+    return groups.get(n);
+  };
+  return list;
+};
+/** An attribute that only takes some words: what is there, or one of the two others when it is missing or something else. */
+const oneOf = (e, name, words, none, bad = none) => { const v = $.call($.aGet, e, name); if (v === null) return none; const w = lower(v); return words.includes(w) ? w : bad; };
+const enctypes = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"], methods = ["get", "post", "dialog"];
+const actionOf = (e, name) => { const v = $.call($.aGet, e, name), d = e.ownerDocument; return v ? $.url(v, baseOf(d), d.characterSet)?.[0] ?? v : d.URL; };
+element("form", class HTMLFormElement extends HTMLElement {
+  get elements() { return of(this).controls ??= controlList(() => controlsOf(this).filter((e) => e.type !== "image")); }
+  get length() { return this.elements.length; }
+  get action() { return actionOf(this, "action"); } set action(v) { this.setAttribute("action", v); }
+  get method() { return oneOf(this, "method", methods, "get"); } set method(v) { this.setAttribute("method", v); }
+  get enctype() { return oneOf(this, "enctype", enctypes, enctypes[0]); } set enctype(v) { this.setAttribute("enctype", v); }
+  get encoding() { return this.enctype; } set encoding(v) { this.enctype = v; }
+  get autocomplete() { return oneOf(this, "autocomplete", ["on", "off"], "on"); } set autocomplete(v) { this.setAttribute("autocomplete", v); }
+  submit() { sendForm(this, null); }
+  requestSubmit(by = null) {
+    if (by !== null) {
+      if (!(by instanceof HTMLElement)) throw new TypeError("The submitter is not an HTML element.");
+      if (!isSubmit(by)) throw new TypeError("The submitter is not a button that submits.");
+      if (formOf(by) !== this) oops("NotFoundError", "The button is not in this form.");
+    }
+    submitForm(this, by);
+  }
+  reset() { resetForm(this); }
+  checkValidity() { return faultsOf(this) === null; }
+  reportValidity() { const l = faultsOf(this); if (l) complain(l); return l === null; }
+}, { tokens: "relList=rel", text: "rel name target acceptCharset=accept-charset", flag: "noValidate" });
+$.hide(HTMLFormElement.prototype, Symbol.iterator, Array.prototype.values, 5);
+const isSubmit = (e) => e.localName === "button" ? e.type === "submit" : e.localName === "input" && (e.type === "submit" || e.type === "image");
+/** Tells the controls of a form that hold something wrong: null when there are none, else those whose telling nobody took over. */
+const faultsOf = (form) => { const bad = controlsOf(form).filter((e) => e.checkValidity && e.willValidate && !validityOf_(e).valid); return bad.length ? bad.filter((e) => fire(e, "invalid", { cancelable: true })) : null; };
+/** Shows the user the first thing that is wrong. */
+const complain = (l) => { const e = l.find((x) => canFocus(x)); if (e) { setFocus(e); showFault(e, e.validationMessage); } };
+
+// What forms, lists and the document hold by name and number
+
+$.named = (o, key) => {
+  if (o.localName === "select") return typeof key === "number" ? optionsOf(o)[key] : undefined;
+  if (o.localName === "form") {
+    if (typeof key === "number") return itemsOf(o.elements)[key];
+    const found = of(o.elements).pick(key), past = of(o).past ??= new Map();
+    if (found) { if (found instanceof Element) past.set(key, found); return found; }
+    const l = $.call($.queryAll, $.call($.nRoot, o), "img").filter((e) => ($.call($.aGet, e, "id") === key || $.call($.aGet, e, "name") === key) && formOf(e) === o);
+    if (l.length) { if (l.length === 1) past.set(key, l[0]); return l.length === 1 ? l[0] : nodeList(l); }
+    const was = past.get(key); if (was && formOf(was) === o) return was;
+    return undefined;
+  }
+  if (typeof key === "number" || o.nodeType !== 9 || isXml(o)) return undefined;
+  const find = () => $.call($.queryAll, o, "embed, form, iframe, img, object").filter((e) => { const n = $.call($.aGet, e, "name"); if (n === key) return true; return $.call($.aGet, e, "id") === key && (e.localName === "object" || e.localName === "img" && !!n); });
+  const l = find();
+  if (l.length < 2) return l[0]?.localName === "iframe" ? l[0].contentWindow : l[0];
+  const lists = of(o).lists_ ??= new Map(); if (!lists.has(key)) lists.set(key, collection(find)); return lists.get(key);
+};
+/** What putting something at a number does; answers whether that means anything. */
+$.putAt = (o, i, v) => { if (o.localName !== "select") return o.localName === "form"; putOption(o, i, v); return true; };
+$.namesIn = (o) => {
+  if (o.localName === "select") return optionsOf(o).map((_, i) => str(i));
+  const l = o.localName === "form" ? [...itemsOf(o.elements), ...$.call($.queryAll, $.call($.nRoot, o), "img").filter((e) => formOf(e) === o)] : [], out = l.filter((e) => e.localName !== "img").map((_, i) => str(i));
+  for (const e of l) for (const n of ["id", "name"]) { const v = $.call($.aGet, e, n); if (v && !out.includes(v)) out.push(v); }
+  return out;
+};
+
+// What is wrong with a value
+
+const mailLike = /^[\w.!#$%&'*+\/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i;
+const matcher = (p) => { try { new RegExp(p, "v"); return new RegExp(`^(?:${p})$`, "v"); } catch { return null; } };
+/** Whether a control can be changed by the user. */
+const mutable = (e) => !disabledNow(e) && !(takesReadonly(e) && e.hasAttribute("readonly"));
+const takesReadonly = (e) => e.localName === "textarea" || e.localName === "input" && valueMode(e.type) === "value" && e.type !== "range" && e.type !== "color";
+const lacks = (e, type) => {
+  if (type === "radio") return !!e.name && !radiosOf(e).some((x) => x.checked) && radiosOf(e).some((x) => x.hasAttribute("required"));
+  if (!e.hasAttribute("required")) return false;
+  switch (type) {
+    case "checkbox": return !e.checked; case "file": return e.files.length === 0;
+    case "select-one": case "select-multiple": { const l = optionsOf(e).filter((o) => o.selected); return l.length === 0 || !e.multiple && e.size <= 1 && l[0] === optionsOf(e)[0] && l[0].value === "" && l[0].parentElement === e; }
+    case "range": case "color": case "hidden": case "submit": case "image": case "reset": case "button": return false;
+  }
+  return "value" in e && e.localName !== "button" && e.localName !== "output" && mutable(e) && e.value === "";
+};
+const validityOf_ = (e) => {
+  const s = of(e), tag = e.localName, type = tag === "input" ? e.type : tag === "textarea" ? tag : e.type ?? tag, v = tag === "input" || tag === "textarea" ? e.value : "";
+  const has = (n) => e.getAttribute(n), full = v !== "", texty = /^(text|search|url|tel|email|password)$/.test(type), timed = tag === "input" && steps(e), pattern = texty && full ? has("pattern") : null;
+  const at = full && timed ? readAs(e, v) : NaN, low = timed ? readAs(e, has("min") ?? "") : NaN, high = timed ? readAs(e, has("max") ?? "") : NaN, turned = type === "time" && low > high;
+  const each = type === "email" && e.multiple ? v.split(",") : [v], long = (texty || tag === "textarea") && full && !!s.edited, most = long ? e.maxLength : -1, least = long ? e.minLength : -1;
+  const r = {
+    valueMissing: lacks(e, type),
+    typeMismatch: full && (type === "email" ? !each.every((x) => mailLike.test(x)) : type === "url" ? !URL.canParse(v) : false),
+    patternMismatch: pattern !== null && ((m) => m !== null && !each.every((x) => m.test(x)))(matcher(pattern)),
+    tooLong: most >= 0 && v.length > most, tooShort: least >= 0 && v.length < least,
+    rangeUnderflow: turned ? at > high && at < low : at < low, rangeOverflow: turned ? at > high && at < low : at > high,
+    stepMismatch: full && timed && !Number.isNaN(at) && offStep(e, at),
+    badInput: s.draft !== undefined, customError: !!s.custom_,
+  };
+  r.valid = !Object.values(r).some((x) => x);
+  return r;
+};
+class ValidityState { constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); } }
+for (const k of ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError", "valid"]) Object.defineProperty(ValidityState.prototype, k, { get() { const s = of(this); return s.faults ? s.faults()[k] : validityOf_(s.e)[k]; }, enumerable: true, configurable: true });
+expose(ValidityState);
+/** Keeps what selectors go by up to date: which fields hold something wrong, and which nobody asks about. */
+let judgedAt = -1;
+const judgeFields = () => {
+  const v = $.version(); if (v === judgedAt) return; judgedAt = v; $.judging();
+  const mark = (e, k, on) => { const s = of(e), m = s.marks ??= {}; if (!!m[k] !== on) { m[k] = on; $.call($.flag, e, k, on); } };
+  const l = shadowCount ? deep(document).filter((e) => e.nodeType === 1) : $.call($.queryAll, document, defs.formed ? "*" : listed + ", form"), bad = new Set(), sets = [];
+  for (const e of l) {
+    if (e.localName === "form" || e.localName === "fieldset") { sets.push(e); continue; }
+    if (own.get(e)?.custom?.formed) { const i = of(e).internals, off = !i || !i.willValidate, no = !off && !validityOf(i).valid; mark(e, "exempt", off); if (no) bad.add(e); $.call($.flag, e, "invalid", no); continue; }
+    if (!isListed(e)) continue;
+    const free = !e.willValidate, r = validityOf_(e), no = !free && !r.valid;
+    mark(e, "exempt", free); if (no) bad.add(e);
+    if (!!of(e).wrong !== no || of(e).custom_ !== undefined) { of(e).wrong = no; $.call($.flag, e, "invalid", no); }
+    const limits = e.localName === "input" && !free && steps(e) && (e.type === "range" || !Number.isNaN(readAs(e, e.getAttribute("min") ?? "")) || !Number.isNaN(readAs(e, e.getAttribute("max") ?? ""))), out = r.rangeUnderflow || r.rangeOverflow;
+    mark(e, "inside", limits && !out); mark(e, "outside", limits && out);
+  }
+  if (sets.length) { const forms = new Set(); for (const e of bad) { const f = formOf(e); if (f) forms.add(f); } for (const e of sets) { const no = e.localName === "form" ? forms.has(e) : [...bad].some((b) => e.contains(b)); if (!!of(e).wrong !== no) { of(e).wrong = no; $.call($.flag, e, "invalid", no); } } }
+};
+/** Notes that the user has had a hand in a field. */
+const touch = (e) => { const s = of(e); if (!s.touched) { s.touched = true; $.call($.flag, e, "touched", true); } };
+const faultText = (e) => { const s = of(e), v = validityOf_(e), t = e.type; return v.valid ? "" : s.custom_ || (v.valueMissing ? t === "checkbox" ? "Please tick this box to go on." : t === "radio" ? "Please choose one of these." : t === "file" ? "Please choose a file." : /^select/.test(t) ? "Please choose something from the list." : "Please fill out this field." : v.badInput ? "Please enter a valid value." : v.typeMismatch ? t === "email" ? "Please enter an email address." : "Please enter an address." : v.patternMismatch ? e.title ? `Please match the requested format: ${e.title}` : "Please match the requested format." : v.tooLong ? `Please use at most ${e.maxLength} characters.` : v.tooShort ? `Please use at least ${e.minLength} characters.` : v.rangeUnderflow ? `The value must be ${e.min} or more.` : v.rangeOverflow ? `The value must be ${e.max} or less.` : "Please enter a valid value."); };
+const labelList = (e) => e.localName === "input" && e.type === "hidden" ? null : of(e).labels ??= live(NodeList.prototype, () => $.call($.queryAll, $.call($.nRoot, e), "label").filter((l) => l.control === e));
+/** What the user is being told about a field. */
+let fault = null;
+const showFault = (e, text) => { fault = { e, text, at: $.clock() }; setTimeout(() => { fault = null; }, 6000); };
+const control = {
+  get form() { return formOf(this); },
+  get labels() { return labelList(this); },
+  get validity() { const s = of(this); if (!s.validity) { s.validity = new ValidityState(own); of(s.validity).e = this; } return s.validity; },
+  get validationMessage() { return this.willValidate ? faultText(this) : ""; },
+  get willValidate() { return !/^(object|output|fieldset)$/.test(this.localName) && !/^(hidden|reset|button)$/.test(this.type) && mutable(this) && !(this.localName === "input" && this.hasAttribute("readonly")) && !this.closest("datalist"); },
+  checkValidity() { if (!this.willValidate || validityOf_(this).valid) return true; fire(this, "invalid", { cancelable: true }); return false; },
+  reportValidity() { if (!this.willValidate || validityOf_(this).valid) return true; if (fire(this, "invalid", { cancelable: true })) complain([this]); return false; },
+  setCustomValidity(m) { need(arguments, 1, "setCustomValidity"); of(this).custom_ = m = str(m).replace(/\r\n?/g, "\n"); $.call($.flag, this, "invalid", m !== ""); },
+};
+
+// Selections in fields
+
+/** Whether scripts may ask what is selected in a field. */
+const selects = (e) => e.localName === "textarea" || /^(text|search|url|tel|password)$/.test(e.type);
+const caret = (e) => { const n = shownOf(e).length, c = own.get(e)?.caret; return c ? [Math.min(c[0], n), Math.min(c[1], n)] : [0, 0]; };
+const showCaret = (e) => { if (focused === e) $.caret(e, ...caret(e)); };
+const putCaret = (e, a, b, direction = "none", tell = true) => {
+  const s = of(e), n = shownOf(e).length, was = caret(e), way = s.direction ?? "none"; b = Math.min(b, n); a = Math.min(a, b);
+  direction = direction === "forward" || direction === "backward" ? direction : "none";
+  s.caret = [a, b]; s.direction = direction; showCaret(e);
+  if (tell && (was[0] !== a || was[1] !== b || way !== direction) && !s.telling) { s.telling = true; queueTask(() => { s.telling = false; fire(e, "select", { bubbles: true }); if (docOf(e) === document) fire(document, "selectionchange"); }); }
+};
+const mustSelect = (e) => { if (!selects(e)) oops("InvalidStateError", "This kind of field has no selection to ask for."); };
+const selection = {
+  get selectionStart() { return selects(this) ? caret(this)[0] : null; }, set selectionStart(v) { mustSelect(this); v >>>= 0; putCaret(this, v, Math.max(v, caret(this)[1]), of(this).direction); },
+  get selectionEnd() { return selects(this) ? caret(this)[1] : null; }, set selectionEnd(v) { mustSelect(this); v >>>= 0; putCaret(this, Math.min(caret(this)[0], v), v, of(this).direction); },
+  get selectionDirection() { return selects(this) ? of(this).direction ?? "none" : null; }, set selectionDirection(v) { mustSelect(this); putCaret(this, ...caret(this), str(v)); },
+  setSelectionRange(a, b, direction = undefined) { need(arguments, 2, "setSelectionRange"); mustSelect(this); putCaret(this, a >>> 0, b >>> 0, direction === undefined ? "none" : str(direction)); },
+  setRangeText(t, a = undefined, b = undefined, mode = "preserve") {
+    need(arguments, 1, "setRangeText"); if (arguments.length === 2) throw new TypeError("setRangeText takes a start and an end, or neither.");
+    mustSelect(this); t = str(t); mode = str(mode);
+    if (!["select", "start", "end", "preserve"].includes(mode)) throw new TypeError(`'${mode}' is not a way to select.`);
+    const v = this.value, n = v.length, c = caret(this);
+    if (a === undefined) [a, b] = c; else { a >>>= 0; b >>>= 0; }
+    if (a > b) oops("IndexSizeError", "The start lies behind the end.");
+    a = Math.min(a, n); b = Math.min(b, n);
+    let [x, y] = c; const end = a + t.length, more = t.length - (b - a);
+    keepValue(this, v.slice(0, a) + t + v.slice(b));
+    if (mode === "select") { x = a; y = end; } else if (mode === "start") x = y = a; else if (mode === "end") x = y = end;
+    else { if (x > b) x += more; else if (x > a) x = a; if (y > b) y += more; else if (y > a) y = end; }
+    of(this).caret = c; putCaret(this, x, y, of(this).direction);
+  },
+  select() { if (this.localName === "textarea" || valueMode(this.type) === "value" && !/^(range|color)$/.test(this.type)) putCaret(this, 0, shownOf(this).length); },
+};
+/** What a field shows, which may not be a value yet. */
+const shownOf = (e) => own.get(e)?.draft ?? e.value;
+const setShown = (e, t) => { const fine = e.localName === "textarea" || !(e.type in kindsOf) && e.type !== "number" || t === "" || cleaned(e, t).replace("T", " ") === t.replace("T", " "); $.call($.setValue, e, fine ? cleaned(e, t) : ""); of(e).draft = fine ? undefined : t; $.call($.draft, e, fine ? undefined : t); };
+/** Gives a field a value of its own. */
+const keepValue = (e, v) => { $.call($.setValue, e, v); if (of(e).draft !== undefined) { of(e).draft = undefined; $.call($.draft, e, undefined); } };
+const putValue = (e, v) => { const old = shownOf(e); of(e).edited = false; keepValue(e, v); if (old !== v) { putCaret(e, v.length, v.length, "none", false); } };
+
+const inputTypes = new Set("hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button".split(" "));
+const readNumber = (v, other = NaN) => /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) && Number.isFinite(+v) ? +v : other;
+const pad = (n, k) => str(n).padStart(k, "0");
+const dayAt = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m - 1, d); return +t; };
+const DAY = 86400000;
+/** The Monday that begins the first week of a year. */
+const firstWeek = (y) => { const t = dayAt(y, 1, 4); return t - (new Date(t).getUTCDay() + 6) % 7 * DAY; };
+/** Dates and times in fields: how to read and write them as numbers, and how large a step is. */
+const kindsOf = {
+  date: { read: (s) => { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1 || +m[2] > 12 || +m[3] < 1) return NaN; const t = dayAt(+m[1], +m[2], +m[3]); return new Date(t).getUTCMonth() + 1 === +m[2] ? t : NaN; }, write: (n) => { const d = new Date(n); return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`; }, scale: DAY, step: 1 },
+  month: { read: (s) => { const m = /^(\d{4,})-(\d\d)$/.exec(s); return m && +m[1] >= 1 && +m[2] >= 1 && +m[2] <= 12 ? (+m[1] - 1970) * 12 + +m[2] - 1 : NaN; }, write: (n) => `${pad(1970 + Math.floor(n / 12), 4)}-${pad((n % 12 + 12) % 12 + 1, 2)}`, scale: 1, step: 1 },
+  week: { read: (s) => { const m = /^(\d{4,})-W(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1) return NaN; const t = firstWeek(+m[1]) + (+m[2] - 1) * 7 * DAY; return t < firstWeek(+m[1] + 1) ? t : NaN; }, write: (n) => { const t = n - (new Date(n).getUTCDay() + 6) % 7 * DAY, y = new Date(t + 3 * DAY).getUTCFullYear(); return `${pad(y, 4)}-W${pad(Math.round((t - firstWeek(y)) / (7 * DAY)) + 1, 2)}`; }, scale: 7 * DAY, step: 1, base: -3 * DAY },
+  time: { read: (s) => { const m = /^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(s); return m && +m[1] < 24 && +m[2] < 60 && +(m[3] ?? 0) < 60 ? ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? "0").padEnd(3, "0") : NaN; }, write: (n) => { n = (n % DAY + DAY) % DAY; const s = Math.floor(n / 1000) % 60, ms = n % 1000; return `${pad(Math.floor(n / 3600000), 2)}:${pad(Math.floor(n / 60000) % 60, 2)}${s || ms ? ":" + pad(s, 2) : ""}${ms ? "." + pad(ms, 3).replace(/0+$/, "") : ""}`; }, scale: 1000, step: 60 },
+  "datetime-local": { read: (s) => { const i = s.search(/[T ]/); return i < 0 ? NaN : kindsOf.date.read(s.slice(0, i)) + kindsOf.time.read(s.slice(i + 1)); }, write: (n) => { const day = Math.floor(n / DAY) * DAY; return `${kindsOf.date.write(day)}T${kindsOf.time.write(n - day)}`; }, scale: 1000, step: 60 },
+};
+const readAs = (e, v) => kindsOf[e.type] ? kindsOf[e.type].read(v) : readNumber(v), writeAs = (e, n) => kindsOf[e.type] ? kindsOf[e.type].write(n) : str(n);
+const steps = (e) => e.type in kindsOf || e.type === "number" || e.type === "range";
+/** How far apart the values of a field are, or 0 when any will do; and what they are counted from. */
+const stepOf = (e) => { const a = e.getAttribute("step"), k = kindsOf[e.type] ?? { scale: 1, step: 1 }; if (a !== null && lower(a) === "any") return 0; const n = readNumber(a ?? ""); return (n > 0 ? n : k.step) * k.scale; };
+const stepBase = (e) => { for (const n of ["min", "value"]) { const v = readAs(e, e.getAttribute(n) ?? ""); if (!Number.isNaN(v)) return v; } return kindsOf[e.type]?.base ?? 0; };
+const offStep = (e, n) => { const s = stepOf(e); if (!s) return false; const k = (n - stepBase(e)) / s; return Math.abs(k - Math.round(k)) > 1e-7; };
+const cleaned = (e, v) => { switch (e.type) { case "text": case "search": case "tel": case "password": return v.replace(/[\r\n]/g, ""); case "url": return trimmed(v.replace(/[\r\n]/g, "")); case "email": v = v.replace(/[\r\n]/g, ""); return e.multiple ? v.split(",").map((x) => plainMail(trimmed(x))).join(",") : plainMail(trimmed(v)); case "number": return Number.isNaN(readNumber(v)) ? "" : v; case "range": {
+  const lo = readNumber(e.getAttribute("min") ?? "", 0), hi = Math.max(readNumber(e.getAttribute("max") ?? "", 100), lo); let n = readNumber(v, lo + (hi - lo) / 2);
+  n = Math.min(Math.max(n, lo), hi);
+  const step = stepOf(e); if (step) { const base = stepBase(e), k = (n - base) / step, r = Math.floor(k + 0.5 + 1e-9); if (Math.abs(k - Math.round(k)) > 1e-7) { n = base + r * step; if (n > hi + 1e-9) n -= step; if (n < lo - 1e-9) n += step; n = +n.toPrecision(15); } }
+  return str(n); } case "color": { const p3 = lower(e.getAttribute("colorspace") ?? "") === "display-p3", alpha = e.hasAttribute("alpha"), how = (p3 ? "p3" : alpha ? "rgb" : "hex") + (alpha ? " alpha" : ""); return $.color(v, how) ?? $.color("#000000", how); } case "date": case "month": case "week": case "time": return Number.isNaN(kindsOf[e.type].read(v)) ? "" : v; case "datetime-local": { const n = kindsOf["datetime-local"].read(v); return Number.isNaN(n) ? "" : kindsOf["datetime-local"].write(n); } default: return v; } };
+/** An address with its host written the way the network knows it. */
+const plainMail = (v) => { if (!/[^\0-\x7f]/.test(v)) return v; const i = v.lastIndexOf("@"); if (i < 0) return v; const u = $.url("http://" + v.slice(i + 1)); return u ? v.slice(0, i + 1) + new URL(u[0]).hostname : v; };
+const trimmed = (v) => v.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+const valueMode = (t) => /^(checkbox|radio)$/.test(t) ? "on" : /^(hidden|submit|image|reset|button)$/.test(t) ? "plain" : t === "file" ? "file" : "value";
+const kindOfInput = (t) => { t = lower(t ?? "text"); return inputTypes.has(t) ? t : "text"; };
+/** Carries the value of a field over when it becomes another kind of field. */
+const typeChanged = (e, old, now) => {
+  old = kindOfInput(old); now = kindOfInput(now); if (old === now) return;
+  const was = valueMode(old), mode = valueMode(now), kept = $.call($.value, e), s = of(e), could = /^(text|search|url|tel|password)$/.test(old);
+  if (s.draft !== undefined) { s.draft = undefined; $.call($.draft, e, undefined); }
+  if (was === "value" && (mode === "plain" || mode === "on")) { if (kept !== "") $.call($.aSet, e, "value", kept); $.call($.setValue, e, undefined); }
+  else if (was !== "value" && mode === "value") $.call($.setValue, e, undefined);
+  else if (mode === "file") $.call($.setValue, e, undefined);
+  else if (mode === "value" && $.call($.value, e) !== "") $.call($.setValue, e, cleaned(e, kept));
+  if (!could && selects(e)) { s.caret = undefined; s.direction = "none"; }
+  if (now === "radio" && $.call($.checked, e)) quietRadios(e);
+};
+/** What a word for filling in a field by itself comes down to, or "" when it means nothing. */
+const fillWords = new Set("name honorific-prefix given-name additional-name family-name honorific-suffix nickname username new-password current-password one-time-code organization-title organization street-address address-line1 address-line2 address-line3 address-level4 address-level3 address-level2 address-level1 country country-name postal-code cc-name cc-given-name cc-additional-name cc-family-name cc-number cc-exp cc-exp-month cc-exp-year cc-csc cc-type transaction-currency transaction-amount language bday bday-day bday-month bday-year sex url photo".split(" "));
+const reachWords = new Set("tel tel-country-code tel-national tel-area-code tel-local tel-local-prefix tel-local-suffix tel-extension email impp".split(" "));
+const fillOf = (e) => {
+  const l = lower($.call($.aGet, e, "autocomplete") ?? "").split(/[\t\n\f\r ]+/).filter((w) => w); if (!l.length) return "";
+  const hidden = e.localName === "input" && e.type === "hidden", out = []; let w = l.pop();
+  if (w === "webauthn") { if (!l.length) return hidden ? "" : w; out.unshift(w); w = l.pop(); }
+  if (w === "on" || w === "off") return l.length || hidden || out.length ? "" : w;
+  if (!fillWords.has(w) && !reachWords.has(w)) return "";
+  out.unshift(w);
+  if (reachWords.has(w) && /^(home|work|mobile|fax|pager)$/.test(l.at(-1) ?? "")) out.unshift(l.pop());
+  if (/^(shipping|billing)$/.test(l.at(-1) ?? "")) out.unshift(l.pop());
+  if (/^section-/.test(l.at(-1) ?? "")) out.unshift(l.pop());
+  return l.length ? "" : out.join(" ");
+};
+/** Members that say how much: never less than nothing, or than one. */
+const amounts = (c, list) => { for (const [k, other, least] of list) { const a = lower(k); Object.defineProperty(c.prototype, k, { get() { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec($.call($.aGet, this, a) ?? ""), n = m ? +m[1] : NaN; return n >= least && n <= 2147483647 ? n : other; }, set(v) { v = least > 0 || k === "size" ? v >>> 0 : v | 0; if (v < 0 || k === "size" && v === 0 && least > 0) oops("IndexSizeError", `${k} can't be ${v}.`); this.setAttribute(a, least > 0 && (v === 0 || v > 2147483647) ? other : v); }, enumerable: true, configurable: true }); } };
+const formParts = {
+  get formAction() { return actionOf(this, "formaction"); }, set formAction(v) { this.setAttribute("formaction", v); },
+  get formMethod() { return oneOf(this, "formmethod", methods, "", "get"); }, set formMethod(v) { this.setAttribute("formmethod", v); },
+  get formEnctype() { return oneOf(this, "formenctype", enctypes, "", enctypes[0]); }, set formEnctype(v) { this.setAttribute("formenctype", v); },
+};
+const filling_ = { get autocomplete() { return fillOf(this); }, set autocomplete(v) { this.setAttribute("autocomplete", v); } };
+element("input", class HTMLInputElement extends HTMLElement {
+  get type() { return kindOfInput($.call($.aGet, this, "type")); } set type(v) { this.setAttribute("type", v); }
+  get value() { switch (valueMode(this.type)) { case "on": return this.getAttribute("value") ?? "on"; case "plain": return this.getAttribute("value") ?? ""; case "file": return this.files.length ? "C:\\fakepath\\" + this.files[0].name : ""; } return cleaned(this, $.call($.value, this)); }
+  set value(v) { v = v === null ? "" : str(v); switch (valueMode(this.type)) { case "on": case "plain": this.setAttribute("value", v); return; case "file": if (v !== "") oops("InvalidStateError", "A file field can only be emptied."); of(this).files = undefined; $.call($.setValue, this, undefined); return; } putValue(this, cleaned(this, v)); }
+  get defaultValue() { return this.getAttribute("value") ?? ""; } set defaultValue(v) { this.setAttribute("value", v); }
+  get checked() { return $.call($.checked, this); } set checked(v) { $.call($.setChecked, this, !!v); if (v && this.type === "radio") quietRadios(this); }
+  get indeterminate() { return !!of(this).mixed; } set indeterminate(v) { of(this).mixed = !!v; $.call($.flag, this, "mixed", !!v); }
+  get valueAsNumber() { return steps(this) ? readAs(this, this.value) : NaN; }
+  set valueAsNumber(v) { v = +v; if (v === Infinity || v === -Infinity) throw new TypeError("That isn't a finite number."); if (!steps(this)) oops("InvalidStateError", "This field holds no number."); this.value = Number.isNaN(v) ? "" : writeAs(this, v); }
+  get valueAsDate() { const t = this.type; if (!(t in kindsOf) || t === "datetime-local") return null; const n = readAs(this, this.value); return Number.isNaN(n) ? null : new Date(t === "month" ? dayAt(1970 + Math.floor(n / 12), (n % 12 + 12) % 12 + 1, 1) : n); }
+  set valueAsDate(d) { const t = this.type; if (d !== null && !(d instanceof Date)) throw new TypeError("That isn't a date."); if (!(t in kindsOf) || t === "datetime-local") oops("InvalidStateError", "This field holds no date."); this.value = d === null || Number.isNaN(+d) ? "" : t === "month" ? d.toISOString().slice(0, -17) : writeAs(this, +d); }
+  get files() { return this.type === "file" ? of(this).files ??= Object.assign(Object.create(FileList.prototype), { length: 0 }) : null; } set files(v) { if (v === null || this.type !== "file") return; if (!(v instanceof FileList)) throw new TypeError("That isn't a list of files."); of(this).files = v; $.call($.setValue, this, v.length > 1 ? `${v.length} files` : v[0]?.name); }
+  get alpha() { return this.hasAttribute("alpha"); } set alpha(v) { this.toggleAttribute("alpha", !!v); } get colorSpace() { return oneOf(this, "colorspace", ["limited-srgb", "display-p3"], "limited-srgb"); } set colorSpace(v) { this.setAttribute("colorspace", v); }
+  get list() { if (/^(hidden|checkbox|radio|file|submit|image|reset|button|password)$/.test(this.type)) return null; const id = this.getAttribute("list"), l = id ? $.call($.byId, $.call($.nRoot, this), id) : null; return l?.localName === "datalist" ? l : null; }
+  get width() { return imageSide(this, "width"); } set width(v) { this.setAttribute("width", v >>> 0); } get height() { return imageSide(this, "height"); } set height(v) { this.setAttribute("height", v >>> 0); }
+  stepUp(n = 1) { stepBy(this, n | 0); } stepDown(n = 1) { stepBy(this, -(n | 0)); }
+  showPicker() { if (!mutable(this) || this.hasAttribute("readonly") && this.type in kindsOf) oops("InvalidStateError", "This field can't be changed."); mayPick(this); if (this.type === "file") pickFiles(this); else openFor(this); }
+}, { text: "accept alt dirName formTarget max min name pattern placeholder step align useMap", link: "src", flag: "defaultChecked=checked disabled multiple readOnly required formNoValidate" });
+amounts(HTMLInputElement, [["size", 20, 1], ["maxLength", -1, 0], ["minLength", -1, 0]]);
+const imageSide = (e, way) => { if (e.type !== "image") return 0; if ($.call($.metrics, e)[6]) return Math.round($.call($.rects, e)[way === "width" ? 2 : 3]); const m = /^\s*(\d+)/.exec(e.getAttribute(way) ?? ""); return m ? +m[1] : $.pictureSize(e.src)?.[way === "width" ? 0 : 1] ?? 0; };
+const mayPick = (e) => { if (docOf(e) === document && family.parent && !["file", "color"].includes(e.type)) oops("SecurityError", "A frame of another site may not open this."); if (!active()) oops("NotAllowedError", "Only something the user did lets a page open this."); useUp(); };
+/** Moves the value of a field by a number of steps, to where a step ends and inside its limits. */
+const stepBy = (e, n, typed = false) => {
+  if (!steps(e)) oops("InvalidStateError", "This field has no steps.");
+  let step = stepOf(e); if (!step) { if (!typed) oops("InvalidStateError", "This field takes any value."); step = kindsOf[e.type] ? kindsOf[e.type].step * kindsOf[e.type].scale : 1; }
+  const ranged = e.type === "range", lo = readAs(e, e.getAttribute("min") ?? ""), hi = readAs(e, e.getAttribute("max") ?? ""), low = Number.isNaN(lo) ? ranged ? 0 : -Infinity : lo, high = Number.isNaN(hi) ? ranged ? 100 : Infinity : hi, base = stepBase(e);
+  if (low > high || n === 0) return;
+  const first = base + Math.ceil((low - base) / step - 1e-9) * step, last = base + Math.floor((high - base) / step + 1e-9) * step;
+  if (first > high) return;
+  let v = readAs(e, e.value); const none = Number.isNaN(v); if (none) v = kindsOf[e.type] && typed ? Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / kindsOf[e.type].scale) * kindsOf[e.type].scale : 0;
+  const was = v, k = (v - base) / step;
+  if (Math.abs(k - Math.round(k)) > 1e-7) { v = base + (n > 0 ? Math.floor(k) + n : Math.ceil(k) + n) * step; } else v = base + (Math.round(k) + n) * step;
+  if (v < low) v = first; if (v > high) v = last;
+  if (!none && (n > 0 ? v < was : v > was)) return;
+  e.value = writeAs(e, +v.toPrecision(15));
+};
+const radiosOf = (e) => { const n = $.call($.aGet, e, "name"); if (!n) return [e]; const l = $.call($.queryAll, $.call($.nRoot, e), "input").filter((x) => x.type === "radio" && $.call($.aGet, x, "name") === n && formOf(x) === formOf(e)); return l.includes(e) ? l : [e, ...l]; };
+const quietRadios = (e) => { for (const x of radiosOf(e)) if (x !== e && $.call($.checked, x)) $.call($.setChecked, x, false); };
+element("textarea", class HTMLTextAreaElement extends HTMLElement {
+  get type() { return "textarea"; }
+  get value() { return $.call($.value, this).replace(/\r\n?/g, "\n"); } set value(v) { putValue(this, (v === null ? "" : str(v)).replace(/\r\n?/g, "\n")); }
+  get defaultValue() { let t = ""; for (const k of $.call($.nKids, this, false)) if (k.nodeType === 3 || k.nodeType === 4) t += k.data; return t; } set defaultValue(v) { this.textContent = v; }
+  get textLength() { return this.value.length; }
+}, { text: "dirName name placeholder wrap", flag: "disabled readOnly required" });
+amounts(HTMLTextAreaElement, [["cols", 20, 1], ["rows", 2, 1], ["maxLength", -1, 0], ["minLength", -1, 0]]);
+element("button", class HTMLButtonElement extends HTMLElement { get command() { const v = this.getAttribute("command") ?? "", k = lower(v); return v.startsWith("--") || k === "" ? v : /^(toggle-popover|show-popover|hide-popover|close|request-close|show-modal)$/.test(k) ? k : ""; } set command(v) { this.setAttribute("command", v); } get type() { const t = lower(this.getAttribute("type") ?? ""); return t === "reset" || t === "button" || t === "submit" ? t : this.hasAttribute("command") || this.hasAttribute("commandfor") || this.parentElement?.localName === "select" ? "button" : "submit"; } set type(v) { this.setAttribute("type", v); } }, { text: "name value formTarget", flag: "disabled formNoValidate" });
+mix(HTMLInputElement, formParts, filling_); mix(HTMLButtonElement, formParts); mix(HTMLTextAreaElement, filling_);
+const optionsOf = (e) => $.call($.queryAll, e, "option");
+/** Makes sure that a single choice has exactly one option chosen. */
+const settleSelect = (e) => { if (e.multiple) return; const l = optionsOf(e), on = l.filter((o) => $.call($.checked, o)); if (on.length > 1) for (const o of on.slice(0, -1)) $.call($.setChecked, o, false); };
+/** Puts an option at a place of a list, making room when that lies further on; nothing takes one away. */
+const putOption = (s, i, v) => {
+  if (v === null || v === undefined) { optionsOf(s)[i]?.remove(); return; }
+  if (!(v instanceof HTMLOptionElement)) throw new TypeError("Only options go into a list.");
+  const n = optionsOf(s).length; if (i > n) s.length = i;
+  const old = optionsOf(s)[i]; if (old) old.replaceWith(v); else s.append(v);
+};
+element("select", class HTMLSelectElement extends HTMLElement {
+  get type() { return this.multiple ? "select-multiple" : "select-one"; }
+  get options() { const s = of(this); if (!s.options) { s.options = collection(() => optionsOf(this), HTMLOptionsCollection.prototype); of(s.options).select = this; } return s.options; }
+  get length() { return optionsOf(this).length; } set length(n) { n >>>= 0; const l = optionsOf(this); if (n > l.length && n > 100000) return; for (let i = l.length - 1; i >= n; i--) l[i].remove(); if (n > l.length) { const f = document.createDocumentFragment(); for (let i = l.length; i < n; i++) f.append(this.ownerDocument.createElement("option")); this.append(f); } }
+  item(i) { return optionsOf(this)[i >>> 0] ?? null; } namedItem(n) { n = str(n); return n === "" ? null : optionsOf(this).find((o) => o.id === n || o.getAttribute("name") === n) ?? null; }
+  add(e, before = null) {
+    need(arguments, 1, "add"); if (!(e instanceof HTMLOptionElement || e instanceof HTMLOptGroupElement)) throw new TypeError("Only options and groups of them go into a list.");
+    if (e.contains(this)) oops("HierarchyRequestError", "The list is inside of that.");
+    if (before !== null && before !== undefined && !(before instanceof HTMLElement)) before = optionsOf(this)[before | 0] ?? null;
+    if (before && !this.contains(before)) oops("NotFoundError", "The other element is not in this list."); if (before === e) return;
+    insert(before?.parentNode ?? this, e, before ?? null);
+  }
+  remove(i = undefined) { if (arguments.length === 0) remove(this); else optionsOf(this)[i | 0]?.remove(); }
+  get selectedOptions() { return of(this).chosen ??= collection(() => optionsOf(this).filter((o) => o.selected)); }
+  get selectedIndex() { settleSelect(this); const l = optionsOf(this), i = l.findIndex((o) => $.call($.checked, o)); return i >= 0 || this.multiple || this.size > 1 || of(this).none ? i : l.findIndex((o) => !shutOption(o)); }
+  set selectedIndex(i) { i |= 0; const l = optionsOf(this); of(this).none = !l[i]; l.forEach((o, k) => $.call($.setChecked, o, k === i)); }
+  get value() { const o = optionsOf(this)[this.selectedIndex]; return o ? o.value : ""; }
+  set value(v) { v = str(v); const l = optionsOf(this); this.selectedIndex = l.findIndex((o) => o.value === v); }
+  showPicker() { if (!mutable(this)) oops("InvalidStateError", "This list can't be changed."); mayPick(this); if (!boxed(this)) oops("NotSupportedError", "The list isn't shown."); openFor(this); }
+}, { text: "name", flag: "disabled multiple required" });
+mix(HTMLSelectElement, filling_); amounts(HTMLSelectElement, [["size", 0, 0]]);
+$.hide(HTMLSelectElement.prototype, Symbol.iterator, Array.prototype.values, 5);
+const optionText = (e) => { let t = ""; for (const k of $.call($.nKids, e, false)) t += k.nodeType === 3 || k.nodeType === 4 ? k.data : k.nodeType === 1 && !(k.localName === "script" && (k.namespaceURI === HTML || k.namespaceURI === SVG)) ? optionText(k) : ""; return t; };
+element("option", class HTMLOptionElement extends HTMLElement {
+  get value() { return this.getAttributeNS(null, "value") ?? this.text; } set value(v) { this.setAttribute("value", v); }
+  get text() { return trimmed(optionText(this).replace(/[\t\n\f\r ]+/g, " ")); } set text(v) { this.textContent = v; }
+  get label() { return this.getAttributeNS(null, "label") ?? this.text; } set label(v) { this.setAttribute("label", v); }
+  get selected() { const s = this.closest("select"); return s && !s.multiple ? optionsOf(s)[s.selectedIndex] === this : $.call($.checked, this); }
+  set selected(v) { const s = this.closest("select"); if (s && !s.multiple) { if (v) for (const o of optionsOf(s)) if (o !== this) $.call($.setChecked, o, false); of(s).none = false; } $.call($.setChecked, this, !!v); }
+  get index() { const s = this.closest("select"); return s ? optionsOf(s).indexOf(this) : 0; }
+  get form() { const s = this.closest("select"); return s ? formOf(s) : null; }
+}, { flag: "defaultSelected=selected disabled" });
+const Option = function Option(text = "", value = undefined, defaultSelected = false, selected = false) { if (!new.target) throw new TypeError("Option must be called with 'new'."); const e = document.createElement("option"); if (new.target !== Option) Object.setPrototypeOf(e, new.target.prototype); text = str(text); if (text !== "") e.append(text); if (value !== undefined) e.setAttribute("value", value); if (defaultSelected) e.setAttribute("selected", ""); if (!!selected !== !!defaultSelected) $.call($.setChecked, e, !!selected); return e; };
+Option.prototype = HTMLOptionElement.prototype; $.hide(window, "Option", Option, 5);
+element("optgroup", class HTMLOptGroupElement extends HTMLElement { }, { text: "label", flag: "disabled" });
+element("datalist", class HTMLDataListElement extends HTMLElement { get options() { return of(this).options ??= collection(() => optionsOf(this)); } });
+element("fieldset", class HTMLFieldSetElement extends HTMLElement { get type() { return "fieldset"; } get elements() { return of(this).controls ??= collection(() => $.call($.queryAll, this, "*").filter(isListed)); } }, { text: "name", flag: "disabled" });
+element("legend", class HTMLLegendElement extends HTMLElement { get form() { const f = this.parentElement; return f?.localName === "fieldset" ? formOf(f) : null; } }, { text: "align" });
+const labelable = (e) => e && (/^(button|input|meter|output|progress|select|textarea)$/.test(e.localName) && e.namespaceURI === HTML && e.type !== "hidden" || own.get(e)?.custom?.formed) ? e : null;
+element("label", class HTMLLabelElement extends HTMLElement { get control() { const id = this.getAttribute("for"); return id !== null ? id === "" ? null : labelable($.call($.byId, $.call($.nRoot, this), id)) : $.call($.queryAll, this, defs.formed ? "*" : "button, input, meter, output, progress, select, textarea").find(labelable) ?? null; } get form() { return this.control ? formOf(this.control) : null; } }, { text: "htmlFor=for" });
+element("output", class HTMLOutputElement extends HTMLElement { get type() { return "output"; } get value() { return this.textContent; } set value(v) { of(this).other ??= this.textContent; this.textContent = v; } get defaultValue() { return of(this).other ?? this.textContent; } set defaultValue(v) { if (of(this).other === undefined) this.textContent = v; else of(this).other = str(v); } }, { text: "name", tokens: "htmlFor=for" });
+/** A number in an attribute, as the standard reads them. */
+const numberIn = (e, name, other) => { const m = /^[\t\n\f\r ]*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)/i.exec($.call($.aGet, e, name) ?? ""), n = m ? +m[1] : NaN; return Number.isFinite(n) ? n : other; };
+const finite = (v) => { v = +v; if (!Number.isFinite(v)) throw new TypeError("That isn't a finite number."); return v; };
+const within = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+element("progress", class HTMLProgressElement extends HTMLElement {
+  get max() { const v = numberIn(this, "max", 1); return v > 0 ? v : 1; } set max(v) { v = finite(v); if (v > 0) this.setAttribute("max", v); }
+  get value() { return within(numberIn(this, "value", 0), 0, this.max); } set value(v) { this.setAttribute("value", finite(v)); }
+  get position() { return this.hasAttribute("value") ? this.value / this.max : -1; }
+});
+element("meter", class HTMLMeterElement extends HTMLElement { });
+for (const [k, f] of [["min", (e) => numberIn(e, "min", 0)], ["max", (e) => Math.max(e.min, numberIn(e, "max", 1))], ["value", (e) => within(numberIn(e, "value", 0), e.min, e.max)], ["low", (e) => within(numberIn(e, "low", e.min), e.min, e.max)], ["high", (e) => within(numberIn(e, "high", e.max), e.low, e.max)], ["optimum", (e) => within(numberIn(e, "optimum", (e.min + e.max) / 2), e.min, e.max)]]) Object.defineProperty(HTMLMeterElement.prototype, k, { get() { return f(this); }, set(v) { this.setAttribute(k, finite(v)); }, enumerable: true, configurable: true });
+for (const c of [HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOutputElement, HTMLFieldSetElement, HTMLObjectElement]) mix(c, control);
+delete HTMLFieldSetElement.prototype.labels; delete HTMLObjectElement.prototype.labels;
+mix(HTMLInputElement, selection); mix(HTMLTextAreaElement, selection);
+for (const c of [HTMLProgressElement, HTMLMeterElement]) Object.defineProperty(c.prototype, "labels", Object.getOwnPropertyDescriptor(control, "labels"));
+
+// Sending and resetting
+
+/** The names and values a form sends. */
+const crumbUrl = (d) => d !== document && /^https?:/.test(of(d).url ?? "") ? of(d).url : undefined;
+const dirOf = (e) => e.matches(":dir(rtl)") ? "rtl" : "ltr";
+const wrapped = (v, n) => v.split("\n").map((l) => { const out = []; for (let i = 0; i === 0 || i < l.length; i += n) out.push(l.slice(i, i + n)); return out.join("\n"); }).join("\n");
+const entriesOf = (form, by, charset = "UTF-8") => {
+  const out = [];
+  for (const e of controlsOf(form)) {
+    if (disabledNow(e) || e.closest("datalist")) continue;
+    const name = e.getAttribute("name") ?? "", t = e.type;
+    if (own.get(e)?.custom?.formed) { const v = own.get(e).formValue; if (v instanceof FormData) for (const p of v) out.push(p); else if (name && v !== undefined && v !== null) out.push([name, v]); continue; }
+    if (/^(submit|reset|button)$/.test(t) && e !== by || t === "image" && e !== by || (t === "checkbox" || t === "radio") && !e.checked) continue;
+    if (t === "image") { const p = name ? name + "." : ""; const [x, y] = own.get(e)?.hitAt ?? [0, 0]; out.push([p + "x", String(x)], [p + "y", String(y)]); continue; }
+    if (!name || e.localName === "object" || e.localName === "output" || e.localName === "fieldset") continue;
+    if (e.localName === "select") { for (const o of optionsOf(e)) if (o.selected && !shutOption(o)) out.push([name, o.value]); } else if (t === "file") { if (e.files.length === 0) out.push([name, new File([], "", { type: "application/octet-stream" })]); for (const f of e.files) out.push([name, f]); } else if (t === "hidden" && lower(name) === "_charset_") out.push([name, charset]);
+    else { out.push([name, e.localName === "textarea" && lower(e.getAttribute("wrap") ?? "") === "hard" ? wrapped(e.value, e.cols) : e.value]); const dir = e.getAttribute("dirname"); if (dir && (e.localName === "textarea" || /^(hidden|text|search|tel|url|email|password|submit|reset|button)$/.test(t))) out.push([dir, dirOf(e)]); }
+  }
+  return out;
+};
+const submitForm = (form, by) => {
+  const s = of(form); if (!form.isConnected || s.sending) return;
+  s.sending = true;
+  try {
+    const free = form.hasAttribute("novalidate") || by?.hasAttribute("formnovalidate");
+    if (!free) { for (const e of controlsOf(form)) touch(e); const bad = faultsOf(form); if (bad) { complain(bad); return; } }
+    if (!fire(form, "submit", { bubbles: true, cancelable: true, submitter: by }, SubmitEvent)) return;
+  } finally { s.sending = false; }
+  sendForm(form, by);
+};
+/** What Enter in a field does: it presses the form's first button, or sends a form that asks for a single thing. */
+const enterForm = (f) => {
+  const l = controlsOf(f), by = l.find(isSubmit);
+  if (by) { if (!disabledNow(by)) by.click(); return; }
+  if (l.filter((e) => e.localName === "input" && /^(text|search|tel|url|email|password|number)$/.test(e.type)).length <= 1) submitForm(f, null);
+};
+const encodedAs = (charset, t) => /^UTF-/.test(charset) ? t : new Uint8Array($.charset("encode", charset, t.toWellFormed()));
+const formPart = (charset, v) => { v = v.toWellFormed(); let out = ""; for (const b of new Uint8Array($.charset("encode", charset, v.replace(/\r\n?|\n/g, "\r\n")))) { const c = String.fromCharCode(b); out += c === " " ? "+" : b < 128 && /[\w*.\-]/.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0"); } return out; };
+const sendForm = (form, by) => {
+  if (!form.isConnected) return;
+  const pick = (a, own_) => by?.hasAttribute("form" + a) ? by.getAttribute("form" + a) : own_, doc = docOf(form);
+  const method = by?.hasAttribute("formmethod") ? by.formMethod : form.method;
+  if (method === "dialog") { const d = form.closest("dialog"); if (d?.hasAttribute("open")) d.close(by?.type === "image" ? (own.get(by)?.hitAt ?? [0, 0]).join(",") : by?.getAttribute("value") ?? undefined); return; }
+  const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? doc.characterSet;
+  const data = formEntries(form, by ?? undefined, /^UTF-/.test(charset) ? "UTF-8" : charset); if (data === null || !form.isConnected) return;
+  const list = data.map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : crlf(v.name)]);
+  const action = $.url(pick("action", form.getAttribute("action")) || doc.URL, baseOf(doc), doc.characterSet);
+  if (!action || !mayLoad(doc, "form-action", action[0], form)) return;
+  const type = by?.hasAttribute("formenctype") ? by.formEnctype : form.enctype, target = pick("target", form.getAttribute("target")) ?? $.call($.query, doc, "base[target]")?.getAttribute("target") ?? "";
+  const text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&");
+  let url = action[0], body, kind;
+  if (/^(javascript|data):$/.test(action[1]) && method === "post") { /* these take nothing along */ } else if (method !== "post") { if (/^https?:|^file:|^data:/.test(url)) { const i = url.indexOf("#"), head = i < 0 ? url : url.slice(0, i), q = head.indexOf("?"); url = `${q < 0 ? head : head.slice(0, q)}?${text}${i < 0 ? "" : url.slice(i)}`; } }
+  else if (type === "multipart/form-data") { const [b, mark] = multipart(data, charset); body = b; kind = `multipart/form-data; boundary=${mark}`; }
+  else if (type === "text/plain") { body = encodedAs(charset, list.map(([k, v]) => `${k}=${v}\r\n`).join("")); kind = type; } else { body = text; kind = type; }
+  // Sending twice before the first has gone out sends only the last.
+  const s = of(form), rel = form.relList, plan = s.plan = { };
+  queueTask(() => { if (s.plan !== plan) return; s.plan = undefined; if (body === undefined) navigate(form, target, url, "GET", "", "", rel.contains("noreferrer") ? "no-referrer" : ""); else navigate(form, target, url, "POST", body, kind, rel.contains("noreferrer") ? "no-referrer" : ""); });
+};
+const resetForm = (form) => { const s = of(form); if (s.resetting) return; s.resetting = true; try { defs.n ? reacting(() => resetNow(form)) : resetNow(form); } finally { s.resetting = false; } };
+const resetNow = (form) => {
+  if (!fire(form, "reset", { bubbles: true, cancelable: true })) return;
+  for (const e of controlsOf(form)) {
+    if (own.get(e)?.custom?.formed) react(e, "formResetCallback");
+    else if (e.localName === "select") { of(e).none = false; for (const o of optionsOf(e)) $.call($.setChecked, o, undefined); }
+    else if (e.localName === "output") { const t = of(e).other; if (t !== undefined) { of(e).other = undefined; e.textContent = t; } }
+    else if (e.localName === "input" || e.localName === "textarea") { keepValue(e, undefined); $.call($.setChecked, e, undefined); of(e).files = undefined; const n = shownOf(e).length; if (own.get(e)?.caret) putCaret(e, n, n, "none", false); }
+    of(e).edited = of(e).typed = false; if (of(e).touched) { of(e).touched = false; $.call($.flag, e, "touched", false); }
+  }
+};
+
+// Every element's interface is known by now.
+$.protos({ ...tags, image: HTMLUnknownElement.prototype, "#htmlelement": HTMLElement.prototype, "#html": HTMLUnknownElement.prototype, "#element": Element.prototype, "#math": Element.prototype, "#svg": SVGElement.prototype, "svg:svg": SVGSVGElement.prototype, ...shapes, "#text": Text.prototype, "#comment": Comment.prototype, "#pi": ProcessingInstruction.prototype, "#fragment": DocumentFragment.prototype, "#doctype": DocumentType.prototype });
+"## }
+
 pub fn guard_text() -> str { r##"// What the policies of a page (its Content-Security-Policy) have to say in scripts
 
 const SecurityPolicyViolationEvent = eventClass("SecurityPolicyViolationEvent", Event, { documentURI: "", referrer: "", blockedURI: "", violatedDirective: "", effectiveDirective: "", originalPolicy: "", sourceFile: "", sample: "", disposition: "enforce", statusCode: 0, lineNumber: 0, columnNumber: 0 });
@@ -3372,7 +3835,7 @@ class HTMLElement extends Element {
   get translate() { return this.getAttribute("translate") !== "no"; }
   set translate(v) { this.setAttribute("translate", v ? "yes" : "no"); }
   click() { if (this.disabled) return; dispatch(this, new PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: window })); }
-  focus(o = undefined) { setFocus(this, o); }
+  focus(o = undefined) { if (this.localName === "label" && !canFocus(this) && this.control) setFocus(this.control, o); else setFocus(this, o); }
   blur() { if (focused === this) setFocus(null); }
   attachInternals() {
     const s = of(this);
@@ -3450,7 +3913,7 @@ class ElementInternals {
   get states() { return of(this).states ??= new CustomStateSet(own, of(this).e); }
 }
 const checkFace = (e) => { const i = of(e).internals; if (!i || !i.willValidate || validityOf(i).valid) return true; fire(e, "invalid", { cancelable: true }); return false; };
-const validityOf = (i) => { const e = faceOf(i), r = of(i).validity ??= Object.create(ValidityState.prototype), on = of(e).flags ?? {}; for (const k of validityNames) r[k] = !!on[k]; r.valid = !Object.keys(on).length; return r; };
+const validityOf = (i) => { const e = faceOf(i), r = of(i).validity ??= new ValidityState(own); of(r).faults = () => { const on = of(e).flags ?? {}, r = {}; for (const k of validityNames) r[k] = !!on[k]; r.valid = !Object.keys(on).length; return r; }; return r; };
 const labelsOf = (e) => nodeList(e.id || e.closest("label") ? [...$.call($.queryAll, e.getRootNode(), "label")].filter((l) => l.control === e) : []);
 /** The text of an element as it looks, roughly. */
 const shownText = (e) => {
@@ -3663,226 +4126,6 @@ element("tr", class HTMLTableRowElement extends HTMLElement {
 }, { text: "align bgColor vAlign" });
 element("td th", class HTMLTableCellElement extends HTMLElement { get cellIndex() { const p = this.parentElement; return p?.localName === "tr" ? cellsIn(p).indexOf(this) : -1; } }, { number: "colSpan=colspan=1 rowSpan=rowspan=1", text: "headers scope abbr align axis bgColor height width vAlign", flag: "noWrap" });
 
-// Forms
-
-const formOf = (e) => { const id = e.getAttribute?.("form"); if (id !== null && id !== undefined && e.isConnected) { const f = e.getRootNode().getElementById?.(id); return f?.localName === "form" ? f : null; } return e.parentElement?.closest("form") ?? null; };
-const listed = "button, fieldset, input, object, output, select, textarea";
-const isListed = (e) => /^(button|fieldset|input|object|output|select|textarea)$/.test(e.localName) || own.get(e)?.custom?.formed;
-const controlsOf = (form) => $.call($.queryAll, form.isConnected ? document : form.getRootNode(), "*").filter((e) => isListed(e) && formOf(e) === form);
-const disabledNow = (e) => { if (e.hasAttribute("disabled")) return true; for (let p = e.parentElement; p; p = p.parentElement) if (p.localName === "fieldset" && p.hasAttribute("disabled")) { const l = firstOf(p, "legend"); if (!l?.contains(e)) return true; } return false; };
-class HTMLFormControlsCollection extends HTMLCollection { namedItem(n) { n = str(n); const l = itemsOf(this).filter((e) => e.id === n || e.getAttribute("name") === n); if (l.length < 2) return l[0] ?? null; const r = Object.create(RadioNodeList.prototype); of(r).items = l; return new Proxy(r, liveTraps); } }
-expose(HTMLFormControlsCollection);
-element("form", class HTMLFormElement extends HTMLElement {
-  get elements() { return of(this).controls ??= collection(() => controlsOf(this).filter((e) => e.type !== "image"), HTMLFormControlsCollection.prototype); }
-  get length() { return this.elements.length; }
-  get action() { const v = this.getAttribute("action"); return v ? $.url(v, baseOf(this.ownerDocument), this.ownerDocument.characterSet)?.[0] ?? v : document.URL; } set action(v) { this.setAttribute("action", v); }
-  get method() { const v = lower(this.getAttribute("method") ?? ""); return v === "post" || v === "dialog" ? v : "get"; } set method(v) { this.setAttribute("method", v); }
-  get enctype() { const v = lower(this.getAttribute("enctype") ?? ""); return v === "multipart/form-data" || v === "text/plain" ? v : "application/x-www-form-urlencoded"; } set enctype(v) { this.setAttribute("enctype", v); }
-  get encoding() { return this.enctype; } set encoding(v) { this.enctype = v; }
-  submit() { sendForm(this, null); }
-  requestSubmit(by = null) { if (by !== null && formOf(by) !== this) oops("NotFoundError", "The button is not in this form."); submitForm(this, by); }
-  reset() { resetForm(this); }
-  checkValidity() { return controlsOf(this).filter((e) => e.checkValidity && !e.checkValidity()).length === 0; }
-  reportValidity() { return this.checkValidity(); }
-}, { tokens: "relList=rel", text: "rel name target acceptCharset=accept-charset autocomplete", flag: "noValidate" });
-const formTraps = { get(o, k) { if (typeof k === "string" && !(k in o)) { const i = indexOf(k); if (i >= 0) return o.elements[i]; return o.elements.namedItem(k) ?? undefined; } return Reflect.get(o, k, o); } };
-$.hide(HTMLFormElement.prototype, Symbol.iterator, function () { return [...this.elements][Symbol.iterator](); }, 5);
-
-const validity = (e) => {
-  const s = of(e), v = e.value ?? "", type = e.localName === "input" ? e.type : e.localName, off = !e.willValidate;
-  const has = (n) => e.getAttribute(n), num = (n) => parseFloat(has(n));
-  const typed = v !== "" && !off;
-  const texty = /^(text|search|url|tel|email|password|textarea)$/.test(type), timed = type in kindsOf || type === "number" || type === "range";
-  const at = typed && timed ? readAs(e, v) : NaN, low = timed ? readAs(e, has("min") ?? "") : NaN, high = timed ? readAs(e, has("max") ?? "") : NaN, turned = type === "time" && low > high;
-  const r = {
-    valueMissing: !off && e.hasAttribute("required") && (type === "checkbox" ? !e.checked : type === "radio" ? !radiosOf(e).some((x) => x.checked) : type === "file" ? e.files.length === 0 : v === ""),
-    typeMismatch: typed && (type === "email" ? !/^[\w.!#$%&'*+\/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i.test(v) : type === "url" ? !URL.canParse(v) : false),
-    patternMismatch: typed && texty && has("pattern") !== null && (() => { try { return !new RegExp(`^(?:${has("pattern")})$`, "v").test(v); } catch { return false; } })(),
-    tooLong: typed && texty && !!s.edited && num("maxlength") >= 0 && v.length > num("maxlength"), tooShort: typed && texty && !!s.edited && num("minlength") >= 0 && v.length < num("minlength"),
-    rangeUnderflow: turned ? at > high && at < low : at < low, rangeOverflow: turned ? at > high && at < low : at > high,
-    stepMismatch: typed && timed && !Number.isNaN(at) && offStep(e, at),
-    badInput: !off && s.draft !== undefined, customError: !!s.custom_,
-  };
-  r.valid = !Object.values(r).some((x) => x);
-  return Object.assign(Object.create(ValidityState.prototype), r);
-};
-class ValidityState { }
-expose(ValidityState);
-const control = {
-  get form() { return formOf(this); },
-  get labels() { return nodeList(this.id || this.closest("label") ? $.call($.queryAll, this.getRootNode(), "label").filter((l) => l.control === this) : []); },
-  get validity() { return validity(this); },
-  get validationMessage() { const s = of(this), v = validity(this); return v.valid ? "" : s.custom_ || (v.valueMissing ? "Please fill out this field." : v.typeMismatch ? "Please enter a valid value." : v.patternMismatch ? "Please match the requested format." : "The value is not allowed."); },
-  get willValidate() { return !disabledNow(this) && !(this.hasAttribute("readonly") && this.localName !== "select") && !/^(hidden|reset|button|output|fieldset)$/.test(this.type); },
-  checkValidity() { if (!this.willValidate || validity(this).valid) return true; fire(this, "invalid", { cancelable: true }); return false; },
-  reportValidity() { return this.checkValidity(); },
-  setCustomValidity(m) { of(this).custom_ = m = str(m); $.call($.flag, this, "invalid", m !== ""); },
-};
-const selection = {
-  get selectionStart() { return caret(this)[0]; }, set selectionStart(v) { const c = caret(this); this.setSelectionRange(v, Math.max(v, c[1])); },
-  get selectionEnd() { return caret(this)[1]; }, set selectionEnd(v) { this.setSelectionRange(Math.min(caret(this)[0], v), v); },
-  get selectionDirection() { return of(this).direction ?? "none"; }, set selectionDirection(v) { of(this).direction = v; },
-  setSelectionRange(a, b, direction = "none") { const n = shownOf(this).length; b = Math.min(b >>> 0, n); of(this).caret = [Math.min(a >>> 0, b), b]; of(this).direction = direction; showCaret(this); },
-  setRangeText(t, a = undefined, b = undefined, mode = "preserve") { const c = caret(this), v = this.value; a = a ?? c[0]; b = b ?? c[1]; this.value = v.slice(0, a) + t + v.slice(b); if (mode === "select") this.setSelectionRange(a, a + t.length); else if (mode === "end") this.setSelectionRange(a + t.length, a + t.length); else this.setSelectionRange(c[0], c[1]); },
-  select() { this.setSelectionRange(0, this.value.length); fire(this, "select", { bubbles: true }); },
-};
-/** What a field shows, which may not be a value yet. */
-const shownOf = (e) => own.get(e)?.draft ?? e.value;
-const setShown = (e, t) => { const fine = e.localName === "textarea" || !(e.type in kindsOf) && e.type !== "number" || t === "" || cleaned(e, t).replace("T", " ") === t.replace("T", " "); $.call($.setValue, e, fine ? cleaned(e, t) : ""); of(e).draft = fine ? undefined : t; $.call($.draft, e, fine ? undefined : t); };
-const caret = (e) => { const n = shownOf(e).length, c = of(e).caret ?? [n, n]; return [Math.min(c[0], n), Math.min(c[1], n)]; };
-const showCaret = (e) => { if (focused === e) $.caret(e, ...caret(e)); };
-const inputTypes = new Set("hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button".split(" "));
-const readNumber = (v, other = NaN) => /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) && Number.isFinite(+v) ? +v : other;
-const pad = (n, k) => str(n).padStart(k, "0");
-const dayAt = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m - 1, d); return +t; };
-const DAY = 86400000;
-/** The Monday that begins the first week of a year. */
-const firstWeek = (y) => { const t = dayAt(y, 1, 4); return t - (new Date(t).getUTCDay() + 6) % 7 * DAY; };
-/** Dates and times in fields: how to read and write them as numbers, and how large a step is. */
-const kindsOf = {
-  date: { read: (s) => { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1 || +m[2] > 12 || +m[3] < 1) return NaN; const t = dayAt(+m[1], +m[2], +m[3]); return new Date(t).getUTCMonth() + 1 === +m[2] ? t : NaN; }, write: (n) => { const d = new Date(n); return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`; }, scale: DAY, step: 1 },
-  month: { read: (s) => { const m = /^(\d{4,})-(\d\d)$/.exec(s); return m && +m[1] >= 1 && +m[2] >= 1 && +m[2] <= 12 ? (+m[1] - 1970) * 12 + +m[2] - 1 : NaN; }, write: (n) => `${pad(1970 + Math.floor(n / 12), 4)}-${pad((n % 12 + 12) % 12 + 1, 2)}`, scale: 1, step: 1 },
-  week: { read: (s) => { const m = /^(\d{4,})-W(\d\d)$/.exec(s); if (!m || +m[1] < 1 || +m[2] < 1) return NaN; const t = firstWeek(+m[1]) + (+m[2] - 1) * 7 * DAY; return t < firstWeek(+m[1] + 1) ? t : NaN; }, write: (n) => { const t = n - (new Date(n).getUTCDay() + 6) % 7 * DAY, y = new Date(t + 3 * DAY).getUTCFullYear(); return `${pad(y, 4)}-W${pad(Math.round((t - firstWeek(y)) / (7 * DAY)) + 1, 2)}`; }, scale: 7 * DAY, step: 1, base: -3 * DAY },
-  time: { read: (s) => { const m = /^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(s); return m && +m[1] < 24 && +m[2] < 60 && +(m[3] ?? 0) < 60 ? ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +(m[4] ?? "0").padEnd(3, "0") : NaN; }, write: (n) => { n = (n % DAY + DAY) % DAY; const s = Math.floor(n / 1000) % 60, ms = n % 1000; return `${pad(Math.floor(n / 3600000), 2)}:${pad(Math.floor(n / 60000) % 60, 2)}${s || ms ? ":" + pad(s, 2) : ""}${ms ? "." + pad(ms, 3).replace(/0+$/, "") : ""}`; }, scale: 1000, step: 60 },
-  "datetime-local": { read: (s) => { const i = s.search(/[T ]/); return i < 0 ? NaN : kindsOf.date.read(s.slice(0, i)) + kindsOf.time.read(s.slice(i + 1)); }, write: (n) => { const day = Math.floor(n / DAY) * DAY; return `${kindsOf.date.write(day)}T${kindsOf.time.write(n - day)}`; }, scale: 1000, step: 60 },
-};
-const readAs = (e, v) => kindsOf[e.type] ? kindsOf[e.type].read(v) : readNumber(v), writeAs = (e, n) => kindsOf[e.type] ? kindsOf[e.type].write(n) : str(n);
-const steps = (e) => e.type in kindsOf || e.type === "number" || e.type === "range";
-/** How far apart the values of a field are, or 0 when any will do; and what they are counted from. */
-const stepOf = (e) => { const a = e.getAttribute("step"), k = kindsOf[e.type] ?? { scale: 1, step: 1 }; if (a !== null && lower(a) === "any") return 0; const n = readNumber(a ?? ""); return (n > 0 ? n : k.step) * k.scale; };
-const stepBase = (e) => { for (const n of ["min", "value"]) { const v = readAs(e, e.getAttribute(n) ?? ""); if (!Number.isNaN(v)) return v; } return kindsOf[e.type]?.base ?? 0; };
-const offStep = (e, n) => { const s = stepOf(e); if (!s) return false; const k = (n - stepBase(e)) / s; return Math.abs(k - Math.round(k)) > 1e-7; };
-const cleaned = (e, v) => { switch (e.type) { case "text": case "search": case "tel": case "password": return v.replace(/[\r\n]/g, ""); case "url": case "email": return v.replace(/[\r\n]/g, "").trim(); case "number": return /^-?(\d+(\.\d+)?|\.\d+)(e[-+]?\d+)?$/i.test(v) ? v : ""; case "range": {
-  const lo = readNumber(e.getAttribute("min") ?? "", 0), hi = Math.max(readNumber(e.getAttribute("max") ?? "", 100), lo); let n = readNumber(v, lo + (hi - lo) / 2);
-  n = Math.min(Math.max(n, lo), hi);
-  const step = stepOf(e); if (step) { const base = stepBase(e), k = (n - base) / step, r = Math.floor(k + 0.5 + 1e-9); if (Math.abs(k - Math.round(k)) > 1e-7) { n = base + r * step; if (n > hi + 1e-9) n -= step; if (n < lo - 1e-9) n += step; n = +n.toPrecision(15); } }
-  return str(n); } case "color": return /^#[0-9a-f]{6}$/i.test(v) ? lower(v) : "#000000"; case "date": case "month": case "week": case "time": return Number.isNaN(kindsOf[e.type].read(v)) ? "" : v; case "datetime-local": { const n = kindsOf["datetime-local"].read(v); return Number.isNaN(n) ? "" : kindsOf["datetime-local"].write(n); } default: return v; } };
-const valueMode = (t) => /^(checkbox|radio)$/.test(t) ? "on" : /^(hidden|submit|image|reset|button)$/.test(t) ? "plain" : t === "file" ? "file" : "value";
-element("input", class HTMLInputElement extends HTMLElement {
-  get type() { const t = lower($.call($.aGet, this, "type") ?? "text"); return inputTypes.has(t) ? t : "text"; } set type(v) { this.setAttribute("type", v); }
-  get value() { switch (valueMode(this.type)) { case "on": return this.getAttribute("value") ?? "on"; case "plain": return this.getAttribute("value") ?? ""; case "file": return this.files.length ? "C:\\fakepath\\" + this.files[0].name : ""; } return cleaned(this, $.call($.value, this)); }
-  set value(v) { v = v === null ? "" : str(v); switch (valueMode(this.type)) { case "on": case "plain": this.setAttribute("value", v); return; case "file": if (v !== "") oops("InvalidStateError", "A file field can only be emptied."); of(this).files = undefined; return; } const old = shownOf(this); v = cleaned(this, v); $.call($.setValue, this, v); if (of(this).draft !== undefined) { of(this).draft = undefined; $.call($.draft, this, undefined); } if (old !== v) { of(this).caret = undefined; showCaret(this); } }
-  get defaultValue() { return this.getAttribute("value") ?? ""; } set defaultValue(v) { this.setAttribute("value", v); }
-  get checked() { return $.call($.checked, this); } set checked(v) { $.call($.setChecked, this, !!v); of(this).mixed = of(this).mixed; if (v && this.type === "radio") quietRadios(this); }
-  get indeterminate() { return !!of(this).mixed; } set indeterminate(v) { of(this).mixed = !!v; $.call($.flag, this, "mixed", !!v); }
-  get valueAsNumber() { return steps(this) ? readAs(this, this.value) : NaN; }
-  set valueAsNumber(v) { v = +v; if (v === Infinity || v === -Infinity) throw new TypeError("That isn't a finite number."); if (!steps(this)) oops("InvalidStateError", "This field holds no number."); this.value = Number.isNaN(v) ? "" : writeAs(this, v); }
-  get valueAsDate() { const t = this.type; if (!(t in kindsOf) || t === "datetime-local") return null; const n = readAs(this, this.value); return Number.isNaN(n) ? null : new Date(t === "month" ? dayAt(1970 + Math.floor(n / 12), (n % 12 + 12) % 12 + 1, 1) : n); }
-  set valueAsDate(d) { const t = this.type; if (d !== null && !(d instanceof Date)) throw new TypeError("That isn't a date."); if (!(t in kindsOf) || t === "datetime-local") oops("InvalidStateError", "This field holds no date."); this.value = d === null || Number.isNaN(+d) ? "" : t === "month" ? d.toISOString().slice(0, -17) : writeAs(this, +d); }
-  get files() { return this.type === "file" ? of(this).files ??= Object.assign(Object.create(FileList.prototype), { length: 0 }) : null; } set files(v) { of(this).files = v; }
-  get list() { const id = this.getAttribute("list"); return id ? this.getRootNode().getElementById?.(id) ?? null : null; }
-  get width() { return Math.round($.call($.rects, this)[2]); } set width(v) { this.setAttribute("width", v); } get height() { return Math.round($.call($.rects, this)[3]); } set height(v) { this.setAttribute("height", v); }
-  stepUp(n = 1) { stepBy(this, n | 0); } stepDown(n = 1) { stepBy(this, -(n | 0)); }
-  showPicker() { if (disabledNow(this) || this.readOnly) oops("InvalidStateError", "This field can't be changed."); if (this.type === "file") pickFiles(this); else openFor(this); }
-}, { text: "accept alt autocomplete dirName formEnctype formMethod formTarget max min name pattern placeholder step align useMap", link: "src formAction", flag: "defaultChecked=checked disabled multiple readOnly required formNoValidate", number: "size=size=20 maxLength=maxlength=-1 minLength=minlength=-1" });
-/** Moves the value of a field by a number of steps, to where a step ends and inside its limits. */
-const stepBy = (e, n, typed = false) => {
-  if (!steps(e)) oops("InvalidStateError", "This field has no steps.");
-  let step = stepOf(e); if (!step) { if (!typed) oops("InvalidStateError", "This field takes any value."); step = kindsOf[e.type] ? kindsOf[e.type].step * kindsOf[e.type].scale : 1; }
-  const ranged = e.type === "range", lo = readAs(e, e.getAttribute("min") ?? ""), hi = readAs(e, e.getAttribute("max") ?? ""), low = Number.isNaN(lo) ? ranged ? 0 : -Infinity : lo, high = Number.isNaN(hi) ? ranged ? 100 : Infinity : hi, base = stepBase(e);
-  if (low > high || n === 0) return;
-  const first = base + Math.ceil((low - base) / step - 1e-9) * step, last = base + Math.floor((high - base) / step + 1e-9) * step;
-  if (first > high) return;
-  let v = readAs(e, e.value); if (Number.isNaN(v)) v = kindsOf[e.type] && typed ? Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / kindsOf[e.type].scale) * kindsOf[e.type].scale : 0;
-  const was = v, k = (v - base) / step;
-  if (Math.abs(k - Math.round(k)) > 1e-7) { v = base + (n > 0 ? Math.floor(k) + n : Math.ceil(k) + n) * step; } else v = base + (Math.round(k) + n) * step;
-  if (v < low) v = first; if (v > high) v = last;
-  if (n > 0 ? v < was : v > was) return;
-  e.value = writeAs(e, +v.toPrecision(15));
-};
-const radiosOf = (e) => e.name ? $.call($.queryAll, e.getRootNode(), "input").filter((x) => x.type === "radio" && x.name === e.name && formOf(x) === formOf(e)) : [e];
-const quietRadios = (e) => { for (const x of radiosOf(e)) if (x !== e && $.call($.checked, x)) $.call($.setChecked, x, false); };
-element("textarea", class HTMLTextAreaElement extends HTMLElement {
-  get type() { return "textarea"; }
-  get value() { return $.call($.value, this).replace(/\r\n?/g, "\n"); } set value(v) { $.call($.setValue, this, v === null ? "" : str(v)); of(this).caret = undefined; showCaret(this); }
-  get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; }
-  get textLength() { return this.value.length; }
-}, { text: "autocomplete dirName name placeholder wrap", flag: "disabled readOnly required", number: "cols=cols=20 rows=rows=2 maxLength=maxlength=-1 minLength=minlength=-1" });
-element("button", class HTMLButtonElement extends HTMLElement { get type() { const t = lower(this.getAttribute("type") ?? ""); return t === "reset" || t === "button" ? t : "submit"; } set type(v) { this.setAttribute("type", v); } }, { text: "name value formEnctype formMethod formTarget", link: "formAction", flag: "disabled formNoValidate" });
-const optionsOf = (e) => $.call($.queryAll, e, "option");
-/** Makes sure that a single choice has exactly one option chosen. */
-const settleSelect = (e) => { if (e.multiple) return; const l = optionsOf(e), on = l.filter((o) => $.call($.checked, o)); if (on.length > 1) for (const o of on.slice(0, -1)) $.call($.setChecked, o, false); };
-element("select", class HTMLSelectElement extends HTMLElement {
-  get type() { return this.multiple ? "select-multiple" : "select-one"; }
-  get options() { const s = of(this); if (!s.options) { s.options = collection(() => optionsOf(this), HTMLOptionsCollection.prototype); const inner = s.options; own.set(inner, own.get(inner) ?? {}); } optionLists.set(s.options, this); return s.options; }
-  get length() { return optionsOf(this).length; } set length(n) { const l = optionsOf(this); for (let i = l.length - 1; i >= n; i--) l[i].remove(); for (let i = l.length; i < n; i++) this.append(document.createElement("option")); }
-  item(i) { return optionsOf(this)[i >>> 0] ?? null; } namedItem(n) { return optionsOf(this).find((o) => o.id === n || o.getAttribute("name") === n) ?? null; }
-  add(e, before = null) { if (typeof before === "number") before = optionsOf(this)[before] ?? null; insert(before?.parentNode ?? this, e, before); }
-  remove(i = undefined) { if (i === undefined) remove(this); else optionsOf(this)[i]?.remove(); }
-  get selectedOptions() { return collection(() => optionsOf(this).filter((o) => o.selected)); }
-  get selectedIndex() { settleSelect(this); const l = optionsOf(this), i = l.findIndex((o) => $.call($.checked, o)); return i >= 0 || this.multiple || this.size > 1 || of(this).none ? i : l.findIndex((o) => !o.disabled); }
-  set selectedIndex(i) { of(this).none = i < 0; optionsOf(this).forEach((o, k) => $.call($.setChecked, o, k === i)); }
-  get value() { const o = optionsOf(this)[this.selectedIndex]; return o ? o.value : ""; }
-  set value(v) { v = str(v); const l = optionsOf(this); this.selectedIndex = l.findIndex((o) => o.value === v); }
-}, { text: "name autocomplete", flag: "disabled multiple required", number: "size" });
-const optionLists = new WeakMap();
-element("option", class HTMLOptionElement extends HTMLElement {
-  get value() { return this.getAttribute("value") ?? this.text; } set value(v) { this.setAttribute("value", v); }
-  get text() { return this.textContent.replace(/[\t\n\f\r ]+/g, " ").trim(); } set text(v) { this.textContent = v; }
-  get label() { return this.getAttribute("label") || this.text; } set label(v) { this.setAttribute("label", v); }
-  get selected() { const s = this.closest("select"); return s && !s.multiple ? optionsOf(s)[s.selectedIndex] === this : $.call($.checked, this); }
-  set selected(v) { const s = this.closest("select"); if (s && !s.multiple) { if (v) for (const o of optionsOf(s)) if (o !== this) $.call($.setChecked, o, false); of(s).none = false; } $.call($.setChecked, this, !!v); }
-  get index() { const s = this.closest("select"); return s ? optionsOf(s).indexOf(this) : 0; }
-  get form() { const s = this.closest("select"); return s ? formOf(s) : null; }
-}, { flag: "defaultSelected=selected disabled" });
-const Option = function Option(text = "", value = undefined, defaultSelected = false, selected = false) { const e = document.createElement("option"); if (text !== "") e.append(str(text)); if (value !== undefined) e.setAttribute("value", value); if (defaultSelected) e.setAttribute("selected", ""); $.call($.setChecked, e, !!selected); return e; };
-Option.prototype = HTMLOptionElement.prototype; $.hide(window, "Option", Option, 5);
-element("optgroup", class HTMLOptGroupElement extends HTMLElement { }, { text: "label", flag: "disabled" });
-element("datalist", class HTMLDataListElement extends HTMLElement { get options() { return collection(() => optionsOf(this)); } });
-element("fieldset", class HTMLFieldSetElement extends HTMLElement { get type() { return "fieldset"; } get elements() { return of(this).controls ??= collection(() => [...$.call($.queryAll, this, "*")].filter(isListed), HTMLFormControlsCollection.prototype); } }, { text: "name", flag: "disabled" });
-element("legend", class HTMLLegendElement extends HTMLElement { get form() { const f = this.parentElement; return f?.localName === "fieldset" ? formOf(f) : null; } }, { text: "align" });
-element("label", class HTMLLabelElement extends HTMLElement { get control() { const id = this.getAttribute("for"); const ok = (e) => e && (/^(button|input|meter|output|progress|select|textarea)$/.test(e.localName) && e.type !== "hidden" || own.get(e)?.custom?.formed) ? e : null; return id !== null ? ok(this.getRootNode().getElementById?.(id)) : $.call($.queryAll, this, "button, input, meter, output, progress, select, textarea").find(ok) ?? null; } get form() { return this.control ? formOf(this.control) : null; } }, { text: "htmlFor=for" });
-element("output", class HTMLOutputElement extends HTMLElement { get type() { return "output"; } get value() { return this.textContent; } set value(v) { of(this).other ??= this.textContent; this.textContent = v; } get defaultValue() { return of(this).other ?? this.textContent; } set defaultValue(v) { if (of(this).other === undefined) this.textContent = v; else of(this).other = str(v); } }, { text: "name", tokens: "htmlFor=for" });
-element("progress", class HTMLProgressElement extends HTMLElement { get max() { const v = parseFloat(this.getAttribute("max")); return v > 0 ? v : 1; } set max(v) { this.setAttribute("max", v); } get value() { const v = parseFloat(this.getAttribute("value")); return Math.min(Math.max(v || 0, 0), this.max); } set value(v) { this.setAttribute("value", v); } get position() { return this.hasAttribute("value") ? this.value / this.max : -1; } });
-element("meter", class HTMLMeterElement extends HTMLElement { });
-for (const [k, other] of [["min", () => 0], ["max", (e) => Math.max(1, e.min)], ["value", () => 0], ["low", (e) => e.min], ["high", (e) => e.max], ["optimum", (e) => (e.min + e.max) / 2]]) Object.defineProperty(HTMLMeterElement.prototype, k, { get() { const v = parseFloat(this.getAttribute(k)); return Number.isNaN(v) ? other(this) : k === "value" ? Math.min(Math.max(v, this.min), this.max) : v; }, set(v) { this.setAttribute(k, v); }, enumerable: true, configurable: true });
-for (const c of [HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOutputElement, HTMLFieldSetElement, HTMLObjectElement]) mix(c, control);
-mix(HTMLInputElement, selection); mix(HTMLTextAreaElement, selection);
-for (const c of [HTMLProgressElement, HTMLMeterElement]) Object.defineProperty(c.prototype, "labels", Object.getOwnPropertyDescriptor(control, "labels"));
-
-/** The names and values a form sends. */
-const crumbUrl = (d) => d !== document && /^https?:/.test(of(d).url ?? "") ? of(d).url : undefined;
-const dirOf = (e) => e.matches(":dir(rtl)") ? "rtl" : "ltr";
-const entriesOf = (form, by) => {
-  const out = [];
-  for (const e of controlsOf(form)) {
-    if (disabledNow(e) || e.closest("datalist")) continue;
-    const name = e.getAttribute("name") ?? "", t = e.type;
-    if (own.get(e)?.custom?.formed) { const v = own.get(e).formValue; if (v instanceof FormData) for (const p of v) out.push(p); else if (name && v !== undefined && v !== null) out.push([name, v]); continue; }
-    if (/^(submit|reset|button)$/.test(t) && e !== by || t === "image" && e !== by || (t === "checkbox" || t === "radio") && !e.checked) continue;
-    if (t === "image") { const p = name ? name + "." : ""; const [x, y] = own.get(e).hitAt ?? [0, 0]; out.push([p + "x", String(x)], [p + "y", String(y)]); continue; }
-    if (!name || e.localName === "object" || e.localName === "output" || e.localName === "fieldset") continue;
-    if (e.localName === "select") { for (const o of optionsOf(e)) if (o.selected && !o.disabled) out.push([name, o.value]); } else if (t === "file") { if (e.files.length === 0) out.push([name, new File([], "", { type: "application/octet-stream" })]); for (const f of e.files) out.push([name, f]); } else if (t === "hidden" && name === "_charset_") out.push([name, "UTF-8"]);
-    else { out.push([name, e.value]); const dir = e.getAttribute("dirname"); if (dir && (e.localName === "textarea" || /^(hidden|text|search|tel|url|email|password|submit|reset|button)$/.test(t))) out.push([dir, dirOf(e)]); }
-  }
-  return out;
-};
-const submitForm = (form, by) => {
-  if (!form.isConnected) return;
-  const free = form.hasAttribute("novalidate") || by?.hasAttribute("formnovalidate");
-  if (!free) { const bad = controlsOf(form).filter((e) => e.checkValidity && !e.checkValidity()); if (bad.length) { setFocus(bad[0]); return; } }
-  if (fire(form, "submit", { bubbles: true, cancelable: true, submitter: by }, SubmitEvent)) sendForm(form, by);
-};
-const formPart = (charset, v) => { let out = ""; for (const b of new Uint8Array($.charset("encode", charset, v.replace(/\r\n?|\n/g, "\r\n")))) { const c = String.fromCharCode(b); out += c === " " ? "+" : b < 128 && /[\w*.\-]/.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0"); } return out; };
-const sendForm = (form, by) => {
-  const pick = (a, own_) => by?.hasAttribute("form" + a) ? by.getAttribute("form" + a) : own_;
-  const method = lower(pick("method", form.getAttribute("method") ?? "get"));
-  if (method === "dialog") { form.closest("dialog")?.close(by?.getAttribute("value") ?? undefined); return; }
-  const data = formEntries(form, by ?? undefined); if (data === null) return; const list = data.map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : v.name]);
-  const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document), document.characterSet);
-  if (!action || !mayLoad(docOf(form), "form-action", action[0], form)) return;
-  const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? docOf(form).characterSet, text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&"), type = lower(pick("enctype", form.enctype));
-  const target = pick("target", form.getAttribute("target")) ?? $.call($.query, docOf(form), "base[target]")?.getAttribute("target") ?? "";
-  if (method !== "post") { const u = new URL(action[0]); u.search = text; navigate(form, target, u.href); return; }
-  if (type === "multipart/form-data") { const [body, mark] = multipart(data); navigate(form, target, action[0], "POST", body, `multipart/form-data; boundary=${mark}`); return; }
-  navigate(form, target, action[0], "POST", type === "text/plain" ? list.map(([k, v]) => `${k}=${v}\r\n`).join("") : text, type === "text/plain" ? type : "application/x-www-form-urlencoded");
-};
-const resetForm = (form) => defs.n ? reacting(() => resetNow(form)) : resetNow(form);
-const resetNow = (form) => {
-  if (!fire(form, "reset", { bubbles: true, cancelable: true })) return;
-  for (const e of controlsOf(form)) { if (own.get(e)?.custom?.formed) react(e, "formResetCallback"); else if (e.localName === "select") for (const o of optionsOf(e)) $.call($.setChecked, o, undefined); else if (e.localName === "output") { if (of(e).other !== undefined) { e.textContent = of(e).other; of(e).other = undefined; } } else { $.call($.setValue, e, undefined); $.call($.setChecked, e, undefined); of(e).files = undefined; } of(e).edited = false; }
-};
-
 // What clicking does
 
 const activates = (e) => { switch (e.localName) { case "a": case "area": return e.hasAttribute("href"); case "button": case "label": case "summary": return true; case "input": return e.type !== "hidden"; } return false; };
@@ -3897,11 +4140,12 @@ const activate = (e, ev, changed) => {
   switch (e.localName) {
     case "a": case "area": follow(e, ev); return;
     case "summary": { const d = e.parentElement; if (d?.localName === "details" && firstOf(d, "summary") === e) d.toggleAttribute("open"); return; }
-    case "label": { const c = e.control; if (c && !c.contains(ev.target) && !(ev.target !== e && ev.target.closest?.("a[href], button, input, select, textarea") && e.contains(ev.target))) { if (/^(text|search|email|password|tel|url|number|textarea|select-one)$/.test(c.type)) setFocus(c); else { if (own.get(c)?.custom) setFocus(c); c.click(); } } return; }
+    case "label": { const c = e.control; if (c && !c.contains(ev.target) && !(ev.target !== e && ((x) => x && x !== e && e.contains(x))(ev.target.closest?.("a[href], audio[controls], button, details, embed, iframe, img[usemap], input:not([type=hidden i]), select, textarea, video[controls]")))) { if (/^(text|search|email|password|tel|url|number|textarea|select-one)$/.test(c.type)) setFocus(c); else { if (own.get(c)?.custom) setFocus(c); c.click(); } } return; }
     case "button": case "input": {
       if (disabledNow(e)) return;
-      if (changed) { fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true }); return; }
+      if (changed && /^(checkbox|radio)$/.test(e.type)) { touch(e); fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true }); return; }
       const f = formOf(e);
+      if (e.type === "image") { const r = rectOf(e), on = ev.isTrusted && (ev.clientX || ev.clientY); of(e).hitAt = on ? [Math.max(0, Math.round(ev.clientX - r.left)), Math.max(0, Math.round(ev.clientY - r.top))] : [0, 0]; }
       if (e.type === "submit" || e.type === "image") { if (f) submitForm(f, e); } else if (e.type === "reset") { if (f) resetForm(f); }
       if (e.type === "file") pickFiles(e);
       if (e.type === "color") openFor(e);
@@ -3932,14 +4176,16 @@ const follow = (a, ev) => {
 // Focus
 
 let focused = null;
-const canFocus = (e) => { if (disabledNow(e)) return false; switch (e.localName) { case "a": case "area": return e.hasAttribute("href"); case "input": return e.type !== "hidden"; case "button": case "select": case "textarea": case "iframe": return true; case "summary": return e.parentElement?.localName === "details"; } return e.hasAttribute("tabindex") || e.getAttribute("contenteditable") !== null && e.isContentEditable; };
+const canFocus = (e) => { if (disabledNow(e)) return false; switch (e.localName) { case "a": case "area": return e.hasAttribute("href"); case "input": return e.type !== "hidden"; case "button": case "select": case "textarea": case "iframe": return true; case "summary": return e.parentElement?.localName === "details"; } return /^[\t\n\f\r ]*[-+]?\d/.test(e.getAttribute("tabindex") ?? "") || e.getAttribute("contenteditable") !== null && e.isContentEditable; };
 const boxed = (e) => $.call($.metrics, e)[6];
+/** The one button of a radio group that Tab stops at: the one with the focus, the one that is on, or the first. */
+const standIn = (e, at) => { if (!e.name) return e; const l = radiosOf(e).filter((x) => canFocus(x) && boxed(x)); return l.includes(at) ? at : l.find((x) => x.checked) ?? l[0]; };
 /** What Tab goes through, starting from the children of a tree: slots, shadow trees and frames each have an order of their own. */
 const tabScope = (kids, keep = null) => {
   const found = [];
   const walk = (e) => {
     if (e.nodeType !== 1) return;
-    const r = own.get(e)?.shadow, slot = !r && e.localName === "slot" && own.get($.call($.nRoot, e))?.host, d = e.localName === "iframe" ? own.get(e)?.frame?.document : null, self = canFocus(e) && boxed(e);
+    const r = own.get(e)?.shadow, slot = !r && e.localName === "slot" && own.get($.call($.nRoot, e))?.host, d = e.localName === "iframe" ? own.get(e)?.frame?.document : null, self = canFocus(e) && (boxed(e) || e.localName === "area") && !(e.localName === "input" && e.type === "radio" && standIn(e, keep) !== e);
     if (self || r || slot || d) {
       let t = e.hasAttribute("tabindex") ? e.tabIndex : self ? Math.max(0, e.tabIndex) : 0;
       if (t < 0 && keep && (e === keep || holds(r, keep))) t = 0;
@@ -3955,6 +4201,8 @@ const delegateOf = (host, r = own.get(host)?.shadow) => {
   const seek = (n) => { for (const e of $.call($.nKids, n, false)) { if (e.nodeType !== 1) continue; if (own.get(e)?.shadow && of(own.get(e).shadow).delegates) { const d = delegateOf(e); if (d) return d; } else if (canFocus(e) && boxed(e)) return e; const d = seek(e); if (d) return d; } return null; };
   return ((a) => a && canFocus(a) ? a : null)($.call($.query, r, "[autofocus]")) ?? seek(r);
 };
+/** Tells of a change to a field once the user is done with it. */
+const tellChange = (e) => { const s = own.get(e); if (!s?.typed) return; s.typed = false; touch(e); if (shownOf(e) !== s.before) fire(e, "change", { bubbles: true }); };
 const setFocus = (e, o = undefined) => {
   const root = e && own.get(e)?.shadow;
   if (root && of(root).delegates) { if (focused && holds(root, focused)) return; e = delegateOf(e); if (!e) return; }
@@ -3963,7 +4211,7 @@ const setFocus = (e, o = undefined) => {
   const old = focused;
   focused = null;
   $.focus(null);
-  if (old) { if (own.get(old)?.typed) { of(old).typed = false; fire(old, "change", { bubbles: true }); } fire(old, "blur", { relatedTarget: e, composed: true }, FocusEvent); fire(old, "focusout", { relatedTarget: e, bubbles: true, composed: true }, FocusEvent); }
+  if (old) { tellChange(old); fire(old, "blur", { relatedTarget: e, composed: true }, FocusEvent); fire(old, "focusout", { relatedTarget: e, bubbles: true, composed: true }, FocusEvent); }
   if (e === null || focused !== null) return;
   focused = e;
   $.focus(e);
@@ -4087,7 +4335,6 @@ measures(shapes["svg:rect"].constructor, "x y width height rx ry"); measures(sha
 shapes["svg:tspan"] = shapes["svg:text"];
 const plainTags = "abbr acronym address article aside b basefont bdi bdo bgsound big center cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav nobr noembed noframes noscript plaintext rb rp rt rtc ruby s samp search section small strike strong sub summary sup tt u var wbr";
 for (const n of plainTags.split(" ")) tags[n] = HTMLElement.prototype;
-$.protos({ ...tags, image: HTMLUnknownElement.prototype, "#htmlelement": HTMLElement.prototype, "#html": HTMLUnknownElement.prototype, "#element": Element.prototype, "#math": Element.prototype, "#svg": SVGElement.prototype, "svg:svg": SVGSVGElement.prototype, ...shapes, "#text": Text.prototype, "#comment": Comment.prototype, "#pi": ProcessingInstruction.prototype, "#fragment": DocumentFragment.prototype, "#doctype": DocumentType.prototype });
 
 // Ranges and walkers
 
@@ -4426,7 +4673,7 @@ mix(Document, parentNode);
 getters(Document.prototype, { firstElementChild: $.eFirst, lastElementChild: $.eLast });
 handlers(Document.prototype, [...globalEvents, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange"]);
 /** The element of a tree at a point of what its window shows. */
-const fromPoint = (root, x, y) => { const [u, v] = originOf(docOf(root)); x = +x + u; y = +y + v; return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? null : seenFrom(root, $.at(x, y)); };
+const fromPoint = (root, x, y) => { const [u, v] = originOf(docOf(root)); x = +x + u; y = +y + v; return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? null : seenFrom(root, hitAt(x, y)); };
 /** Makes an element for a script, a custom one right away. */
 const makeElement = (doc, n, space, is, prefix) => {
   const d = defs.n && space === HTML ? findDefinition(doc, n, is) : undefined;
@@ -5013,7 +5260,7 @@ const passOn = (what, a) => {
 
 /** Those that go by a name. */
 const popups = new Map();
-let touchedAt = -1e9;
+let touchedAt = -1e9, activeAt = -1e9;
 const openWindow = (u = "", name = "", features = "") => {
   u = str(u); name = str(name ?? ""); features = lower(str(features ?? ""));
   const url = u === "" ? "about:blank" : $.url(u, baseOf(document), document.characterSet)?.[0] ?? oops("SyntaxError", `'${u}' is not a valid address.`), key = lower(name);
@@ -5024,8 +5271,9 @@ const openWindow = (u = "", name = "", features = "") => {
     const w = popups.get(name); if (w && !own.get(w).closed) { if (u !== "") steerFar(own.get(w).addr, url); return lone ? null : w; }
   }
   if (/^javascript:/.test(url)) return null;
-  if (lone || !$.far()) { $.go(url, "GET", "", "", false, true, bare ? "no-referrer" : ""); return null; }
-  if (family.may.has("sandbox") && !family.may.has("allow-popups") || !family.may.has("popups") && $.clock() - touchedAt > 5000) { $.log(`${url} was not opened: nobody asked for a window`); return null; }
+  if (lone || !$.far()) { useUp(); $.go(url, "GET", "", "", false, true, bare ? "no-referrer" : ""); return null; }
+  if (family.may.has("sandbox") && !family.may.has("allow-popups") || !family.may.has("popups") && $.clock() - activeAt > 5000) { $.log(`${url} was not opened: nobody asked for a window`); return null; }
+  useUp();
   const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
   $.kin("open", [id, url, key === "_blank" ? "" : name, $.manners()[0]], [], []);
   const w = farWindow(`${family.own.replace("/", "_")}.${id}/1`);
@@ -7501,13 +7749,13 @@ const entry = (v, name) => { if (v instanceof Blob) return v instanceof File && 
 pairs(FormData, (o) => of(o).list);
 const submits = (e) => e.localName === "button" ? e.type === "submit" : e.localName === "input" && (e.type === "submit" || e.type === "image");
 /** What a form holds, once its page has had a say; nothing while that is already going on. */
-const formEntries = (form, by) => {
+const formEntries = (form, by, charset = undefined) => {
   const s = of(form); if (s.reading) return null; s.reading = true;
-  try { const d = new FormData(); of(d).list = entriesOf(form, by).map(([k, v]) => [str(k).toWellFormed(), v instanceof Blob ? v : str(v).toWellFormed()]); fire(form, "formdata", { bubbles: true, formData: d }, FormDataEvent); return [...of(d).list]; } finally { s.reading = false; }
+  try { const d = new FormData(); of(d).list = entriesOf(form, by, charset).map(([k, v]) => [str(k).toWellFormed(), v instanceof Blob ? v : str(v).toWellFormed()]); fire(form, "formdata", { bubbles: true, formData: d }, FormDataEvent); return [...of(d).list]; } finally { s.reading = false; }
 };
 /** Line ends as forms send them. */
 const crlf = (v) => typeof v === "string" ? v.replace(/\r\n?|\n/g, "\r\n") : v;
-const multipart = (data) => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r?\n/g, "%0D%0A"); for (let [k, v] of data) { k = crlf(k); v = crlf(v); out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
+const multipart = (data, charset = "UTF-8") => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A"), bytesOf = (t) => /^UTF-/.test(charset) ? new TextEncoder().encode(t) : new Uint8Array($.charset("encode", charset, t)); for (let [k, v] of data) { k = crlf(k); v = crlf(v); out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
 expose(TextEncoder, TextDecoder, Blob, File, FileList, FileReader, FormData);
 
 // Fetching
@@ -7546,7 +7794,7 @@ const streamComing = (c) => {
 
 const pictures = new Map();
 const loadImage = (e) => {
-  const u = e.currentSrc; if (!u) { pictures.delete(e); return; }
+  const u = e.localName === "input" ? e.src : e.currentSrc; if (!u) { pictures.delete(e); return; }
   if (pictures.get(e) === u && $.pictureSize(u)) return;
   if (rules()) { const ok = $.guard("want", docOf(e), "img-src", u, e, !!of(e).was); of(e).was = true; breached(); if (!ok) { pictures.delete(e); queueTask(() => fire(e, "error")); return; } }
   pictures.set(e, u); if ($.pictureSize(u)) queueTask(() => settlePicture(u, true)); else $.want(u, e);
@@ -7776,7 +8024,13 @@ const look = () => {
 const mediaLists = new Set();
 class MediaQueryList extends EventTarget { get media() { return of(this).media; } get matches() { return $.media(of(this).media); } addListener(f) { this.addEventListener("change", f); } removeListener(f) { this.removeEventListener("change", f); } }
 handlers(MediaQueryList.prototype, ["change"]);
+const active = () => $.clock() - activeAt < 5000;
+/** Something that a page may do once for each thing the user does. */
+const useUp = () => { activeAt = -1e9; };
+class UserActivation { constructor(key) { if (key !== own) throw new TypeError("Illegal constructor"); } get hasBeenActive() { return touchedAt > 0; } get isActive() { return active(); } }
+expose(UserActivation);
 class Navigator {
+  get userActivation() { return of(this).activation ??= new UserActivation(own); }
   get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Float/0.1 Chrome/131.0.0.0 Safari/537.36"; } get appName() { return "Netscape"; } get appCodeName() { return "Mozilla"; } get appVersion() { return this.userAgent.slice(8); } get product() { return "Gecko"; } get productSub() { return "20030107"; } get vendor() { return ""; } get vendorSub() { return ""; } get platform() { return "Linux x86_64"; }
   get language() { return "en-US"; } get languages() { return Object.freeze(["en-US", "en"]); } get onLine() { return true; } get cookieEnabled() { return true; } get hardwareConcurrency() { return 1; } get maxTouchPoints() { return 0; } get webdriver() { return false; } get doNotTrack() { return "1"; } get plugins() { return []; } get mimeTypes() { return []; } get pdfViewerEnabled() { return false; } get deviceMemory() { return 4; }
   javaEnabled() { return false; } sendBeacon(u, b = null) { const d = docAtWork(), p = $.url(str(u), baseOf(d), document.characterSet); if (!p) return false; if (!/^https?:/.test(p[0])) throw new TypeError("A beacon goes to the web"); const [x, t] = bodyOf(b); if (!mayLoad(d, "connect-src", p[0])) return true; ask("POST", p[0], [...guardMark(d, "connect-src", p[0]), "float-parting", "1", "float-credentials", "include", ...(t ? ["content-type", t] : [])], x ?? "", () => { }, true, false); return true; } vibrate() { return false; }
@@ -7882,7 +8136,7 @@ const functions = {
   queueMicrotask(f) { if (typeof f !== "function") throw new TypeError("The callback is not a function"); Promise.resolve().then(() => { guard(f, undefined); }); }, reportError(e) { report(e); }, fetch, structuredClone,
   atob(s) { s = str(s).replace(/[\t\n\f\r ]/g, ""); if (s.length % 4 === 0) s = s.replace(/==?$/, ""); if (s.length % 4 === 1 || /[^A-Za-z\d+\/]/.test(s)) oops("InvalidCharacterError", "The string is not correctly encoded."); let out = ""; for (const c of base64Bytes(s)) out += String.fromCharCode(c); return out; },
   btoa(s) { s = str(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) oops("InvalidCharacterError", "The string holds characters outside Latin-1."); b[i] = c; } return $.base64(b.buffer); },
-  getComputedStyle(e, part = undefined) {
+  getComputedStyle(e, part = undefined) { if ($.judging()) judgeFields();
     if (!(e instanceof Element)) throw new TypeError("The argument is not an Element");
     part = part === undefined || part === null ? "" : str(part);
     if (part[0] !== ":") return styleFor({ e, fixed: true, part: "" });
@@ -7952,18 +8206,33 @@ of(customElements).doc = () => document;
 
 const mouse = { over: null, down: null, button: 0, last: 0, count: 0, at: [0, 0] };
 const point = (type, target, x, y, init = {}, from = originOf(docOf(target))) => fire(target, type, { bubbles: true, cancelable: true, composed: true, view: viewOf(target), clientX: x - from[0], clientY: y - from[1], screenX: x, screenY: y, movementX: x - mouse.at[0], movementY: y - mouse.at[1], ...init }, type.startsWith("pointer") || type === "click" || type === "auxclick" || type === "contextmenu" ? PointerEvent : MouseEvent);
+/** What is at a point of the window. In a picture with a map, that is one of the map's areas. */
+const hitAt = (x, y) => {
+  const e = $.at(x, y); if (e?.localName !== "img") return e;
+  const name = /^[^#]*#(.+)$/.exec(e.getAttribute("usemap") ?? "")?.[1]; if (!name) return e;
+  const map = $.call($.queryAll, $.call($.nRoot, e), "map").find((m) => m.getAttribute("name") === name || m.id === name); if (!map) return e;
+  const [u, v] = originOf(docOf(e)), r = rectOf(e), m = $.call($.metrics, e), px = x - u - r.left - (parseFloat($.call($.style, e, "padding-left")) || 0) - (parseFloat($.call($.style, e, "border-left-width")) || 0), py = y - v - r.top - (parseFloat($.call($.style, e, "padding-top")) || 0) - (parseFloat($.call($.style, e, "border-top-width")) || 0);
+  for (const a of $.call($.queryAll, map, "area")) {
+    const c = (a.getAttribute("coords") ?? "").split(/[\s,;]+/).filter((w) => w).map((w) => parseFloat(w) || 0), kind = lower(a.getAttribute("shape") ?? "rect");
+    if (kind === "default") return a;
+    if (/^circ/.test(kind)) { if (c.length >= 3 && c[2] > 0 && (px - c[0]) ** 2 + (py - c[1]) ** 2 <= c[2] ** 2) return a; continue; }
+    if (/^poly/.test(kind)) { let on = false; const n = c.length >> 1; if (n >= 3) for (let i = 0, j = n - 1; i < n; j = i++) if (c[i * 2 + 1] > py !== c[j * 2 + 1] > py && px < (c[j * 2] - c[i * 2]) * (py - c[i * 2 + 1]) / (c[j * 2 + 1] - c[i * 2 + 1]) + c[i * 2]) on = !on; if (on) return a; continue; }
+    if (c.length >= 4 && px >= Math.min(c[0], c[2]) && px < Math.max(c[0], c[2]) && py >= Math.min(c[1], c[3]) && py < Math.max(c[1], c[3])) return a;
+  }
+  return e;
+};
 const typing = (e) => e && (e.localName === "textarea" || e.localName === "input" && valueMode(e.type) === "value") && !disabledNow(e) && !e.hasAttribute("readonly");
 /** Puts text in place of what is selected in a field, as typing does. */
 const type = (e, text, how) => {
   let [a, b] = caret(e);
   if (how === "deleteContentBackward" && a === b) a = Math.max(0, a - (/[\udc00-\udfff]/.test(shownOf(e)[a - 1] ?? "") ? 2 : 1)); else if (how === "deleteContentForward" && a === b) b = Math.min(shownOf(e).length, b + 1); else if (how === "deleteWordBackward" && a === b) a = shownOf(e).slice(0, a).replace(/\S*\s*$/, "").length;
-  const v = shownOf(e), max = parseInt(e.getAttribute("maxlength"));
+  const v = shownOf(e), max = e.localName === "textarea" || /^(text|search|url|tel|email|password)$/.test(e.type) ? e.maxLength : -1;
   if (text && max >= 0) text = text.slice(0, Math.max(0, max - (v.length - (b - a))));
   if (!fire(e, "beforeinput", { bubbles: true, cancelable: true, composed: true, data: text || null, inputType: how }, InputEvent)) return;
   if (!text && a === b) return;
   setShown(e, v.slice(0, a) + text + v.slice(b));
-  of(e).typed = of(e).edited = true;
-  e.setSelectionRange(a + text.length, a + text.length);
+  if (!of(e).typed) { of(e).typed = true; of(e).before = v; } of(e).edited = true; fault = null;
+  putCaret(e, a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
 /** The slider or list that the mouse is moving, and what has been opened to choose from. */
@@ -8016,6 +8285,8 @@ const pickOn = (x, y) => {
   selectionOf(document).setBaseAndExtent(back ? a[2] : a[0], back ? a[3] : a[1], back ? b[0] : b[2], back ? b[1] : b[3]);
 };
 const focusables = () => tabScope([...$.call($.nKids, document, false)], focused);
+/** The button that the space bar holds down. */
+let keyed = null;
 let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
 const hooks = {
@@ -8061,7 +8332,7 @@ const hooks = {
   /** Tells the page how many stops the tab made before it, and what a script said about this one. */
   placed(count, state) { stopsBefore = count; if (state) try { entries[0].state = JSON.parse(state); } catch { } },
   move(x, y, buttons, held) {
-    const t = $.at(x, y) ?? document.documentElement;
+    const t = hitAt(x, y) ?? document.documentElement;
     if (!t) return;
     if (t !== mouse.over) {
       const old = mouse.over?.isConnected ? mouse.over : null, up = (e) => { const l = []; for (; e; e = above(e)) l.push(e); return l; }, a = up(old), b = up(t);
@@ -8076,7 +8347,7 @@ const hooks = {
     mouse.at = [x, y];
   },
   down(x, y, button, held) {
-    const t = $.at(x, y) ?? document.documentElement, now = $.clock();
+    const t = hitAt(x, y) ?? document.documentElement, now = $.clock();
     mouse.count = now - mouse.last < 400 && mouse.down === t ? mouse.count + 1 : 1; mouse.last = now; mouse.down = t; mouse.button = button;
     $.press(t);
     const init = { button, buttons: 1 << button, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
@@ -8096,7 +8367,7 @@ const hooks = {
     if (button === 0) pickFrom(t, f && typing(f) ? f : null, x, y, held);
   },
   up(x, y, button, held) {
-    const t = $.at(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
+    const t = hitAt(x, y) ?? document.documentElement, init = { button, buttons: 0, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
     $.press(null); picking = null; const slid = sliding; sliding = null;
     point("pointerup", t, x, y, init); point("mouseup", t, x, y, init);
     if (slid) { const now = slid.localName === "select" ? optionsOf(slid).map((o) => o.selected).join() : slid.value; if (now !== of(slid).was) { if (slid.localName === "select") fire(slid, "input", { bubbles: true, composed: true }); fire(slid, "change", { bubbles: true }); } }
@@ -8106,14 +8377,14 @@ const hooks = {
     if (button === 0) { point("click", c, x, y, init); if (mouse.count === 2) point("dblclick", c, x, y, init); } else { if (button === 2 && point("contextmenu", c, x, y, init)) asked = [x, y, c.closest?.("a[href], area[href]")?.href ?? "", c.localName === "img" ? c.currentSrc || c.src : ""]; if (point("auxclick", c, x, y, init) && button === 1) { const l = c.closest?.("a[href], area[href]"); if (l) $.go(l.href, "GET", "", "", false, true); } }
   },
   wheel(x, y, dx, dy, held) {
-    const t = $.at(x, y) ?? document.documentElement;
+    const t = hitAt(x, y) ?? document.documentElement;
     if (!fire(t, "wheel", { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held }, WheelEvent)) return;
     scrollFrom(t, dx, dy);
   },
   /** What the window saw: the mouse, or a key with its name, place and text. */
   kin, breached,
   input(what, a) {
-    if (what === "down" || what === "key") touchedAt = $.clock();
+    if (what === "down" || what === "key") touchedAt = activeAt = $.clock();
     if (what === "blur") { if (focused) setFocus(null); return true; }
     if (passOn(what, a)) return true;
     const bits = (n) => ({ shiftKey: !!(n & 1), ctrlKey: !!(n & 4), altKey: !!(n & 8), metaKey: !!(n & 64) }), h = hooks;
@@ -8152,14 +8423,14 @@ const hooks = {
     if (!fire(t, "keydown", init, KeyboardEvent)) return true;
     if (text && !held.ctrlKey && !held.metaKey && !fire(t, "keypress", { ...init, charCode: key === "Enter" ? 13 : text.charCodeAt(0), keyCode: key === "Enter" ? 13 : text.charCodeAt(0) }, KeyboardEvent)) return true;
     const e = focused;
-    if (key === "Tab") { const l = focusables(); if (l.length) { const i = l.indexOf(e); setFocus(l[(i + (held.shiftKey ? (i < 0 ? 0 : -1) : 1) + l.length) % l.length]); } return true; }
+    if (key === "Tab") { keyed = null; $.press(null); const l = focusables(); if (l.length) { const i = l.indexOf(e); setFocus(l[(i + (held.shiftKey ? (i < 0 ? 0 : -1) : 1) + l.length) % l.length]); } return true; }
     if (typing(e)) {
-      const [a, b] = caret(e), to = (p) => e.setSelectionRange(held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = shownOf(e);
+      const [a, b] = caret(e), to = (p) => putCaret(e, held.shiftKey ? Math.min(a, p) : p, held.shiftKey ? Math.max(b, p) : p), v = shownOf(e);
       switch (key) {
         case "Backspace": type(e, "", held.ctrlKey || held.altKey ? "deleteWordBackward" : "deleteContentBackward"); return true; case "Delete": type(e, "", "deleteContentForward"); return true;
         case "ArrowLeft": to(a !== b && !held.shiftKey ? a : Math.max(0, a - 1)); return true; case "ArrowRight": to(a !== b && !held.shiftKey ? b : Math.min(v.length, b + 1)); return true; case "Home": to(v.lastIndexOf("\n", a - 1) + 1); return true; case "End": { const i = v.indexOf("\n", b); to(i < 0 ? v.length : i); return true; }
         case "ArrowUp": case "ArrowDown": if (held.altKey && opens(e)) { openFor(e); return true; } if (steps(e)) { stepUser(e, key === "ArrowUp" ? 1 : -1); return true; } if (key === "ArrowDown" && e.list) { openFor(e); return true; } if (e.localName !== "textarea") return true; { const s = v.lastIndexOf("\n", a - 1) + 1, col = a - s; if (key === "ArrowUp") { if (s === 0) return true; const p = v.lastIndexOf("\n", s - 2) + 1; to(Math.min(p + col, s - 1)); } else { const q = v.indexOf("\n", a); if (q < 0) return true; const r = v.indexOf("\n", q + 1); to(Math.min(q + 1 + col, r < 0 ? v.length : r)); } return true; }
-        case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { if (of(e).typed) { of(e).typed = false; fire(e, "change", { bubbles: true }); } const f = formOf(e); if (f) { const by = controlsOf(f).find((c) => c.type === "submit" || c.type === "image"); if (by) by.click(); else submitForm(f, null); } return true; }
+        case "Enter": if (e.localName === "textarea") { type(e, "\n", "insertLineBreak"); return true; } { tellChange(e); const f = formOf(e); if (f) enterForm(f); return true; }
       }
       if (held.ctrlKey || held.metaKey) { if (lower(key) === "a") { e.select(); return true; } if (lower(key) === "c" || lower(key) === "x") { const cut = lower(key) === "x", got = clipboard(cut ? "cut" : "copy", e, ""); if (got !== null) $.copy(got); else if (a !== b && e.type !== "password") { $.copy(v.slice(a, b)); if (cut) type(e, "", "deleteByCut"); } return true; } return false; }
       if (text) { type(e, text, "insertText"); return true; }
@@ -8189,14 +8460,19 @@ const hooks = {
       } else i = -2;
       if (i !== -2) { if (l[i] && (i !== from || e.multiple)) { choose_(e, l[i], {}); tellChosen(e); } return true; }
     }
-    if (e && (key === "Enter" && !(e.localName === "input" && /checkbox|radio/.test(e.type)) || key === " " && /^(button|input|summary)$/.test(e.localName))) { if (activates(e)) { e.click(); return true; } }
+    if (e?.localName === "input" && e.type === "radio" && /^Arrow/.test(key) && !held.ctrlKey && !held.altKey && !held.metaKey) {
+      const l = radiosOf(e).filter((x) => !disabledNow(x) && boxed(x)), n = l.length, to = l[(l.indexOf(e) + (key === "ArrowDown" || key === "ArrowRight" ? 1 : n - 1)) % n];
+      if (to && to !== e) { setFocus(to); to.click(); } return true;
+    }
+    if (e && key === " " && !again && (/^(button|summary)$/.test(e.localName) || e.localName === "input" && /^(checkbox|radio|submit|image|reset|button|file|color)$/.test(e.type))) { if (!disabledNow(e)) { keyed = e; $.press(e); } return true; }
+    if (e && key === "Enter") { if (e.localName === "input" && /^(checkbox|radio|range|color|file)$/.test(e.type)) { const f = formOf(e); if (f) enterForm(f); return true; } if (activates(e)) { e.click(); return true; } }
     if (key === "Escape") { const d = $.call($.queryAll, document, "dialog[open]").pop(); if (d && fire(d, "cancel", { cancelable: true })) d.close(); return !!d; }
     const page = innerHeight * 0.875, by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": held.shiftKey ? -page : page, Home: -1e9, End: 1e9 }[key];
     const aside = { ArrowLeft: -40, ArrowRight: 40 }[key];
     if ((by || aside) && !held.ctrlKey && !held.altKey && !held.metaKey) { scrollFrom(focused ?? mouse.over ?? document.documentElement, aside ?? 0, by ?? 0); return true; }
     return false;
   },
-  keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; if (t) fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); },
+  keyUp(key, code, held) { const t = focused ?? document.body ?? document.documentElement; const go = !t || fire(t, "keyup", { bubbles: true, cancelable: true, composed: true, view: window, key, code, ...held }, KeyboardEvent); if (key === " " && keyed) { const e = keyed; keyed = null; $.press(null); if (go && e === focused && e.isConnected) e.click(); } },
   paste(text) { const t = focused ?? document.body ?? document.documentElement; if (t && clipboard("paste", t, text) === null && typing(focused)) type(focused, focused.localName === "textarea" ? text : text.replace(/[\r\n]+/g, " "), "insertFromPaste"); },
   /** Where the user asked for a menu, and the link and the picture there. */
   context() { const a = asked; asked = null; return a; },
@@ -8214,9 +8490,10 @@ const hooks = {
     const v = o ? o.value : i === -2 ? text : null; if (v === null || v === e.value) return;
     e.value = v; tellChosen(e);
   },
+  judge() { judgeFields(); },
   /** Lets a test in the page use the mouse and the keys. */
   automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
-  title() { return document.title; }, link() { const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
+  title() { return document.title; }, link() { if (fault && fault.e === focused) { const r = rectOf(focused), [x, y] = originOf(docOf(focused)); return `!${Math.round(r.left + x)} ${Math.round(r.bottom + y)} ${fault.text}`; } const a = mouse.over?.closest?.("a[href], area[href]"); return a ? a.href : ""; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
 dressAll();
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));

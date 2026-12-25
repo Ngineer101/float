@@ -302,12 +302,16 @@ const eventClass = (name, Base, members) => {
       super(type, init);
       const s = of(this);
       s.more = { ...s.more };
+      for (const k in members) if (wants[k] && init?.[k] !== undefined && init[k] !== null && !(init[k] instanceof wants[k]())) throw new TypeError(`The '${k}' of a ${name} is of another kind.`);
+      if (name === "FormDataEvent" && !init?.formData) throw new TypeError("A FormDataEvent needs its formData.");
       for (const k in members) s.more[k] = init?.[k] === undefined ? (typeof members[k] === "function" ? members[k]() : members[k]) : typeof members[k] === "number" ? Number(init[k]) || 0 : typeof members[k] === "boolean" ? !!init[k] : typeof members[k] === "string" ? str(init[k]) : init[k];
     }
   } }[name];
   for (const k in members) Object.defineProperty(made.prototype, k, { get() { if (!own.has(this)) throw new TypeError("Illegal invocation"); return of(this).more?.[k]; }, enumerable: true, configurable: true });
   return made;
 };
+/** Members of events that take only one kind of object, or null. */
+const wants = { submitter: () => HTMLElement, formData: () => FormData, relatedTarget: () => EventTarget };
 const CustomEvent = eventClass("CustomEvent", Event, { detail: null });
 CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) { if (of(this).busy) return; this.initEvent(type, bubbles, cancelable); of(this).more.detail = detail ?? null; };
 const UIEvent = eventClass("UIEvent", Event, { view: null, detail: 0, which: 0 });
@@ -428,11 +432,11 @@ const live = (proto, make, named) => {
 const itemsOf = (o) => { const s = of(o); if (!s.make) return s.items; if (s.always) return s.make(); const v = $.version(); if (s.version !== v) { s.version = v; s.items = s.make(); } return s.items; };
 const indexOf = (k) => typeof k === "string" && /^(0|[1-9]\d{0,9})$/.test(k) ? +k : -1;
 const namesOf = (o) => { const out = []; for (const e of itemsOf(o)) { for (const n of [e.id, e.namespaceURI === HTML ? e.getAttribute("name") : null]) if (n && !out.includes(n)) out.push(n); } return out; };
-const byName = (o, name) => { if (!name) return undefined; for (const e of itemsOf(o)) if (e.id === name || e.namespaceURI === HTML && e.getAttribute("name") === name) return e; };
+const byName = (o, name) => { if (!name) return undefined; if (of(o).pick) return of(o).pick(name); for (const e of itemsOf(o)) if (e.id === name || e.namespaceURI === HTML && e.getAttribute("name") === name) return e; };
 const liveTraps = {
   get(o, k, self) { const i = indexOf(k); if (i >= 0) return itemsOf(o)[i]; if (typeof k === "string" && of(o).named && !(k in o)) { const e = byName(o, k); if (e) return e; } return Reflect.get(o, k, o); },
   has(o, k) { const i = indexOf(k); return i >= 0 ? i < itemsOf(o).length : k in o || typeof k === "string" && !!of(o).named && byName(o, k) !== undefined; },
-  set(o, k, v) { if (indexOf(k) >= 0) return false; return Reflect.set(o, k, v, o); },
+  set(o, k, v) { const i = indexOf(k); if (i >= 0) { if (!of(o).select) return false; putOption(of(o).select, i, v); return true; } return Reflect.set(o, k, v, o); },
   deleteProperty(o, k) { const i = indexOf(k); if (i >= 0) return i >= itemsOf(o).length; if (typeof k === "string" && of(o).named && !Object.hasOwn(o, k) && !(k in Object.getPrototypeOf(o)) && byName(o, k)) return false; return Reflect.deleteProperty(o, k); },
   defineProperty(o, k, d) { return indexOf(k) >= 0 ? false : Reflect.defineProperty(o, k, d); },
   ownKeys(o) { const out = itemsOf(o).map((_, i) => str(i)); if (of(o).named) for (const n of namesOf(o)) if (!out.includes(n)) out.push(n); for (const k of Reflect.ownKeys(o)) if (!out.includes(k)) out.push(k); return out; },
@@ -453,7 +457,7 @@ class NodeList {
 for (const k of ["forEach", "keys", "values", "entries"]) NodeList.prototype[k] = Array.prototype[k];
 $.hide(NodeList.prototype, Symbol.iterator, Array.prototype.values, 5);
 class RadioNodeList extends NodeList {
-  get value() { for (const e of itemsOf(this)) if (e.type === "radio" && e.checked) return e.getAttribute("value") ?? "on"; return ""; }
+  get value() { for (const e of itemsOf(this)) if (e.localName === "input" && e.type === "radio" && e.checked) return e.getAttribute("value") ?? "on"; return ""; }
   set value(v) { for (const e of itemsOf(this)) if (e.type === "radio" && (e.getAttribute("value") ?? "on") === str(v)) { e.checked = true; return; } }
 }
 const nodeList = (items) => { const o = Object.create(NodeList.prototype), s = of(o); s.items = items; if (items.length === 0) return o; const p = new Proxy(o, liveTraps); own.set(p, s); return p; };
@@ -466,9 +470,9 @@ class HTMLCollection {
 $.hide(HTMLCollection.prototype, Symbol.iterator, Array.prototype.values, 5);
 class HTMLOptionsCollection extends HTMLCollection {
   get length() { return itemsOf(this).length; }
-  set length(n) { const l = itemsOf(this), s = of(this).select; for (let i = l.length - 1; i >= n; i--) l[i].remove(); for (let i = l.length; i < n; i++) s.append(document.createElement("option")); }
-  add(e, before = null) { of(this).select.add(e, before); }
-  remove(i) { itemsOf(this)[i]?.remove(); }
+  set length(n) { of(this).select.length = n; }
+  add(e, before = null) { need(arguments, 1, "add"); of(this).select.add(e, before); }
+  remove(i) { need(arguments, 1, "remove"); itemsOf(this)[i | 0]?.remove(); }
   get selectedIndex() { return of(this).select.selectedIndex; }
   set selectedIndex(i) { of(this).select.selectedIndex = i; }
 }
@@ -654,7 +658,7 @@ const copyNow = (n, deep, doc) => {
   if (doc) $.call($.nSetOwner, c, doc);
   if (deep || $.call($.nType, n) === 1) {
     const from = [n, ...($.call($.nType, n) === 1 || deep ? $.call($.queryAll, n, "*") : [])], to = [c, ...$.call($.queryAll, c, "*")];
-    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
+    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.mixed) to[i].indeterminate = true; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
   }
   return c;
 };
@@ -677,6 +681,7 @@ const childNode = {
 };
 const select = (root, how, text) => {
   text = str(text);
+  if (/:(in)?valid|-range|of-range|:user-/.test(text) && document.body) judgeFields();
   const r = $.call(how, root, text);
   if (r === undefined) oops("SyntaxError", `'${text}' is not a valid selector.`);
   return r;
@@ -844,10 +849,13 @@ const attrChanged = (e, name, space, old, value) => {
   if (space !== null) return;
   if (name === "nonce" && !isXml(docOf(e))) $.guard("nonce", e, value ?? "");
   if (s?.refs?.[name]) delete s.refs[name];
-  if (name === "src" || name === "srcset") { if (e.localName === "img") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
+  if (name === "src" || name === "srcset") { if (e.localName === "img" || e.localName === "input" && e.type === "image") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
   else if (name === "href" && e.isConnected && e.localName === "link") loadLink(e);
   else if (name === "href" && ruled && e.isConnected && e.localName === "base") checkBase(e);
   else if (name === "checked" && value !== null && e.type === "radio") quietRadios(e);
+  else if (name === "type" && e.localName === "input" && e.namespaceURI === HTML) typeChanged(e, old, value);
+  else if (name === "disabled" && value !== null && focused !== null && !canFocus(focused)) queueTask(() => { if (focused !== null && !canFocus(focused)) { focused = null; $.focus(null); } });
+  else if ((name === "name" || name === "form") && e.localName === "input" && e.type === "radio" && e.checked) quietRadios(e);
   else if (name === "open" && e.localName === "details" && (old === null) !== (value === null)) queueTask(() => fire(e, "toggle", { oldState: value === null ? "open" : "closed", newState: value === null ? "closed" : "open" }, ToggleEvent));
   else if (name === "slot" || name === "name" && e.localName === "slot") $.reslot?.(e);
 };
@@ -1258,6 +1266,7 @@ const arrive = (n) => {
       case "base": if (ruled) checkBase(e); break;
       case "style": { const ok = !rules() || $.guard("style", e); breached(); queueTask(() => fire(e, ok ? "load" : "error")); break; }
       case "img": loadImage(e); break;
+      case "input": if (e.type === "image") loadImage(e); else if (e.type === "radio" && e.checked) quietRadios(e); break;
       case "iframe": loadFrame(e); break;
     }
     if (s?.shadow) for (const k of $.call($.nKids, s.shadow, true)) arrive(k);

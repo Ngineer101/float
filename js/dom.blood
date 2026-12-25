@@ -98,6 +98,9 @@ pub enum Dom {
     Value
     SetValue
     Draft
+    FormFor
+    Judging
+    ColorText
     Checked
     SetChecked
     Focus
@@ -230,7 +233,7 @@ pub struct World {
     pub going: Option<float.page.Ask> = .None
     pub replacing: bool = false
     /// Addresses to open in tabs of their own.
-    pub opens: Vec<str> = []
+    pub opens: Vec<(str, str)> = []
     /// What reads the markup of documents, by the document.
     pub parsers: Vec<(u32, float.html.Parser)> = []
     /// Changes to the address that need no loading, and whether each replaces the last,
@@ -272,7 +275,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("table", 0, .Table), ("block", 1, .Block), ("one", 2, .One), ("gather", 2, .Gather), ("queries", 1, .Queries), ("selector", 3, .SelectorText), ("outline", 2, .Outlines), ("keyText", 1, .KeyText), ("pageText", 1, .PageText), ("told", 2, .Told), ("holds", 1, .Holds), ("register", 4, .Register), ("varNames", 0, .VarNames), ("sheetOrigin", 1, .SheetOrigin),
         ("sheetSet", 5, .SheetSet), ("enable", 0, .Enable), ("sheetPut", 3, .SheetPut), ("sheetDrop", 2, .SheetDrop), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
-        ("value", 0, .Value), ("setValue", 1, .SetValue), ("draft", 1, .Draft), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
+        ("value", 0, .Value), ("setValue", 1, .SetValue), ("draft", 1, .Draft), ("formFor", 0, .FormFor), ("judging", 0, .Judging), ("color", 2, .ColorText), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
         ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("drop", 1, .Drop), ("askNow", 4, .AskNow), ("worker", 0, .Worker), ("hire", 6, .Hire), ("dismiss", 1, .Dismiss), ("post", 4, .Post), ("quit", 0, .Quit), ("script", 3, .Script), ("talk", 3, .Talk), ("write", 2, .Write), ("hangUp", 3, .HangUp), ("go", 7, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 2, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
@@ -328,9 +331,38 @@ pub fn Vm.wrap(mut vm: Vm, mut w: World, id: u32) -> Val {
     if w.wrappers[id] != NIL { return .Obj(w.wrappers[id]) }
     let name = interface_of(w.page.doc.nodes[id])
     let proto = if w.protos.lookup(name) is .Some(p) { p } else if name.starts_with("svg:") { w.protos.lookup("#svg") ?? vm.p.object } else if w.page.doc.nodes[id].ns is .Html { w.protos.lookup(if name.contains("-") { "#htmlelement" } else { "#html" }) ?? vm.p.object } else { w.protos.lookup("#element") ?? vm.p.object }
-    let o = vm.make(proto, .Host { what: NODE, a: id, b: 0 })
+    let n: view float.dom.Node = w.page.doc.nodes[id]
+    let asks = n.kind is .Document || (n.kind is .Element && n.ns is .Html && (n.name == "form" || n.name == "select"))
+    let o = vm.make(proto, .Host { what: NODE, a: id, b: if asks { 1 } else { 0 } })
     w.wrappers[id] = o
     .Obj(o)
+}
+
+/// What a form, a list or the document answers for a name or a number that isn't one of its own properties.
+fn Vm.named_own(mut vm: Vm, o: u32, key: Key) -> Option<Slot> fails { Thrown } {
+    if vm.inside() || vm.world.len() == 0 { return .None }
+    let number = false
+    let asked = vm.key_value(key)
+    match key {
+        .At(i) => { number = true; asked = .Num(i.to_f64()) },
+        .Name(n) => { if n >= HEAP || !vm.world[0].page.doc.names.contains(vm.atoms.names[n]) { return .None } },
+    }
+    let v = vm.ask_named("named", [.Obj(o), asked])?
+    if v is .Undef { return .None }
+    .Some(Slot { flags: if number { ENUMERABLE | CONFIGURABLE } else { CONFIGURABLE }, v })
+}
+
+/// Calls one of the web's functions for what forms, lists and the document hold.
+fn Vm.ask_named(mut vm: Vm, name: str, args: Vec<Val>) -> Val fails { Thrown } {
+    let k = vm.atoms.of(name)
+    let f = vm.get(vm.natives, .Name(k))?
+    if f is .Undef { .Undef } else { vm.call(f, .Undef, args)? }
+}
+
+/// Whether the web's own scripts are what runs, which go by the plain properties.
+fn Vm.inside(vm: Vm) -> bool {
+    let n = vm.frames.len()
+    n > 0 && vm.frames[n - 1].code >= vm.web_from && vm.frames[n - 1].code < vm.web_to
 }
 
 /// Which node an object stands for, or `NIL`.
@@ -423,7 +455,7 @@ priv fn is_live(d: float.dom.Doc, top: u32) -> bool {
     let at = top
     while at != float.dom.NIL {
         if d.nodes[at].kind is .Element {
-            match d.nodes[at].name { "script" | "link" | "style" | "img" | "iframe" | "slot" | "option" | "source" => return true, _ => {} }
+            match d.nodes[at].name { "script" | "link" | "style" | "img" | "iframe" | "slot" | "option" | "source" => return true, "input" => { if d.has_attr(at, "checked") || d.has_attr(at, "src") || d.checks.contains(at) { return true } }, _ => {} }
             if d.nodes[at].name.contains("-") || d.has_attr(at, "is") { return true }
         }
         at = d.next_in(at, top)
@@ -547,6 +579,28 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             return vm.wrap(mut w, n)
         },
         .Version => return .Num(w.version.to_f64()),
+        .Judging => { w.page.doc.judged = true; return .Bool(w.page.judging()) },
+        .ColorText => {
+            // A color the way fields keep one: as `#rrggbb`, or with its space and alpha.
+            let text = vm.str_arg(a, 0)
+            let how = vm.str_arg(a, 1)
+            let toks = float.css.trimmed(float.css.tokenize(text))
+            let found = float.css.read_color(toks)
+            if toks.len() == 0 { return .Null }
+            let .Some(tint) = found else { return .Null }
+            let c = tint.solve(float.css.Ground { current: float.css.BLACK.color() })
+            if how.starts_with("hex") {
+                let r = c.rgba()
+                let out = "#"
+                for b in [r.r, r.g, r.b] { for d in [b >> 4, b & 15] { let i = d.to_u64(); out.push("0123456789abcdef"[i..i + 1]) } }
+                return vm.str(out)
+            }
+            let c = c.into(if how.starts_with("p3") { .P3 } else { .Rgb })
+            c.old = false
+            c.none = [false, false, false, false]
+            if !how.ends_with("alpha") { c.a = 1.0 }
+            return vm.str(float.css.show_toks(c.toks()))
+        },
         .Table => {
             let out: Vec<Val> = []
             for e in w.page.styles.grammar.list {
@@ -853,7 +907,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .HangUp => { w.wishes.push(.HangUp { id: vm.num_arg(a, 0).to_u32(), code: vm.num_arg(a, 1), reason: vm.str_arg(a, 2) }); return .Undef },
         .Go => {
-            if vm.arg(a, 5) is .Bool(on) && on { let to = vm.str_arg(a, 0); w.opens.push(to); return .Undef }
+            if vm.arg(a, 5) is .Bool(on) && on { let to = vm.str_arg(a, 0); let how = if vm.arg(a, 6) is .Str(_) { vm.str_arg(a, 6) } else { "" }; w.opens.push((to, how)); return .Undef }
             w.going = .Some(w.page.minded(float.page.Ask { url: vm.str_arg(a, 0), method: if vm.arg(a, 1) is .Str(_) { vm.str_arg(a, 1) } else { "GET" }, body: vm.bytes_arg(a, 2), kind: vm.str_arg(a, 3), headers: if vm.arg(a, 6) is .Str(_) && vm.str_arg(a, 6) != "" { [("float-policy", vm.str_arg(a, 6))] } else { [] }, from: w.page.url.clone() }))
             w.replacing = vm.arg(a, 4) is .Bool(on) && on
             return .Undef
@@ -1078,6 +1132,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for i in 0..w.page.doc.nodes[id].attrs.len() {
                 if w.page.doc.nodes[id].attrs[i].full() == name { w.page.doc.nodes[id].attrs[i].value = value.clone(); found = true; break }
             }
+            w.page.doc.note_name(name, value)
             if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: name.clone(), value: move value }) }
             w.attr_changed(id, name)
             .Undef
@@ -1101,6 +1156,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for i in 0..w.page.doc.nodes[id].attrs.len() {
                 if w.page.doc.nodes[id].attrs[i].name == name && w.page.doc.nodes[id].attrs[i].ns == ns { w.page.doc.nodes[id].attrs[i].value = value.clone(); found = true; break }
             }
+            w.page.doc.note_name(name, value)
             if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: name.clone(), value: move value, ns, prefix: move prefix }) }
             w.attr_changed(id, name)
             .Undef
@@ -1146,6 +1202,10 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                 "invalid" => mark(mut w.page.doc.invalid, id, on),
                 "formed" => mark(mut w.page.doc.formed, id, on),
                 "xml" => mark(mut w.page.doc.xmls, id, on),
+                "exempt" => mark(mut w.page.doc.exempt, id, on),
+                "inside" => mark(mut w.page.doc.inside, id, on),
+                "outside" => mark(mut w.page.doc.outside, id, on),
+                "touched" => mark(mut w.page.doc.touched, id, on),
                 "quirks" => { w.page.doc.nodes[id].data = if on { "BackCompat" } else { "" } },
                 _ => {},
             }
@@ -1326,6 +1386,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             .Undef
         },
         .Value => vm.str(w.page.doc.value_of(id)),
+        .FormFor => if w.page.doc.owners.lookup(id) is .Some(f) { let at = f; vm.wrap(mut w, at) } else { .Null },
         .Draft => {
             let v = vm.arg(a, 0)
             if v is .Str(_) { let text = vm.str_arg(a, 0); w.page.doc.drafts.insert(id, text) } else { let _ = w.page.doc.drafts.remove(id) }
@@ -1334,12 +1395,14 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .SetValue => {
             if v is .Str(_) { let s = vm.str_arg(a, 0); w.page.doc.values.insert(id, s) } else { let _ = w.page.doc.values.remove(id) }
+            w.version = (w.version + 1) & 0x7fff_ffff
             w.page.touch(float.page.STYLE)
             .Undef
         },
         .Checked => .Bool(w.page.doc.is_checked(id)),
         .SetChecked => {
             if v is .Bool(on) { w.page.doc.checks.insert(id, on) } else { let _ = w.page.doc.checks.remove(id) }
+            w.version = (w.version + 1) & 0x7fff_ffff
             w.page.touch(float.page.STYLE)
             .Undef
         },
@@ -1374,8 +1437,10 @@ fn Vm.outlines(mut vm: Vm, l: Vec<float.css.Outline>) -> Val {
 }
 
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
+    vm.web_from = vm.codes.len().to_u32()
+    let host = vm.library(["$$"], std.text.join([dom_text(), sheets_text(), html_text(), forms_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), messages_text(), fetch_text(), wasm_text(), kin_text(), guard_text(), indexed_text(), storage_text(), window_text()], "\n"), "web")
     vm.held.push(host)
+    vm.web_to = vm.codes.len().to_u32()
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)
         vm.console.push("the web's scripts failed: $why")

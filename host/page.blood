@@ -219,7 +219,7 @@ fn tell(line: std.sync.Mutex<Line>, mut tab: float.tab.Tab, mut told: Told) -> b
     }
     if std.mem.replace(mut tab.vm.world[0].kept_changed, false) { let x = msg('K'); x.texts(tab.vm.world[0].kept); list.push(move x) }
     if std.mem.replace(mut tab.vm.world[0].session_changed, false) { let x = msg('S'); x.texts(tab.vm.world[0].session); list.push(move x) }
-    for u in std.mem.take(mut tab.vm.world[0].opens) { let x = msg('B'); x.text(u); list.push(move x) }
+    for u in std.mem.take(mut tab.vm.world[0].opens) { let x = msg('B'); x.text(u.0); x.text(u.1); list.push(move x) }
     if tab.take_copy() is .Some(t) { let x = msg('Y'); x.text(t); list.push(move x) }
     while told.lines < tab.vm.console.len() { let x = msg('X'); x.text(tab.vm.console[told.lines]); told.lines += 1; list.push(move x) }
     let title = tab.ask("title")

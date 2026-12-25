@@ -127,6 +127,10 @@ pub struct Doc {
     /// What each slot shows, and the other way round. `assign` brings them up to date.
     pub slotted: Map<u32, Vec<u32>> = Map.new()
     pub slots: Map<u32, u32> = Map.new()
+    /// Every name and id anything has had, so that what no name matches is found out fast.
+    pub names: Set<str> = Set.new()
+    /// Controls and the forms they were read inside of, where the tree doesn't show that.
+    pub owners: Map<u32, u32> = Map.new()
     slots_in: Map<u32, Vec<u32>> = Map.new()
     /// Shadow roots whose slots are given their nodes by hand, and what each such slot was given.
     pub by_hand: Map<u32, bool> = Map.new()
@@ -147,12 +151,24 @@ pub struct Doc {
     /// Elements whose `style` attribute the page's policy sets aside.
     pub bare: Set<u32> = Set.new()
     pub invalid: Set<u32> = Set.new()
+    /// Whether scripts keep track of what is wrong with fields, and then the fields nobody judges, those
+    /// inside and outside of their limits, and those the user has had a hand in.
+    pub judged: bool = false
+    pub exempt: Set<u32> = Set.new()
+    pub inside: Set<u32> = Set.new()
+    pub outside: Set<u32> = Set.new()
+    pub touched: Set<u32> = Set.new()
 }
 
 /// What a field holds now.
 pub fn Doc.value_of(d: Doc, id: u32) -> str {
     if d.values.get_view(id) is .Some(v) { return v.to_owned() }
-    if d.nodes[id].name == "textarea" { return d.text_content(id) }
+    if d.nodes[id].name == "textarea" {
+        let out = ""
+        let kid = d.nodes[id].first
+        while kid != NIL { if d.nodes[kid].kind is .Text { out.push(d.nodes[kid].data) }; kid = d.nodes[kid].next }
+        return out
+    }
     if d.attr(id, "value") is .Some(v) { v.to_owned() } else { "" }
 }
 
@@ -185,8 +201,9 @@ pub fn Doc.is_disabled(d: Doc, id: u32) -> bool {
 
 /// Whether what a control holds is not what it asks for.
 pub fn Doc.is_invalid(d: Doc, id: u32) -> bool {
+    if d.judged { return d.invalid.contains(id) }
     let name: view str = d.nodes[id].name
-    if name == "button" || name == "fieldset" || d.is_disabled(id) || d.has_attr(id, "readonly") { return false }
+    if name == "form" || name == "button" || name == "fieldset" || d.is_disabled(id) || d.has_attr(id, "readonly") { return false }
     if d.invalid.contains(id) { return true }
     if !d.has_attr(id, "required") { return false }
     if name == "select" { return false }
@@ -209,6 +226,7 @@ pub fn Doc.add(mut d: Doc, move n: Node) -> u32 {
 }
 
 pub fn Doc.element(mut d: Doc, name: str, ns: Ns, move attrs: Vec<Attr>) -> u32 {
+    for a in attrs { d.note_name(a.name, a.value) }
     let id = d.add(Node { kind: .Element, ns, name: name.clone(), attrs: move attrs })
     if ns is .Html && name == "template" {
         let content = d.add(Node { kind: .Fragment })
@@ -237,7 +255,13 @@ pub fn Doc.has_attr(d: Doc, id: u32, name: str) -> bool {
     d.attr(id, name) is .Some
 }
 
+/// Remembers a name that scripts may ask forms and the document for.
+pub fn Doc.note_name(mut d: Doc, attr: str, value: str) {
+    if (attr == "name" || attr == "id") && !value.is_empty() && !d.names.contains(value) { let _ = d.names.insert(value.clone()) }
+}
+
 pub fn Doc.set_attr(mut d: Doc, id: u32, name: str, value: str) {
+    d.note_name(name, value)
     for i in 0..d.nodes[id].attrs.len() {
         if d.nodes[id].attrs[i].name == name {
             d.nodes[id].attrs[i].value = value.clone()
@@ -251,6 +275,13 @@ pub fn Doc.remove_attr(mut d: Doc, id: u32, name: str) {
     d.nodes[id].attrs.retain { a => a.name != name }
 }
 
+/// Forgets which form a control belongs to once they are no longer in one tree.
+fn Doc.disown(mut d: Doc) {
+    let lost: Vec<u32> = []
+    for e in d.owners.keys() { if d.top_of(e) != d.top_of(d.owners.lookup(e) ?? e) { lost.push(e) } }
+    for e in lost { let _ = d.owners.remove(e) }
+}
+
 /// Takes `id` out of its parent, leaving its own children attached.
 pub fn Doc.detach(mut d: Doc, id: u32) {
     let parent = d.nodes[id].parent
@@ -260,6 +291,7 @@ pub fn Doc.detach(mut d: Doc, id: u32) {
     if prev == NIL { d.nodes[parent].first = next } else { d.nodes[prev].next = next }
     if next == NIL { d.nodes[parent].last = prev } else { d.nodes[next].prev = prev }
     d.nodes[id].parent = NIL
+    if d.owners.len() > 0 { d.disown() }
     d.nodes[id].prev = NIL
     d.nodes[id].next = NIL
 }

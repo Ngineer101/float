@@ -162,6 +162,9 @@ pub struct Vm {
     pub console: Vec<str> = []
     /// The object whose members are the native functions.
     pub natives: Val = .Undef
+    /// Which code is the web's own scripts.
+    web_from: u32 = 0
+    web_to: u32 = 0
     /// Whether errors also tell where in the library they come from.
     pub booting: bool = false
     /// Arrays being joined, to notice one inside itself.

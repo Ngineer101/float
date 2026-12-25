@@ -96,6 +96,9 @@ pub struct Shell {
     menu: float.tab.Tab
     tip: float.tab.Tab
     tip_shown: str = ""
+    /// The page that led to the next tab, and how much of that to tell.
+    led: str = ""
+    led_how: str = ""
     /// How many of the screen's pixels go into one of the window's own.
     scale: f64
     dark: bool = false
@@ -250,7 +253,9 @@ fn Shell.add(mut s: Shell, url: str, you: Vec<str>) needs { float.page.Web, std.
     for k in 0..s.panes.len() - 1 - i { let a = s.panes.len() - 1 - k; s.panes.swap(a, a - 1) }
     s.at = i
     s.on_bar = false
-    s.say(float.host.kin("you", if you.is_empty() { ["$id", "", "", "", ""] } else { you }, [], []))
+    let from = std.mem.replace(mut s.led, "")
+    let policy = std.mem.replace(mut s.led_how, "")
+    s.say(float.host.kin("you", if you.is_empty() { ["$id", "", "", from, policy] } else { you }, [], []))
     s.panes[i].zoom = s.memory.zoom_of(url)
     s.fit()
     s.go(url, false)
@@ -393,7 +398,7 @@ fn Shell.heard(mut s: Shell, i: u64, mut g: float.host.Got) needs { float.page.W
         'N' => { if i == s.at { s.count = g.text() } },
         'S' => { s.note = g.text() },
         'Y' => { let t = g.text(); if i == s.at { s.win.offer(t) } },
-        'B' => { let url = g.text(); if s.panes.len() < 100 { s.add(url, []) } },
+        'B' => { let url = g.text(); s.led = g.text(); s.led_how = g.text(); if s.panes.len() < 100 { s.add(url, []) } },
         '>' => s.passed(i, mut g),
         'U' if i == s.at => {
             let k = s.panes[i].zoom
@@ -1018,7 +1023,7 @@ fn Shell.paint(mut s: Shell) needs { float.page.Web, std.sys.Net } {
             c.fill(r, r, ink)
         }
         s.win.show(c, 0, top)
-        if !link.is_empty() { s.show_tip(link) }
+        if link.starts_with("!") { s.show_fault(link) } else if !link.is_empty() { s.show_tip(link) }
     }
     if s.popup is .Some(p) {
         let (x, y, w, h) = (std.f64.round(p.x * k).to_u64(), std.f64.round(p.y * k).to_u64(), std.f64.round(p.w * k).to_u64(), std.f64.round(p.h * k).to_u64())
@@ -1033,17 +1038,37 @@ fn Shell.paint(mut s: Shell) needs { float.page.Web, std.sys.Net } {
     }
 }
 
+/// Shows what is wrong with a field below it: the place comes before the text.
+fn Shell.show_fault(mut s: Shell, words: str) needs { float.page.Web, std.sys.Net } {
+    let parts = std.text.split(words[1..].clone(), " ")
+    if parts.len() < 3 { return }
+    let zoom = s.panes[s.at].zoom * s.scale
+    let x = (std.num.parse_f64(parts[0]) ?? 0.0) * zoom
+    let y = (std.num.parse_f64(parts[1]) ?? 0.0) * zoom
+    let skip = parts[0].len() + parts[1].len() + 3
+    let c = s.tip_of(words[skip..].clone(), "fault")
+    let top = s.win.h.to_f64() - s.below() * s.scale
+    let left = std.num.max(std.num.min(x, s.win.w.to_f64() - c.w.to_f64()), 0.0)
+    let down = std.num.max(std.num.min(top + y + 4.0 * s.scale, s.win.h.to_f64() - c.h.to_f64()), top)
+    s.win.show(c, left.to_u64(), down.to_u64())
+}
+
 /// Shows where a link leads, in the corner.
 fn Shell.show_tip(mut s: Shell, link: str) needs { float.page.Web, std.sys.Net } {
+    let c = s.tip_of(link, "")
+    s.win.show(c, 0, s.win.h - std.num.min(c.h, s.win.h))
+}
+
+fn Shell.tip_of(mut s: Shell, link: str, look: str) -> float.paint.Canvas needs { float.page.Web, std.sys.Net } {
     let most = std.f64.floor(s.across() * 0.6)
     s.tip.resize(most, 22.0, s.scale, s.dark)
-    s.tip.run("t.textContent = ${quote(link)}; document.title = Math.ceil(t.getBoundingClientRect().width)")
+    s.tip.run("document.body.className = ${quote(look)}; t.textContent = ${quote(link)}; document.title = Math.ceil(t.getBoundingClientRect().width)")
     let w = std.num.min((std.num.parse_u64(s.tip.ask("title")) ?? 100).to_f64() + 18.0, most)
     s.tip.resize(w, 22.0, s.scale, s.dark)
     s.tip.refresh()
     let c = float.paint.Canvas.new(std.f64.round(w * s.scale).to_u64(), std.f64.round(22.0 * s.scale).to_u64())
     s.tip.draw(mut c)
-    s.win.show(c, 0, s.win.h - std.num.min(c.h, s.win.h))
+    c
 }
 
 test "what is typed" {

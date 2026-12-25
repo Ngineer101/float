@@ -372,7 +372,7 @@ fn Keeper.asked(mut k: Keeper, o: float.net.Office, r: u64, mut g: Got) needs { 
             // Only the window can open a tab.
             let to = float.url.parse(url, .None) ?? float.url.Url {}
             let here = float.url.parse(page, .None) ?? float.url.Url {}
-            if to.scheme is "http" | "https" || (to.scheme == "file" && here.scheme == "file") { let m = msg('B'); m.text(url); k.shell.queue(move m) }
+            if to.scheme is "http" | "https" || (to.scheme == "file" && here.scheme == "file") { let m = msg('B'); m.text(url); m.text(page); m.text(g.text()); k.shell.queue(move m) }
         },
         'W' => {
             let _ = g.num()
