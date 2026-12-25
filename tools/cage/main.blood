@@ -18,7 +18,7 @@ pub fn main() fails { std.sys.IoError } {
                 for d in [base.clone(), "$base/own"] { std.sys.Fs.create_dir_mode(d, 0o700)? }
                 std.sys.Fs.write("$base/secret", [1])?
                 let there = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
-                let port = std.sys.Net.local_port(there)?
+                let port = std.sys.Net.local_port(there) ?? 0
                 for role in ["page", "keeper"] {
                     let c = std.sys.command(me)
                     c.args = [role.clone(), base.clone(), "$port"]
