@@ -80,7 +80,16 @@ class Event {
   set cancelBubble(v) { if (v) of(this).stop = true; }
   get timeStamp() { return of(this).time; }
   get isTrusted() { return of(this).trusted; }
-  composedPath() { const s = of(this); return s.current ? s.path.map((p) => p.at) : []; }
+  composedPath() {
+    const s = of(this), path = s.path, at = s.current, out = [];
+    if (!at || !path.length) return out;
+    let i = 0, level = 0;
+    for (let k = path.length - 1; k >= 0; k--) { if (path[k].closed) level++; if (path[k].at === at) { i = k; break; } if (path[k].slotted) level--; }
+    out.push(at);
+    for (let k = i - 1, now = level, max = level; k >= 0; k--) { if (path[k].closed) now++; if (now <= max) out.unshift(path[k].at); if (path[k].slotted) { now--; if (now < max) max = now; } }
+    for (let k = i + 1, now = level, max = level; k < path.length; k++) { if (path[k].slotted) now++; if (now <= max) out.push(path[k].at); if (path[k].closed) { now--; if (now < max) max = now; } }
+    return out;
+  }
   stopPropagation() { of(this).stop = true; }
   stopImmediatePropagation() { const s = of(this); s.stop = s.now = true; }
   preventDefault() { const s = of(this); if (s.cancelable && !s.passive) s.prevented = true; }
@@ -183,42 +192,67 @@ const invoke = (at, e, s, capture, phase) => {
     s.passive = false;
   }
 };
+/** How many elements have a shadow root. Without any, much can be left out. */
+let shadowCount = 0;
+/** The slot that shows a node. */
+const slotFor = (n) => shadowCount > 0 && own.get($.call($.nParent, n))?.shadow ? $.call($.slotOf, n) : null;
 const parentOf = (o, e) => {
   if (o === window || own.get(o)?.frameOf) return null;
   if (!$.isNode(o)) return own.get(o)?.up ?? null;
   const p = $.call($.nParent, o);
-  if (p !== null) return p;
+  if (p !== null) return slotFor(o) ?? p;
   if (o.nodeType === 9) return of(e).type === "load" ? null : o === document ? window : of(o).view ?? null;
   const host = own.get(o)?.host;
   return host && (of(e).composed || o !== of(e).root) ? host : null;
 };
+/** Whether the tree that `root` tops holds `n`, or a shadow tree in it does. */
+const holds = (root, n) => { for (; n && $.isNode(n); n = own.get(n)?.host ?? null) { n = $.call($.nRoot, n); if (n === root) return true; } return false; };
+/** What stands for `a` where `b` can see it. */
+const retarget = (a, b) => {
+  if (shadowCount === 0) return a;
+  while (a && $.isNode(a)) { const r = $.call($.nRoot, a), host = own.get(r)?.host; if (!host || $.isNode(b) && holds(r, b)) break; a = host; }
+  return a;
+};
+const isRootOf = (n, mode) => { const s = own.get(n); return !!s?.host && s.mode === mode; };
 const dispatch = (target, e) => {
-  const s = of(e);
+  const s = of(e), other = s.more?.relatedTarget ?? null, touching = other !== null && $.isNode(other);
   s.busy = true;
   s.target = target;
   s.root = $.isNode(target) ? $.call($.nRoot, target) : null;
-  const path = [];
-  let shown = target;
-  for (let at = target; at !== null; at = parentOf(at, e)) {
-    path.push({ at, target: shown, hidden: $.isNode(at) && !!own.get($.call($.nRoot, at))?.host });
-    if (at !== window && $.isNode(at) && of(at).host) shown = of(at).host;
+  const path = [], add = (at, shown, slotted) => path.push({ at, target: shown, related: touching ? retarget(other, at) : other, hidden: shadowCount > 0 && $.isNode(at) && !!own.get($.call($.nRoot, at))?.host, closed: shadowCount > 0 && isRootOf(at, "closed"), slotted });
+  let clear = false;
+  if (!touching || target !== retarget(other, target) || target === other) {
+    add(target, target, false);
+    let shown = target;
+    const root = s.root;
+    for (let was = target, at = parentOf(target, e); at !== null; was = at, at = parentOf(at, e)) {
+      const slotted = shadowCount > 0 && $.isNode(was) && $.isNode(at) && $.call($.nParent, was) !== at && own.get(was)?.host !== at && isRootOf($.call($.nRoot, at), "closed");
+      if (!$.isNode(at) || $.isNode(shown) && holds($.call($.nRoot, shown), at)) add(at, null, slotted);
+      else if (touching && at === retarget(other, at)) break;
+      else { shown = at; add(at, at, slotted); }
+    }
+    s.path = path;
+    for (let i = path.length - 1; i >= 0; i--) if (path[i].target !== null) { const f = (n) => n && $.isNode(n) && !!own.get($.call($.nRoot, n))?.host; clear = f(path[i].target) || f(path[i].related); break; }
+    const clicks = s.type === "click" && e instanceof MouseEvent;
+    let act = null, undo = null;
+    if (clicks) { const near = path[0]; if ($.isNode(near.at) && near.at.nodeType === 1 && activates(near.at)) act = near.at; else if (s.bubbles) for (const p of path) if ($.isNode(p.at) && p.at.nodeType === 1 && activates(p.at)) { act = p.at; break; } }
+    if (act) undo = before(act);
+    // Each stop sees the target that is known in its own tree.
+    const seen = []; for (let i = 0, t = null, r = null; i < path.length; i++) { t = path[i].target ?? t; seen.push(t); }
+    const set = (i) => { s.target = seen[i]; s.hidden = path[i].hidden; if (touching) s.more.relatedTarget = path[i].related; };
+    for (let i = path.length - 1; i >= 0; i--) { set(i); invoke(path[i].at, e, s, true, path[i].target !== null ? 2 : 1); }
+    for (let i = 0; i < path.length; i++) {
+      const hit = path[i].target !== null;
+      if (!hit && !s.bubbles) continue;
+      set(i);
+      invoke(path[i].at, e, s, false, hit ? 2 : 3);
+    }
+    s.phase = 0; s.current = null; s.busy = false; s.stop = s.now = false; s.path = [];
+    if (clear) { s.target = null; if (touching) s.more.relatedTarget = null; }
+    if (act) { if (s.prevented) undo?.(); else activate(act, e, undo !== null); }
+    return !s.prevented;
   }
-  s.path = path;
-  const clicks = s.type === "click" && e instanceof MouseEvent;
-  let act = null, undo = null;
-  if (clicks) for (const p of path) if ($.isNode(p.at) && p.at.nodeType === 1 && activates(p.at)) { act = p.at; break; }
-  if (act) undo = before(act);
-  for (let i = path.length - 1; i >= 0; i--) { s.target = path[i].target; s.hidden = path[i].hidden; invoke(path[i].at, e, s, true, path[i].at === path[i].target ? 2 : 1); }
-  for (let i = 0; i < path.length; i++) {
-    const hit = path[i].at === path[i].target;
-    if (!hit && !s.bubbles) continue;
-    s.target = path[i].target; s.hidden = path[i].hidden;
-    invoke(path[i].at, e, s, false, hit ? 2 : 3);
-  }
-  s.target = path[path.length - 1]?.target ?? target;
-  if (path.some((p) => own.get(p.at)?.host)) s.target = target.getRootNode?.({ composed: true }) === document ? shown : target;
   s.phase = 0; s.current = null; s.busy = false; s.stop = s.now = false; s.path = [];
-  if (act) { if (s.prevented) undo?.(); else activate(act, e, undo !== null); }
   return !s.prevented;
 };
 /** Fires an event that comes from the browser itself. */
@@ -325,6 +359,7 @@ class MutationObserver {
   takeRecords() { const s = of(this), r = s.records; s.records = []; return r; }
 }
 const note = (target, r) => {
+  if (shadowCount > 0 && r.type !== "characterData") slotsMove(target, r.type === "childList");
   if (watchers.size === 0) return;
   let up = null;
   for (const m of watchers) {
@@ -344,10 +379,19 @@ const note = (target, r) => {
 const tellWatchers = () => {
   watchQueued = false;
   for (const m of [...watchers]) { const r = m.takeRecords(); if (r.length) guard(of(m).f, m, r, m); }
+  if (shadowCount) for (const s of $.movedSlots()) if (!changedSlots.includes(s)) changedSlots.push(s);
   const slots = changedSlots.splice(0);
   for (const s of slots) fire(s, "slotchange", { bubbles: true });
 };
 const changedSlots = [];
+/** Has the slots looked at again after a change, once whatever runs is done. */
+const slotsMove = (target, kids) => {
+  if (kids && $.call($.nType, target) === 1 && $.call($.nLocal, target) === "slot" && own.get($.call($.nRoot, target))?.host && !$.call($.inSlot, target).length && !changedSlots.includes(target)) changedSlots.push(target);
+  const at = own.get(target), r = at?.host ? target : at?.shadow ?? $.call($.nRoot, target);
+  if (own.get(r)?.host) $.call($.assignIn, r);
+  if (!kids) { const up = own.get($.call($.nParent, target))?.shadow; if (up) $.call($.assignIn, up); }
+  if (!watchQueued) { watchQueued = true; queueMicrotask(tellWatchers); }
+};
 expose(MutationObserver, MutationRecord);
 
 // Lists
@@ -535,10 +579,11 @@ const adopt = (n, into) => {
   const doc = $.call($.nType, into) === 9 ? into : $.call($.nOwner, into);
   if ($.call($.nParent, n) !== null) remove(n);
   const from = $.call($.nOwner, n);
-  if (from !== doc && $.call($.nType, n) !== 9) { $.call($.nSetOwner, n, doc); if (registry.size) for (const e of customIn(n)) react(e, "adoptedCallback", from, doc); }
+  if (from !== doc && $.call($.nType, n) !== 9) { $.call($.nSetOwner, n, doc); if (shadowCount) for (const e of deep(n)) { const r = own.get(e)?.shadow; if (r) $.call($.nSetOwner, r, doc); } if (defs.n) for (const e of customIn(n)) react(e, "adoptedCallback", from, doc); }
 };
 /** Links a node in, and lets what is in it come to life. */
-const place = (parent, n, before, quiet) => {
+const place = (parent, n, before, quiet) => defs.n ? reacting(() => link(parent, n, before, quiet)) : link(parent, n, before, quiet);
+const link = (parent, n, before, quiet) => {
   const many = $.call($.nType, n) === 11;
   const nodes = many ? $.call($.nKids, n, false) : [n];
   if (nodes.length === 0) return;
@@ -548,28 +593,33 @@ const place = (parent, n, before, quiet) => {
   let lively = false;
   for (const k of nodes) if ($.call($.nInsert, parent, k, before)) lively = true;
   if (!quiet) note(parent, { type: "childList", addedNodes: nodeList(nodes), previousSibling: prev, nextSibling: before });
-  if (lively || registry.size) for (const k of nodes) arrive(k);
+  if (lively || defs.n) for (const k of nodes) arrive(k);
+  if (defs.formed) { for (const k of nodes) facesIn(k); formsMove(); }
   if (parent.localName === "script" && !of(parent).started && parent.isConnected) runScript(parent);
 };
-const insert = (parent, n, before) => {
+const insert = (parent, n, before) => defs.n ? reacting(() => insertNow(parent, n, before)) : insertNow(parent, n, before);
+const insertNow = (parent, n, before) => {
   check(parent, n, before, false);
   if (before === n) before = n.nextSibling;
   if ($.call($.nType, n) !== 11 || $.call($.nOwner, n) !== ($.call($.nType, parent) === 9 ? parent : $.call($.nOwner, parent))) adopt(n, parent);
   place(parent, n, before, false);
   return n;
 };
-const remove = (n, quiet) => {
+const remove = (n, quiet) => defs.n ? reacting(() => unlink(n, quiet)) : unlink(n, quiet);
+const unlink = (n, quiet) => {
   const parent = $.call($.nParent, n);
   if (parent === null) return;
   const prev = $.call($.nPrev, n), next = $.call($.nNext, n);
-  const joined = registry.size > 0 && n.isConnected;
+  const joined = defs.n > 0 && n.isConnected;
   if (ranged) rangeRemoved(n, parent);
   $.call($.nDetach, n);
   if (!quiet) note(parent, { type: "childList", removedNodes: nodeList([n]), previousSibling: prev, nextSibling: next });
   if (joined) for (const e of customIn(n)) react(e, "disconnectedCallback");
+  if (defs.formed) formsMove();
   if (focused !== null && !focused.isConnected) focused = null, $.focus(null);
 };
-const replaceAll = (parent, n) => {
+const replaceAll = (parent, n) => defs.n ? reacting(() => refill(parent, n)) : refill(parent, n);
+const refill = (parent, n) => {
   const old = $.call($.nKids, parent, false);
   if (old.length === 0 && n === null) return;
   const added = n === null ? [] : $.call($.nType, n) === 11 ? $.call($.nKids, n, false) : [n];
@@ -577,16 +627,19 @@ const replaceAll = (parent, n) => {
   if (n !== null) place(parent, n, null, true);
   if (old.length || added.length) note(parent, { type: "childList", addedNodes: nodeList(added), removedNodes: nodeList(old) });
 };
-const copy = (n, deep, doc) => {
+const copy = (n, deep, doc) => defs.n ? reacting(() => copyNow(n, deep, doc)) : copyNow(n, deep, doc);
+const copyNow = (n, deep, doc) => {
   if ($.call($.nType, n) === 11 && of(n).host) oops("NotSupportedError", "A shadow root can't be cloned.");
   const c = $.call($.nClone, n, deep);
   if (doc) $.call($.nSetOwner, c, doc);
   if (deep || $.call($.nType, n) === 1) {
     const from = [n, ...($.call($.nType, n) === 1 || deep ? $.call($.queryAll, n, "*") : [])], to = [c, ...$.call($.queryAll, c, "*")];
-    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (registry.size && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
+    if (deep || to.length === 1) for (let i = 0; i < to.length; i++) { const s = own.get(from[i]); if (s?.started) of(to[i]).started = true; if (s?.is) of(to[i]).is = s.is; if (s?.shadow && of(s.shadow).clonable) copyShadow(s.shadow, to[i]); if (defs.n && $.call($.nType, to[i]) === 1) queueUpgrade(to[i]); }
   }
   return c;
 };
+/** Clones a shadow root that allows it, along with what holds it. */
+const copyShadow = (r, to) => { const s = of(r), made = attachShadow(to, { mode: s.mode, delegatesFocus: s.delegates, clonable: true, serializable: s.serializable, slotAssignment: s.manual ? "manual" : "named" }, s.declared); for (const k of $.call($.nKids, r, false)) $.call($.nInsert, made, copyNow(k, true, docOf(to)), null); };
 /** Nodes and strings as one node. */
 const gather = (list, doc) => {
   const nodes = list.map((n) => $.isNode(n) ? n : $.nMake(3, str(n), "", false, doc));
@@ -632,7 +685,7 @@ const parentNode = {
     $.call($.nInsert, this, n, before);
     note(old, { type: "childList", removedNodes: nodeList([n]), previousSibling: prev, nextSibling: next });
     note(this, { type: "childList", addedNodes: nodeList([n]), previousSibling: last, nextSibling: before });
-    if (registry.size && n.isConnected) for (const e of customIn(n)) { if (of(e).custom?.calls.connectedMoveCallback) react(e, "connectedMoveCallback"); else { react(e, "disconnectedCallback"); react(e, "connectedCallback"); } }
+    if (defs.n && n.isConnected) for (const e of customIn(n)) { if (of(e).custom?.calls.connectedMoveCallback) react(e, "connectedMoveCallback"); else { react(e, "disconnectedCallback"); react(e, "connectedCallback"); } }
   },
   replaceChildren(...list) { const n = gather(list, docOf(this)); check(this, n, null, false); if (n.nodeType !== 11) adopt(n, this); replaceAll(this, n); },
   querySelector(q) { need(arguments, 1, "querySelector"); return select(this, $.query, q); },
@@ -672,7 +725,7 @@ class Text extends CharacterData {
     return n;
   }
   get wholeText() { let a = this; while (a.previousSibling?.nodeType === 3) a = a.previousSibling; let out = ""; for (; a && a.nodeType === 3; a = a.nextSibling) out += a.data; return out; }
-  get assignedSlot() { return null; }
+  get assignedSlot() { const l = shadowCount ? $.call($.slotOf, this) : null; return l && of($.call($.nRoot, l)).mode === "open" ? l : null; }
 }
 class CDATASection extends Text { constructor() { throw new TypeError("Illegal constructor"); } }
 class Comment extends CharacterData { constructor(data = "") { return Object.setPrototypeOf($.nMake(8, str(data), "", false, document), new.target.prototype); } }
@@ -764,10 +817,12 @@ const putAttr = (e, name, value, space, local) => {
   attrChanged(e, local ?? name, space ?? null, old, value);
 };
 const attrChanged = (e, name, space, old, value) => {
-  if (watchers.size) note(e, { type: "attributes", attributeName: name, attributeNamespace: space, oldValue: old });
+  if (watchers.size || shadowCount && (name === "slot" || name === "name")) note(e, { type: "attributes", attributeName: name, attributeNamespace: space, oldValue: old });
   const s = own.get(e);
+  if (defs.formed && space === null && /^(form|id|disabled)$/.test(name)) reacting(formsMove);
   if (s?.custom && s.custom.watched.includes(name)) react(e, "attributeChangedCallback", name, old, value, space);
   if (space !== null) return;
+  if (s?.refs?.[name]) delete s.refs[name];
   if (name === "src" || name === "srcset") { if (e.localName === "img") loadImage(e); else if (e.localName === "script" && old === null && e.isConnected) runScript(e); else if (e.localName === "iframe" && e.isConnected) loadFrame(e); }
   else if (name === "href" && e.localName === "link" && e.isConnected) loadLink(e);
   else if (name === "checked" && value !== null && e.type === "radio") quietRadios(e);
@@ -913,7 +968,7 @@ class Element extends Node {
   scrollIntoView(o = undefined) { reveal(this, isObj(o) ? o.block ?? "start" : o === false ? "end" : "start"); }
   get shadowRoot() { const r = own.get(this)?.shadow; return r && of(r).mode === "open" ? r : null; }
   attachShadow(init) { return attachShadow(this, init); }
-  get assignedSlot() { return null; }
+  get assignedSlot() { const l = shadowCount ? $.call($.slotOf, this) : null; return l && of($.call($.nRoot, l)).mode === "open" ? l : null; }
   requestFullscreen() { return Promise.reject(new TypeError("Full screen is not available")); }
   setPointerCapture() { } releasePointerCapture() { } hasPointerCapture() { return false; }
   animate(frames, options) { return animation(this, frames, options); }
@@ -979,7 +1034,7 @@ const markup = (context, text, whole = false) => {
     while (root.firstChild) insert(f, root.firstChild, null);
     return f;
   }
-  const f = $.call($.nParse, context, text); rootTemplates(whole); for (const s of $.call($.queryAll, f, "script")) of(s).started = true; return f; };
+  const f = $.call($.nParse, context, text, whole); if (whole) rootTemplates(); for (const s of $.call($.queryAll, f, "script")) of(s).started = true; return f; };
 const adjacent = (e, w, n) => {
   switch (w) {
     case "beforebegin": if (!e.parentNode) return null; insert(e.parentNode, n, e); break;
@@ -1013,7 +1068,7 @@ class ShadowRoot extends DocumentFragment {
   get host() { return of(this).host; }
   get mode() { return of(this).mode; }
   get delegatesFocus() { return !!of(this).delegates; }
-  get slotAssignment() { return "named"; } get clonable() { return !!of(this).clonable; } get serializable() { return !!of(this).serializable; }
+  get slotAssignment() { return of(this).manual ? "manual" : "named"; } get clonable() { return !!of(this).clonable; } get serializable() { return !!of(this).serializable; }
   setHTMLUnsafe(v) { replaceAll(this, markup(of(this).host, str(v), true)); } getHTML(o = undefined) { return htmlOf(this, o); }
   get innerHTML() { return $.call($.nInner, this); }
   set innerHTML(v) { replaceAll(this, markup(of(this).host, v === null ? "" : str(v))); }
@@ -1022,97 +1077,156 @@ class ShadowRoot extends DocumentFragment {
   get adoptedStyleSheets() { return of(this).adopted ??= []; }
   set adoptedStyleSheets(l) { of(this).adopted = [...l]; adoptedRoots.add(this); adopted(); }
   elementFromPoint(x, y) { return fromPoint(this, x, y); }
+  elementsFromPoint(x, y) { return pileAt(this, x, y); }
 }
+/** What defines an element, whether it has been upgraded or not. */
+const definitionFor = (e) => own.get(e)?.custom || own.get(e)?.early || (defs.n ? definitionOf(e) : undefined);
 const attachShadow = (e, init, declared = false) => {
   if (!isObj(init) || init.mode !== "open" && init.mode !== "closed") throw new TypeError("mode must be 'open' or 'closed'");
+  if (init.slotAssignment !== undefined && !/^(manual|named)$/.test(init.slotAssignment)) throw new TypeError("slotAssignment must be 'manual' or 'named'");
   const s = of(e);
+  if (definitionFor(e)?.bans.includes("shadow")) oops("NotSupportedError", "This element does without a shadow root.");
   if (s.shadow && of(s.shadow).declared && !declared && of(s.shadow).mode === init.mode) { of(s.shadow).declared = false; replaceAll(s.shadow, null); return s.shadow; }
   if (s.shadow) oops("NotSupportedError", "The element already has a shadow root.");
   if (e.namespaceURI !== HTML || !/-/.test(e.localName) && !/^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(e.localName)) oops("NotSupportedError", "This element can't have a shadow root.");
   const r = Object.setPrototypeOf($.nMake(11, "", "", false, e.ownerDocument), ShadowRoot.prototype);
-  Object.assign(of(r), { host: e, mode: init.mode, delegates: !!init.delegatesFocus, declared, clonable: !!init.clonable, serializable: !!init.serializable });
-  s.shadow = r;
-  $.call($.setShadow, e, r);
+  Object.assign(of(r), { host: e, mode: init.mode, manual: init.slotAssignment === "manual", delegates: !!init.delegatesFocus, declared, clonable: !!init.clonable, serializable: !!init.serializable });
+  s.shadow = r; of(r).forInternals = !!(s.custom || s.early);
+  shadowCount++;
+  $.call($.setShadow, e, r, init.slotAssignment === "manual");
   return r;
 };
 expose(ShadowRoot);
+handlers(ShadowRoot.prototype, ["slotchange"]);
 /** Turns the templates that say so into shadow roots, those parsed since the last time. */
-const rootTemplates = (wanted = true) => {
-  for (const t of $.declared()) {
-    if (!wanted) continue;
-    const e = $.call($.nParent, t), mode = lower(t.getAttribute("shadowrootmode"));
-    if (!e || $.call($.nType, e) !== 1 || !/^(open|closed)$/.test(mode)) continue;
-    let r; try { r = attachShadow(e, { mode, delegatesFocus: t.hasAttribute("shadowrootdelegatesfocus"), clonable: t.hasAttribute("shadowrootclonable"), serializable: t.hasAttribute("shadowrootserializable") }, true); } catch { continue; }
-    $.call($.nDetach, t);
-    replaceAll(r, $.call($.nContent, t));
+const rootTemplates = () => {
+  const l = $.declared();
+  for (let i = 0; i < l.length; i += 3) {
+    const t = l[i], r = Object.setPrototypeOf(l[i + 1], ShadowRoot.prototype), e = l[i + 2], has = (k) => t.hasAttribute("shadowroot" + k);
+    Object.assign(of(r), { host: e, mode: lower(t.getAttribute("shadowrootmode")), manual: lower(t.getAttribute("shadowrootslotassignment") ?? "") === "manual", delegates: has("delegatesfocus"), clonable: has("clonable"), serializable: has("serializable"), declared: true });
+    of(e).shadow = r;
+    shadowCount++;
   }
 };
 /** The markup inside a node, with the shadow roots asked for. */
 const htmlOf = (n, o = undefined) => {
   const all = !!o?.serializableShadowRoots, given = o?.shadowRoots ? [...o.shadowRoots] : [];
   if (!all && !given.length) return $.call($.nInner, n);
-  const put = (x) => { const c = $.call($.nClone, x, false); $.call($.nInsert, c, $.nMake(3, "\u0001", "", false, null), null); const [a, b] = $.call($.nOuter, c).split("\u0001"); return [a, b]; };
-  const inside = (x) => { let out = ""; const r = own.get(x)?.shadow; if (r && (of(r).serializable && all || given.includes(r))) out += `<template shadowrootmode="${of(r).mode}"${of(r).delegates ? ' shadowrootdelegatesfocus=""' : ""}${of(r).serializable ? ' shadowrootserializable=""' : ""}${of(r).clonable ? ' shadowrootclonable=""' : ""}>${inside(r)}</template>`; for (const k of $.call($.nKids, x, false)) { if (k.nodeType !== 1 || !$.call($.nKids, k, false).length && !own.get(k)?.shadow) out += $.call($.nOuter, k); else { const [a, b] = put(k); out += a + inside(k) + b; } } return out; };
+  const put = (x) => { const c = $.call($.nClone, x, false); $.call($.nInsert, c, $.nMake(3, "\u0001", "", false, null), null); return $.call($.nOuter, c).split("\u0001"); };
+  const inside = (x) => { let out = ""; const r = own.get(x)?.shadow; if (r && (of(r).serializable && all || given.includes(r))) out += `<template shadowrootmode="${of(r).mode}"${of(r).delegates ? ' shadowrootdelegatesfocus=""' : ""}${of(r).manual ? ' shadowrootslotassignment="manual"' : ""}${of(r).serializable ? ' shadowrootserializable=""' : ""}${of(r).clonable ? ' shadowrootclonable=""' : ""}>${inside(r)}</template>`; for (const k of $.call($.nKids, x, false)) { if (k.nodeType !== 1 || !$.call($.nKids, k, false).length && !own.get(k)?.shadow) out += $.call($.nOuter, k); else { const [a, b] = put(k); out += b === undefined ? a : a + inside(k) + b; } } return out; };
   return inside(n);
 };
 
 // Custom elements
 
-const registry = new Map(), byClass = new Map(), waiting = new Map();
-const react = (e, name, ...args) => { const f = own.get(e)?.custom?.calls[name]; if (f) guard(f, e, ...args); };
-const customIn = (n) => { const t = $.call($.nType, n), out = t === 1 && own.get(n)?.custom ? [n] : []; if (t === 1 || t === 11) for (const e of $.call($.queryAll, n, "*")) if (own.get(e)?.custom) out.push(e); return out; };
-const definitionOf = (e) => { const d = registry.get(own.get(e)?.is ?? e.getAttribute("is") ?? $.call($.nLocal, e)); return d && d.local === $.call($.nLocal, e) && e.namespaceURI === HTML ? d : undefined; };
-let making = null;
+/** How many elements have been defined, in all documents. */
+const defs = { n: 0, formed: 0 }, byClass = new Map(), faces = new Set();
+/** Elements with something to be told once the change that is being made is done. */
+let pile = null;
+const told = (e) => { const j = of(e).jobs; while (j && j.length) j.shift()(); };
+const reacting = (f) => {
+  if (defs.n === 0) return f();
+  const up = pile; pile = [];
+  try { return f(); } finally { const l = pile; pile = up; for (const e of l) told(e); }
+};
+const afterwards = (e, job) => { (of(e).jobs ??= []).push(job); if (pile) pile.push(e); else told(e); };
+const callOf = (e, name, args) => { const f = own.get(e)?.custom?.calls[name]; return f && (() => guard(f, e, ...args)); };
+const react = (e, name, ...args) => { const f = callOf(e, name, args); if (f) afterwards(e, f); };
+/** An element and everything below it, shadow trees included. */
+const deep = (n) => { if (!shadowCount) return $.call($.nType, n) === 1 ? [n, ...$.call($.queryAll, n, "*")] : [...$.call($.queryAll, n, "*")]; const out = []; const go = (n) => { if ($.call($.nType, n) === 1) out.push(n); const r = own.get(n)?.shadow; if (r) go(r); for (const k of $.call($.nKids, n, false)) go(k); }; go(n); return out; };
+const customIn = (n) => { const t = $.call($.nType, n); return t === 1 || t === 11 || t === 9 ? deep(n).filter((e) => own.get(e)?.custom) : []; };
+/** Which registry a document has: none if it isn't shown anywhere. */
+const registryOf = (d) => d === document ? of(customElements) : of(d).view ? of(of(d).view.customElements) : null;
+const findDefinition = (d, local, is) => { const r = registryOf(d)?.names; if (!r) return undefined; let f = r.get(local); if (f && f.local === local) return f; f = is ? r.get(is) : undefined; return f && f.local === local ? f : undefined; };
+const isOf = (e) => { const s = own.get(e); return s?.is !== undefined ? s.is : e.getAttribute("is"); };
+const definitionOf = (e) => e.namespaceURI === HTML ? findDefinition(docOf(e), $.call($.nLocal, e), isOf(e)) : undefined;
 const upgrade = (e) => {
-  const s = of(e);
-  if (s.custom || s.failed) return;
-  const d = definitionOf(e);
+  const s = of(e), d = s.custom || s.failed ? undefined : definitionOf(e);
   if (!d) return;
   s.custom = d;
+  const l = $.call($.aList, e), next = [];
+  for (let i = 0; i < l.length; i += 4) if (d.watched.includes(l[i + 2])) next.push(callOf(e, "attributeChangedCallback", [l[i + 2], null, l[i + 1], l[i + 3] || null]));
+  if (e.isConnected) next.push(callOf(e, "connectedCallback", []));
+  s.custom = undefined; s.failed = true;
+  d.made.push(e);
+  try {
+    if (d.bans.includes("shadow") && s.shadow) oops("NotSupportedError", "This element does without a shadow root.");
+    s.early = d;
+    if (Reflect.construct(d.c, []) !== e) throw new TypeError("The constructor answered another element");
+  } catch (x) { s.jobs = []; s.early = undefined; report(x); return; } finally { d.made.pop(); }
+  s.custom = d; s.failed = false; s.early = undefined;
   $.call($.flag, e, "defined", true);
-  const saved = making;
-  making = e;
-  try { const got = Reflect.construct(d.c, []); if (got !== e) throw new TypeError("The constructor answered another element"); } catch (x) { s.custom = undefined; s.failed = true; report(x); making = saved; return; }
-  making = saved;
-  const l = $.call($.aList, e);
-  for (let i = 0; i < l.length; i += 4) if (d.watched.includes(l[i + 2])) react(e, "attributeChangedCallback", l[i + 2], null, l[i + 1], l[i + 3]);
-  if (e.isConnected) { s.joined = true; react(e, "connectedCallback"); }
+  (s.jobs ??= []).unshift(...next.filter((f) => f));
+  if (d.formed) { faces.add(e); $.call($.flag, e, "formed", true); formsMove(); told(e); }
 };
-const queueUpgrade = (e) => { if (!of(e).custom && definitionOf(e)) upgrade(e); };
+const queueUpgrade = (e) => { const s = own.get(e); if (!s?.custom && !s?.failed && definitionOf(e)) afterwards(e, () => upgrade(e)); };
+/** Tells form-associated elements about their forms, and whether they are disabled. */
+const formsMove = () => {
+  for (const e of [...faces]) {
+    const s = of(e), f = formOf(e), off = disabledNow(e);
+    if (f !== (s.formOwner ?? null)) { s.formOwner = f; react(e, "formAssociatedCallback", f); }
+    if (off !== !!s.off) { s.off = off; react(e, "formDisabledCallback", off); }
+    if (!e.isConnected && $.call($.nParent, e) === null) faces.delete(e);
+  }
+};
+const facesIn = (n) => { if (defs.formed) { for (const e of customIn(n)) if (of(e).custom.formed) faces.add(e); } };
+const customName = (n) => /^[a-z][^A-Z\s\/>\0]*-[^A-Z\s\/>\0]*$/.test(n) && !/^(annotation-xml|color-profile|font-face|font-face-src|font-face-uri|font-face-format|font-face-name|missing-glyph)$/.test(n);
 class CustomElementRegistry {
-  constructor() { }
+  constructor() { Object.assign(of(this), { names: new Map(), classes: new Map(), waiting: new Map(), busy: false, doc: () => null }); }
   define(name, c, options = undefined) {
+    need(arguments, 2, "define");
+    const r = of(this);
     name = str(name);
     if (typeof c !== "function" || !$.isCtor(c)) throw new TypeError("The class is not a constructor");
-    if (!/^[a-z][^A-Z\s\/>\0]*-[^A-Z\s\/>\0]*$/.test(name) || /^(annotation-xml|color-profile|font-face|font-face-src|font-face-uri|font-face-format|font-face-name|missing-glyph)$/.test(name)) oops("SyntaxError", `'${name}' is not a valid custom element name.`);
-    if (registry.has(name)) oops("NotSupportedError", `'${name}' has already been defined.`);
-    if (byClass.has(c)) oops("NotSupportedError", "This class has already been used.");
-    const local = options?.extends === undefined ? name : str(options.extends);
-    const proto = c.prototype;
-    if (!isObj(proto)) throw new TypeError("The class has no prototype");
-    const calls = {};
-    for (const k of ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback", "connectedMoveCallback"]) { const f = proto[k]; if (f !== undefined) { if (typeof f !== "function") throw new TypeError(`${k} is not a function`); calls[k] = f; } }
-    const watched = calls.attributeChangedCallback && c.observedAttributes !== undefined ? Array.from(c.observedAttributes, str) : [];
-    for (const k of ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"]) if (typeof proto[k] === "function") calls[k] = proto[k];
-    const d = { name, local, c, calls, watched };
-    registry.set(name, d); byClass.set(c, d);
-    for (const e of $.call($.queryAll, document, local === name ? name : `${local}[is="${name}"]`)) upgrade(e);
-    waiting.get(name)?.ok(c);
-    waiting.delete(name);
+    if (!customName(name)) oops("SyntaxError", `'${name}' is not a valid custom element name.`);
+    if (r.names.has(name)) oops("NotSupportedError", `'${name}' has already been defined.`);
+    if (r.classes.has(c)) oops("NotSupportedError", "This class has already been used.");
+    const from = options?.extends, local = from === undefined || from === null ? name : str(from);
+    if (local !== name && (customName(local) || !tags[local] && !/^(abbr|address|article|aside|b|bdi|bdo|cite|code|dd|dfn|dt|em|figcaption|figure|footer|header|hgroup|i|kbd|main|mark|nav|noscript|rp|rt|ruby|s|samp|search|section|small|strong|sub|summary|sup|u|var|wbr)$/.test(local))) oops("NotSupportedError", `'${local}' can't be extended.`);
+    if (r.busy) oops("NotSupportedError", "An element is being defined already.");
+    r.busy = true;
+    const calls = {}, listed = (v) => v === undefined ? [] : Array.from(v, str);
+    let watched = [], bans, formed;
+    try {
+      const proto = c.prototype;
+      if (!isObj(proto)) throw new TypeError("The class has no prototype");
+      const take = (k) => { const f = proto[k]; if (f !== undefined) { if (typeof f !== "function") throw new TypeError(`${k} is not a function`); calls[k] = f; } };
+      for (const k of ["connectedCallback", "disconnectedCallback", "adoptedCallback", "connectedMoveCallback", "attributeChangedCallback"]) take(k);
+      if (calls.attributeChangedCallback) watched = listed(c.observedAttributes);
+      bans = listed(c.disabledFeatures);
+      formed = !!c.formAssociated;
+      if (formed) for (const k of ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"]) take(k);
+    } finally { r.busy = false; }
+    const d = { name, local, c, calls, watched, bans, formed, made: [], doc: r.doc };
+    r.names.set(name, d); r.classes.set(c, d); byClass.set(c, d);
+    defs.n++; if (formed) defs.formed++;
+    const doc = r.doc(), sel = local === name ? name : `${local}[is="${name}"]`;
+    if (doc) reacting(() => { for (const e of doc === document ? $.everywhere(sel) : deep(doc)) queueUpgrade(e); });
+    const w = r.waiting.get(name);
+    r.waiting.delete(name);
+    w?.ok(c);
   }
-  get(name) { return registry.get(str(name))?.c; }
-  getName(c) { return byClass.get(c)?.name ?? null; }
-  whenDefined(name) { name = str(name); const d = registry.get(name); if (d) return Promise.resolve(d.c); let w = waiting.get(name); if (!w) { w = {}; w.promise = new Promise((ok) => { w.ok = ok; }); waiting.set(name, w); } return w.promise; }
-  upgrade(root) { for (const e of [root, ...$.call($.queryAll, root, "*")]) if ($.call($.nType, e) === 1) queueUpgrade(e); }
+  get(name) { return of(this).names.get(str(name))?.c; }
+  getName(c) { if (typeof c !== "function") throw new TypeError("The class is not a constructor"); return of(this).classes.get(c)?.name ?? null; }
+  whenDefined(name) { name = str(name); const r = of(this); if (!customName(name)) return Promise.reject(new DOMException(`'${name}' is not a valid custom element name.`, "SyntaxError")); const d = r.names.get(name); if (d) return Promise.resolve(d.c); let w = r.waiting.get(name); if (!w) { w = {}; w.promise = new Promise((ok) => { w.ok = ok; }); r.waiting.set(name, w); } return w.promise; }
+  upgrade(root) { if (!$.isNode(root)) throw new TypeError("The argument is not a Node"); reacting(() => { for (const e of deep(root)) queueUpgrade(e); }); }
 }
 expose(CustomElementRegistry);
+/** Brings what a parser has made in a document to life. */
+const enliven = (d) => {
+  rootTemplates();
+  const r = defs.n ? registryOf(d)?.names : null;
+  if (!r?.size) return;
+  const sel = [...r.values()].map((d) => d.local === d.name ? d.name : `${d.local}[is="${d.name}"]`).join();
+  reacting(() => { for (const e of d === document ? $.everywhere(sel) : deep(d)) queueUpgrade(e); });
+};
 /** What happens once a node is in its new place. */
 const arrive = (n) => {
   const t = $.call($.nType, n);
   if (t !== 1 || !n.isConnected) return;
   for (const e of [n, ...$.call($.queryAll, n, "*")]) {
     const s = own.get(e);
-    if (registry.size) { if (s?.custom) react(e, "connectedCallback"); else queueUpgrade(e); }
+    if (defs.n) { if (s?.custom) react(e, "connectedCallback"); else queueUpgrade(e); }
     switch ($.call($.nLocal, e)) {
       case "script": if (!s?.started) runScript(e); break;
       case "link": loadLink(e); break;

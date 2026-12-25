@@ -47,6 +47,8 @@ pub struct Parser {
     pub tok: Tokenizer
     pub phase: Phase = .Initial
     pub scripting: bool = false
+    /// Whether templates may stand for shadow roots.
+    pub roots: bool = false
     priv back: Phase = .Initial
     priv templates: Vec<Phase> = []
     priv stack: Vec<u32> = []
@@ -75,6 +77,7 @@ pub fn Parser.new(input: [u8], scripting: bool) -> Parser {
 pub fn Parser.onto(root: u32, scripting: bool) -> Parser {
     let p = Parser.new([], scripting)
     p.root = root
+    p.roots = true
     p
 }
 
@@ -119,8 +122,9 @@ pub fn Parser.into_doc(move p: Parser) -> float.dom.Doc {
 }
 
 /// Parses another document into the same arena, answering its document node.
-pub fn parse_beside(mut doc: float.dom.Doc, input: [u8]) -> u32 {
+pub fn parse_beside(mut doc: float.dom.Doc, input: [u8], roots: bool) -> u32 {
     let p = Parser.new(input, false)
+    p.roots = roots
     p.doc = std.mem.replace(mut doc, float.dom.Doc.new())
     let quirks = p.doc.quirks
     let root = p.doc.add(float.dom.Node { kind: .Document })
@@ -135,8 +139,9 @@ pub fn parse_beside(mut doc: float.dom.Doc, input: [u8]) -> u32 {
 }
 
 /// Parses `input` as the children of `context` and answers a fragment node that holds them.
-pub fn parse_fragment(mut doc: float.dom.Doc, context: u32, input: [u8], scripting: bool) -> u32 {
+pub fn parse_fragment(mut doc: float.dom.Doc, context: u32, input: [u8], scripting: bool, roots: bool) -> u32 {
     let p = Parser.new(input, scripting)
+    p.roots = roots
     p.doc = std.mem.replace(mut doc, float.dom.Doc.new())
     let holder = p.doc.add(float.dom.Node { kind: .Fragment })
     let html_root = p.doc.element("html", .Html, [])
@@ -434,6 +439,36 @@ priv fn Parser.open_ns(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>, ns:
 
 priv fn Parser.open(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>) -> u32 {
     p.open_ns(name, attrs, .Html)
+}
+
+/// Starts a template that stands for the shadow root of the element around it, if it does.
+priv fn Parser.open_shadow(mut p: Parser, attrs: Vec<float.dom.Attr>) -> bool {
+    if !p.roots || p.stack.len() < 2 { return false }
+    let mode = ""
+    let hand = false
+    for a in attrs {
+        if a.name == "shadowrootmode" { mode = std.text.ascii_lower_str(a.value) }
+        if a.name == "shadowrootslotassignment" { hand = std.text.ascii_lower_str(a.value) == "manual" }
+    }
+    if mode != "open" && mode != "closed" { return false }
+    let host = p.top()
+    if !(p.doc.nodes[host].ns is .Html) || !can_host(p.doc.nodes[host].name) || p.doc.shadows.contains(host) { return false }
+    let id = p.doc.element("template", .Html, attrs.clone())
+    let root = p.doc.nodes[id].content
+    p.doc.shadows.insert(host, root)
+    p.doc.hosts.insert(root, host)
+    if hand { p.doc.by_hand.insert(root, true) }
+    p.doc.declared.push(id)
+    p.stack.push(id)
+    true
+}
+
+/// Whether an element by this name may have a shadow root.
+pub fn can_host(name: str) -> bool {
+    match name {
+        "article" | "aside" | "blockquote" | "body" | "div" | "footer" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "main" | "nav" | "p" | "section" | "span" => true,
+        _ => name.contains("-"),
+    }
 }
 
 priv fn Parser.open_void(mut p: Parser, name: str, attrs: Vec<float.dom.Attr>) {
@@ -911,7 +946,7 @@ priv fn Parser.in_head(mut p: Parser, tok: Token) {
                     return
                 },
                 "template" => {
-                    p.open(name, attrs)
+                    if !p.open_shadow(attrs) { p.open(name, attrs) }
                     p.active.push(float.dom.NIL)
                     p.phase = .InTemplate
                     p.templates.push(.InTemplate)
@@ -945,7 +980,6 @@ priv fn Parser.in_head(mut p: Parser, tok: Token) {
 priv fn Parser.end_template(mut p: Parser) {
     if !p.has_open("template") { return }
     p.imply_all_ends()
-    if p.top_is("template") && p.doc.has_attr(p.top(), "shadowrootmode") { let t = p.top(); p.doc.declared.push(t) }
     p.pop_through("template")
     p.clear_to_marker()
     if p.templates.len() > 0 { p.templates.truncate(p.templates.len() - 1) }

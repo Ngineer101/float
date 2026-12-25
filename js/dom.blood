@@ -98,6 +98,14 @@ pub enum Dom {
     ParserEnd
     SetFrame
     Declared
+    Everywhere
+    SetStates
+    SetPrefix
+    SlotOf
+    InSlot
+    MovedSlots
+    AssignIn
+    GiveSlot
     Bytes
     RandomBytes
     Cookie
@@ -185,17 +193,17 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("eParent", 0, .ParentElement), ("eFirst", 0, .FirstElement), ("eLast", 0, .LastElement), ("ePrev", 0, .PrevElement), ("eNext", 0, .NextElement),
         ("nRoot", 0, .Root), ("nOwner", 0, .Owner), ("nSetOwner", 1, .SetOwner), ("nInsert", 2, .Insert), ("nDetach", 0, .Detach), ("nContains", 1, .Contains), ("nOrder", 1, .Order),
         ("nText", 0, .Text), ("nKids", 1, .Kids), ("nMake", 5, .Make), ("aGet", 1, .AttrGet), ("aSet", 2, .AttrSet), ("aDel", 1, .AttrDel), ("aList", 0, .AttrList), ("aPut", 4, .AttrPut),
-        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 1, .Parse), ("parseDoc", 1, .ParseDoc), ("charset", 2, .Charset),
+        ("nClone", 1, .CloneNode), ("nContent", 0, .Content), ("nInner", 0, .Inner), ("nOuter", 0, .Outer), ("nParse", 2, .Parse), ("parseDoc", 3, .ParseDoc), ("charset", 2, .Charset),
         ("query", 1, .Query), ("queryAll", 1, .QueryAll), ("matches", 1, .Matches), ("closest", 1, .Closest), ("byId", 1, .ById), ("byTag", 2, .ByTag), ("byClass", 1, .ByClass),
         ("version", 0, .Version), ("rect", 0, .Rect), ("rects", 0, .Rects), ("vectorBox", 0, .VectorBox), ("vectorAt", 1, .VectorAt), ("metrics", 0, .Metrics), ("style", 1, .Style), ("pseudo", 2, .Pseudo), ("knows", 2, .Knows), ("decls", 1, .Decls),
         ("rules", 1, .Rules), ("setRules", 1, .SetRules), ("adopt", 2, .Adopt), ("scroll", 0, .Scroll), ("scrollTo", 2, .ScrollTo),
         ("value", 0, .Value), ("setValue", 1, .SetValue), ("checked", 0, .Checked), ("setChecked", 1, .SetChecked), ("focus", 1, .Focus), ("hover", 1, .Hover), ("at", 2, .At),
-        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared),
+        ("screen", 0, .Screen), ("media", 1, .Media), ("url", 2, .Url), ("urlWith", 3, .UrlWith), ("pack", 3, .Pack), ("ask", 6, .Ask), ("go", 6, .Go), ("run", 2, .Run), ("module", 2, .Module), ("importMap", 1, .ImportMap), ("pOpen", 1, .ParserOpen), ("pWrite", 1, .ParserWrite), ("pStep", 1, .ParserStep), ("pHold", 0, .ParserHold), ("pFree", 0, .ParserFree), ("pEnd", 0, .ParserEnd), ("setFrame", 2, .SetFrame), ("declared", 0, .Declared), ("everywhere", 1, .Everywhere), ("setStates", 1, .SetStates), ("nSetPrefix", 1, .SetPrefix), ("slotOf", 0, .SlotOf), ("inSlot", 0, .InSlot), ("movedSlots", 0, .MovedSlots), ("assignIn", 0, .AssignIn), ("giveSlot", 1, .GiveSlot),
         ("bytes", 1, .Bytes), ("randomBytes", 1, .RandomBytes), ("cookie", 1, .Cookie), ("pageUrl", 1, .Title),
         ("clock", 0, .Clock), ("jobs", 0, .Jobs), ("document", 0, .Document), ("base64", 1, .Base64), ("unbase64", 1, .Unbase64), ("digest", 2, .Digest), ("supports", 2, .Supports), ("quirks", 0, .Quirks),
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
-        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 1, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
+        ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
     ]
 }
 
@@ -435,7 +443,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                 for at in from..w.page.doc.nodes.len() { w.page.doc.nodes[at].owner = n }
                 return vm.wrap(mut w, n)
             }
-            let n = float.html.parse_beside(mut w.page.doc, text)
+            let n = float.html.parse_beside(mut w.page.doc, text, vm.arg(a, 2) is .Bool(true))
             w.page.touch(float.page.STYLE)
             return vm.wrap(mut w, n)
         },
@@ -461,9 +469,66 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for r in float.css.split_rules(text) { out.push(vm.str(r.clone())) }
             return vm.array(out)
         },
+        .SlotOf => { w.page.doc.assign(); return vm.wrap(mut w, w.page.doc.slots.lookup(id) ?? float.dom.NIL) },
+        .InSlot => {
+            w.page.doc.assign()
+            let out: Vec<Val> = []
+            for n in w.page.doc.slotted.lookup(id) ?? [] { out.push(vm.wrap(mut w, n)) }
+            return vm.array(out)
+        },
+        .AssignIn => { w.page.doc.assign_in(id); return .Undef },
+        .MovedSlots => {
+            w.page.doc.assign()
+            let out: Vec<Val> = []
+            for n in std.mem.take(mut w.page.doc.moved) { out.push(vm.wrap(mut w, n)) }
+            return vm.array(out)
+        },
+        .GiveSlot => {
+            let list: Vec<u32> = []
+            loop {
+                let n = vm.node_of(vm.arg(a, list.len()))
+                if n == float.dom.NIL { break }
+                list.push(n)
+            }
+            for slot in w.page.doc.given.keys() {
+                if slot != id && w.page.doc.given.lookup(slot) is .Some(l) { w.page.doc.given.insert(slot, [n for n in l if !list.contains(n)]) }
+            }
+            w.page.doc.given.insert(id, list)
+            w.changed()
+            w.page.touch(float.page.STYLE)
+            return .Undef
+        },
+        .SetStates => {
+            let text = vm.str_arg(a, 0)
+            w.page.doc.states.insert(id, [t.clone() for t in text.split("\0") if !t.is_empty()])
+            w.changed()
+            w.page.touch(float.page.STYLE)
+            return .Undef
+        },
+        .SetPrefix => { w.page.doc.nodes[id].prefix = vm.str_arg(a, 0); return .Undef },
+        .Everywhere => {
+            let text = vm.str_arg(a, 0)
+            let out: Vec<Val> = []
+            if float.css.parse_selectors(float.css.trimmed(float.css.tokenize(text)), [], false, false) is .Some(list) {
+                let at = w.page.doc.next_shown(float.dom.ROOT)
+                let found: Vec<u32> = []
+                while at != float.dom.NIL {
+                    if w.page.doc.nodes[at].kind is .Element && w.page.doc.nodes[at].owner == float.dom.ROOT && float.css.matches_any(list, w.page.doc, float.css.Scene {}, at) { found.push(at) }
+                    at = w.page.doc.next_shown(at)
+                }
+                for n in found { out.push(vm.wrap(mut w, n)) }
+            }
+            return vm.array(out)
+        },
         .Declared => {
             let out: Vec<Val> = []
-            for t in std.mem.take(mut w.page.doc.declared) { out.push(vm.wrap(mut w, t)) }
+            for t in std.mem.take(mut w.page.doc.declared) {
+                let root = w.page.doc.nodes[t].content
+                out.push(vm.wrap(mut w, t))
+                out.push(vm.wrap(mut w, root))
+                out.push(vm.wrap(mut w, w.page.doc.hosts.lookup(root) ?? float.dom.NIL))
+            }
+            if out.len() > 0 { w.page.touch(float.page.SHEETS) }
             return vm.array(out)
         },
         .Adopt => {
@@ -784,6 +849,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
                 "top" => mark(mut w.page.doc.on_top, id, on),
                 "defined" => mark(mut w.page.doc.defined, id, on),
                 "invalid" => mark(mut w.page.doc.invalid, id, on),
+                "formed" => mark(mut w.page.doc.formed, id, on),
                 "xml" => mark(mut w.page.doc.xmls, id, on),
                 "quirks" => { w.page.doc.nodes[id].data = if on { "BackCompat" } else { "" } },
                 _ => {},
@@ -815,7 +881,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         .Parse => {
             let text = vm.str_arg(a, 0)
             let owner = w.page.doc.nodes[id].owner
-            let n = float.html.parse_fragment(mut w.page.doc, id, text, true)
+            let n = float.html.parse_fragment(mut w.page.doc, id, text, true, vm.arg(a, 1) is .Bool(true))
             if owner != float.dom.ROOT { let at = n; while at != float.dom.NIL { w.page.doc.nodes[at].owner = owner; at = w.page.doc.next_in(at, n) } }
             w.page.touch(float.page.STYLE)
             vm.wrap(mut w, n)
@@ -942,6 +1008,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             let root = vm.node_of(v)
             w.page.doc.shadows.insert(id, root)
             w.page.doc.hosts.insert(root, id)
+            if vm.arg(a, 1) is .Bool(true) { w.page.doc.by_hand.insert(root, true) }
             w.changed()
             w.page.touch(float.page.SHEETS)
             .Undef

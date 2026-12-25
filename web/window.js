@@ -216,7 +216,9 @@ class FormData {
 }
 const entry = (v, name) => v instanceof Blob ? (v instanceof File && name === undefined ? v : new File([v], name ?? "blob", { type: v.type })) : str(v);
 pairs(FormData, (o) => of(o).list);
-const multipart = (data) => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r?\n/g, "%0D%0A"); for (const [k, v] of data) { out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
+/** Line ends as forms send them. */
+const crlf = (v) => typeof v === "string" ? v.replace(/\r\n?|\n/g, "\r\n") : v;
+const multipart = (data) => { const mark = "----FloatFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), out = [], q = (s) => s.replace(/"/g, "%22").replace(/\r?\n/g, "%0D%0A"); for (let [k, v] of data) { k = crlf(k); v = crlf(v); out.push(bytesOf(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"${typeof v === "string" ? "" : `; filename="${q(v.name)}"\r\nContent-Type: ${v.type || "application/octet-stream"}`}\r\n\r\n`), typeof v === "string" ? bytesOf(v) : new Uint8Array(of(v).bytes), bytesOf("\r\n")); } out.push(bytesOf(`--${mark}--\r\n`)); return [whole_(joinBytes(out)), mark]; };
 expose(TextEncoder, TextDecoder, Blob, File, FileList, FileReader, FormData);
 
 // Fetching
@@ -371,6 +373,7 @@ const frameDoc = (text, kind, url, view) => {
 };
 /** What a window has before any page script runs. */
 let builtins = [];
+const freshRegistry = (f) => { const r = new CustomElementRegistry(); of(r).doc = () => f.document; return r; };
 const frameOf = (e) => {
   if (!e.isConnected) return null;
   const s = of(e);
@@ -379,13 +382,14 @@ const frameOf = (e) => {
   const place = { get href() { return f.url; }, set href(v) { goFrame(e, v); }, assign(v) { goFrame(e, v); }, replace(v) { goFrame(e, v); }, reload() { goFrame(e, f.url); }, toString() { return f.url; } };
   ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash", "origin"].forEach((k) => Object.defineProperty(place, k, { get() { try { return new URL(f.url)[k]; } catch { return ""; } }, enumerable: true }));
   Object.defineProperties(w, Object.getOwnPropertyDescriptors({
-    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
+    get document() { return f.document; }, get location() { return place; }, set location(v) { goFrame(e, v); }, get parent() { return viewOf(e); }, get top() { return window; }, get frameElement() { return e; }, get customElements() { return of(w).registry; }, get self() { return w; }, get window() { return w; }, get frames() { return w; }, get length() { return 0; }, get name() { return e.name; }, get closed() { return !e.isConnected; }, opener: null,
     get innerWidth() { return e.clientWidth; }, get innerHeight() { return e.clientHeight; }, get scrollX() { return $.call($.scrolled, e)[0]; }, get scrollY() { return $.call($.scrolled, e)[1]; }, get pageXOffset() { return $.call($.scrolled, e)[0]; }, get pageYOffset() { return $.call($.scrolled, e)[1]; },
     getSelection() { return f.document.getSelection(); }, addEventListener(...a) { return EventTarget.prototype.addEventListener.apply(w, a); }, removeEventListener(...a) { return EventTarget.prototype.removeEventListener.apply(w, a); }, dispatchEvent(ev) { return EventTarget.prototype.dispatchEvent.call(w, ev); }, postMessage(data) { const copied = structuredClone(data); queueTask(() => dispatch(w, new MessageEvent("message", { data: copied, origin: location.origin, source: window }))); }, stop() { }, focus() { }, blur() { }, close() { }, scrollTo(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? a[1]; x = x.left ?? a[0]; } $.call($.scrollBox, e, +x || 0, +y || 0); const b = $.call($.scrolled, e); if (a[0] !== b[0] || a[1] !== b[1]) queueTask(() => { fire(f.document, "scroll", { bubbles: true }); }); }, scroll(x, y) { w.scrollTo(x, y); }, scrollBy(x = 0, y = 0) { const a = $.call($.scrolled, e); if (isObj(x)) { y = x.top ?? 0; x = x.left ?? 0; } w.scrollTo(a[0] + (+x || 0), a[1] + (+y || 0)); },
   }));
   for (const [k, d] of builtins) if (!(k in w)) { if (d.get) Object.defineProperty(w, k, { get: () => window[k], set(v) { Object.defineProperty(w, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true, enumerable: d.enumerable }); else $.hide(w, k, d.value, 5); }
   handlers(w, [...globalEvents, ...windowEvents]);
   of(w).frameOf = e;
+  of(w).registry = freshRegistry(f);
   f.document = frameDoc("<!doctype html><html><head></head><body></body></html>", "text/html", "about:blank", w);
   $.call($.flag, f.document, "quirks", true);
   $.call($.setFrame, e, f.document, document.URL);
@@ -396,6 +400,7 @@ const fillFrame = (e, text, kind, url, done, charset = "UTF-8") => {
   const f = frameOf(e);
   if (!f) return;
   of(f.document).view = null;
+  if (f.url !== "about:blank") of(f.window).registry = freshRegistry(f);
   f.url = url;
   const xml = /[\/+]xml\b/.test(kind), d = f.document = xml ? $.parseDoc(text, kind) : $.nMake(9, "", "", false, null), scripts = !e.sandbox?.length || e.sandbox.contains("allow-scripts");
   Object.assign(of(d), { url, view: f.window, kind: kind || "text/html", stage: "loading", charset });
@@ -610,6 +615,7 @@ Object.setPrototypeOf(Window.prototype, named);
 Object.setPrototypeOf(window, Window.prototype);
 handlers(window, [...globalEvents, ...windowEvents]);
 const customElements = new CustomElementRegistry();
+of(customElements).doc = () => document;
 const CSS = { escape(s) { return str(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-\uffff\w-]/g, (c, i) => c === "\0" ? "\ufffd" : c.length === 2 ? `-\\${c.charCodeAt(1).toString(16)} ` : /[\x01-\x1f\x7f\d]/.test(c) ? `\\${c.charCodeAt(0).toString(16)} ` : "\\" + c); }, supports(a, b = undefined) { if (b !== undefined) return (known.has(lower(str(a))) || str(a).startsWith("--")) && $.supports(str(a), str(b)); const m = /^\(?\s*([\w-]+)\s*:\s*([^)]*(?:\([^)]*\))?[^)]*)\)?$/.exec(str(a)); return m ? CSS.supports(m[1], m[2]) : false; }, registerProperty() { }, px: (v) => ({ value: v, unit: "px", toString: () => v + "px" }) };
 {
   const fixed = { document, history, navigator: Object.create(Navigator.prototype), screen, performance, crypto, customElements, CSS, console, localStorage: storage($.stored(true), () => $.store(true, [...of_(0)].flat())), sessionStorage: storage($.stored(false), () => $.store(false, [...of_(1)].flat())), indexedDB: undefined, visualViewport: null, external: {}, isSecureContext: location.protocol === "https:" || location.hostname === "localhost", origin: location.origin, crossOriginIsolated: false, clientInformation: null, name: "", status: "", closed: false, opener: null, length: 0, frameElement: null, devicePixelRatio: 1, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0, self: window, window, top: window, parent: window, frames: window, event: undefined };
@@ -643,7 +649,7 @@ const type = (e, text, how) => {
   e.setSelectionRange(a + text.length, a + text.length);
   fire(e, "input", { bubbles: true, composed: true, data: text || null, inputType: how }, InputEvent);
 };
-const focusables = () => $.call($.queryAll, document, "a[href], area[href], input, button, select, textarea, summary, [tabindex], iframe, [contenteditable]").filter((e) => canFocus(e) && e.tabIndex >= 0 && $.call($.metrics, e)[6]).map((e, i) => [e, e.tabIndex || Infinity, i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map((x) => x[0]);
+const focusables = () => tabScope([...$.call($.nKids, document, false)], focused);
 let asked = null, opened = null, chooser = null;
 let finding = { word: "", at: 0 };
 const hooks = {
@@ -656,7 +662,7 @@ const hooks = {
   src(e) { return e.src; }, isModule(e) { return scriptKind(e) === "module"; }, module(e) { return runModule(e, e.text); },
   run(e, ok, text, url) { const p = readerIn(document); if (p) p.blocked = null; during(document, () => { if (!ok) { fire(e, "error"); return; } execute(e, text, url); fire(e, "load"); }); },
   /** Brings what the parser has made to life. */
-  grown() { rootTemplates(); if (registry.size) for (const [name, d] of registry) for (const e of $.call($.queryAll, document, d.local === name ? name : `${d.local}[is="${name}"]`)) queueUpgrade(e); },
+  grown() { enliven(document); },
   parsed() { of(document).parser.over = true; $.call($.pEnd, document); settleIn(document); for (const e of $.call($.queryAll, document, "[autofocus]")) { setFocus(e); break; } },
   stage(s) { setStageOf(document, s); },
   ready() { fire(document, "DOMContentLoaded", { bubbles: true }); },
@@ -696,7 +702,7 @@ const hooks = {
     const init = { button, buttons: 1 << button, detail: mouse.count, pointerId: 1, pointerType: "mouse", isPrimary: true, ...held };
     point("pointerdown", t, x, y, init);
     if (!point("mousedown", t, x, y, init)) return;
-    let f = t; while (f && !canFocus(f)) f = above(f);
+    let f = t; while (f && !canFocus(f) && !(own.get(f)?.shadow && of(own.get(f).shadow).delegates && (holds(own.get(f).shadow, focused) || delegateOf(f)))) f = slotFor(f) ?? above(f);
     const l = t.closest?.("label")?.control;
     if (f || !l) setFocus(f ?? null, { preventScroll: true });
     if (button === 0 && t.closest) { const l = t.closest("select"); if (l && !l.multiple && !(l.size > 1) && !disabledNow(l)) opened = chooser = l; }
@@ -780,6 +786,8 @@ const hooks = {
   /** Where the `<select>` is that was just opened, which choice it has, and all of them. */
   menu() { const e = opened; opened = null; if (!e?.isConnected) return null; const r = rectOf(e); return [r.x, r.y, r.width, r.height, e.selectedIndex, ...optionsOf(e).map((o) => (o.disabled ? "\u0001" : "") + o.label)]; },
   choose(i) { const e = chooser, o = e && optionsOf(e)[i]; chooser = null; if (!o || o.disabled || e.selectedIndex === i) return; e.selectedIndex = i; fire(e, "input", { bubbles: true }); fire(e, "change", { bubbles: true }); },
+  /** Lets a test in the page use the mouse and the keys. */
+  automate(name) { Object.defineProperty(window, name, { value: hooks.input, configurable: true }); },
   title() { return document.title; }, icon() { return $.call($.query, document, "link[rel~=icon]")?.href ?? ""; },
 };
 builtins = Object.entries(Object.getOwnPropertyDescriptors(window));

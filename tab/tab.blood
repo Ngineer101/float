@@ -79,8 +79,16 @@ pub fn show(a: float.page.Answer, move how: Setting) -> Tab needs { float.page.W
         vm.world[0].page.doc.xmls.insert(float.dom.ROOT)
         xml = std.mem.take(mut markup)
     }
-    vm.world[0].parsers.push((float.dom.ROOT, float.html.Parser.new(markup, true)))
+    let parser = float.html.Parser.new(markup, true)
+    parser.roots = true
+    vm.world[0].parsers.push((float.dom.ROOT, move parser))
     Tab { vm: move vm, hooks, xml }
+}
+
+/// Gives the page a function by this name that acts as the mouse and the keys, for tests.
+pub fn Tab.automate(mut t: Tab, name: str) needs { float.page.Web } {
+    let v = t.vm.str(name.clone())
+    let _ = t.call("automate", [v])
 }
 
 fn Tab.call(mut t: Tab, name: str, args: Vec<float.js.Val>) -> float.js.Val needs { float.page.Web } {

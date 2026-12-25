@@ -33,7 +33,7 @@ const drive = (d) => {
   const p = readerIn(d);
   while (p && of(d).parser === p && !p.over && !p.blocked) {
     const last = p.closed && !p.held, e = $.call($.pStep, d, last);
-    if (d === document) hooks.grown(); else rootTemplates();
+    enliven(d);
     if (!e) { if (last && of(d).parser === p) finishReading(d, p); return; }
     reach(d, e);
   }

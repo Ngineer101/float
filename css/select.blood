@@ -72,6 +72,8 @@ pub enum Simple {
     Slotted(Vec<Selector>)
     /// A named part in the shadow tree of the element that the rest is about.
     Part(Vec<str>)
+    /// Something a custom element says about itself.
+    InState(str)
 }
 
 /// One compound selector and how it joins the one before it.
@@ -361,7 +363,8 @@ priv fn func_pseudo(name: str, args: Vec<Tok>, parent: Vec<Selector>) -> Simple 
             let .Some(list) = parse_selectors(args, none, false, false) else { fail Bad {} }
             .Host { list: move list, plain: false, around: name == "host-context" }
         },
-        "state" | "active-view-transition-type" => .State(.Never),
+        "state" => { if args.len() == 1 && args[0] is .Ident(n) { .InState(n.clone()) } else { fail Bad {} } },
+        "active-view-transition-type" => .State(.Never),
         _ => fail Bad {},
     }
 }
@@ -411,6 +414,7 @@ priv fn weigh(steps: Vec<Step>) -> u64 {
                 .Host { list, .. } => 0x100 + heaviest(list),
                 .Slotted(l) => 1 + heaviest(l),
                 .Part => 1,
+                .InState => 0x100,
             }
         }
     }
@@ -606,6 +610,7 @@ priv fn matches_simple(p: Simple, d: float.dom.Doc, scene: Scene, id: u32) -> bo
         },
         // Whoever looks for these has compared them already.
         .Slotted | .Part => true,
+        .InState(name) => if d.states.get_view(id) is .Some(l) { l.contains(name) } else { false },
     }
 }
 
@@ -651,10 +656,10 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
         .Never => false,
         .Scope => if scene.scope == float.dom.NIL { in_state(.Root, d, scene, id) } else { scene.scope == id },
         .FocusWithin => d.within(scene.focus, id),
-        .Focus => scene.focus == id,
+        .Focus => scene.focus == id || d.is_host_of(id, scene.focus),
         .Checked => (name == "input" || name == "option") && d.is_checked(id),
-        .Disabled => is_control(name) && d.is_disabled(id),
-        .Enabled => is_control(name) && !d.is_disabled(id),
+        .Disabled => (is_control(name) || d.formed.contains(id)) && d.is_disabled(id),
+        .Enabled => (is_control(name) || d.formed.contains(id)) && !d.is_disabled(id),
         .Editable => {
             if name == "input" || name == "textarea" {
                 if d.has_attr(id, "readonly") || d.is_disabled(id) { return false }
@@ -672,9 +677,9 @@ priv fn in_state(s: State, d: float.dom.Doc, scene: Scene, id: u32) -> bool {
         .Default => (name == "option" && d.has_attr(id, "selected")) || (name == "input" && d.has_attr(id, "checked")),
         .Modal => d.on_top.contains(id) && name == "dialog",
         .Popped => d.on_top.contains(id) && d.has_attr(id, "popover"),
-        .Invalid => is_control(name) && name != "option" && name != "optgroup" && d.is_invalid(id),
-        .Valid => is_control(name) && name != "option" && name != "optgroup" && !d.is_invalid(id),
-        .Defined => !name.contains("-") || d.defined.contains(id),
+        .Invalid => (is_control(name) || d.formed.contains(id)) && name != "option" && name != "optgroup" && d.is_invalid(id),
+        .Valid => (is_control(name) || d.formed.contains(id)) && name != "option" && name != "optgroup" && !d.is_invalid(id),
+        .Defined => d.defined.contains(id) || !(d.nodes[id].ns is .Html) || !(name.contains("-") || d.has_attr(id, "is")),
         .Empty => {
             let kid = d.nodes[id].first
             while kid != float.dom.NIL {

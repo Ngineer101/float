@@ -3,6 +3,36 @@
 namespace float.tools.wpt
 
 const REPORT: str = r##"setup({ output: false }); add_completion_callback((tests, status) => { console.log("\u0001" + JSON.stringify([status.status, status.message ?? "", tests.map((t) => [t.status, t.name, t.message ?? ""])])); });"##
+/// Clicks and types for the tests that ask for it.
+const DRIVER: str = r##"
+(() => {
+  const input = top.__input ?? window.__input, wait = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+  const named = { "\uE003": "Backspace", "\uE004": "Tab", "\uE006": "Enter", "\uE007": "Enter", "\uE008": "Shift", "\uE009": "Control", "\uE00A": "Alt", "\uE00C": "Escape", "\uE00D": " ", "\uE00E": "PageUp", "\uE00F": "PageDown", "\uE010": "End", "\uE011": "Home", "\uE012": "ArrowLeft", "\uE013": "ArrowUp", "\uE014": "ArrowRight", "\uE015": "ArrowDown", "\uE017": "Delete", "\uE03D": "Meta", "\uE050": "Shift", "\uE051": "Control", "\uE052": "Alt" };
+  const bit = { Shift: 1, Control: 4, Alt: 8, Meta: 64 };
+  let bits = 0, at = [0, 0], buttons = 0;
+  const codeOf = (k) => /^[a-z]$/i.test(k) ? "Key" + k.toUpperCase() : /^\d$/.test(k) ? "Digit" + k : k === " " ? "Space" : { Shift: "ShiftLeft", Control: "ControlLeft", Alt: "AltLeft", Meta: "MetaLeft" }[k] ?? k;
+  const down = (c) => { const k = named[c] ?? c; bits |= bit[k] ?? 0; input("key", [bits, 0, k, codeOf(k), k === "Enter" ? "\r" : k.length === 1 ? k : ""]); };
+  const up = (c) => { const k = named[c] ?? c; bits &= ~(bit[k] ?? 0); input("keyUp", [bits, 0, k, codeOf(k)]); };
+  const place = (e, x, y) => { const r = e.getClientRects()[0] ?? e.getBoundingClientRect(); let u = r.x + r.width / 2 + x, v = r.y + r.height / 2 + y; for (let f = e.ownerDocument.defaultView?.frameElement; f; f = f.ownerDocument.defaultView?.frameElement) { const q = f.getBoundingClientRect(); u += q.x + f.clientLeft; v += q.y + f.clientTop; } return [u, v]; };
+  const step = (kind, a) => {
+    if (kind === "key") { if (a.type === "keyDown") down(a.value); else if (a.type === "keyUp") up(a.value); return; }
+    if (kind === "wheel") { if (a.type === "scroll") { const p = typeof a.origin === "object" ? place(a.origin, a.x, a.y) : [a.x, a.y]; input("wheel", [p[0], p[1], a.deltaX, a.deltaY, bits]); } return; }
+    if (a.type === "pointerMove") { at = typeof a.origin === "object" ? place(a.origin, a.x, a.y) : a.origin === "pointer" ? [at[0] + a.x, at[1] + a.y] : [a.x, a.y]; input("move", [at[0], at[1], buttons, bits]); }
+    else if (a.type === "pointerDown") { buttons |= 1 << a.button; input("down", [at[0], at[1], a.button, bits]); }
+    else if (a.type === "pointerUp") { buttons &= ~(1 << a.button); input("up", [at[0], at[1], a.button, bits]); }
+  };
+  Object.assign(window.test_driver_internal, {
+    in_automation: true,
+    async click(e, p) { await wait(); at = [p.x, p.y]; for (let f = e.ownerDocument.defaultView?.frameElement; f; f = f.ownerDocument.defaultView?.frameElement) { const q = f.getBoundingClientRect(); at[0] += q.x + f.clientLeft; at[1] += q.y + f.clientTop; } input("move", [...at, 0, bits]); input("down", [...at, 0, bits]); input("up", [...at, 0, bits]); await wait(); },
+    async send_keys(e, keys) { await wait(); if (e.ownerDocument.activeElement !== e) e.focus(); for (const c of keys) { down(c); if (!bit[named[c]]) up(c); } for (const k of ["\uE008", "\uE009", "\uE00A", "\uE03D"]) if (bits & bit[named[k]]) up(k); await wait(); },
+    async action_sequence(list) {
+      await wait();
+      const most = Math.max(0, ...list.map((l) => l.actions.length));
+      for (let i = 0; i < most; i++) { let ms = 0; for (const l of list) { const a = l.actions[i]; if (!a) continue; ms = Math.max(ms, a.duration ?? 0); if (a.type !== "pause") step(l.type, a); } await wait(ms); }
+    },
+  });
+})();
+"##
 const SITE: str = "http://web-platform.test:8000"
 
 /// Serves the tests' folder the way their own server does, as far as that takes no code.
@@ -18,6 +48,7 @@ fn serve(url: str) -> float.page.Answer needs { std.sys.Fs, std.sys.Env } {
     let root = std.sys.Env.var("WPT_ROOT") ?? "."
     let path = float.url.decode(u.path)
     if path == "/resources/testharnessreport.js" { return float.page.Answer { url: url.clone(), kind: "text/javascript", body: bytes(REPORT) } }
+    if path == "/resources/testdriver-vendor.js" { return float.page.Answer { url: url.clone(), kind: "text/javascript", body: bytes(DRIVER) } }
     if path.contains("/../") { return missing(url) }
     for end in [".any.html", ".window.html"] {
         if !path.ends_with(end) { continue }
@@ -74,6 +105,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             if i % shards != shard || i < first { continue }
             print("> $i $path")
             let tab = float.tab.open(float.page.Ask { url: "$SITE/$path" }, float.tab.Setting { screen: float.css.Screen { width: 800.0, height: 600.0 }, faces: float.paint.Faces.fixed(), sampling: loud })
+            tab.automate("__input")
             tab.settle(12000.0)
             if loud { print(tab.vm.hot_spots()) }
             let told = false

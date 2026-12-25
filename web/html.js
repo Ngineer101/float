@@ -163,10 +163,19 @@ const startOf = (d) => { if (d === document) return [0, 0]; const [x, y] = origi
 class HTMLElement extends Element {
   constructor() {
     const d = byClass.get(new.target);
-    if (!d) throw new TypeError("Illegal constructor");
-    if (making) { const e = making; if (of(e).used) throw new TypeError("This element is already made"); of(e).used = true; return Object.setPrototypeOf(e, new.target.prototype); }
-    const e = Object.setPrototypeOf($.nMake(1, d.local, HTML, false, document), new.target.prototype);
+    if (!d || new.target === HTMLElement) throw new TypeError("Illegal constructor");
+    let proto = new.target.prototype;
+    if (!isObj(proto)) proto = HTMLElement.prototype;
+    if (d.made.length) {
+      const e = d.made[d.made.length - 1];
+      if (e === null) throw new TypeError("This element is already made");
+      d.made[d.made.length - 1] = null;
+      return Object.setPrototypeOf(e, proto);
+    }
+    const e = Object.setPrototypeOf($.nMake(1, d.local, HTML, false, d.doc() ?? document), proto);
     of(e).custom = d;
+    $.call($.flag, e, "defined", true);
+    if (d.formed) { faces.add(e); $.call($.flag, e, "formed", true); }
     if (d.local !== d.name) of(e).is = d.name;
     return e;
   }
@@ -175,8 +184,8 @@ class HTMLElement extends Element {
   set innerText(v) { const f = document.createDocumentFragment(); str(v === null ? "" : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) f.append(document.createElement("br")); if (line) f.append(line); }); replaceAll(this, f); }
   get outerText() { return this.innerText; }
   get offsetParent() { const m = $.call($.metrics, this); return this === document.body || this === document.documentElement || !m[6] || $.call($.style, this, "position") === "fixed" ? null : m[7]; }
-  get offsetTop() { const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[1] - $.call($.rects, p)[1] - $.call($.metrics, p)[0] : r[1] - startOf(d)[1]); }
-  get offsetLeft() { const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[0] - $.call($.rects, p)[0] - $.call($.metrics, p)[1] : r[0] - startOf(d)[0]); }
+  get offsetTop() { if (this === docOf(this).body) return 0; const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[1] - $.call($.rects, p)[1] - $.call($.metrics, p)[0] : r[1] - startOf(d)[1]); }
+  get offsetLeft() { if (this === docOf(this).body) return 0; const p = this.offsetParent, r = $.call($.rects, this), d = docOf(this); return Math.round(p && p !== d.body ? r[0] - $.call($.rects, p)[0] - $.call($.metrics, p)[1] : r[0] - startOf(d)[0]); }
   get offsetWidth() { return Math.round($.call($.rects, this)[2]); }
   get offsetHeight() { return Math.round($.call($.rects, this)[3]); }
   get hidden() { return this.hasAttribute("hidden"); }
@@ -195,7 +204,16 @@ class HTMLElement extends Element {
   click() { if (this.disabled) return; dispatch(this, new PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: window })); }
   focus(o = undefined) { setFocus(this, o); }
   blur() { if (focused === this) setFocus(null); }
-  attachInternals() { return new ElementInternals(own, this); }
+  attachInternals() {
+    const s = of(this);
+    if (isOf(this) !== null && !customName(this.localName)) oops("NotSupportedError", "Only autonomous custom elements have internals.");
+    const d = definitionFor(this);
+    if (!d || d.local !== d.name) oops("NotSupportedError", "This is not a custom element.");
+    if (d.bans.includes("internals")) oops("NotSupportedError", "This element does without internals.");
+    if (s.internals) oops("NotSupportedError", "The internals have been taken already.");
+    if (!s.custom && !s.early) oops("NotSupportedError", "The element has not been made yet.");
+    return s.internals = new ElementInternals(own, this);
+  }
   get popover() { const v = this.getAttribute("popover"); return v === null ? null : v === "" || lower(v) === "auto" ? "auto" : lower(v) === "hint" ? "hint" : "manual"; }
   set popover(v) { if (v === null || v === undefined) this.removeAttribute("popover"); else this.setAttribute("popover", v); }
   showPopover() {
@@ -221,19 +239,49 @@ class HTMLElement extends Element {
 mix(HTMLElement, inlineStyle);
 const popped = [];
 handlers(HTMLElement.prototype, globalEvents);
+/** The names that `:state()` looks for. */
+class CustomStateSet {
+  constructor(key, e) { if (key !== own) throw new TypeError("Illegal constructor"); Object.assign(of(this), { e, set: new Set() }); }
+  get size() { return of(this).set.size; }
+  has(v) { return of(this).set.has(str(v)); }
+  add(v) { const s = of(this); s.set.add(str(v)); $.call($.setStates, s.e, [...s.set].join("\0")); return this; }
+  delete(v) { const s = of(this), had = s.set.delete(str(v)); $.call($.setStates, s.e, [...s.set].join("\0")); return had; }
+  clear() { const s = of(this); s.set.clear(); $.call($.setStates, s.e, ""); }
+  forEach(f, self = undefined) { for (const v of of(this).set) Reflect.apply(f, self, [v, v, this]); }
+  keys() { return of(this).set.values(); } entries() { return of(this).set.entries(); }
+}
+$.hide(CustomStateSet.prototype, "values", CustomStateSet.prototype.keys, 5); $.hide(CustomStateSet.prototype, Symbol.iterator, CustomStateSet.prototype.keys, 5);
+/** The element behind internals, which has to be one for forms. */
+const faceOf = (i) => { const e = of(i).e; if (!definitionFor(e)?.formed) oops("NotSupportedError", "The element is not associated with forms."); return e; };
+const validityNames = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
 class ElementInternals {
   constructor(key, e) { if (key !== own) throw new TypeError("Illegal constructor"); of(this).e = e; }
-  get shadowRoot() { return of(of(this).e).shadow ?? null; }
-  get form() { return formOf(of(this).e); }
-  setFormValue(v) { of(of(this).e).formValue = v; }
-  setValidity(flags = {}, message = "") { of(of(this).e).custom_ = Object.values(flags).some((x) => x) ? message : ""; }
-  get validity() { return validity(of(this).e); }
-  get validationMessage() { return of(of(this).e).custom_ ?? ""; }
-  get willValidate() { return true; }
-  checkValidity() { return !this.validationMessage; }
-  reportValidity() { return !this.validationMessage; }
-  get states() { return of(this).states ??= new Set(); }
+  get shadowRoot() { const r = of(of(this).e).shadow; return r && (of(r).forInternals || of(r).declared) ? r : null; }
+  get form() { return formOf(faceOf(this)); }
+  setFormValue(v, state = undefined) { need(arguments, 1, "setFormValue"); const s = of(faceOf(this)); s.formValue = v instanceof FormData ? Object.assign(Object.create(FormData.prototype), {}) && ((c) => { for (const p of v) c.append(...p); return c; })(new FormData()) : v === null || v === undefined || v instanceof Blob ? v : str(v); }
+  setValidity(flags = {}, message = "", anchor = undefined) {
+    need(arguments, 1, "setValidity");
+    const e = faceOf(this), on = {};
+    let any = false;
+    for (const k of validityNames) if (flags?.[k]) { on[k] = true; any = true; }
+    message = str(message);
+    if (any && message === "") throw new TypeError("What is wrong needs a message.");
+    if (anchor !== undefined && !(anchor instanceof HTMLElement)) throw new TypeError("The anchor is not an element.");
+    Object.assign(of(e), { flags: on, custom_: any ? message.replace(/\r\n?/g, "\n") : "" });
+    $.call($.flag, e, "invalid", any);
+    if (anchor !== undefined && (anchor === e || !holds(e, anchor) && !deep(e).includes(anchor))) oops("NotFoundError", "The anchor is not in the element.");
+  }
+  get validity() { return validityOf(this); }
+  get validationMessage() { return of(faceOf(this)).custom_ ?? ""; }
+  get willValidate() { const e = faceOf(this); return !disabledNow(e) && !e.hasAttribute("readonly") && !e.closest("datalist"); }
+  checkValidity() { return checkFace(faceOf(this)); }
+  reportValidity() { return checkFace(faceOf(this)); }
+  get labels() { return labelsOf(faceOf(this)); }
+  get states() { return of(this).states ??= new CustomStateSet(own, of(this).e); }
 }
+const checkFace = (e) => { const i = of(e).internals; if (!i || !i.willValidate || validityOf(i).valid) return true; fire(e, "invalid", { cancelable: true }); return false; };
+const validityOf = (i) => { const e = faceOf(i), r = of(i).validity ??= Object.create(ValidityState.prototype), on = of(e).flags ?? {}; for (const k of validityNames) r[k] = !!on[k]; r.valid = !Object.keys(on).length; return r; };
+const labelsOf = (e) => nodeList(e.id || e.closest("label") ? [...$.call($.queryAll, e.getRootNode(), "label")].filter((l) => l.control === e) : []);
 /** The text of an element as it looks, roughly. */
 const shownText = (e) => {
   let out = "";
@@ -267,10 +315,27 @@ const reflect = (c, kinds) => {
   each(kinds.tokens, (a) => ({ get() { return tokens(this, a); }, set(v) { this.setAttribute(a, v); } }));
 };
 reflect(HTMLElement, { text: "title lang dir accessKey nonce enterKeyHint inputMode popover autocapitalize", flag: "autofocus inert" });
-for (const k of ["role", "ariaLabel=aria-label", "ariaHidden=aria-hidden", "ariaExpanded=aria-expanded", "ariaChecked=aria-checked", "ariaDisabled=aria-disabled", "ariaSelected=aria-selected", "ariaPressed=aria-pressed", "ariaCurrent=aria-current", "ariaLive=aria-live", "ariaValueNow=aria-valuenow", "ariaValueMin=aria-valuemin", "ariaValueMax=aria-valuemax", "ariaValueText=aria-valuetext", "ariaModal=aria-modal", "ariaHasPopup=aria-haspopup", "ariaOrientation=aria-orientation", "ariaRoleDescription=aria-roledescription", "ariaDescription=aria-description", "ariaBusy=aria-busy", "ariaAtomic=aria-atomic", "ariaLevel=aria-level", "ariaReadOnly=aria-readonly", "ariaRequired=aria-required", "ariaInvalid=aria-invalid"]) {
-  const [p, a = p] = k.split("=");
+for (const p of "role ariaAtomic ariaAutoComplete ariaBrailleLabel ariaBrailleRoleDescription ariaBusy ariaChecked ariaColCount ariaColIndex ariaColIndexText ariaColSpan ariaCurrent ariaDescription ariaDisabled ariaExpanded ariaHasPopup ariaHidden ariaInvalid ariaKeyShortcuts ariaLabel ariaLevel ariaLive ariaModal ariaMultiLine ariaMultiSelectable ariaOrientation ariaPlaceholder ariaPosInSet ariaPressed ariaReadOnly ariaRelevant ariaRequired ariaRoleDescription ariaRowCount ariaRowIndex ariaRowIndexText ariaRowSpan ariaSelected ariaSetSize ariaSort ariaValueMax ariaValueMin ariaValueNow ariaValueText".split(" ")) {
+  const a = p === "role" ? p : "aria-" + lower(p.slice(4));
   Object.defineProperty(Element.prototype, p, { get() { return $.call($.aGet, this, a); }, set(v) { if (v === null || v === undefined) this.removeAttribute(a); else this.setAttribute(a, v); }, enumerable: true, configurable: true });
+  Object.defineProperty(ElementInternals.prototype, p, { get() { return of(this).aria?.[p] ?? null; }, set(v) { (of(this).aria ??= {})[p] = v === null || v === undefined ? null : str(v); }, enumerable: true, configurable: true });
 }
+/** Whether `e` may be named from `from`: it has to be in the same tree or in one around it. */
+const inReach = (from, e) => holds($.call($.nRoot, e), from);
+for (const p of "ariaActiveDescendantElement ariaControlsElements ariaDescribedByElements ariaDetailsElements ariaErrorMessageElements ariaFlowToElements ariaLabelledByElements ariaOwnsElements".split(" ")) {
+  const many = p.endsWith("s"), a = "aria-" + lower(p.slice(4).replace(/Elements?$/, ""));
+  const list = (v) => { const l = [...v]; for (const e of l) if (!(e instanceof Element)) throw new TypeError("The list holds something other than elements"); return l; };
+  const one = (v) => { if (!(v instanceof Element)) throw new TypeError("The value is not an Element"); return [v]; };
+  const steady = (s, l) => { const k = (s.lists ??= {})[p]; return k && k.length === l.length && k.every((x, i) => x === l[i]) ? k : s.lists[p] = Object.freeze(l); };
+  Object.defineProperty(Element.prototype, p, { get() {
+    const s = of(this), text = $.call($.aGet, this, a), named = s.refs?.[a];
+    if (text === null) return null;
+    const root = this.getRootNode(), l = named ? named.filter((e) => inReach(this, e)) : (many ? text.split(/[\t\n\f\r ]+/) : [text]).map((id) => id ? $.call($.byId, root, id) : null).filter((e) => e);
+    return many ? steady(s, l) : l[0] ?? null;
+  }, set(v) { if (v === null || v === undefined) { this.removeAttribute(a); return; } const l = many ? list(v) : one(v); this.setAttribute(a, ""); (of(this).refs ??= {})[a] = l; }, enumerable: true, configurable: true });
+  Object.defineProperty(ElementInternals.prototype, p, { get() { const s = of(this), l = s.aria?.[p]; if (!l) return null; const seen = l.filter((e) => inReach(s.e, e)); return many ? steady(s, seen) : seen[0] ?? null; }, set(v) { (of(this).aria ??= {})[p] = v === null || v === undefined ? null : many ? list(v) : one(v); }, enumerable: true, configurable: true });
+}
+expose(ElementInternals, CustomStateSet);
 
 /** `href` taken apart, for links. */
 const linkParts = {
@@ -369,12 +434,20 @@ element("script", class HTMLScriptElement extends HTMLElement {
   get async() { return this.hasAttribute("async") || of(this).loose === true; } set async(v) { of(this).loose = false; this.toggleAttribute("async", !!v); }
   static supports(type) { return type === "classic" || type === "module" || type === "importmap"; }
 }, { link: "src", text: "type charset crossOrigin integrity referrerPolicy event htmlFor=for", flag: "defer noModule" });
-element("template", class HTMLTemplateElement extends HTMLElement { get content() { return $.call($.nContent, this); } });
+element("template", class HTMLTemplateElement extends HTMLElement {
+  get content() { return $.call($.nContent, this); }
+  get shadowRootMode() { const v = lower(this.getAttribute("shadowrootmode") ?? ""); return v === "open" || v === "closed" ? v : ""; } set shadowRootMode(v) { this.setAttribute("shadowrootmode", v); }
+  get shadowRootSlotAssignment() { return lower(this.getAttribute("shadowrootslotassignment") ?? "") === "manual" ? "manual" : "named"; } set shadowRootSlotAssignment(v) { this.setAttribute("shadowrootslotassignment", v); }
+}, { flag: "shadowRootDelegatesFocus shadowRootClonable shadowRootSerializable" });
 element("slot", class HTMLSlotElement extends HTMLElement {
-  assignedNodes(o = undefined) { const l = slotted(this); return l.length || !o?.flatten ? l : $.call($.nKids, this, false); }
+  assignedNodes(o = undefined) { return o?.flatten ? flatSlot(this) : [...$.call($.inSlot, this)]; }
   assignedElements(o = undefined) { return this.assignedNodes(o).filter((n) => n.nodeType === 1); }
+  assign(...l) {
+    for (const n of l) if (!$.isNode(n) || n.nodeType !== 1 && n.nodeType !== 3 && n.nodeType !== 4) throw new TypeError("Only elements and text can go in a slot");
+    $.call($.giveSlot, this, ...new Set(l)); slotsMove(this, false);
+  }
 }, { text: "name" });
-const slotted = (slot) => { const root = $.call($.nRoot, slot), host = of(root).host; if (!host || $.call($.query, root, slot.name ? `slot[name="${CSS.escape(slot.name)}"]` : "slot:not([name]), slot[name='']") !== slot) return []; return $.call($.nKids, host, false).filter((n) => n.nodeType === 1 ? n.slot === slot.name : n.nodeType === 3 && slot.name === ""); };
+const flatSlot = (e) => { if (!own.get($.call($.nRoot, e))?.host) return []; const l = $.call($.inSlot, e); return (l.length ? l : [...$.call($.nKids, e, false)].filter((n) => n.nodeType === 1 || n.nodeType === 3 || n.nodeType === 4)).flatMap((n) => n.nodeType === 1 && n.localName === "slot" && own.get($.call($.nRoot, n))?.host ? flatSlot(n) : [n]); };
 element("details", class HTMLDetailsElement extends HTMLElement { }, { flag: "open", text: "name" });
 element("dialog", class HTMLDialogElement extends HTMLElement {
   get returnValue() { return of(this).result ?? ""; } set returnValue(v) { of(this).result = str(v); }
@@ -424,7 +497,7 @@ element("td th", class HTMLTableCellElement extends HTMLElement { get cellIndex(
 
 const formOf = (e) => { const id = e.getAttribute?.("form"); if (id !== null && id !== undefined && e.isConnected) { const f = e.getRootNode().getElementById?.(id); return f?.localName === "form" ? f : null; } return e.parentElement?.closest("form") ?? null; };
 const listed = "button, fieldset, input, object, output, select, textarea";
-const isListed = (e) => /^(button|fieldset|input|object|output|select|textarea)$/.test(e.localName) || own.get(e)?.custom?.c.formAssociated;
+const isListed = (e) => /^(button|fieldset|input|object|output|select|textarea)$/.test(e.localName) || own.get(e)?.custom?.formed;
 const controlsOf = (form) => $.call($.queryAll, form.isConnected ? document : form.getRootNode(), "*").filter((e) => isListed(e) && formOf(e) === form);
 const disabledNow = (e) => { if (e.hasAttribute("disabled")) return true; for (let p = e.parentElement; p; p = p.parentElement) if (p.localName === "fieldset" && p.hasAttribute("disabled")) { const l = firstOf(p, "legend"); if (!l?.contains(e)) return true; } return false; };
 class HTMLFormControlsCollection extends HTMLCollection { namedItem(n) { n = str(n); const l = itemsOf(this).filter((e) => e.id === n || e.getAttribute("name") === n); if (l.length < 2) return l[0] ?? null; const r = Object.create(RadioNodeList.prototype); of(r).items = l; return new Proxy(r, liveTraps); } }
@@ -542,9 +615,9 @@ const Option = function Option(text = "", value = undefined, defaultSelected = f
 Option.prototype = HTMLOptionElement.prototype; $.hide(window, "Option", Option, 5);
 element("optgroup", class HTMLOptGroupElement extends HTMLElement { }, { text: "label", flag: "disabled" });
 element("datalist", class HTMLDataListElement extends HTMLElement { get options() { return collection(() => optionsOf(this)); } });
-element("fieldset", class HTMLFieldSetElement extends HTMLElement { get type() { return "fieldset"; } get elements() { return collection(() => $.call($.queryAll, this, listed)); } }, { text: "name", flag: "disabled" });
+element("fieldset", class HTMLFieldSetElement extends HTMLElement { get type() { return "fieldset"; } get elements() { return of(this).controls ??= collection(() => [...$.call($.queryAll, this, "*")].filter(isListed), HTMLFormControlsCollection.prototype); } }, { text: "name", flag: "disabled" });
 element("legend", class HTMLLegendElement extends HTMLElement { get form() { const f = this.parentElement; return f?.localName === "fieldset" ? formOf(f) : null; } }, { text: "align" });
-element("label", class HTMLLabelElement extends HTMLElement { get control() { const id = this.getAttribute("for"); const ok = (e) => e && /^(button|input|meter|output|progress|select|textarea)$/.test(e.localName) && e.type !== "hidden" ? e : null; return id !== null ? ok(this.getRootNode().getElementById?.(id)) : $.call($.queryAll, this, "button, input, meter, output, progress, select, textarea").find(ok) ?? null; } get form() { return this.control ? formOf(this.control) : null; } }, { text: "htmlFor=for" });
+element("label", class HTMLLabelElement extends HTMLElement { get control() { const id = this.getAttribute("for"); const ok = (e) => e && (/^(button|input|meter|output|progress|select|textarea)$/.test(e.localName) && e.type !== "hidden" || own.get(e)?.custom?.formed) ? e : null; return id !== null ? ok(this.getRootNode().getElementById?.(id)) : $.call($.queryAll, this, "button, input, meter, output, progress, select, textarea").find(ok) ?? null; } get form() { return this.control ? formOf(this.control) : null; } }, { text: "htmlFor=for" });
 element("output", class HTMLOutputElement extends HTMLElement { get type() { return "output"; } get value() { return this.textContent; } set value(v) { of(this).other ??= this.textContent; this.textContent = v; } get defaultValue() { return of(this).other ?? this.textContent; } set defaultValue(v) { if (of(this).other === undefined) this.textContent = v; else of(this).other = str(v); } }, { text: "name", tokens: "htmlFor=for" });
 element("progress", class HTMLProgressElement extends HTMLElement { get max() { const v = parseFloat(this.getAttribute("max")); return v > 0 ? v : 1; } set max(v) { this.setAttribute("max", v); } get value() { const v = parseFloat(this.getAttribute("value")); return Math.min(Math.max(v || 0, 0), this.max); } set value(v) { this.setAttribute("value", v); } get position() { return this.hasAttribute("value") ? this.value / this.max : -1; } });
 element("meter", class HTMLMeterElement extends HTMLElement { });
@@ -559,7 +632,7 @@ const entriesOf = (form, by) => {
   for (const e of controlsOf(form)) {
     if (disabledNow(e) || e.closest("datalist")) continue;
     const name = e.getAttribute("name") ?? "", t = e.type;
-    if (own.get(e)?.custom) { const v = own.get(e).formValue; if (v instanceof FormData) for (const p of v) out.push(p); else if (name && v !== undefined && v !== null) out.push([name, v]); continue; }
+    if (own.get(e)?.custom?.formed) { const v = own.get(e).formValue; if (v instanceof FormData) for (const p of v) out.push(p); else if (name && v !== undefined && v !== null) out.push([name, v]); continue; }
     if (/^(submit|reset|button)$/.test(t) && e !== by || t === "image" && e !== by || (t === "checkbox" || t === "radio") && !e.checked) continue;
     if (t === "image") { const p = name ? name + "." : ""; out.push([p + "x", "0"], [p + "y", "0"]); continue; }
     if (!name || e.localName === "object" || e.localName === "output" || e.localName === "fieldset") continue;
@@ -579,7 +652,7 @@ const sendForm = (form, by) => {
   const pick = (a, own_) => by?.hasAttribute("form" + a) ? by.getAttribute("form" + a) : own_;
   const method = lower(pick("method", form.getAttribute("method") ?? "get"));
   if (method === "dialog") { form.closest("dialog")?.close(by?.getAttribute("value") ?? undefined); return; }
-  const data = new FormData(form, by ?? undefined), list = [...data].map(([k, v]) => [k, typeof v === "string" ? v : v.name]);
+  const data = new FormData(form, by ?? undefined), list = [...data].map(([k, v]) => [crlf(k), typeof v === "string" ? crlf(v) : v.name]);
   const action = $.url(pick("action", form.getAttribute("action")) || document.URL, baseOf(document), document.characterSet);
   if (!action) return;
   const charset = form.acceptCharset.trim().split(/[\s,]+/).map((l) => $.charset("named", l)).find((n) => n) ?? docOf(form).characterSet, text = /^UTF-/.test(charset) ? new URLSearchParams(list).toString() : list.map(([k, v]) => `${formPart(charset, k)}=${formPart(charset, v)}`).join("&"), type = lower(pick("enctype", form.enctype));
@@ -588,9 +661,10 @@ const sendForm = (form, by) => {
   if (type === "multipart/form-data") { const [body, mark] = multipart(data); navigate(form, target, action[0], "POST", body, `multipart/form-data; boundary=${mark}`); return; }
   navigate(form, target, action[0], "POST", type === "text/plain" ? list.map(([k, v]) => `${k}=${v}\r\n`).join("") : text, type === "text/plain" ? type : "application/x-www-form-urlencoded");
 };
-const resetForm = (form) => {
+const resetForm = (form) => defs.n ? reacting(() => resetNow(form)) : resetNow(form);
+const resetNow = (form) => {
   if (!fire(form, "reset", { bubbles: true, cancelable: true })) return;
-  for (const e of controlsOf(form)) { if (e.localName === "select") for (const o of optionsOf(e)) $.call($.setChecked, o, undefined); else if (e.localName === "output") { if (of(e).other !== undefined) { e.textContent = of(e).other; of(e).other = undefined; } } else { $.call($.setValue, e, undefined); $.call($.setChecked, e, undefined); of(e).files = undefined; } of(e).edited = false; }
+  for (const e of controlsOf(form)) { if (own.get(e)?.custom?.formed) react(e, "formResetCallback"); else if (e.localName === "select") for (const o of optionsOf(e)) $.call($.setChecked, o, undefined); else if (e.localName === "output") { if (of(e).other !== undefined) { e.textContent = of(e).other; of(e).other = undefined; } } else { $.call($.setValue, e, undefined); $.call($.setChecked, e, undefined); of(e).files = undefined; } of(e).edited = false; }
 };
 
 // What clicking does
@@ -607,7 +681,7 @@ const activate = (e, ev, changed) => {
   switch (e.localName) {
     case "a": case "area": follow(e, ev); return;
     case "summary": { const d = e.parentElement; if (d?.localName === "details" && firstOf(d, "summary") === e) d.toggleAttribute("open"); return; }
-    case "label": { const c = e.control; if (c && !c.contains(ev.target) && !(ev.target !== e && ev.target.closest?.("a[href], button, input, select, textarea") && e.contains(ev.target))) { if (/^(text|search|email|password|tel|url|number|textarea|select-one)$/.test(c.type)) setFocus(c); else c.click(); } return; }
+    case "label": { const c = e.control; if (c && !c.contains(ev.target) && !(ev.target !== e && ev.target.closest?.("a[href], button, input, select, textarea") && e.contains(ev.target))) { if (/^(text|search|email|password|tel|url|number|textarea|select-one)$/.test(c.type)) setFocus(c); else { if (own.get(c)?.custom) setFocus(c); c.click(); } } return; }
     case "button": case "input": {
       if (disabledNow(e)) return;
       if (changed) { fire(e, "input", { bubbles: true, composed: true }); fire(e, "change", { bubbles: true }); return; }
@@ -631,7 +705,31 @@ const follow = (a, ev) => {
 
 let focused = null;
 const canFocus = (e) => { if (disabledNow(e)) return false; switch (e.localName) { case "a": case "area": return e.hasAttribute("href"); case "input": return e.type !== "hidden"; case "button": case "select": case "textarea": case "iframe": return true; case "summary": return e.parentElement?.localName === "details"; } return e.hasAttribute("tabindex") || e.getAttribute("contenteditable") !== null && e.isContentEditable; };
+const boxed = (e) => $.call($.metrics, e)[6];
+/** What Tab goes through, starting from the children of a tree: slots, shadow trees and frames each have an order of their own. */
+const tabScope = (kids, keep = null) => {
+  const found = [];
+  const walk = (e) => {
+    if (e.nodeType !== 1) return;
+    const r = own.get(e)?.shadow, slot = !r && e.localName === "slot" && own.get($.call($.nRoot, e))?.host, d = e.localName === "iframe" ? own.get(e)?.frame?.document : null, self = canFocus(e) && boxed(e);
+    if (self || r || slot || d) {
+      let t = e.hasAttribute("tabindex") ? e.tabIndex : self ? Math.max(0, e.tabIndex) : 0;
+      if (t < 0 && keep && (e === keep || holds(r, keep))) t = 0;
+      if (t >= 0) found.push([e, t || Infinity, found.length, r ? $.call($.nKids, r, false) : slot ? ((l) => l.length ? l : $.call($.nKids, e, false))($.call($.inSlot, e)) : d ? $.call($.nKids, d, false) : null, self && !d && !(r && of(r).delegates)]);
+    }
+    if (!r && !slot && !d) for (const k of $.call($.nKids, e, false)) walk(k);
+  };
+  for (const k of kids) walk(k);
+  return found.sort((a, b) => a[1] - b[1] || a[2] - b[2]).flatMap(([e, , , inner, self]) => [...(self ? [e] : []), ...(inner ? tabScope([...inner], keep) : [])]);
+};
+/** What gets the focus in place of a host that passes it on. */
+const delegateOf = (host, r = own.get(host)?.shadow) => {
+  const seek = (n) => { for (const e of $.call($.nKids, n, false)) { if (e.nodeType !== 1) continue; if (own.get(e)?.shadow && of(own.get(e).shadow).delegates) { const d = delegateOf(e); if (d) return d; } else if (canFocus(e) && boxed(e)) return e; const d = seek(e); if (d) return d; } return null; };
+  return ((a) => a && canFocus(a) ? a : null)($.call($.query, r, "[autofocus]")) ?? seek(r);
+};
 const setFocus = (e, o = undefined) => {
+  const root = e && own.get(e)?.shadow;
+  if (root && of(root).delegates) { if (focused && holds(root, focused)) return; e = delegateOf(e); if (!e) return; }
   if (e !== null && (!e.isConnected || !canFocus(e) || $.call($.style, e, "display") === "none")) return;
   if (e === focused) return;
   const old = focused;
@@ -909,7 +1007,7 @@ expose(AbstractRange, StaticRange, Range, Selection, NodeFilter, TreeWalker, Nod
 
 const baseOf = (doc) => { const b = $.call($.query, doc, "base[href]"), at = doc === document ? $.pageUrl() : of(doc).url === "about:srcdoc" || of(doc).url === "about:blank" && of(doc).view ? baseOf(docOf(of(of(doc).view).frameOf)) : of(doc).url ?? "about:blank"; return b ? $.url($.call($.aGet, b, "href"), at)?.[0] ?? at : at; };
 class Document extends Node {
-  static parseHTMLUnsafe(text) { need(arguments, 1, "parseHTMLUnsafe"); $.declared(); const d = $.parseDoc(str(text)); rootTemplates(); of(d).url = "about:blank"; return d; }
+  static parseHTMLUnsafe(text) { need(arguments, 1, "parseHTMLUnsafe"); const d = $.parseDoc(str(text), undefined, true); rootTemplates(); of(d).url = "about:blank"; return d; }
   constructor() { const d = Object.setPrototypeOf($.nMake(9, "", "", false, null), new.target.prototype); of(d).xml = true; $.call($.flag, d, "xml", true); return d; }
   get implementation() { return of(this).implementation ??= (() => { const i = Object.create(DOMImplementation.prototype); of(i).doc = this; return i; })(); }
   get URL() { return this === document ? $.pageUrl() : of(this).url ?? "about:blank"; } get documentURI() { return this.URL; }
@@ -944,14 +1042,9 @@ class Document extends Node {
     if (badName(n)) oops("InvalidCharacterError", `'${n}' is not a valid tag name.`);
     const xml = isXml(this) && this.contentType !== "application/xhtml+xml";
     if (!isXml(this)) n = lower(n);
-    const is = isObj(o) && o.is !== undefined ? str(o.is) : undefined, d = registry.size ? registry.get(is ?? n) : undefined;
-    if (d && d.local === n && !is) { let e; try { e = Reflect.construct(d.c, []); if (!(e instanceof HTMLElement)) throw new TypeError("The constructor answered something else"); if (e.hasAttributes() || e.firstChild || e.parentNode) oops("NotSupportedError", "The constructor changed the element."); return e; } catch (x) { report(x); return $.nMake(1, n, HTML, false, this); } }
-    const e = $.nMake(1, n, xml ? "" : HTML, false, this);
-    if (is) { of(e).is = is; if (d) upgrade(e); }
-    if (n === "script") of(e).loose = true;
-    return e;
+    return makeElement(this, n, xml ? "" : HTML, isObj(o) && o.is !== undefined ? str(o.is) : null, null);
   }
-  createElementNS(space, n, o = undefined) { need(arguments, 2, "createElementNS"); n = str(n); const [s, , local] = qualify(space, n); if (s === HTML && n === local) { const d = registry.get(n); if (d) return this.createElement(n, o); } const e = $.nMake(1, n, s ?? "", true, this); if (local === "script") of(e).loose = true; return e; }
+  createElementNS(space, n, o = undefined) { need(arguments, 2, "createElementNS"); n = str(n); const [s, prefix, local] = qualify(space, n); return makeElement(this, local, s ?? "", isObj(o) && o.is !== undefined ? str(o.is) : null, prefix); }
   createTextNode(s) { need(arguments, 1, "createTextNode"); return $.nMake(3, str(s), "", false, this); }
   createCDATASection(s) { need(arguments, 1, "createCDATASection"); s = str(s); if (!isXml(this)) oops("NotSupportedError", "HTML has no CDATA sections."); if (s.includes("]]>")) oops("InvalidCharacterError", "The text ends the section."); return $.nMake(4, s, "", false, this); }
   createComment(s) { need(arguments, 1, "createComment"); return $.nMake(8, str(s), "", false, this); }
@@ -980,6 +1073,25 @@ getters(Document.prototype, { firstElementChild: $.eFirst, lastElementChild: $.e
 handlers(Document.prototype, [...globalEvents, "readystatechange", "visibilitychange", "fullscreenchange", "fullscreenerror", "pointerlockchange"]);
 /** The element of a tree at a point of what its window shows. */
 const fromPoint = (root, x, y) => { const [u, v] = originOf(docOf(root)); x = +x + u; y = +y + v; return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? null : seenFrom(root, $.at(x, y)); };
+/** Makes an element for a script, a custom one right away. */
+const makeElement = (doc, n, space, is, prefix) => {
+  const d = defs.n && space === HTML ? findDefinition(doc, n, is) : undefined;
+  if (d && d.local === d.name) {
+    try {
+      const e = Reflect.construct(d.c, []);
+      if (!$.isNode(e) || !(e instanceof HTMLElement)) throw new TypeError("The constructor answered something else");
+      if (e.hasAttributes() || e.firstChild || e.parentNode || docOf(e) !== doc || $.call($.nLocal, e) !== n) oops("NotSupportedError", "The constructor changed the element.");
+      if (prefix !== null) $.call($.nSetPrefix, e, prefix);
+      return e;
+    } catch (x) { report(x); const e = Object.setPrototypeOf($.nMake(1, prefix === null ? n : `${prefix}:${n}`, HTML, prefix !== null, doc), HTMLUnknownElement.prototype); of(e).failed = true; return e; }
+  }
+  const e = $.nMake(1, prefix === null ? n : `${prefix}:${n}`, space, prefix !== null, doc);
+  if (is !== null || defs.n) of(e).is = is;
+  if (d) { afterwards(e, () => upgrade(e)); told(e); }
+  if (n === "script") of(e).loose = true;
+  return e;
+};
+const pileAt = (root, x, y) => { const out = []; for (let e = fromPoint(root, x, y); e; e = above(e)) if ($.call($.nRoot, e) === root && !out.includes(e)) out.push(e); return out; };
 class HTMLDocument extends Document { }
 class XMLDocument extends Document { }
 class DOMImplementation {
@@ -988,7 +1100,7 @@ class DOMImplementation {
   createDocumentType(n, a, b) { need(arguments, 3, "createDocumentType"); n = str(n); if (/[\s>\0]/.test(n)) oops("InvalidCharacterError", "This is not a valid name."); return $.nMake(10, n, str(a), str(b), of(this).doc ?? document); }
   hasFeature() { return true; }
 }
-class DOMParser { parseFromString(text, type) { type = str(type); const as = (d) => { of(d).url = document.URL; return d; }; if (type === "text/html") { const d = as($.parseDoc(str(text))); rootTemplates(false); return d; } if (!/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) throw new TypeError(`'${type}' is not a type this can parse`); return as(Object.setPrototypeOf($.parseDoc(str(text), type), Document.prototype)); } }
+class DOMParser { parseFromString(text, type) { type = str(type); const as = (d) => { of(d).url = document.URL; return d; }; if (type === "text/html") { return as($.parseDoc(str(text))); } if (!/^(text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type)) throw new TypeError(`'${type}' is not a type this can parse`); return as(Object.setPrototypeOf($.parseDoc(str(text), type), Document.prototype)); } }
 class XMLSerializer { serializeToString(n) { need(arguments, 1, "serializeToString"); return toXml(nodeArg(n)); } }
 expose(Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer);
 $.protos({ "#document": HTMLDocument.prototype, "#xmldocument": XMLDocument.prototype, "#cdata": CDATASection.prototype });

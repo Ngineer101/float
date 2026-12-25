@@ -97,6 +97,10 @@ pub struct Doc {
     /// Shadow roots by their element, and the other way round.
     pub shadows: Map<u32, u32> = Map.new()
     pub hosts: Map<u32, u32> = Map.new()
+    /// Custom elements that forms take for controls.
+    pub formed: Set<u32> = Set.new()
+    /// What custom elements say about themselves, for `:state()`.
+    pub states: Map<u32, Vec<str>> = Map.new()
     /// Templates that were read and stand for a shadow root.
     pub declared: Vec<u32> = []
     /// The documents that frames show, and the other way round.
@@ -107,6 +111,12 @@ pub struct Doc {
     /// What each slot shows, and the other way round. `assign` brings them up to date.
     pub slotted: Map<u32, Vec<u32>> = Map.new()
     pub slots: Map<u32, u32> = Map.new()
+    slots_in: Map<u32, Vec<u32>> = Map.new()
+    /// Shadow roots whose slots are given their nodes by hand, and what each such slot was given.
+    pub by_hand: Map<u32, bool> = Map.new()
+    pub given: Map<u32, Vec<u32>> = Map.new()
+    /// Slots that show something else since someone last asked.
+    pub moved: Vec<u32> = []
     /// The documents that were read as XML.
     pub xmls: Set<u32> = Set.new()
     /// Checkboxes that are neither on nor off.
@@ -262,20 +272,43 @@ pub fn Doc.inside(d: Doc, id: u32, ancestor: u32) -> bool {
 
 /// Hands the children of elements with a shadow root to the slots in there.
 pub fn Doc.assign(mut d: Doc) {
-    d.slotted = Map.new()
-    d.slots = Map.new()
-    for host in d.shadows.keys() {
-        let root = d.shadows.lookup(host) ?? NIL
-        let names: Map<str, u32> = Map.new()
-        let at = d.next_in(root, root)
-        while at != NIL {
-            if d.is_html(at, "slot") {
+    for host in d.shadows.keys() { d.assign_in(d.shadows.lookup(host) ?? NIL) }
+}
+
+/// Does so for one shadow tree.
+pub fn Doc.assign_in(mut d: Doc, root: u32) {
+    let host = d.hosts.lookup(root) ?? NIL
+    if host == NIL { return }
+    let before = d.slots_in.lookup(root) ?? []
+    let old: Vec<Vec<u32>> = []
+    for slot in before {
+        let had = d.slotted.lookup(slot) ?? []
+        let _ = d.slotted.remove(slot)
+        for kid in had { if d.slots.lookup(kid) is .Some(s) && s == slot { let _ = d.slots.remove(kid) } }
+        old.push(had)
+    }
+    let seen: Vec<u32> = []
+    let names: Map<str, u32> = Map.new()
+    let hand = d.by_hand.contains(root)
+    let at = d.next_in(root, root)
+    while at != NIL {
+        if d.is_html(at, "slot") {
+            seen.push(at)
+            if hand {
+                for kid in d.given.lookup(at) ?? [] {
+                    if d.nodes[kid].parent == host && !d.slots.contains(kid) {
+                        d.slotted.push_entry(at, kid)
+                        d.slots.insert(kid, at)
+                    }
+                }
+            } else {
                 let name = if d.attr(at, "name") is .Some(v) { v.to_owned() } else { "" }
                 if !names.contains(name) { names.insert(name, at) }
             }
-            at = d.next_in(at, root)
         }
-        if names.len() == 0 { continue }
+        at = d.next_in(at, root)
+    }
+    if names.len() > 0 {
         let kid = d.nodes[host].first
         while kid != NIL {
             if d.nodes[kid].kind is .Element | .Text {
@@ -288,6 +321,14 @@ pub fn Doc.assign(mut d: Doc) {
             kid = d.nodes[kid].next
         }
     }
+    if before.len() == 0 && seen.len() == 0 { return }
+    for slot in seen {
+        let had: Vec<u32> = []
+        for i in 0..before.len() { if before[i] == slot { had = old[i].clone() } }
+        if had != (d.slotted.lookup(slot) ?? []) && !d.moved.contains(slot) { d.moved.push(slot) }
+    }
+    for i in 0..before.len() { if old[i].len() > 0 && !seen.contains(before[i]) && !d.moved.contains(before[i]) { d.moved.push(before[i]) } }
+    d.slots_in.insert(root, seen)
 }
 
 /// What an element shows in place of its own children, if it does.
@@ -322,6 +363,17 @@ pub fn Doc.next_shown(d: Doc, id: u32) -> u32 {
         at = up
     }
     NIL
+}
+
+/// Whether the focus is in a shadow tree of an element, however deep.
+pub fn Doc.is_host_of(d: Doc, host: u32, id: u32) -> bool {
+    if d.shadows.len() == 0 || id == NIL || !d.shadows.contains(host) { return false }
+    let at = id
+    loop {
+        at = d.hosts.lookup(d.top_of(at)) ?? NIL
+        if at == NIL { return false }
+        if at == host { return true }
+    }
 }
 
 /// Like `inside`, but follows how the page is shown: from what a slot shows to the slot, and out of shadow trees.

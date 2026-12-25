@@ -90,7 +90,7 @@ priv fn run_case(c: Case, scripting: bool) -> str {
     } else {
         d.element(c.context, .Html, [])
     }
-    let made = parse_fragment(mut d, ctx, c.data, scripting)
+    let made = parse_fragment(mut d, ctx, c.data, scripting, false)
     dump(d, made, 0, mut out)
     out
 }
