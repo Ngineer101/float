@@ -143,9 +143,9 @@ priv fn Sheet.block(mut s: Sheet, t: [Tok], parent: Vec<Selector>, screen: Scree
                 },
                 "font-face" => { if font_face(read_decls(body)) is .Some(f) { s.fonts.push(move f) } },
                 "keyframes" | "-webkit-keyframes" => {
-                    if last_frame(body) is .Some(d) {
+                    if prelude.len() > 0 {
                         let what = if prelude.len() > 0 && prelude[0] is .Str(n) { n.clone() } else if prelude.len() > 0 && prelude[0] is .Ident(n) { n.clone() } else { "" }
-                        s.frames.push(Frames { name: move what, end: move d })
+                        s.frames.push(Frames { name: move what, keys: read_keys(body) })
                     }
                 },
                 "property" => {
@@ -360,10 +360,10 @@ pub struct FontFace {
     pub ranges: Vec<(u32, u32)> = []
 }
 
-/// An animation, of which Float shows only how it ends.
+/// An animation by name, its steps in order.
 pub struct Frames {
     pub name: str
-    pub end: Vec<Decl>
+    pub keys: Vec<Key>
 }
 
 /// What `@property` says about a custom property.
@@ -432,19 +432,32 @@ priv fn ranges_of(r: str) -> Option<(u32, u32)> {
     .Some((first ?? from, to))
 }
 
-/// The declarations an animation ends with.
-priv fn last_frame(t: [Tok]) -> Option<Vec<Decl>> {
+/// The steps of an animation, in order.
+priv fn read_keys(t: [Tok]) -> Vec<Key> {
+    let out: Vec<Key> = []
     let i: u64 = 0
     while i < t.len() {
         let end = prelude_end(t, i)
         if end >= t.len() { break }
         let stop = skip_value(t, end)
-        for part in split_commas(trimmed(t[i..end])) {
-            if keyword(part) == "to" || (part.len() == 1 && part[0] is .Pct(n) && n == 100.0) { return .Some(read_decls(inside(t[end..stop]))) }
+        let decls: Vec<Decl> = []
+        let ease: Option<Ease> = .None
+        for x in read_decls(inside(t[end..stop])) {
+            if x.important { continue }
+            if x.prop == "animation-timing-function" || x.prop == "-webkit-animation-timing-function" { ease = parse_ease(x.value) } else { decls.push(x.clone()) }
         }
+        let at: Vec<f64> = []
+        let fine = true
+        for part in split_commas(trimmed(t[i..end])) {
+            let p = trimmed(part)
+            let k = keyword(p)
+            if k == "from" { at.push(0.0) } else if k == "to" { at.push(1.0) } else if p.len() == 1 && p[0] is .Pct(n) && n >= 0.0 && n <= 100.0 { at.push(n / 100.0) } else { fine = false }
+        }
+        if fine { for a in at { out.push(Key { at: a, ease: ease.clone(), decls: decls.clone() }) } }
         i = skip_space(t, stop)
     }
-    .None
+    out.sort_by { a, b => std.f64.round(a.at * 1.0e9).to_i64().cmp(std.f64.round(b.at * 1.0e9).to_i64()) }
+    out
 }
 
 /// Makes every `url()` in the sheet absolute.

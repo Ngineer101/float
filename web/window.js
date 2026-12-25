@@ -31,14 +31,15 @@ const tick = (paint) => {
     nesting = 0;
   }
   if (paint) {
+    moveOn();
     const list = frames;
     frames = [];
-    for (const x of list) if (!x.gone) { guard(x.f, window, performance.now()); $.jobs(); }
+    for (const x of list) if (!x.gone) { guard(x.f, window, frameTime); $.jobs(); }
     look();
   }
   if (timers.size === 0 && idle.length) { const x = idle.shift(); guard(x.f, window, { didTimeout: false, timeRemaining: () => 40 }); $.jobs(); }
   if (frames.length || idle.length) return 0;
-  let next = -1;
+  let next = motionWait();
   for (const t of timers.values()) { const d = Math.max(0, t.at - $.clock()); if (next < 0 || d < next) next = d; }
   return next;
 };
@@ -545,8 +546,6 @@ class WebSocket extends EventTarget { constructor(u) { super(); const p = $.url(
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); handlers(WebSocket.prototype, ["open", "message", "error", "close"]);
 expose(MediaQueryList, Storage, Navigator, Performance, PerformanceObserver, Crypto, Screen, Location, History, MessagePort, MessageChannel, BroadcastChannel, WebSocket);
 
-/** Animations jump straight to their end. */
-const animation = (e, frames_, o) => { const ms = typeof o === "number" ? o : o?.duration ?? 0; const a = Object.assign(new EventTarget(), { playState: "running", currentTime: 0, effect: { target: e, getComputedTiming: () => ({ progress: 1 }) }, onfinish: null, oncancel: null, cancel() { this.playState = "idle"; }, finish() { done(); }, play() { }, pause() { }, reverse() { }, persist() { }, commitStyles() { }, updatePlaybackRate() { } }); let ok; a.finished = new Promise((f) => { ok = f; }); a.ready = Promise.resolve(a); const done = () => { if (a.playState !== "running") return; a.playState = "finished"; if (o?.fill === "forwards" || o?.fill === "both") { const last = Array.isArray(frames_) ? frames_[frames_.length - 1] : frames_ && Object.fromEntries(Object.entries(frames_).map(([k, v]) => [k, Array.isArray(v) ? v[v.length - 1] : v])); for (const k in last ?? {}) if (k !== "offset" && k !== "easing" && k !== "composite") e.style[k] = last[k]; } ok(a); a.onfinish?.(new Event("finish")); fire(a, "finish"); }; queueTask(done, Number.isFinite(+ms) ? +ms : 0); return a; };
 
 const cloneInto = (v, seen, top) => {
   if (typeof v === "symbol" || typeof v === "function") oops("DataCloneError", `${typeof v === "symbol" ? String(v) : "A function"} could not be cloned.`);

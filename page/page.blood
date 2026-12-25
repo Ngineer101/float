@@ -105,8 +105,10 @@ priv struct Text {
 /// How much has to be done again.
 pub const CLEAN: u8 = 0
 pub const LAYOUT: u8 = 1
-pub const STYLE: u8 = 2
-pub const SHEETS: u8 = 3
+/// Styles have to be worked out again, but the same rules apply, save in the trees of `stale`.
+pub const MOTION: u8 = 2
+pub const STYLE: u8 = 3
+pub const SHEETS: u8 = 4
 
 pub struct Page {
     pub url: str
@@ -121,7 +123,10 @@ pub struct Page {
     pub rects: Vec<float.paint.Rect> = []
     pub tall: f64 = 0.0
     pub wide: f64 = 0.0
+    pub stale: Vec<u32> = []
     pub dirty: u8 = SHEETS
+    /// Whether someone looks at it as time goes by.
+    pub watched: bool = false
     /// Goes up whenever the page has to be painted again, scrolling aside.
     pub looks: u64 = 0
     /// Files to fetch and hand to `give`.
@@ -162,6 +167,17 @@ pub fn Page.new(url: str, move doc: float.dom.Doc, screen: float.css.Screen, mov
 }
 
 pub fn Page.touch(mut p: Page, how: u8) { p.dirty = std.num.max(p.dirty, how) }
+
+/// Notes that something has changed about an attribute, or with no name about what is in a node.
+pub fn Page.touch_at(mut p: Page, id: u32, name: str) {
+    let how: u8 = if p.dirty >= STYLE || p.doc.shadows.len() > 0 { 3 } else { p.stylist.touched_by(name) }
+    if how == 3 { p.touch(STYLE); return }
+    p.touch(MOTION)
+    if how == 0 { return }
+    let up = p.doc.nodes[id].parent
+    let top = if (how == 2 && !name.is_empty() || p.doc.nodes[id].kind is .Text) && up != float.dom.NIL { up } else { id }
+    if p.stale.len() == 0 || p.stale[p.stale.len() - 1] != top { p.stale.push(top) }
+}
 
 /// What a page's own addresses are relative to.
 pub fn Page.base(p: Page) -> str { p.base_of(float.dom.ROOT) }
@@ -277,6 +293,28 @@ pub fn Page.refresh(mut p: Page) {
     p.dirty = CLEAN
 }
 
+/// Moves transitions and animations to another moment on the page's clock.
+pub fn Page.advance(mut p: Page, now: f64) {
+    if p.styles.motions.list.len() == 0 { p.styles.motions.now = now; return }
+    let touched: Vec<u32> = []
+    let how = p.styles.advance(p.doc, now, mut touched)
+    if how == float.css.EVERYTHING { p.touch(MOTION) } else if how == float.css.PLACES { p.touch(LAYOUT) }
+    if how != float.css.LOOKS || p.dirty != CLEAN { return }
+    let .Some(e) = std.mem.take(mut p.engine) else { return }
+    let engine = move e
+    let drawn = false
+    let i: u64 = 0
+    while i < touched.len() {
+        engine.restyle(touched[i], p.styles.list[touched[i]])
+        if p.doc.nodes[touched[i + 1]].ns is .Svg { drawn = true }
+        i += 2
+    }
+    p.rects = engine.rects(p.doc.nodes.len())
+    if drawn { p.draw_vectors(engine) }
+    p.engine = .Some(move engine)
+    p.looks += 1
+}
+
 /// Notes the sizes of frames, answering whether any has changed.
 priv fn Page.measure_frames(mut p: Page) -> bool {
     let changed = false
@@ -297,9 +335,9 @@ priv fn Page.measure_frames(mut p: Page) -> bool {
 
 priv fn Page.settle(mut p: Page) {
     if p.dirty >= SHEETS { p.gather_sheets() }
-    if p.dirty >= STYLE {
-        p.doc.assign()
-        p.styles = p.stylist.compute(p.doc, p.scene)
+    if p.dirty >= MOTION {
+        if p.dirty >= STYLE { p.doc.assign() }
+        p.styles = p.stylist.compute(p.doc, p.scene, std.mem.replace(mut p.styles, float.css.Styles.empty()), p.dirty < STYLE, std.mem.replace(mut p.stale, []))
         p.find_pictures()
     }
     if std.mem.take(mut p.engine) is .Some(e) { p.faces = (move e).into_faces() }
@@ -522,7 +560,7 @@ priv fn svg_shot(data: Vec<u8>, faces: float.paint.Faces) -> Option<float.paint.
     let most = std.num.max(std.num.max(wide, tall), 1.0)
     let k = if most > 4096.0 { 4096.0 / most } else { std.num.clamp(std.f64.floor(1024.0 / most), 1.0, 3.0) }
     let st = float.css.Stylist.new(inner_sheets(d), float.css.Screen {})
-    let styles = st.compute(d, float.css.Scene {})
+    let styles = st.compute(d, float.css.Scene {}, float.css.Styles.empty(), false, [])
     let img = float.paint.draw_svg(d, st, mut styles, faces, inside, root, std.num.max(std.f64.ceil(wide * k), 1.0).to_u64(), std.num.max(std.f64.ceil(tall * k), 1.0).to_u64())
     .Some(float.paint.Shot { img, w, h, ratio })
 }

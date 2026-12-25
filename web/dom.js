@@ -972,7 +972,7 @@ class Element extends Node {
   requestFullscreen() { return Promise.reject(new TypeError("Full screen is not available")); }
   setPointerCapture() { } releasePointerCapture() { } hasPointerCapture() { return false; }
   animate(frames, options) { return animation(this, frames, options); }
-  getAnimations() { return []; }
+  getAnimations(o = undefined) { const p = partOf(o?.pseudoElement); return motionsOn(this, !!o?.subtree && !p, p ?? undefined); }
 }
 const nameIn = (e, n) => { n = str(n); return e.namespaceURI === HTML && !of(e.ownerDocument).xml ? lower(n) : n; };
 const dropAttr = (e, name, old, space, local) => { const kept = own.get(e)?.attrs, k = `${space ?? ""} ${local}`, a = kept?.get(k); if (a) { of(a).value = old; of(a).owner = null; kept.delete(k); } $.call($.aDel, e, name); attrChanged(e, local, space, old, null); };

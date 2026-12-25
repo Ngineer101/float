@@ -39,7 +39,7 @@ pub fn Page.computed(p: Page, id: u32, prop: str, part: str) -> str {
     if part.contains("before") || part.contains("after") {
         let list: view Map<u32, u32> = if part.contains("before") { p.styles.before } else { p.styles.after }
         let .Some(at) = list.lookup(id) else { return if prop == "content" { "none" } else { "" } }
-        return p.styles.show(p.styles.list[at], prop, .None)
+        return p.stylist.computed(p.doc, p.scene, p.styles, id, if part.contains("before") { .Before } else { .After }, p.styles.list[at], prop, .None)
     }
     let st = p.styles.list[p.styles.of[id]]
     let used: Option<[f64; 10]> = .None
@@ -52,7 +52,7 @@ pub fn Page.computed(p: Page, id: u32, prop: str, part: str) -> str {
             used = .Some([if st.border_box { b.w } else { b.w - edge_w }, if st.border_box { b.h } else { b.h - edge_h }, b.margin[0], b.margin[1], b.margin[2], b.margin[3], b.pad[0], b.pad[1], b.pad[2], b.pad[3]])
         }
     }
-    p.styles.show(st, prop, used)
+    p.stylist.computed(p.doc, p.scene, p.styles, id, .None, st, prop, used)
 }
 
 /// The box that holds a field's text, or `NIL`.

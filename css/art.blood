@@ -67,6 +67,25 @@ pub struct Shadow {
 pub enum Move {
     Shift { x: Size, y: Size }
     Matrix([f64; 6])
+    /// Degrees.
+    Turn(f64)
+    Grow { x: f64, y: f64 }
+    Skew { x: f64, y: f64 }
+    /// Seen from straight ahead, turning about these axes only narrows.
+    Tilt { x: f64, y: f64 }
+}
+
+const RADIAN: f64 = 0.017453292519943295
+
+pub fn Move.matrix(m: Move, w: f64, h: f64) -> [f64; 6] {
+    match m {
+        .Shift { x, y } => [1.0, 0.0, 0.0, 1.0, x.or_zero(w), y.or_zero(h)],
+        .Matrix(v) => v,
+        .Turn(d) => [std.f64.cos(d * RADIAN), std.f64.sin(d * RADIAN), 0.0 - std.f64.sin(d * RADIAN), std.f64.cos(d * RADIAN), 0.0, 0.0],
+        .Grow { x, y } => [x, 0.0, 0.0, y, 0.0, 0.0],
+        .Skew { x, y } => [1.0, std.f64.tan(y * RADIAN), std.f64.tan(x * RADIAN), 1.0, 0.0, 0.0],
+        .Tilt { x, y } => [std.f64.cos(y * RADIAN), 0.0, 0.0, std.f64.cos(x * RADIAN), 0.0, 0.0],
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -121,11 +140,16 @@ pub struct Extras {
     pub stacks: Vec<Vec<str>> = []
     /// What the element being styled does to counters.
     counting: Vec<Counting> = []
+    wishes: Vec<Wish> = []
     /// Where the lists stood when the current element's turn came. What is newer is its own.
     priv own_backs: u64 = 0
     priv own_effects: u64 = 0
     own_vectors: u64 = 0
     own_links: u64 = 0
+    own_wishes: u64 = 0
+    own_shadows: u64 = 0
+    /// Whether a list of shadows is kept even when it is empty, to be filled later.
+    keep_empty: bool = false
 }
 
 struct Counting {
@@ -150,6 +174,18 @@ fn Extras.begin(mut x: Extras) {
     x.own_effects = x.effects.len()
     x.own_vectors = x.vectors.len()
     x.own_links = x.links.len()
+    x.own_wishes = x.wishes.len()
+    x.own_shadows = x.shadows.len()
+    x.keep_empty = true
+}
+
+/// Lets every list be changed in place, once each moving element has its own.
+fn Extras.own_all(mut x: Extras) {
+    x.own_backs = 0
+    x.own_effects = 0
+    x.own_vectors = 0
+    x.own_links = 0
+    x.own_shadows = 0
 }
 
 /// An index for layers the current element may change.
@@ -502,11 +538,6 @@ priv fn parse_filters(t: Vec<Tok>, current: Rgba, u: Units) -> Vec<Filter> {
     out
 }
 
-priv fn turned(degrees: f64) -> Move {
-    let a = degrees * 0.017453292519943295
-    .Matrix([std.f64.cos(a), std.f64.sin(a), 0.0 - std.f64.sin(a), std.f64.cos(a), 0.0, 0.0])
-}
-
 priv fn parse_moves(t: Vec<Tok>, u: Units) -> Vec<Move> {
     let out: Vec<Move> = []
     for w in words(t) {
@@ -520,19 +551,15 @@ priv fn parse_moves(t: Vec<Tok>, u: Units) -> Vec<Move> {
             "translate" | "translate3d" => { out.push(.Shift { x: first, y: second }) },
             "translatex" => { out.push(.Shift { x: first, y: ZERO }) },
             "translatey" => { out.push(.Shift { x: ZERO, y: first }) },
-            "scale" | "scale3d" => { out.push(.Matrix([n[0], 0.0, 0.0, n[std.num.min(1, n.len() - 1)], 0.0, 0.0])) },
-            "scalex" => { out.push(.Matrix([n[0], 0.0, 0.0, 1.0, 0.0, 0.0])) },
-            "scaley" => { out.push(.Matrix([1.0, 0.0, 0.0, n[0], 0.0, 0.0])) },
-            "rotate" | "rotatez" => { out.push(turned(d)) },
-            // Seen from straight ahead, turning about these only narrows.
-            "rotatex" => { out.push(.Matrix([1.0, 0.0, 0.0, std.f64.cos(d * 0.017453292519943295), 0.0, 0.0])) },
-            "rotatey" => { out.push(.Matrix([std.f64.cos(d * 0.017453292519943295), 0.0, 0.0, 1.0, 0.0, 0.0])) },
-            "rotate3d" => { if a.len() == 4 { out.push(turned((angle_of(a[3]) ?? 0.0) * n[2])) } },
-            "skew" | "skewx" => {
-                let e = if a.len() > 1 { angle_of(a[1]) ?? 0.0 } else { 0.0 }
-                out.push(.Matrix([1.0, std.f64.tan(e * 0.017453292519943295), std.f64.tan(d * 0.017453292519943295), 1.0, 0.0, 0.0]))
-            },
-            "skewy" => { out.push(.Matrix([1.0, std.f64.tan(d * 0.017453292519943295), 0.0, 1.0, 0.0, 0.0])) },
+            "scale" | "scale3d" => { out.push(.Grow { x: n[0], y: n[std.num.min(1, n.len() - 1)] }) },
+            "scalex" => { out.push(.Grow { x: n[0], y: 1.0 }) },
+            "scaley" => { out.push(.Grow { x: 1.0, y: n[0] }) },
+            "rotate" | "rotatez" => { out.push(.Turn(d)) },
+            "rotatex" => { out.push(.Tilt { x: d, y: 0.0 }) },
+            "rotatey" => { out.push(.Tilt { x: 0.0, y: d }) },
+            "rotate3d" => { if a.len() == 4 { let t3 = angle_of(a[3]) ?? 0.0; if n[2] != 0.0 { out.push(.Turn(t3 * n[2])) } else { out.push(.Tilt { x: t3 * n[0], y: t3 * n[1] }) } } },
+            "skew" | "skewx" => { out.push(.Skew { x: d, y: if a.len() > 1 { angle_of(a[1]) ?? 0.0 } else { 0.0 } }) },
+            "skewy" => { out.push(.Skew { x: 0.0, y: d }) },
             "matrix" => { if n.len() == 6 { out.push(.Matrix([n[0], n[1], n[2], n[3], n[4], n[5]])) } },
             "matrix3d" => { if n.len() == 16 { out.push(.Matrix([n[0], n[1], n[4], n[5], n[12], n[13]])) } },
             _ => {},
@@ -558,14 +585,9 @@ pub fn Effects.matrix(e: Effects, w: f64, h: f64) -> Option<[f64; 6]> {
     let oy = e.origin_y.or_zero(h)
     m[4] = ox
     m[5] = oy
-    if e.rotate is .Some(.Matrix(r)) { m = multiply(m, r) }
-    if e.scale is .Some(.Matrix(r)) { m = multiply(m, r) }
-    for v in e.moves {
-        m = match v {
-            .Shift { x, y } => multiply(m, [1.0, 0.0, 0.0, 1.0, x.or_zero(w), y.or_zero(h)]),
-            .Matrix(r) => multiply(m, r),
-        }
-    }
+    if e.rotate is .Some(r) { m = multiply(m, r.matrix(w, h)) }
+    if e.scale is .Some(r) { m = multiply(m, r.matrix(w, h)) }
+    for v in e.moves { m = multiply(m, v.matrix(w, h)) }
     .Some(multiply(m, [1.0, 0.0, 0.0, 1.0, 0.0 - ox, 0.0 - oy]))
 }
 
@@ -686,9 +708,9 @@ fn Style.apply_art(mut s: Style, prop: str, t: Vec<Tok>, k: str, u: Units, mut x
             let w = words(t)
             if prop == "scale" {
                 let a = amount(w[0], u, 1.0)
-                x.effects[s.effects].scale = if k == "none" { .None } else { .Some(.Matrix([a, 0.0, 0.0, if w.len() > 1 { amount(w[1], u, 1.0) } else { a }, 0.0, 0.0])) }
+                x.effects[s.effects].scale = if k == "none" { .None } else { .Some(.Grow { x: a, y: if w.len() > 1 { amount(w[1], u, 1.0) } else { a } }) }
             } else {
-                x.effects[s.effects].rotate = if k == "none" { .None } else { .Some(turned(angle_of(w[w.len() - 1]) ?? 0.0)) }
+                x.effects[s.effects].rotate = if k == "none" { .None } else { .Some(.Turn(angle_of(w[w.len() - 1]) ?? 0.0)) }
             }
         },
         "transform-origin" => {

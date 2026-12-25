@@ -99,6 +99,8 @@ pub struct Box {
 pub struct Tree {
     pub boxes: Vec<Box> = []
     pub styles: Vec<float.css.Style> = []
+    /// Styles made here, by the one they come from.
+    derived: Vec<(u32, u32)> = []
     pub tracks: Vec<float.css.Tracks> = []
     pub areas: Vec<Vec<Vec<str>>> = []
     pub names: Vec<str> = []
@@ -264,7 +266,35 @@ fn Tree.anonymous_style(mut t: Tree, of: u32) -> u32 {
     made.strike = base.strike
     made.overline = base.overline
     t.styles.push(made)
+    t.derived.push((of, (t.styles.len() - 1).to_u32()))
     (t.styles.len() - 1).to_u32()
+}
+
+/// Gives boxes another style that takes up as much room, though it may put them elsewhere.
+pub fn Engine.restyle(mut e: Engine, at: u32, to: float.css.Style) {
+    let was = e.t.styles[at]
+    let now = to
+    now.display = was.display
+    now.underline = was.underline
+    now.strike = was.strike
+    now.overline = was.overline
+    e.t.styles[at] = now
+    for i in 0..e.t.boxes.len() {
+        if e.t.boxes[i].style != at || e.t.boxes[i].kind is .Text { continue }
+        let (w, h) = (e.t.boxes[i].w, e.t.boxes[i].h)
+        e.t.boxes[i].dx += now.shift_x.or_zero(w) + now.slide_x.or_zero(w) - was.shift_x.or_zero(w) - was.slide_x.or_zero(w)
+        e.t.boxes[i].dy += now.shift_y.or_zero(h) + now.slide_y.or_zero(h) - was.shift_y.or_zero(h) - was.slide_y.or_zero(h)
+    }
+    let below: Vec<u32> = [at]
+    for (of, made) in e.t.derived {
+        if !below.contains(of) { continue }
+        below.push(made)
+        e.t.styles[made].color = now.color
+        e.t.styles[made].ink = now.ink
+        e.t.styles[made].text_shadow = now.text_shadow
+        e.t.styles[made].visible = now.visible
+        e.t.styles[made].vector = now.vector
+    }
 }
 
 fn Tree.element(mut t: Tree, d: float.dom.Doc, css: float.css.Styles, sizes: Map<u32, Extent>, node: u32, style: u32, parent: u32) -> u32 {

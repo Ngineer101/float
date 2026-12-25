@@ -138,6 +138,16 @@ pub enum Dom {
     Reslot
     Flag
     Touch
+    Ease
+    Place
+    Advance
+    MotionWait
+    Motions
+    Motion
+    MotionKeys
+    MotionPut
+    MotionTime
+    MotionDrop
 }
 
 /// Something a script wants from the network. The answer goes back to its `answer` hook.
@@ -204,6 +214,7 @@ fn dom_natives() -> Vec<(str, u8, Dom)> {
         ("moved", 3, .Moved), ("travel", 1, .Travel), ("target", 1, .Target), ("press", 1, .Press), ("copy", 1, .Copy), ("store", 2, .Store), ("stored", 1, .Stored), ("keepBlob", 3, .KeepBlob),
         ("pictureSize", 1, .PictureSize), ("want", 1, .Want), ("wantSheet", 1, .WantSheet), ("sheetText", 1, .SheetText), ("scrolled", 0, .Scrolled), ("scrollBox", 2, .ScrollBox),
         ("caret", 3, .Caret), ("caretAt", 3, .CaretAt), ("setShadow", 2, .SetShadow), ("reslot", 1, .Reslot), ("flag", 2, .Flag), ("touch", 0, .Touch),
+        ("ease", 1, .Ease), ("place", 4, .Place), ("advance", 1, .Advance), ("motionWait", 0, .MotionWait), ("motions", 2, .Motions), ("motion", 1, .Motion), ("motionKeys", 1, .MotionKeys), ("motionPut", 5, .MotionPut), ("motionTime", 4, .MotionTime), ("motionDrop", 1, .MotionDrop),
     ]
 }
 
@@ -366,7 +377,8 @@ fn World.changed(mut w: World) {
 
 /// Notes a change that may lie inside a stylesheet.
 fn World.changed_in(mut w: World, id: u32) {
-    w.changed()
+    w.version = (w.version + 1) & 0x7fff_ffff
+    w.page.touch_at(id, "")
     let at = id
     while at != float.dom.NIL {
         match w.page.doc.nodes[at].name { "style" | "link" | "base" => { w.page.touch(float.page.SHEETS); let _ = w.page.rewritten.remove(at) }, _ => {} }
@@ -429,7 +441,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             }
             if owner != float.dom.NIL { w.page.doc.nodes[n].owner = owner }
             // The styles have to cover every node there is.
-            w.page.touch(float.page.STYLE)
+            w.page.touch(float.page.MOTION)
             return vm.wrap(mut w, n)
         },
         .ParseDoc => {
@@ -658,6 +670,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .Supports => return .Bool(float.css.accepts(vm.str_arg(a, 0), vm.str_arg(a, 1))),
         .Touch => { w.page.touch(float.page.STYLE); return .Undef },
+        .Ease | .Place | .Advance | .MotionWait | .Motions | .Motion | .MotionKeys | .MotionPut | .MotionTime | .MotionDrop => return vm.move_native(f, mut w, id, a)?,
         .Quirks => return .Bool(w.page.doc.quirks is .Yes),
         .Moved => { let to = vm.str_arg(a, 0); w.moves.push((to, vm.arg(a, 1) is .Bool(on) && on, vm.str_arg(a, 2))); return .Undef },
         .Travel => { w.travel = vm.num_arg(a, 0).to_i64(); return .Undef },
@@ -793,8 +806,8 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for i in 0..w.page.doc.nodes[id].attrs.len() {
                 if w.page.doc.nodes[id].attrs[i].full() == name { w.page.doc.nodes[id].attrs[i].value = value.clone(); found = true; break }
             }
-            if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: move name, value: move value }) }
-            w.attr_changed(id)
+            if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: name.clone(), value: move value }) }
+            w.attr_changed(id, name)
             .Undef
         },
         .AttrDel => {
@@ -802,7 +815,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for i in 0..w.page.doc.nodes[id].attrs.len() {
                 if w.page.doc.nodes[id].attrs[i].full() == name { let _ = try w.page.doc.nodes[id].attrs.remove(i); break }
             }
-            w.attr_changed(id)
+            w.attr_changed(id, name)
             .Undef
         },
         .AttrPut => {
@@ -816,8 +829,8 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
             for i in 0..w.page.doc.nodes[id].attrs.len() {
                 if w.page.doc.nodes[id].attrs[i].name == name && w.page.doc.nodes[id].attrs[i].ns == ns { w.page.doc.nodes[id].attrs[i].value = value.clone(); found = true; break }
             }
-            if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: move name, value: move value, ns, prefix: move prefix }) }
-            w.attr_changed(id)
+            if !found { w.page.doc.nodes[id].attrs.push(float.dom.Attr { name: name.clone(), value: move value, ns, prefix: move prefix }) }
+            w.attr_changed(id, name)
             .Undef
         },
         .AttrList => {
@@ -837,7 +850,7 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
         },
         .CloneNode => {
             let n = w.page.doc.clone_node(id, v is .Bool(on) && on)
-            w.page.touch(float.page.STYLE)
+            w.page.touch(float.page.MOTION)
             vm.wrap(mut w, n)
         },
         .Flag => {
@@ -1042,9 +1055,10 @@ fn Vm.dom_step(mut vm: Vm, mut w: World, f: Dom, this: Val, a: Args) -> Val fail
     }
 }
 
-fn World.attr_changed(mut w: World, id: u32) {
+fn World.attr_changed(mut w: World, id: u32, name: str) {
     match w.page.doc.nodes[id].name { "link" | "style" | "base" => w.page.touch(float.page.SHEETS), _ => {} }
-    w.changed()
+    w.version = (w.version + 1) & 0x7fff_ffff
+    w.page.touch_at(id, name)
 }
 
 /// The object of a node, for the browser's own calls.
@@ -1057,7 +1071,7 @@ pub fn Vm.node_value(mut vm: Vm, id: u32) -> Val {
 
 /// Starts the web's own scripts, answering the functions they have for the browser.
 pub fn Vm.boot_web(mut vm: Vm) -> Val {
-    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), window_text()], "\n"), "web")
+    let host = vm.library(["$$"], std.text.join([dom_text(), html_text(), parsing_text(), canvas_text(), streams_text(), motion_text(), window_text()], "\n"), "web")
     vm.held.push(host)
     vm.call(host, .Undef, [vm.natives]) catch { Thrown { v } => {
         let why = vm.explain(v)

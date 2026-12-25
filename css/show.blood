@@ -146,6 +146,7 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         if prop == "border-$side" { return "${show_px(st.edge(k))} ${line_name(st.border_line[k])} ${show_color(st.border_color[k] ?? st.color)}" }
         if prop == side { return show_size(st.inset[k], "auto") }
     }
+    if prop.starts_with("transition") || prop.starts_with("animation-") { return s.extras.show_wish(st.motion, prop) }
     match prop {
         "display" => match st.display {
             .None => "none", .Block => "block", .Inline => "inline", .InlineBlock => "inline-block", .Flex => "flex", .InlineFlex => "inline-flex", .Grid => "grid", .InlineGrid => "inline-grid",
@@ -228,10 +229,6 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
         },
         "cursor" => if st.hand { "pointer" } else { "auto" },
         "pointer-events" => if st.no_pointer { "none" } else { "auto" },
-        "user-select" => "auto",
-        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => "0s",
-        "transition-property" => "all",
-        "animation-name" | "filter" | "box-shadow" | "clip-path" | "float-none" => "none",
         "direction" => "ltr",
         "content" => if st.generated == NONE { "normal" } else { "\"${s.texts[st.generated]}\"" },
         _ => "",
@@ -239,10 +236,7 @@ pub fn Styles.show(s: Styles, st: Style, prop: str, used: Option<[f64; 10]>) -> 
 }
 
 priv fn shown_pictures(b: Backs) -> str {
-    let out = ""
-    for p in b.pictures {
-        if !out.is_empty() { out.push(", ") }
-        out.push(match p { .None => "none", .Some(.Url(u)) => "url(\"$u\")", _ => "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))" })
-    }
-    out
+    let out: Vec<str> = []
+    for p in b.pictures { out.push(if p is .Some(v) { show_picture(v) } else { "none" }) }
+    std.text.join(out, ", ")
 }

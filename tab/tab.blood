@@ -263,6 +263,7 @@ pub fn Tab.bake(mut t: Tab, always: bool) needs { float.page.Web } {
 /// turn, or a negative number when it doesn't.
 pub fn Tab.turn(mut t: Tab) -> f64 needs { float.page.Web } {
     if t.stage is .Parsing { t.parse() }
+    t.vm.world[0].page.watched = t.paced
     for _ in 0..50 {
         t.vm.world[0].page.refresh()
         let busy = false
@@ -305,9 +306,9 @@ pub fn Tab.settle(mut t: Tab, limit: f64) needs { float.page.Web } {
             spent += wait
             t.ahead += wait
         } else {
-            // Something that wants every frame still lets time pass.
-            spent += 1.0
-            t.ahead += 1.0
+            // Something that wants every frame gets sixty of them a second.
+            spent += 16.0
+            t.ahead += 16.0
             if spent > limit { break }
         }
     }

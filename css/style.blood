@@ -60,6 +60,7 @@ pub struct Style {
     pub shadow: u32 = NONE
     pub text_shadow: u32 = NONE
     pub effects: u32 = NONE
+    pub motion: u32 = NONE
     /// Indexes for shapes: what they inherit and what is their own.
     pub vector: u32 = NONE
     pub links: u32 = NONE
@@ -222,7 +223,7 @@ pub fn Style.edge(s: Style, side: u64) -> f64 { if s.border_line[side] is .None 
 /// Whether Float does anything with a property, for `@supports`.
 pub fn knows(p: str) -> bool {
     match p {
-        "transition" | "container-type" | "writing-mode" | "shape-outside" | "anchor-name" | "columns" | "column-count" => false,
+        "container-type" | "writing-mode" | "shape-outside" | "anchor-name" | "columns" | "column-count" => false,
         _ => true,
     }
 }
@@ -617,7 +618,7 @@ priv fn Style.copy_font(mut s: Style, p: Style) {
 }
 
 /// Applies `inherit`, `initial`, `unset` or `revert` to the common properties.
-priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style) {
+priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style, mut x: Extras) {
     let base = Style {}
     let inherits = match prop { "font-family" | "font-weight" | "font-style" | "line-height" | "text-align" | "white-space" | "letter-spacing" | "visibility" | "list-style" | "list-style-type" | "text-transform" => true, _ => false }
     let f = if k == "inherit" || (inherits && k != "initial") { p } else { base }
@@ -657,7 +658,12 @@ priv fn Style.apply_wide(mut s: Style, prop: str, k: str, p: Style) {
         "text-transform" => { s.transform = f.transform },
         "overflow" => { s.overflow_hidden = f.overflow_hidden; s.scrolls = f.scrolls },
         "box-shadow" => { s.shadow = f.shadow },
-        _ => {},
+        _ => {
+            for m in movings(prop, all_moving()) {
+                let from = if k == "inherit" || (m.inherits() && k != "initial") { p } else { base }
+                s.put(mut x, m, read(from, x, m))
+            }
+        },
     }
 }
 
@@ -667,9 +673,10 @@ pub fn Style.apply(mut s: Style, prop: str, t: Vec<Tok>, parent: Style, units: U
     let k = keyword(t)
     if k == "inherit" || k == "initial" || k == "unset" || k == "revert" || k == "revert-layer" {
         if k == "inherit" && s.apply_vector(prop, t, k, parent, u, mut x) { return }
-        s.apply_wide(prop, k, parent)
+        s.apply_wide(prop, k, parent, mut x)
         return
     }
+    if s.apply_motion(prop, t, mut x) { return }
     match prop {
         "display" => { if display_of(t) is .Some(d) { s.display = d } },
         "position" => match k {

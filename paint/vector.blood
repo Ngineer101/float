@@ -408,7 +408,7 @@ priv fn Artist.use_sprite(a: Artist, mut c: Canvas, s: float.css.Styles, faces: 
     let b = Artist { ids: ids_of(file.doc), vw: a.vw, vh: a.vh, shape: a.shape }
     let to = b.ids.lookup(parts[1]) ?? float.dom.NIL
     if to == float.dom.NIL { return }
-    let own = file.st.compute(float.dom.Doc.new(), float.css.Scene {})
+    let own = file.st.compute(float.dom.Doc.new(), float.css.Scene {}, float.css.Styles.empty(), false, [])
     own.of = Vec.filled<u32>(file.doc.nodes.len(), 0)
     let base = look
     base.links = float.css.NONE

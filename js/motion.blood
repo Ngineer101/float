@@ -1,0 +1,128 @@
+/// What scripts can do about animations.
+namespace float.js
+
+priv fn part_name(p: float.css.Pseudo) -> str { match p { .Before => "::before", .After => "::after", _ => "" } }
+
+priv fn Vm.maybe(mut vm: Vm, a: Args, i: u64) -> Option<f64> { if vm.arg(a, i) is .Num(n) { .Some(n) } else { .None } }
+
+priv fn or_null(n: Option<f64>) -> Val { if n is .Some(v) { .Num(v) } else { .Null } }
+
+/// Reads a list of timing numbers.
+priv fn Vm.timing(mut vm: Vm, v: Val, mut m: float.css.Motion) fails { Thrown } {
+    let n: Vec<f64> = []
+    for x in vm.list_of(v)? { n.push(if x is .Num(k) { k } else { 0.0 }) }
+    if n.len() < 7 { return }
+    m.delay = n[0]
+    m.end_delay = n[1]
+    m.span = n[2]
+    m.turns = n[3]
+    m.first_turn = n[4]
+    m.way = n[5].to_u8()
+    m.fill = n[6].to_u8()
+}
+
+fn Vm.move_native(mut vm: Vm, f: Dom, mut w: World, id: u32, a: Args) -> Val fails { Thrown } {
+    match f {
+        .Ease => {
+            let t = vm.str_arg(a, 0)
+            if float.css.parse_ease(float.css.trimmed(float.css.tokenize(t))) is .Some(e) { vm.str(e.show()) } else { .Null }
+        },
+        .Place => {
+            let m = float.css.Motion { id: 0, node: 0, kind: float.css.SCRIPTED }
+            vm.timing(vm.arg(a, 0), mut m)?
+            let t = vm.str_arg(a, 1)
+            m.ease = float.css.parse_ease(float.css.tokenize(t)) ?? .Linear
+            m.hold = vm.maybe(a, 2)
+            m.rate = vm.num_arg(a, 3)
+            let (phase, at, turn) = m.place(0.0)
+            vm.array([.Num(match phase { .Idle => 0.0, .Before => 1.0, .Active => 2.0, .After => 3.0 }), or_null(at), .Num(turn)])
+        },
+        .Advance => {
+            w.page.advance(vm.num_arg(a, 0))
+            let out: Vec<Val> = []
+            for n in std.mem.take(mut w.page.styles.motions.notes) {
+                let node = vm.wrap(mut w, n.node)
+                let part = vm.str(part_name(n.part))
+                let kind = vm.str(n.kind.clone())
+                let name = vm.str(n.name.clone())
+                out.push(vm.array([.Num(n.id.to_f64()), node, part, kind, name, .Num(n.elapsed)]))
+            }
+            vm.array(out)
+        },
+        .MotionWait => .Num(w.page.styles.motions.wait(w.page.watched)),
+        .Motions => {
+            w.page.refresh()
+            let of = vm.node_of(vm.arg(a, 0))
+            let deep = vm.arg(a, 1) is .Bool(true)
+            let out: Vec<Val> = []
+            for m in w.page.styles.motions.list { if m.node == of || (deep && w.page.doc.inside(m.node, of)) { out.push(.Num(m.id.to_f64())) } }
+            vm.array(out)
+        },
+        .Motion => {
+            let .Some(i) = w.page.styles.motions.find(vm.num_arg(a, 0).to_u64()) else { return .Null }
+            let node = w.page.styles.motions.list[i].node
+            let out: Vec<Val> = [vm.wrap(mut w, node)]
+            let m: view float.css.Motion = w.page.styles.motions.list[i]
+            out.push(vm.str(part_name(m.part)))
+            out.push(.Num(m.kind.to_f64()))
+            out.push(vm.str(m.name.clone()))
+            for n in [m.delay, m.end_delay, m.span, m.turns, m.first_turn, m.way.to_f64(), m.fill.to_f64()] { out.push(.Num(n)) }
+            out.push(vm.str(m.ease.show()))
+            out.push(or_null(m.start))
+            out.push(or_null(m.hold))
+            out.push(.Num(m.rate))
+            out.push(.Bool(m.waiting))
+            vm.array(out)
+        },
+        .MotionKeys => {
+            let .Some(i) = w.page.styles.motions.find(vm.num_arg(a, 0).to_u64()) else { return .Null }
+            let out: Vec<Val> = []
+            for k in w.page.styles.key_texts(i) {
+                let props: Vec<Val> = []
+                for p in k.2 { let name = vm.str(p.0.clone()); let value = vm.str(p.1.clone()); props.push(vm.array([name, value])) }
+                let ease = vm.str(k.1.clone())
+                let list = vm.array(props)
+                out.push(vm.array([.Num(k.0), ease, list]))
+            }
+            vm.array(out)
+        },
+        .MotionPut => {
+            let old = w.page.styles.motions.find(vm.num_arg(a, 0).to_u64())
+            let part: float.css.Pseudo = match vm.str_arg(a, 1) { "::before" => .Before, "::after" => .After, _ => .None }
+            let m = float.css.Motion { id: 0, node: id, part, kind: float.css.SCRIPTED }
+            if old is .Some(i) { m = std.mem.replace(mut w.page.styles.motions.list[i], move m) }
+            vm.timing(vm.arg(a, 2), mut m)?
+            let t = vm.str_arg(a, 3)
+            m.ease = float.css.parse_ease(float.css.tokenize(t)) ?? .Linear
+            if vm.arg(a, 4) is .Obj(_) {
+                m.keys = []
+                for k in vm.list_of(vm.arg(a, 4))? {
+                    let part_ = vm.list_of(k)?
+                    let ease = vm.to_text(part_[1])?
+                    let css = vm.to_text(part_[2])?
+                    m.keys.push(float.css.Key { at: if part_[0] is .Num(n) { n } else { 0.0 }, ease: float.css.parse_ease(float.css.tokenize(ease)), decls: [d.clone() for d in float.css.parse_decls(css) if !d.important], add: part_[3] is .Bool(true) })
+                }
+            }
+            w.page.touch(float.page.MOTION)
+            if old is .Some(i) {
+                let out = m.id
+                w.page.styles.motions.list[i] = move m
+                return .Num(out.to_f64())
+            }
+            .Num(w.page.styles.motions.add(move m).to_f64())
+        },
+        .MotionTime => {
+            let .Some(i) = w.page.styles.motions.find(vm.num_arg(a, 0).to_u64()) else { return .Undef }
+            w.page.styles.motions.list[i].start = vm.maybe(a, 1)
+            w.page.styles.motions.list[i].hold = vm.maybe(a, 2)
+            w.page.styles.motions.list[i].rate = vm.num_arg(a, 3)
+            w.page.styles.motions.list[i].waiting = false
+            w.page.touch(float.page.MOTION)
+            .Undef
+        },
+        _ => {
+            if w.page.styles.motions.find(vm.num_arg(a, 0).to_u64()) is .Some(i) { w.page.styles.motions.cancel(i); w.page.touch(float.page.MOTION) }
+            .Undef
+        },
+    }
+}
