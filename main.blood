@@ -90,6 +90,7 @@ priv fn window(o: Options, args: Vec<str>, inner: bool, told: Vec<str>) -> bool 
     }
     if !inner {
         float.host.renew(home, o.private_, args)
+        if (std.sys.Env.var("FLOAT_WINDOW") ?? "") == "off" { std.sys.Stdio.eprintln("float: no window, as FLOAT_WINDOW says"); std.sys.Process.exit(1) }
         if float.ui.on_mac() {
             float.host.hide_memory()
             if float.ui.front(args, o.w, o.h) != 0 { std.sys.Process.exit(1) }
